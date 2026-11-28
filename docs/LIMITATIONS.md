@@ -676,15 +676,20 @@ stall scenario does (`docs/testing/bpq-session.md`).
   with COP-236 tracks the floor level. The black-box integrity probe can
   also fail on its own, before any coppad starts. In the COP-236 runs it
   failed 3 times, each time on a run pinned to two cores and with
-  correlation 0.998959. None of the 30 unpinned matrix probes failed. The
+  correlation 0.998959. None of the 30 unpinned supporting runs failed. The
   COP-236 record analyses one of the three failed captures, in which the
   first 20 ms block arrived about 335 ms early. The record has no capture
   analysis for the other two, so it does not show whether their first
   block also arrived early. The score alone cannot show it. In the COP-221
   container, a probe variant that lost about 1000 samples also scored
   0.998959, as the COP-214 bullet above records. A failed probe fails the
-  COP-236 release matrix; COP-253 tracks it. See
-  [the COP-236 record](testing/blackbox-cop236.md).
+  COP-236 release matrix for the binary it ran on, and a later successful
+  restart on the same binary cannot qualify it. The 30 supporting runs
+  are the second attempt on a binary whose first attempt had already
+  failed its probe, and the first matrix, on another binary, also failed
+  a probe. No recorded batch qualifies as the COP-236 release matrix, so
+  COP-236's release acceptance is unproven. COP-253 tracks the probe
+  failure. See [the COP-236 record](testing/blackbox-cop236.md).
 
 - **`coppa-bench compare` publishes coppa rows only, with 8 trials in each of its 42 cells.** [docs/benchmarks/comparison.md](benchmarks/comparison.md) holds 8 trials per cell of the `link-l2` row (library `Link`, level 2, floor off) on WGN, MPG and MPP at 30 to 0 dB, for 2 KB and 16 KB transfers. COP-215 recorded the fading 16 KB cells, so the bare `compare` runs no trial on the committed data. With 8 trials a cell's 95% interval is wide wherever trials vary. The numbers come from two library `Link`s in virtual time, not from coppad, and the two stacks were seen to disagree under fading during COP-170 research. The runner writes the payload at the caller's CONNECTED, which avoids the half-open state that waiting for both ends hits under fading (COP-169 section). Each row's SNR reference is the clean frame power at that row's level, so rows at different levels see different absolute noise at one SNR label. The page's numbers were recorded on Linux x86_64 and are bit-reproducible there only. COP-214 adds a Linux ALSA FIFO black-box harness with an integrity probe and VARA-style, ARDOP and KISS adapters. The published self-test uses two unmodified coppad processes; its real-time results can vary with scheduling. The KISS adapter sends a datagram only while fewer than eight, coppad's queue depth, are unaccounted for at the receiver, and presumes the oldest lost after 60 s with nothing received. A KISS modem with a shorter queue, or one that pauses or takes longer than 60 s to send a datagram, can still drop datagrams before they reach the channel. The Watterson cross-check is now recorded in `results/compare/channel-check.csv` (COP-214): Good, Moderate and Poor met the delay, path-power, Doppler and 3 kHz noise tolerances at 48 kHz. The documented codec2 Poor delay is 1 ms, half coppa MPP's 2 ms; PathSim defines no matching preset delay, so its offset is not measured.
 
