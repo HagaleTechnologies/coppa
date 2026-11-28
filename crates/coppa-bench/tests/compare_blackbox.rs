@@ -752,6 +752,7 @@ fn replay_published_cell(channel: &str, snr: i32, lo: f64, hi: f64) {
     let profile = dir.join("profile.toml");
     fs::write(&profile, source).unwrap();
 
+    let mut probe_failure: Option<String> = None;
     for attempt in 0..2 {
         let out_dir = dir.join(if attempt == 0 { "out" } else { "out-retry" });
         let output = Command::new(env!("CARGO_BIN_EXE_coppa-bench"))
@@ -777,12 +778,19 @@ fn replay_published_cell(channel: &str, snr: i32, lo: f64, hi: f64) {
         if !output.status.success() {
             let ran_trials = stderr.contains("compare blackbox: Wgn")
                 || stderr.contains("compare blackbox: Mpg");
+            // A passing probe also prints an "integrity probe" line, so
+            // match `gated`'s explicit failure context (mod.rs) instead:
+            // only a probe failure before any trial may be retried, and a
+            // calibration or trial error fails the replay here.
             assert!(
-                attempt == 0 && !ran_trials && stderr.contains("integrity probe"),
+                attempt == 0
+                    && !ran_trials
+                    && stderr.contains("integrity probe failed; no trial recorded"),
                 "black-box replay failed: {stderr}"
             );
-            // Integrity-probe flake before any trial: retry once in a new
-            // output directory, never on throughput.
+            // Keep the first failure: a successful retry still reports it
+            // instead of swallowing it.
+            probe_failure.get_or_insert(stderr);
             continue;
         }
         let csv = fs::read_to_string(out_dir.join("blackbox-coppad.csv")).unwrap();
@@ -834,9 +842,14 @@ fn replay_published_cell(channel: &str, snr: i32, lo: f64, hi: f64) {
             "{channel} {snr} dB mean {mean} net bytes/min is outside the published interval {lo}-{hi}"
         );
         let completed = rows.iter().filter(|r| r[13] == "complete").count();
+        if let Some(failure) = &probe_failure {
+            println!(
+                "{channel} {snr} dB: first attempt failed the integrity probe and was retried: {failure}"
+            );
+        }
         println!("{channel} {snr} dB: {completed}/3 completed, mean {mean:.1} net B/min");
         let _ = fs::remove_dir_all(&dir);
         return;
     }
-    panic!("both {channel} {snr} dB replay attempts failed the integrity probe");
+    panic!("both {channel} {snr} dB replay attempts failed the integrity probe; first: {probe_failure:?}");
 }

@@ -622,13 +622,19 @@ stall scenario does (`docs/testing/bpq-session.md`).
   the allowance or a TX level that changes between frame types can still
   clip, and that block is still refused. The integrity probe and the
   calibration run at unity gain, so AC10's level check still measures the
-  cable itself. The modem hears the attenuated level (a fading cell gets
-  about -9 to -15 dB at every SNR); a modem that gates on absolute level
-  would behave differently from one on a real radio, and the CSV's
-  `capture_gain_db` column records the attenuation so a reader can see it.
-  A resumed run must derive the same gain for the requested cell, so
-  recalibration across a whole-dB boundary needs a fresh `--out-dir` or
-  `--ref-power A,B`, and a CSV from before the column is refused. The
+  cable itself. The modem hears the attenuated level; a modem that gates
+  on absolute level would behave differently from one on a real radio,
+  and the CSV's `capture_gain_db` column records the attenuation so a
+  reader can see it. At the published self-test reference powers
+  (0.023498 and 0.020689) a fading cell attenuates about -9 to -15 dB
+  across the SNR grid, but the derived attenuation grows with TX power
+  and with noise (a TX power of 0.125 at 0 dB SNR computes -21 dB), so
+  the column, not any fixed range, is the record of what a trial
+  applied. A resumed run must derive the same gain for the requested
+  cell, so recalibration across a whole-dB boundary needs a fresh
+  `--out-dir` or `--ref-power A,B` copied from the recorded row's
+  `ref_power_a` and `ref_power_b` fields, and a CSV from before the
+  column is refused. The
   channel noise covers the whole 24 kHz band at a level set by
   the modem's TX power: at 48 kHz and a TX power of 0.125 its standard
   deviation is 1.0 at 0 dB and 0.32 at 10 dB. No
