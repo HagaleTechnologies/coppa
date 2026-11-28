@@ -752,8 +752,13 @@ impl CoppaCore {
     /// modulation/FEC within the profile already in use", and level 9 is
     /// rejected while this engine is on an HF profile.
     pub fn encode_bytes_with_level(&self, data: &[u8], level: u8) -> Result<Vec<f32>, EngineError> {
+        // COP-258: the checked-out error takes precedence over input
+        // validation, so the promised `TransmitHalfUnavailable` cannot be
+        // masked by an `InvalidSpeedLevel` while a worker holds the half.
+        // With the half resident the validation order is unchanged.
+        let half = self.transmit_half()?;
         self.check_level(level, self.on_vhf_profile())?;
-        self.transmit_half()?.encode_bytes_at(data, level, 1)
+        half.encode_bytes_at(data, level, 1)
     }
 
     /// COP-168: [`Self::encode_bytes_with_level_and_codewords`] with an
@@ -922,6 +927,12 @@ impl CoppaCore {
     /// holds the half. Streaming decode ([`Self::push_samples`]) is
     /// unaffected.
     pub fn decode_bytes(&self, samples: &[f32]) -> Result<Vec<u8>, EngineError> {
+        // COP-258: the checked-out error takes precedence over the squelch
+        // and empty-input checks, so the promised `TransmitHalfUnavailable`
+        // cannot be masked by `NoSignalDetected`/`NoSamplesToDecode` while a
+        // worker holds the half. With the half resident the validation order
+        // is unchanged.
+        let half = self.transmit_half()?;
         if self.is_squelched(samples) {
             return Err(EngineError::NoSignalDetected);
         }
@@ -930,8 +941,7 @@ impl CoppaCore {
             return Err(EngineError::NoSamplesToDecode);
         }
 
-        let (_header, payload, _recommended_level) =
-            self.transmit_half()?.transceiver.receive(samples)?;
+        let (_header, payload, _recommended_level) = half.transceiver.receive(samples)?;
 
         self.decompress_if_needed(payload)
     }
@@ -1017,6 +1027,11 @@ impl CoppaCore {
         self.transmit_generation = self.transmit_generation.wrapping_add(1);
         if let Some(tx) = new.transmit.as_mut() {
             tx.generation = self.transmit_generation;
+            // COP-258: every half this core installs shares the core's one
+            // reusable floor codec (the codec `build` constructed is dropped),
+            // so `floor()` and the resident half stay a single instance
+            // across reconfigures, exactly as they are within one build.
+            tx.floor = Arc::clone(&self.floor);
         }
         self.transmit = new.transmit;
         self.ofdm_profile = new.ofdm_profile;
@@ -1358,6 +1373,63 @@ mod tests {
         let live = core.take_transmit().unwrap();
         core.put_transmit(live);
         assert!(core.transmit.is_some());
+    }
+
+    /// COP-258 validate: the checked-out error must take precedence over
+    /// input validation, so `encode_bytes_with_level` cannot mask
+    /// `TransmitHalfUnavailable` with `InvalidSpeedLevel` and
+    /// `decode_bytes` cannot mask it with `NoSamplesToDecode` while a
+    /// worker holds the half. With the half resident, the validation
+    /// order is unchanged.
+    #[test]
+    fn checked_out_error_precedes_input_validation() {
+        let mut core = CoppaCore::new();
+        let half = core.take_transmit().unwrap();
+        assert!(matches!(
+            core.encode_bytes_with_level(b"x", 0),
+            Err(EngineError::TransmitHalfUnavailable)
+        ));
+        assert!(matches!(
+            core.decode_bytes(&[]),
+            Err(EngineError::TransmitHalfUnavailable)
+        ));
+        core.put_transmit(half);
+        // Resident: the input validation answers, exactly as before.
+        assert!(matches!(
+            core.encode_bytes_with_level(b"x", 0),
+            Err(EngineError::InvalidSpeedLevel { level: 0 })
+        ));
+        assert!(matches!(
+            core.decode_bytes(&[]),
+            Err(EngineError::NoSamplesToDecode)
+        ));
+    }
+
+    /// COP-258 validate: reconfigure must install its new half sharing the
+    /// core's one reusable floor codec, so `floor()` and every resident half
+    /// stay a single instance across rebuilds (the `build`-time sharing, and
+    /// the "shared floor codec carries over" promise, hold after
+    /// reconfigure too).
+    #[test]
+    fn reconfigure_keeps_one_shared_floor_codec() {
+        let mut core = CoppaCore::new();
+        let taken = core.take_transmit().unwrap();
+        assert!(
+            std::ptr::eq(core.floor(), taken.floor()),
+            "build shares the floor codec between core and half"
+        );
+        core.set_speed_level(3).unwrap();
+        let rebuilt = core.take_transmit().unwrap();
+        assert!(
+            std::ptr::eq(core.floor(), rebuilt.floor()),
+            "reconfigure must keep one floor codec shared by core and half"
+        );
+        // The stale return is dropped; the rebuilt half is the encoder.
+        core.put_transmit(rebuilt);
+        core.put_transmit(taken);
+        let encoder = core.take_transmit().unwrap();
+        assert!(std::ptr::eq(core.floor(), encoder.floor()));
+        core.put_transmit(encoder);
     }
 
     #[test]

@@ -5330,8 +5330,14 @@ impl EventLoop {
         // a prior busy-wait first, preserving temporal order against
         // whatever's freshly available on the ring below. Not re-fed to
         // `busy_gate.observe` here -- that already happened when it was read.
+        // COP-258: the parked samples still go through the spectrum
+        // accumulator exactly once, here, so a transmit worker's drains (or
+        // any other busy-wait park) cannot remove audio from the WebSocket
+        // waterfall that the fresh-ring path below would have shown.
         if !self.pending_busy_wait_audio.is_empty() {
             let pending = std::mem::take(&mut self.pending_busy_wait_audio);
+            #[cfg(feature = "websocket")]
+            self.maybe_broadcast_spectrum(&pending);
             self.decode_and_dispatch_audio(&pending).await;
         }
         // A reply to a frame in that audio may have held TX (COP-60) and
@@ -15534,6 +15540,46 @@ mod tests {
             assert_eq!(value["freq_high_hz"], expected_high);
             assert_eq!(value["bins"].as_array().unwrap().len(), 128);
         }
+    }
+
+    /// COP-258 validate: audio parked by a busy-wait or a transmit worker's
+    /// drain still feeds the WebSocket waterfall exactly once. The
+    /// fresh-ring path accumulates through `handle_audio_in`; without the
+    /// same tap on the parked path, every transmit encode's completion
+    /// drain would remove that audio from the spectrum input.
+    #[cfg(feature = "websocket")]
+    #[tokio::test]
+    async fn parked_busy_wait_audio_still_feeds_the_spectrum_waterfall() {
+        let mut station = EventLoop::new(DaemonConfig::default()).unwrap();
+        let (ws_tx, mut ws_rx) = tokio::sync::broadcast::channel::<String>(64);
+        station.set_ws_broadcast(ws_tx);
+        // Backdate so the very first window that accumulates is already
+        // past the rate-limit period.
+        station.last_spectrum_broadcast = Instant::now() - Duration::from_secs(1);
+
+        // Park a full FFT window's worth of audio the way a transmit
+        // worker's drain (or any busy-wait) does, then let the next
+        // receive poll consume it.
+        let samples = vec![0.01f32; crate::spectrum::SPECTRUM_FFT_SIZE];
+        station.pending_busy_wait_audio = samples;
+        station.poll_audio_input().await;
+        assert!(
+            station.pending_busy_wait_audio.is_empty(),
+            "the poll must have taken the parked audio"
+        );
+
+        let mut saw_spectrum = false;
+        while let Ok(json) = ws_rx.try_recv() {
+            if let Ok(coppa_host::websocket::WsServerMessage::Spectrum { .. }) =
+                serde_json::from_str(&json)
+            {
+                saw_spectrum = true;
+            }
+        }
+        assert!(
+            saw_spectrum,
+            "parked audio must still produce a spectrum broadcast"
+        );
     }
 
     #[cfg(feature = "websocket")]

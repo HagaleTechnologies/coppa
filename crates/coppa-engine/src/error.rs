@@ -52,7 +52,7 @@ pub enum EngineError {
     Protocol(#[from] coppa_protocol::ProtocolError),
     /// The transmit half is checked out to a worker (COP-258), so the
     /// synchronous encode entry points and the batch decode cannot run.
-    /// Return the half with [`CoppaCore::put_transmit`] to restore them.
+    /// Return the half with [`crate::CoppaCore::put_transmit`] to restore them.
     #[error("Transmit half is checked out")]
     TransmitHalfUnavailable,
     /// A text decode contained non-UTF-8 bytes.
