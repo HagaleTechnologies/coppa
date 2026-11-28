@@ -611,12 +611,35 @@ stall scenario does (`docs/testing/bpq-session.md`).
   resized to hold about as much time as the f32 one; that needs Linux 2.6.35
   or later. If a sample an s16le modem would capture is past full scale,
   the relay stops, the trial is not recorded and the run exits with an
-  error; f32le carries such samples unchanged. The cable has no capture
-  gain, and the channel noise covers the whole 24 kHz band at a level set by
+  error; f32le carries such samples unchanged. Since COP-256 the cable has a
+  per-trial capture gain for s16le: one fixed whole-dB attenuation derived
+  from the larger calibrated TX power (a 12 dB crest allowance), the cell's
+  channel (a 4x fading allowance on MPG and MPP), its SNR and the native
+  capture rate's filter, applied to both captures after the channel and
+  before quantization, so the SNR is unchanged and the low end of the grid
+  records instead of refusing. The gain is an estimate, not a bound: a
+  modem whose crest exceeds 12 dB over its calibrated power, a fade beyond
+  the allowance or a TX level that changes between frame types can still
+  clip, and that block is still refused. The integrity probe and the
+  calibration run at unity gain, so AC10's level check still measures the
+  cable itself. The modem hears the attenuated level; a modem that gates
+  on absolute level would behave differently from one on a real radio,
+  and the CSV's `capture_gain_db` column records the attenuation so a
+  reader can see it. At the published self-test reference powers
+  (0.023498 and 0.020689) a fading cell attenuates about -9 to -15 dB
+  across the SNR grid, but the derived attenuation grows with TX power
+  and with noise (a TX power of 0.125 at 0 dB SNR computes -21 dB), so
+  the column, not any fixed range, is the record of what a trial
+  applied. A resumed run must derive the same gain for the requested
+  cell, so recalibration across a whole-dB boundary needs a fresh
+  `--out-dir` or `--ref-power A,B` copied from the recorded row's
+  `ref_power_a` and `ref_power_b` fields, and a CSV from before the
+  column is refused. The
+  channel noise covers the whole 24 kHz band at a level set by
   the modem's TX power: at 48 kHz and a TX power of 0.125 its standard
-  deviation is 1.0 at 0 dB and 0.32 at 10 dB. So an s16le profile can have
-  most of the grid refused, depending on its TX level and rate. No
-  non-coppad modem has run a trial through the native cable yet.
+  deviation is 1.0 at 0 dB and 0.32 at 10 dB. No
+  non-coppad modem has run a trial through the native cable yet; the s16le
+  path is proven with a scripted station, not a real modem.
   A resumed CSV is matched on the profile's name, not its `[audio]` table, so
   a profile that changes its format needs a new name or a fresh `--out-dir`.
   The f32 probe still builds its signal after starting the streams: in the
@@ -693,15 +716,20 @@ stall scenario does (`docs/testing/bpq-session.md`).
   with COP-236 tracks the floor level. The black-box integrity probe can
   also fail on its own, before any coppad starts. In the COP-236 runs it
   failed 3 times, each time on a run pinned to two cores and with
-  correlation 0.998959. None of the 30 unpinned matrix probes failed. The
+  correlation 0.998959. None of the 30 unpinned supporting runs failed. The
   COP-236 record analyses one of the three failed captures, in which the
   first 20 ms block arrived about 335 ms early. The record has no capture
   analysis for the other two, so it does not show whether their first
   block also arrived early. The score alone cannot show it. In the COP-221
   container, a probe variant that lost about 1000 samples also scored
   0.998959, as the COP-214 bullet above records. A failed probe fails the
-  COP-236 release matrix; COP-253 tracks it. See
-  [the COP-236 record](testing/blackbox-cop236.md).
+  COP-236 release matrix for the binary it ran on, and a later successful
+  restart on the same binary cannot qualify it. The 30 supporting runs
+  are the second attempt on a binary whose first attempt had already
+  failed its probe, and the first matrix, on another binary, also failed
+  a probe. No recorded batch qualifies as the COP-236 release matrix, so
+  COP-236's release acceptance is unproven. COP-253 tracks the probe
+  failure. See [the COP-236 record](testing/blackbox-cop236.md).
 
 - **`coppa-bench compare` publishes coppa rows only, with 8 trials in each of its 42 cells.** [docs/benchmarks/comparison.md](benchmarks/comparison.md) holds 8 trials per cell of the `link-l2` row (library `Link`, level 2, floor off) on WGN, MPG and MPP at 30 to 0 dB, for 2 KB and 16 KB transfers. COP-215 recorded the fading 16 KB cells, so the bare `compare` runs no trial on the committed data. With 8 trials a cell's 95% interval is wide wherever trials vary. The numbers come from two library `Link`s in virtual time, not from coppad, and the two stacks were seen to disagree under fading during COP-170 research. The runner writes the payload at the caller's CONNECTED, which avoids the half-open state that waiting for both ends hits under fading (COP-169 section). Each row's SNR reference is the clean frame power at that row's level, so rows at different levels see different absolute noise at one SNR label. The page's numbers were recorded on Linux x86_64 and are bit-reproducible there only. COP-214 adds a Linux ALSA FIFO black-box harness with an integrity probe and VARA-style, ARDOP and KISS adapters. The published self-test uses two unmodified coppad processes; its real-time results can vary with scheduling. The KISS adapter sends a datagram only while fewer than eight, coppad's queue depth, are unaccounted for at the receiver, and presumes the oldest lost after 60 s with nothing received. A KISS modem with a shorter queue, or one that pauses or takes longer than 60 s to send a datagram, can still drop datagrams before they reach the channel. The Watterson cross-check is now recorded in `results/compare/channel-check.csv` (COP-214): Good, Moderate and Poor met the delay, path-power, Doppler and 3 kHz noise tolerances at 48 kHz. The documented codec2 Poor delay is 1 ms, half coppa MPP's 2 ms; PathSim defines no matching preset delay, so its offset is not measured.
 
