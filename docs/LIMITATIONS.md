@@ -641,19 +641,21 @@ stall scenario does (`docs/testing/bpq-session.md`).
   overflow contributed to COP-237's capped VARA-style and ARDOP trials remains
   unmeasured.
 
-- **COP-258 sender-side TX encode no longer overflows the input ring.** COP-258
+- **COP-258 drains the input ring during sender-side TX encode.** COP-258
   moved every transmit encode (KISS datagrams, sessionless sends, ARQ replies
   and retransmits, session data, outer-code bursts, floor fragments,
   keepalives, handshakes and station IDs) onto one blocking job at a time,
   through the additive `coppa-engine` `TransmitHalf` take/put API, and made
   the PTT pre-delay a draining wait, mirroring COP-246's receive-side fix.
-  While a job runs, the event loop drains the input ring every 5 ms, so the
-  default 8192-sample ring no longer overflows during a slow encode, and the
-  loaded 2 KB KISS trial at the default ring delivered 2048 bytes exactly with
-  zero overflow warnings on either station. The warning itself is unchanged:
-  a real overflow still logs `Audio input buffer overflow` once per counter
-  increase, including one discovered while keyed, and the deterministic tests
-  prove an encode held past the ring's 171 ms drops nothing (COP-258, AC1-AC4).
+  While a job runs, the event loop polls the input ring on a 5 ms interval.
+  At the default 8192-sample ring size, the loaded 2 KB KISS trial delivered
+  all 2048 bytes exactly, with zero warnings during payload encode, station-ID
+  encode, and PTT pre-delay. The receiver logged zero warnings. The sender
+  reported 960 dropped samples at startup, before its first datagram.
+  An actual overflow still logs `Audio input buffer overflow` once per counter
+  increase, including one discovered while keyed. Deterministic tests check
+  for zero drops during a 400 ms encode hold and a 400 ms pre-delay
+  (COP-258, AC1-AC4).
   Before the fix, the loaded trial logged three sender warnings about 52 ms
   after each key-up, dropping up to 31168 samples; COP-258's research showed
   most of that audio arrived before keying, while the loop was blocked in the
