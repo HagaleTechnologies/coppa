@@ -16464,6 +16464,30 @@ mod tests {
         assert_eq!(events[0].duration_ms, 8000);
     }
 
+    /// A callsite that a thread with no subscriber reaches first must still
+    /// reach a later `LogCapture` on this thread. Without the second
+    /// dispatcher that `keep_tracing_in_multi_dispatch_mode` keeps alive, this
+    /// test fails when it runs alone, and the same gap made
+    /// `floor_session_tx_reports_normalized_level_without_clipping` flaky
+    /// under parallel runs. It guards only a lone run: in the full suite,
+    /// other tests' live dispatchers can hide a regression.
+    #[test]
+    fn log_capture_sees_a_callsite_another_thread_reached_first() {
+        fn probe() {
+            tracing::info!("COP-251 log capture probe");
+        }
+        let logs = LogCapture::default();
+        let _guard = logs.install();
+        std::thread::spawn(probe).join().unwrap();
+        probe();
+        let lines = logs.contents();
+        assert_eq!(
+            lines.matches("COP-251 log capture probe").count(),
+            1,
+            "{lines}"
+        );
+    }
+
     #[tokio::test]
     async fn tx_clipping_warning_reports_threshold_sample() {
         let logs = LogCapture::default();
@@ -17467,6 +17491,23 @@ mod tests {
 
     // ── COP-37: no valid callsign, no transmission ───────────────────────
 
+    /// Call before installing a thread-scoped test subscriber.
+    ///
+    /// tracing-core caches each callsite's interest for the whole process.
+    /// While only one dispatcher is registered, it computes that interest from
+    /// the default of whichever thread reaches the callsite first. A parallel
+    /// test with no subscriber can then cache a callsite as never, and the
+    /// scoped subscriber misses its events. A second dispatcher that lives for
+    /// the whole test binary keeps tracing-core in its multi-dispatcher mode,
+    /// where every interest is computed from every live dispatcher under one
+    /// lock.
+    fn keep_tracing_in_multi_dispatch_mode() {
+        static KEEP_MULTI_DISPATCH: std::sync::OnceLock<tracing::Dispatch> =
+            std::sync::OnceLock::new();
+        KEEP_MULTI_DISPATCH
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+    }
+
     /// This thread's `tracing` output, captured so a test can assert what a
     /// refusal logged. `install` scopes the capture to the returned guard;
     /// `#[tokio::test]`'s current-thread runtime runs the event loop, and
@@ -17490,6 +17531,7 @@ mod tests {
 
     impl LogCapture {
         fn install(&self) -> tracing::subscriber::DefaultGuard {
+            keep_tracing_in_multi_dispatch_mode();
             let writer = self.clone();
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
@@ -27160,6 +27202,7 @@ mod tests {
 
             let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
             let layer = WarnLines(Arc::clone(&captured));
+            keep_tracing_in_multi_dispatch_mode();
             let _guard =
                 tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
             // The next drain, keyed, reports the exact existing warning.
