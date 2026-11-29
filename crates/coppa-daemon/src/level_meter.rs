@@ -17,8 +17,10 @@
 //! **RX and TX are not symmetric.** The RX meter sees exactly what the sound
 //! card delivers, so it can tell an operator that the input is clipping or too
 //! quiet. The TX meter sees only the digital waveform Coppa hands to the sound
-//! card: every frame is peak-normalized to `TX_PEAK = 0.5` (-6.02 dBFS) in
-//! `coppa-codec`'s modulator and no gain is applied afterwards, so real
+//! card: OFDM frames are peak-normalized in `coppa-codec`, and floor frames
+//! in `coppa-protocol`, to `TX_PEAK = 0.5` (-6.02 dBFS). No gain is applied
+//! afterwards. Floor frames and single-tone tune run near -9.0 dBFS RMS,
+//! two-tone tune near -12.0 dBFS RMS, and OFDM data lower. Real
 //! over-drive happens in the OS mixer and the radio's ALC, which the daemon
 //! cannot observe. The TX reading is still useful (average power on data frames
 //! sits several dB below the tune tone at the same peak), but it never replaces

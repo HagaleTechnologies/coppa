@@ -7,6 +7,7 @@ maintainer: agent
 sources:
   - BENCHMARKS.md
   - docs/LIMITATIONS.md
+  - docs/OPERATING.md
   - results/cop-190/connect/metadata.md
   - crates/coppa-bench/src/floor_candidate.rs
   - crates/coppa-bench/src/floor_sweep.rs
@@ -17,13 +18,15 @@ sources:
   - crates/coppa-host/src/websocket.rs
   - crates/coppa-daemon/src/web/index.html
 verified:
-  commit: d2bcc0a5dba97c0a86dede97ac9b232e68ba1b86
-  date: 2026-11-22
+  commit: b69d40a3f71226b7f0eec0eb4e4515f9188dd7cc
+  date: 2026-11-29
 links:
   - coppa-protocol
   - band-conventions
 ---
 # What has the low-rate floor experiment measured?
+
+For the transmitted floor frame level, see [What Coppa sends](../../docs/OPERATING.md#what-coppa-sends).
 
 COP-187's batch header repair reduces experimental candidate errors on paired
 development seeds. COP-190 then moved the measured 16-FSK design into the

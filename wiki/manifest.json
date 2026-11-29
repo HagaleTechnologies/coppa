@@ -580,7 +580,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:bfb609530931605fcde79c02c358e2aebb79b8ea7e7977ccd51a2844ae014df4",
+      "hash": "sha256:0da261f8952661ab94afb0adcef6733125834617ecfc2307ae5c10889535fd51",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
@@ -593,6 +593,7 @@
       "sources": [
         "BENCHMARKS.md",
         "docs/LIMITATIONS.md",
+        "docs/OPERATING.md",
         "results/cop-190/connect/metadata.md",
         "crates/coppa-bench/src/floor_candidate.rs",
         "crates/coppa-bench/src/floor_sweep.rs",
@@ -605,8 +606,8 @@
       ],
       "status": "current",
       "title": "What has the low-rate floor experiment measured?",
-      "verified_commit": "d2bcc0a5dba97c0a86dede97ac9b232e68ba1b86",
-      "verified_date": "2026-11-22",
+      "verified_commit": "b69d40a3f71226b7f0eec0eb4e4515f9188dd7cc",
+      "verified_date": "2026-11-29",
       "visibility": "public"
     },
     {
@@ -671,7 +672,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:7ee5ea01ab20a4806a276627bddfbe6dfd75891ab9d4bf570d13b0ce74cac38a",
+      "hash": "sha256:79b2f51bb57ddd45e1bbf13032311e788cdd1c8870b9072321b0b2f3e8512219",
       "id": "phase4-field-readiness",
       "kind": "gotcha",
       "links": [
