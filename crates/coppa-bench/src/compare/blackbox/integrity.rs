@@ -19,12 +19,25 @@ pub fn analyse(
     if sample_rate == 0 || sent.len() < sample_rate || received.len() < sent.len() {
         bail!("integrity probe requires the whole transmitted signal to be captured");
     }
+    // COP-253: discard one leading 20 ms tick of the signal before alignment
+    // and scoring. On a busy host the probe child's first write can leave the
+    // sink before the output stream has built its latency, so that block
+    // arrives ahead of the bulk (kept COP-236 capture: 960 samples, 335 ms
+    // early). Scoring it would fail a cable that passed every sample. The
+    // owner's scope note sanctions this: "discard a leading block before
+    // alignment; never loosen the correlation threshold". The gates below
+    // are unchanged; what this gives up is any check on the first 20 ms.
+    let head = sample_rate / 50;
+    let tail = &sent[head..];
     // Find the lead by normalized cross-correlation over a bounded 1 s window.
     // A broadband, nonperiodic probe makes the maximum unambiguous.
-    let limit = received.len().saturating_sub(sent.len()).min(sample_rate);
-    let n = sample_rate;
+    let limit = received
+        .len()
+        .saturating_sub(tail.len())
+        .min(sample_rate + head);
+    let n = sample_rate.min(tail.len());
     let mut best = (f64::NEG_INFINITY, 0usize, 0.0f64);
-    let sx = sent[..n]
+    let sx = tail[..n]
         .iter()
         .step_by(24)
         .map(|x| f64::from(*x).powi(2))
@@ -35,7 +48,7 @@ pub fn analyse(
     let score = |lag: usize| {
         let mut dot = 0.0;
         let mut sy = 0.0;
-        for (&x, &y) in sent[..n]
+        for (&x, &y) in tail[..n]
             .iter()
             .step_by(24)
             .zip(received[lag..lag + n].iter().step_by(24))
@@ -54,17 +67,19 @@ pub fn analyse(
         Ok::<_, anyhow::Error>((corr, sy))
     };
     // Every lag: a white probe has no correlation one sample off its true
-    // lead, so a coarse grid would miss a lead that is not on it.
-    for lag in 0..=limit {
+    // lead, so a coarse grid would miss a lead that is not on it. The tail's
+    // lag starts at `head`, so the signal never starts before the capture
+    // and the searched leads stay 0 to 1 s, as before COP-253.
+    for lag in head..=limit {
         let (corr, sy) = score(lag)?;
         if corr > best.0 {
             best = (corr, lag, sy);
         }
     }
-    let full_sent = sent.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+    let full_sent = tail.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
     let mut full_dot = 0.0;
     let mut full_received = 0.0;
-    for (&x, &y) in sent.iter().zip(&received[best.1..best.1 + sent.len()]) {
+    for (&x, &y) in tail.iter().zip(&received[best.1..best.1 + tail.len()]) {
         if !y.is_finite() {
             bail!("integrity probe received non-finite audio");
         }
@@ -76,7 +91,9 @@ pub fn analyse(
     let metrics = Metrics {
         correlation: full_correlation,
         level_db,
-        cable_latency_ms: best.1 as f64 * 1000.0 / sample_rate as f64,
+        // The signal's start offset in the capture: the tail's lag less the
+        // discarded head, so the CSV column keeps its meaning.
+        cable_latency_ms: (best.1 - head) as f64 * 1000.0 / sample_rate as f64,
     };
     if metrics.correlation < 0.999 || metrics.level_db.abs() > 0.1 || starved != 0 || overflow != 0
     {
@@ -136,5 +153,76 @@ mod tests {
             *v = 0.0;
         }
         assert!(analyse(&s, &r, 1000, 0, 0).is_err());
+    }
+
+    /// The f32 48 kHz probe child writes 960 samples (20 ms) per loop.
+    const BLOCK: usize = 960;
+
+    /// The kept COP-236 `probe.raw`: the first 960-sample write arrived at
+    /// capture offset 960, about 335 ms ahead of the rest, and samples 960 to
+    /// 479999 arrived bit-exact from offset 17040. Before COP-253 the gate
+    /// scored this capture `correlation 0.998959` and failed a cable that
+    /// had passed every sample.
+    fn displaced_head_capture(head: Option<&[f32]>, sent: &[f32]) -> Vec<f32> {
+        let mut received = vec![0.0f32; 576_000];
+        if let Some(head) = head {
+            received[BLOCK..2 * BLOCK].copy_from_slice(head);
+        }
+        received[17_040..17_040 + sent.len() - BLOCK].copy_from_slice(&sent[BLOCK..]);
+        received
+    }
+
+    /// COP-253 AC1.
+    #[test]
+    fn a_leading_block_displaced_ahead_of_the_bulk_passes() {
+        let sent = crate::compare::blackbox::native::NativeFormat::CHANNEL.probe_signal();
+        assert_eq!(sent.len(), 480_000);
+        let received = displaced_head_capture(Some(&sent[..BLOCK]), &sent);
+        let metrics = analyse(&sent, &received, 48_000, 0, 0).unwrap();
+        assert!(metrics.correlation >= 0.999, "{metrics:?}");
+        assert!(metrics.level_db.abs() <= 0.1, "{metrics:?}");
+        // The bulk's own lead: offset 17040 less the 960-sample head.
+        assert!(
+            (metrics.cable_latency_ms - 335.0).abs() < 1e-9,
+            "{metrics:?}"
+        );
+    }
+
+    /// COP-253, the boundary of AC1. The owner's scope note sanctions
+    /// discarding "a leading block before alignment", so the first 20 ms of
+    /// the signal is the part this gate gives up: a capture whose leading
+    /// block is silent also passes.
+    #[test]
+    fn a_dropped_leading_block_passes_the_documented_gap() {
+        let sent = crate::compare::blackbox::native::NativeFormat::CHANNEL.probe_signal();
+        let received = displaced_head_capture(None, &sent);
+        assert!(analyse(&sent, &received, 48_000, 0, 0).is_ok());
+    }
+
+    /// COP-253: discarding the head never lets the signal start before the
+    /// capture. A capture that begins at the signal's second block, its
+    /// first 20 ms lost before the capture started, still fails instead of
+    /// passing with a negative cable lead.
+    #[test]
+    fn a_capture_that_starts_inside_the_signal_fails() {
+        let sent = crate::compare::blackbox::native::NativeFormat::CHANNEL.probe_signal();
+        let mut received = sent[BLOCK..].to_vec();
+        received.extend(std::iter::repeat_n(0.0, 2 * BLOCK));
+        assert!(analyse(&sent, &received, 48_000, 0, 0).is_err());
+    }
+
+    /// COP-253 AC2: a cable that reorders two 20 ms blocks mid-signal still
+    /// fails the gate.
+    #[test]
+    fn a_reordered_mid_signal_block_fails() {
+        let sent = crate::compare::blackbox::native::NativeFormat::CHANNEL.probe_signal();
+        let lead = 40_000;
+        let mut received = vec![0.0f32; lead];
+        received.extend_from_slice(&sent);
+        let (a, b) = (100_000, 150_000);
+        let first: Vec<f32> = received[a..a + BLOCK].to_vec();
+        received.copy_within(b..b + BLOCK, a);
+        received[b..b + BLOCK].copy_from_slice(&first);
+        assert!(analyse(&sent, &received, 48_000, 0, 0).is_err());
     }
 }
