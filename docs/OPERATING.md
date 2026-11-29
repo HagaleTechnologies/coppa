@@ -267,16 +267,17 @@ above.
 
 ### What Coppa sends
 
-Every transmission leaves Coppa at a fixed **-6.02 dBFS** digital peak: the
-modulator peak-normalizes each frame, and nothing applies gain after that. The
-two-tone tune signal is -12.0 dBFS RMS. HF data frames run about -16.6 to
--21.1 dBFS RMS, depending on speed level. So a wattmeter shows lower average
-power on data than on the tune tone. That is expected, and it is not a reason
-to turn the drive up.
+Coppa peak-normalizes metered transmissions to **-6.02 dBFS**. A floor
+frame is an 8.0 s constant-envelope burst at about -9.0 dBFS RMS, the same
+RMS as the single-tone tune signal. The two-tone tune signal is -12.0 dBFS
+RMS. HF OFDM data runs about -16.6 to -21.1 dBFS RMS depending on speed
+level, so average power on OFDM data is lower than on the two-tone tune
+signal. Use the radio's ALC procedure above to set drive.
 
 The daemon logs the real figures for every transmission:
 
 ```text
+INFO coppa_daemon::event_loop: TX audio level peak_dbfs=-6.0 rms_dbfs=-9.0 duration_ms=8000
 INFO coppa_daemon::event_loop: TX audio level peak_dbfs=-6.0 rms_dbfs=-16.8 duration_ms=1365
 ```
 

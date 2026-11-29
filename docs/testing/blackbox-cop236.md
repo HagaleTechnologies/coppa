@@ -342,14 +342,16 @@ exactly 8 s (`crates/coppa-protocol/src/modem/floor.rs:45`).
   `1 - (2/pi) asin(0.99)` = 9.01 % of its samples at or above 0.99. That
   matches the logged values.
 
-So every floor frame trips the TX clipping warning, in a stalled run or a
-healthy floor session. A completed OFDM run never keys a floor frame and
+At the time of this capture, every floor frame tripped the TX clipping
+warning, in a stalled run or a healthy floor session. A completed OFDM run never keys a floor frame and
 logs no such warning. The floor frame also leaves about 6 dB above the
 OFDM peak and 13 dB above the OFDM RMS, which contradicts the -6.02 dBFS
 level the meter's message and `docs/OPERATING.md` describe. COP-236 takes
 the explanation route. Changing the floor waveform's level or the meter
 is separate work, tracked by the follow-up filed with COP-236 (Linear
-issue ID `56e0272a-76d7-4fa4-8436-42af6e828684`).
+issue ID `56e0272a-76d7-4fa4-8436-42af6e828684`). COP-251 later normalized
+floor frames to the shared -6.02 dBFS peak. The logs above remain historical
+evidence.
 
 ## Not shown
 
