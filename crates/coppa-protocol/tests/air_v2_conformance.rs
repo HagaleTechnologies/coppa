@@ -3,6 +3,7 @@
 //! header is rejected, and the version-1 contract stays frozen.
 
 use coppa_codec::floor::FloorFsk;
+use coppa_codec::ofdm::coppa_modem::TX_PEAK;
 use coppa_protocol::mac::{Callsign, MacFrameType, MacPdu};
 use coppa_protocol::modem::floor::{
     FloorError, FloorFrame, FLOOR_AIR_PROTOCOL_VERSION, FRAME_SAMPLES, MAX_PAYLOAD,
@@ -102,7 +103,12 @@ fn forge_header_version(audio: &mut [f32], floor: &FloorFsk, version: u8) {
         for (byte, value) in header.iter().enumerate() {
             for (nibble, tone) in [value >> 4, value & 15].into_iter().enumerate() {
                 let start = (16 + rep * 8 + byte * 2 + nibble) * 960;
-                audio[start..start + 960].copy_from_slice(floor.tone_waveform(tone.into()));
+                for (sample, tone_sample) in audio[start..start + 960]
+                    .iter_mut()
+                    .zip(floor.tone_waveform(tone.into()))
+                {
+                    *sample = *tone_sample * TX_PEAK;
+                }
             }
         }
     }
@@ -115,6 +121,10 @@ fn rejects_version_mismatched_headers() {
     for version in [0u8, 1, 3, 15] {
         let mut audio = floor.encode(b"test").unwrap();
         forge_header_version(&mut audio, &fsk, version);
+        let peak = audio
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!((peak - TX_PEAK).abs() < 1e-6);
         assert_ne!(
             floor.receive(&audio).unwrap_err(),
             FloorError::Capacity,

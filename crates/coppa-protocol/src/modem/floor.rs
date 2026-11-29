@@ -23,6 +23,7 @@
 use crate::fec::ldpc::rate_match::{rate_dematch, rate_match};
 use crate::fec::ldpc::NrLdpc;
 use coppa_codec::floor::{FloorFsk, HOP, SAMPLE_RATE, SYMBOL_SAMPLES};
+use coppa_codec::ofdm::coppa_modem::TX_PEAK;
 use crc::{Crc, CRC_16_IBM_SDLC, CRC_32_ISO_HDLC};
 
 /// The air-protocol version of the floor framing, allocated in order by
@@ -88,7 +89,8 @@ impl FloorFrame {
     }
 
     /// Encode a fixed-size NR BG2 envelope with independently repeated
-    /// header. No version-1 PHY or MAC constant is changed.
+    /// header. The completed waveform is peak-normalized to `TX_PEAK`
+    /// (-6.02 dBFS). No version-1 PHY or MAC constant is changed.
     ///
     /// # Errors
     /// Returns [`FloorError::Capacity`] above [`MAX_PAYLOAD`].
@@ -125,6 +127,15 @@ impl FloorFrame {
         let mut audio = Vec::with_capacity(FRAME_SAMPLES);
         for tone in tones {
             audio.extend_from_slice(self.fsk.tone_waveform(tone));
+        }
+        let peak = audio
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        if peak > 1e-12 {
+            let gain = TX_PEAK / peak;
+            for sample in &mut audio {
+                *sample *= gain;
+            }
         }
         Ok(audio)
     }
@@ -420,6 +431,23 @@ fn decode_header(energy: &[[f32; 16]], base: usize, stride: usize) -> Option<[u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_encode_uses_tx_peak() {
+        for len in 0..=MAX_PAYLOAD {
+            let audio = FloorFrame::new().encode(&vec![0x5a; len]).unwrap();
+            assert_eq!(audio.len(), FRAME_SAMPLES);
+            assert!(audio.iter().all(|sample| sample.is_finite()));
+            let peak = audio
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            assert!((peak - coppa_codec::ofdm::coppa_modem::TX_PEAK).abs() < 1e-6);
+            let mean_square =
+                audio.iter().map(|sample| sample * sample).sum::<f32>() / audio.len() as f32;
+            let rms_dbfs = 10.0 * mean_square.log10();
+            assert!((rms_dbfs + 9.03).abs() < 0.1, "len {len}: {rms_dbfs}");
+        }
+    }
 
     #[test]
     fn header_round_trip_and_rejection() {

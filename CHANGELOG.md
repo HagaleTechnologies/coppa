@@ -16,6 +16,10 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-251: Floor frames now peak-normalize to -6.02 dBFS, about 6 dB lower
+  in peak and RMS. Normal floor transmissions no longer trigger the
+  daemon's TX clipping warning.
+
 - COP-258: coppad runs each transmit encode (KISS datagrams, sessionless
   sends, ARQ replies and retransmits, session data, outer-code bursts, floor
   fragments, keepalives, handshakes and station IDs) on one blocking job at a
