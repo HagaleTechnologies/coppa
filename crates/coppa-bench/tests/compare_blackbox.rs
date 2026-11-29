@@ -112,6 +112,100 @@ fn native_s16le_12k_integrity_probe() {
     assert!(level.abs() <= 0.1, "level {level} dB: {log}");
 }
 
+/// COP-253 AC4: 100 consecutive integrity probes on the f32 48 kHz path,
+/// the COP-236 incident's path, with two CPU burners spinning on the cores
+/// the test is pinned to. Every probe must report the gate's pass line. Run
+/// it pinned: `taskset -c 0,1 cargo test -p coppa-bench --features
+/// cpal-backend --test compare_blackbox
+/// integrity_probe_withstands_100_two_core_pinned_runs -- --ignored
+/// --test-threads 1`. The modem is `/bin/true`, so each run stops at
+/// calibration, after the probe. A failed probe keeps its scratch directory
+/// with `probe.raw`; the panic names it.
+#[test]
+#[ignore = "requires ALSA file PCM, two pinned cores and about 25 minutes"]
+fn integrity_probe_withstands_100_two_core_pinned_runs() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    const RUNS: usize = 100;
+    let root = coppa_bench::compare::repo_root();
+    let source = fs::read_to_string(root.join("tools/compare/coppad.toml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        source.contains("format = \"f32le\"\nrate = 48000"),
+        "coppad.toml is no longer the f32 48 kHz profile"
+    );
+    let source = source
+        .replace("name = \"coppad\"", "name = \"probe-100\"")
+        .replace("target/release/coppad", "/bin/true");
+    let dir =
+        std::env::temp_dir().join(format!("coppa-live-test-{}-probe-100", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("profile.toml");
+    fs::write(&path, source).unwrap();
+    // A busy host: one spinner per pinned core, inheriting the affinity.
+    let stop = Arc::new(AtomicBool::new(false));
+    let burners: Vec<_> = (0..2)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    x = std::hint::black_box(
+                        x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1),
+                    );
+                }
+            })
+        })
+        .collect();
+    let mut failure = None;
+    for run in 1..=RUNS {
+        let output = Command::new(env!("CARGO_BIN_EXE_coppa-bench"))
+            .args(["compare", "blackbox", "--modem"])
+            .arg(&path)
+            .arg("--out-dir")
+            .arg(dir.join(format!("results-{run}")))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        // `gated` prints this line only when the AC10 thresholds held.
+        let gate = log
+            .lines()
+            .find(|l| l.contains("integrity probe: correlation") && l.ends_with(": pass"));
+        let kept = log
+            .lines()
+            .find_map(|l| l.split("scratch files kept in ").nth(1))
+            .map(PathBuf::from);
+        match gate {
+            Some(line) => {
+                eprintln!("run {run}/{RUNS}: {line}");
+                // The probe passed and calibration stopped at /bin/true.
+                if let Some(kept) = kept {
+                    let _ = fs::remove_dir_all(kept);
+                }
+            }
+            None => {
+                failure = Some((run, kept, log));
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for burner in burners {
+        burner.join().unwrap();
+    }
+    if let Some((run, kept, log)) = failure {
+        let kept = kept.map_or_else(
+            || "no scratch directory reported".to_string(),
+            |p| format!("capture kept in {}", p.join("probe/probe.raw").display()),
+        );
+        panic!("run {run}/{RUNS} failed the integrity probe; {kept}\n{log}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// COP-221 AC2: a profile with no `[audio]` table, or a format the cable
 /// cannot carry, stops the harness at start with exit 1, naming the key and
 /// the values it accepts.
