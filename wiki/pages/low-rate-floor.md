@@ -76,7 +76,6 @@ counts and trial setup. Watterson Poor ramp acceptance remains open. A codec
 receive test does not prove session establishment, floor ACKs or OFDM
 recovery.
 
-
 CFO search in the experimental batch and continuous receiver uses thirteen
 hypotheses from -150 to +150 Hz in 25 Hz steps. Its matched-filter recurrence
 must use separate incoming and outgoing phases: half-bin templates repeat every

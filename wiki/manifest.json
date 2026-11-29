@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-11-23T07:28:45Z",
-  "head_commit": "d2bcc0a",
+  "generated_at": "2026-11-29T14:10:16Z",
+  "head_commit": "8a79dd9",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -580,7 +580,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:0da261f8952661ab94afb0adcef6733125834617ecfc2307ae5c10889535fd51",
+      "hash": "sha256:360df077f92acd52ae7ad252652950ba3f1bf03d33c09b16cb3400a179ade756",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
