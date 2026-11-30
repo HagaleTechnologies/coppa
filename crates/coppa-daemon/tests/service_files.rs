@@ -466,7 +466,9 @@ fn launchd_plist_restarts_only_on_failure() {
 #[test]
 fn pi_guide_creates_what_the_unit_expects() {
     let entries = unit_entries(&read(UNIT));
-    let guide = read(PI_GUIDE);
+    // A `core.autocrlf=true` checkout writes CRLF (COP-259), which would
+    // keep the `\`-LF joins below from matching.
+    let guide = read(PI_GUIDE).replace("\r\n", "\n");
     let user = unit_value(&entries, "Service", "User");
     let exec = unit_exec_start(&entries);
     let binary = &exec[0];

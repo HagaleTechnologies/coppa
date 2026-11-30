@@ -13,8 +13,12 @@ use coppa_bench::compare::render::{
 use coppa_bench::compare::trial::{read_csv, Outcome, HEADER};
 use coppa_bench::compare::{default_out_dir, default_page, repo_root};
 
+/// Reads a committed fixture as LF text. A `core.autocrlf=true` checkout
+/// writes CRLF (COP-259), and the page and CSV header audits compare LF text.
 fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 fn published_csv() -> PathBuf {
@@ -109,13 +113,26 @@ fn published_trials_follow_the_grid() {
 }
 
 /// AC6: `compare --check` exits 0 on the committed tree. COP-215 AC3: it
-/// renders all 336 trials of the 42-cell grid.
+/// renders all 336 trials of the 42-cell grid. COP-259: on an LF checkout
+/// the bare command checks the default page. On a CRLF checkout the page is
+/// copied with only its line endings changed and passed as `--page`, while
+/// the CSVs and metadata are still read from their default paths.
 #[test]
 fn check_passes_on_the_committed_tree() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_coppa-bench"))
-        .args(["compare", "--check"])
-        .output()
-        .unwrap();
+    let page_path = default_page();
+    let raw = fs::read_to_string(&page_path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", page_path.display()));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_coppa-bench"));
+    cmd.args(["compare", "--check"]);
+    // Held until the subprocess exits, then removed on drop.
+    let _lf_page = raw.contains("\r\n").then(|| {
+        let dir = audit_dir("crlf-page");
+        let page = dir.0.join("comparison.md");
+        fs::write(&page, raw.replace("\r\n", "\n")).unwrap();
+        cmd.arg("--page").arg(&page);
+        dir
+    });
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "compare --check failed ({:?}): {}",
@@ -268,16 +285,22 @@ impl Drop for AuditDir {
     }
 }
 
-/// Writes `{HEADER}\n{row}\n` as `name` in a fresh pid-named temp dir and
-/// returns the dir. Each test passes its own `tag`, so tests running in
-/// parallel never share a dir.
-fn published_dir_with(tag: &str, name: &str, row: &str) -> AuditDir {
+/// A fresh, empty pid-named temp dir. Each test passes its own `tag`, so
+/// tests running in parallel never share a dir.
+fn audit_dir(tag: &str) -> AuditDir {
     let dir =
         std::env::temp_dir().join(format!("coppa-compare-audit-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join(name), format!("{HEADER}\n{row}\n")).unwrap();
     AuditDir(dir)
+}
+
+/// Writes `{HEADER}\n{row}\n` as `name` in a fresh [`audit_dir`] and returns
+/// the dir.
+fn published_dir_with(tag: &str, name: &str, row: &str) -> AuditDir {
+    let dir = audit_dir(tag);
+    fs::write(dir.0.join(name), format!("{HEADER}\n{row}\n")).unwrap();
+    dir
 }
 
 /// COP-224 AC3: a `link-l4.csv` written by `compare --rows link-l4` passes the

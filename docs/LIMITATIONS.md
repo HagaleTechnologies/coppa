@@ -653,6 +653,17 @@ stall scenario does (`docs/testing/bpq-session.md`).
   counts. That includes COP-227's re-record, which ran before COP-224 moved
   the count to the dial; the rows have not been re-recorded since.
 
+- **COP-259 CRLF checkouts.** The repository has no `.gitattributes`, so a
+  `core.autocrlf=true` checkout writes `docs/benchmarks/comparison.md` and
+  `results/compare/` with CRLF line endings. On such a checkout
+  `coppa-bench compare --check` reports the page as stale and exits 1,
+  because `replace_region` writes LF around each generated region. For the
+  same reason `compare` writes a page with mixed line endings there. The
+  `compare_results` tests convert CRLF to LF and give `--check` an LF copy
+  of the page through `--page`, so they pass on a CRLF checkout but do not
+  run the CLI on the default page there. They also pass for a page or CSV
+  whose committed bytes are CRLF.
+
 - **COP-244 KISS ring history.** COP-246 runs coppad's receive decode and floor
   detector off the event loop and drains the input ring while the job runs.
   The default 8192-sample ring now preserves the next frame when a decode takes
