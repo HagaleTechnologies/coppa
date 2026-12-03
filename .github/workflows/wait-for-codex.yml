@@ -31,6 +31,12 @@ name: Wait for Codex Review
 # PR-derived copy of this file, which that environment rejects. A Codex findings review now
 # leaves the gate pending (still blocks merge) instead of red; Catalyst remediates on the
 # non-clean review itself, and the clean verdict arrives on issue_comment.
+#
+# COP-262: both ci-full.yml dispatch sites (the request job's pass-through and the response
+# job's clean verdict) are gated on a `trust` step -- only a head in THIS repository, opened
+# by a trusted author, and not a draft is dispatched; every other input fails closed, and the
+# PR is told CI runs only through GitHub's isolated pull_request path. Ported from manta's
+# MAN-243 guard; docs/DECISIONS/2026-12-03-codex-gate-trusted-dispatch.md records it.
 
 on:
   # pull_request_target (not pull_request): a same-repo PR that edits THIS file could, under
@@ -376,6 +382,51 @@ jobs:
             gh api "repos/$REPO/issues/$PR/comments" -f body="<!-- codex-review-request head_sha=$HEAD_SHA -->" >/dev/null
           fi
 
+      - name: Decide whether this revision may run CI in the default-branch context
+        # COP-262 (ported from manta's MAN-243 guard): ci-full.yml runs with a
+        # dispatch PAT and normal repository secrets, so only a head in THIS
+        # repository, opened by a trusted author, and not a draft may ever be
+        # dispatched by this gate. Every input fails closed -- an empty HEAD_REPO
+        # (a deleted fork), an author off the list, an unset draft flag all block
+        # -- and a fork PR's CI stays on GitHub's isolated pull_request path
+        # instead. This copy reads the pull_request_target event payload; the
+        # response job's copy reads the same fields from pr-context's single
+        # pulls fetch. The `run:` body is byte-identical between the two copies
+        # (one rule, one implementation); tests/codex_gate_trusted_dispatch.rs
+        # enforces that, the trusted list, and the decision table itself.
+        id: trust
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          trusted_authors=(thagale 'catalyst-cloud-connector[bot]' 'dependabot[bot]')
+          dispatch=false
+          reason=""
+          if [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$REPO" ]; then
+            reason="head repository '${HEAD_REPO:-<deleted>}' is not $REPO -- this pull request's CI runs through the isolated pull_request path instead"
+          else
+            author_trusted=false
+            for a in "${trusted_authors[@]}"; do
+              if [ "$a" = "$AUTHOR" ]; then author_trusted=true; fi
+            done
+            if [ "$author_trusted" != "true" ]; then
+              reason="author '$AUTHOR' is not on the trusted list -- this pull request's CI runs through the isolated pull_request path instead"
+            elif [ "$IS_DRAFT" != "false" ]; then
+              reason="draft -- ci-full.yml is dispatched once the pull request is marked ready for review"
+            else
+              dispatch=true
+            fi
+          fi
+          echo "dispatch=$dispatch" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          if [ "$dispatch" = "true" ]; then
+            echo "Dispatch allowed: in-repository head, trusted author '$AUTHOR', ready for review."
+          else
+            echo "Not dispatching ci-full.yml: $reason."
+          fi
+
       - name: Dispatch full CI (pass-through success -- no Codex round to wait on)
         # pull_request_target only: merge_group's own ci-full.yml run is native (its own
         # merge_group trigger), and merge_group never reaches this job anyway (Q-0068).
@@ -390,7 +441,29 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           IS_DEPENDABOT: ${{ steps.create-check.outputs.is_dependabot }}
           CHECK_ID: ${{ steps.create-check.outputs.check_run_id }}
+          # COP-262: the trust decision from the `trust` step above. DISPATCH is
+          # empty whenever that step could not run, which the guard below reads
+          # as blocked -- fail closed. The no-dispatch comment uses github.token,
+          # not the PAT: the PAT is the dispatch credential and need not be
+          # spent on an informational comment (which, posted with github.token,
+          # also triggers no workflow).
+          DISPATCH: ${{ steps.trust.outputs.dispatch }}
+          REASON: ${{ steps.trust.outputs.reason }}
+          PR: ${{ github.event.pull_request.number }}
+          COMMENT_TOKEN: ${{ github.token }}
         run: |
+          # COP-262: blocked (fork head, untrusted author, draft, or an unknown
+          # input) -- no secret-bearing dispatch for this revision. create-check
+          # above already concluded the check success and that verdict stands;
+          # only the dispatch is skipped. Tell the PR, then exit 0: the gate
+          # passed, the expensive CI simply runs elsewhere.
+          if [ "$DISPATCH" != "true" ]; then
+            echo "Not dispatching ci-full.yml for $HEAD_SHA (COP-262 trust rule) -- see the 'Decide whether this revision may run CI in the default-branch context' step."
+            if ! GH_TOKEN="$COMMENT_TOKEN" gh api "repos/$REPO/issues/$PR/comments" -f body="Full CI (\`ci-full.yml\`) was not dispatched for this revision: $REASON. CI for this pull request runs only through GitHub's isolated \`pull_request\` path (\`.github/workflows/ci.yml\`); a maintainer can dispatch \`ci-full.yml\` manually if the full suite is needed."; then
+              echo "::warning::Could not post the no-dispatch explanation comment on PR #$PR -- the pass-through check conclusion stands."
+            fi
+            exit 0
+          fi
           # Codex P1, this PR's own round-8 review (same class of bug fixed in
           # codex-review-response's "Update the check-run" step): create-check above already
           # marked this check-run "success" as a SEPARATE, earlier step -- a dispatch failure
@@ -609,9 +682,25 @@ jobs:
           else
             PR="${{ github.event.issue.number }}"
           fi
-          HEAD_SHA=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
-          echo "pr=$PR" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          # COP-262: one fetch supplies every trust input (head SHA, head
+          # repository, author, draft flag) alongside the dispatched SHA -- an
+          # issue_comment payload carries none of them, and reading them from
+          # the same pulls response means a changed head can never inherit
+          # another revision's eligibility. `.draft` deliberately has no
+          # `// ""` fallback: jq's `//` treats false as falsy, which would
+          # erase a real non-draft and fail closed the wrong way round.
+          pr_json=$(gh api "repos/$REPO/pulls/$PR")
+          HEAD_SHA=$(echo "$pr_json" | jq -r '.head.sha')
+          HEAD_REPO=$(echo "$pr_json" | jq -r '.head.repo.full_name // ""')
+          AUTHOR=$(echo "$pr_json" | jq -r '.user.login // ""')
+          IS_DRAFT=$(echo "$pr_json" | jq -r '.draft')
+          {
+            echo "pr=$PR"
+            echo "head_sha=$HEAD_SHA"
+            echo "head_repo=$HEAD_REPO"
+            echo "author=$AUTHOR"
+            echo "is_draft=$IS_DRAFT"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Skip if this event targeted a superseded head
         id: head-check
@@ -627,6 +716,51 @@ jobs:
              [ "${{ github.event.review.commit_id }}" != "${{ steps.pr-context.outputs.head_sha }}" ]; then
             echo "::notice::This review targeted ${{ github.event.review.commit_id }}, which is no longer the PR's current head (${{ steps.pr-context.outputs.head_sha }}) -- skipping as superseded."
             echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decide whether this revision may run CI in the default-branch context
+        # COP-262 (ported from manta's MAN-243 guard): the clean-verdict dispatch
+        # below posts ci-full.yml with a dispatch PAT and repository secrets for
+        # the PR head, so only a head in THIS repository, opened by a trusted
+        # author, and not a draft may be dispatched. Every input fails closed --
+        # an empty HEAD_REPO (a deleted fork), an author off the list, an unset
+        # draft flag all block. The inputs come from pr-context's single pulls
+        # fetch above, so they describe the same revision as the SHA being
+        # dispatched. Byte-identical `run:` body to the request job's copy (one
+        # rule, one implementation); tests/codex_gate_trusted_dispatch.rs
+        # enforces that, the trusted list, and the decision table itself.
+        if: steps.head-check.outputs.stale != 'true'
+        id: trust
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ steps.pr-context.outputs.head_repo }}
+          AUTHOR: ${{ steps.pr-context.outputs.author }}
+          IS_DRAFT: ${{ steps.pr-context.outputs.is_draft }}
+        run: |
+          trusted_authors=(thagale 'catalyst-cloud-connector[bot]' 'dependabot[bot]')
+          dispatch=false
+          reason=""
+          if [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$REPO" ]; then
+            reason="head repository '${HEAD_REPO:-<deleted>}' is not $REPO -- this pull request's CI runs through the isolated pull_request path instead"
+          else
+            author_trusted=false
+            for a in "${trusted_authors[@]}"; do
+              if [ "$a" = "$AUTHOR" ]; then author_trusted=true; fi
+            done
+            if [ "$author_trusted" != "true" ]; then
+              reason="author '$AUTHOR' is not on the trusted list -- this pull request's CI runs through the isolated pull_request path instead"
+            elif [ "$IS_DRAFT" != "false" ]; then
+              reason="draft -- ci-full.yml is dispatched once the pull request is marked ready for review"
+            else
+              dispatch=true
+            fi
+          fi
+          echo "dispatch=$dispatch" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          if [ "$dispatch" = "true" ]; then
+            echo "Dispatch allowed: in-repository head, trusted author '$AUTHOR', ready for review."
+          else
+            echo "Not dispatching ci-full.yml: $reason."
           fi
 
       - name: Find the most recent request comment for this head
@@ -1079,6 +1213,16 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ steps.pr-context.outputs.head_sha }}
           RUN_ID: ${{ github.run_id }}
+          # COP-262: the trust decision from the `trust` step above -- empty
+          # whenever that step could not run, which the guard below reads as
+          # blocked (fail closed). The no-dispatch comment uses github.token,
+          # not the PAT: the PAT is the dispatch credential and need not be
+          # spent on an informational comment (which, posted with github.token,
+          # also triggers no workflow).
+          DISPATCH: ${{ steps.trust.outputs.dispatch }}
+          REASON: ${{ steps.trust.outputs.reason }}
+          PR: ${{ steps.pr-context.outputs.pr }}
+          COMMENT_TOKEN: ${{ github.token }}
           # A genuine Codex error (codex_errored) counts as a failed outcome even though
           # compute-verdict never ran to compute one -- coppa's own error_head_tied fix, carried
           # through end to end.
@@ -1129,6 +1273,18 @@ jobs:
           # nothing (not even the timeout scanner, which only watches in_progress checks) would
           # ever notice or retry. Only conclude success once the dispatch itself is confirmed.
           if [ "$OUTCOME" = "success" ]; then
+            # COP-262: blocked (fork head, untrusted author, draft, or an
+            # unknown input) -- no secret-bearing dispatch for this revision.
+            # The verdict was clean, so the check is still concluded success;
+            # only the dispatch is skipped. Tell the PR, then exit 0.
+            if [ "$DISPATCH" != "true" ]; then
+              echo "Not dispatching ci-full.yml for $HEAD_SHA (COP-262 trust rule) -- see the 'Decide whether this revision may run CI in the default-branch context' step."
+              if ! GH_TOKEN="$COMMENT_TOKEN" gh api "repos/$REPO/issues/$PR/comments" -f body="Full CI (\`ci-full.yml\`) was not dispatched for this revision: $REASON. CI for this pull request runs only through GitHub's isolated \`pull_request\` path (\`.github/workflows/ci.yml\`); a maintainer can dispatch \`ci-full.yml\` manually if the full suite is needed."; then
+                echo "::warning::Could not post the no-dispatch explanation comment on PR #$PR -- the check conclusion below stands."
+              fi
+              conclude_check "success"
+              exit 0
+            fi
             # Dispatch against the repo's DEFAULT branch, never the PR's own head branch -- a
             # same-repo PR could otherwise replace ci-full.yml with an immediate-success "CI"
             # job the moment Codex responds clean.
