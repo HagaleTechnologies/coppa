@@ -657,9 +657,16 @@ stall scenario does (`docs/testing/bpq-session.md`).
   `docs/benchmarks/comparison.md` and `results/compare/*`, so a fresh
   `core.autocrlf=true` checkout passes `coppa-bench compare --check`. A
   checkout made before COP-261 keeps its CRLF copies until Git writes them
-  again; `git rm -q --cached -r -- docs/benchmarks/comparison.md
-  results/compare && git checkout HEAD -- docs/benchmarks/comparison.md
-  results/compare` rewrites them once. The renderer does not normalize line
+  again. Commit or stash any edit under those paths, then run `git diff
+  --quiet HEAD -- docs/benchmarks/comparison.md results/compare && git diff
+  --quiet --cached -- docs/benchmarks/comparison.md results/compare && git rm
+  -q --cached -r -- docs/benchmarks/comparison.md results/compare && git
+  checkout HEAD -- docs/benchmarks/comparison.md results/compare` once to
+  rewrite them. Its two `git diff --quiet` steps exit 1 without touching the
+  files while the paths still hold a staged or unstaged edit, which the
+  checkout step would otherwise discard. Git does not report an edit to a
+  file marked assume-unchanged or skip-worktree, so the guard misses it and
+  the checkout overwrites it. The renderer does not normalize line
   endings itself: a CRLF page, such as one an editor saved or one passed with
   `--page` outside those paths, still checks as stale, and `compare` rewrites
   it with mixed line endings.

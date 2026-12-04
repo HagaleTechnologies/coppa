@@ -225,11 +225,159 @@ fn published_compare_files_use_lf() {
             !bytes.contains(&b'\r'),
             "{} has a carriage return. .gitattributes checks it out as LF, but a \
              checkout made before COP-261 keeps CRLF until Git rewrites it: run \
-             git rm -q --cached -r -- docs/benchmarks/comparison.md results/compare \
-             && git checkout HEAD -- docs/benchmarks/comparison.md results/compare",
-            path.display()
+             {}. It stops before changing anything while Git reports staged or \
+             unstaged edits under those paths, so commit or stash them first. Git \
+             does not report an edit to a file marked assume-unchanged or \
+             skip-worktree, and the checkout overwrites it.",
+            path.display(),
+            lf_refresh_command()
         );
     }
+}
+
+/// The paths `.gitattributes` pins to LF, as Git pathspecs.
+const LF_PATHS: [&str; 2] = ["docs/benchmarks/comparison.md", "results/compare"];
+
+/// The one-time LF refresh for a checkout made before COP-261: `git` runs
+/// each argument list on [`LF_PATHS`], in order, until one fails, as `&&`
+/// does. The two `diff --quiet` steps fail, before the paths are touched,
+/// when they hold a staged or unstaged edit that the checkout would discard.
+/// They miss an edit to a file marked assume-unchanged or skip-worktree,
+/// because `git diff` does not report one.
+const LF_REFRESH: [&[&str]; 4] = [
+    &["diff", "--quiet", "HEAD", "--"],
+    &["diff", "--quiet", "--cached", "--"],
+    &["rm", "-q", "--cached", "-r", "--"],
+    &["checkout", "HEAD", "--"],
+];
+
+/// [`LF_REFRESH`] as one shell command.
+fn lf_refresh_command() -> String {
+    LF_REFRESH
+        .iter()
+        .map(|args| format!("git {} {}", args.join(" "), LF_PATHS.join(" ")))
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+/// Runs `git -C repo args` with no hooks: `core.hooksPath` names a dir that
+/// does not exist, so a global hook never runs in the scratch repo. A Git
+/// hook that runs the tests exports these variables for the outer
+/// repository, and they would win over `-C`.
+fn git_in(repo: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new("git");
+    let no_hooks = repo.join(".git").join("coppa-no-hooks");
+    cmd.arg("-c")
+        .arg(format!("core.hooksPath={}", no_hooks.display()));
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("running git {args:?}: {e}"))
+}
+
+/// Runs `git -C repo args` and panics unless it succeeds.
+fn git_ok(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let out = git_in(repo, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// Whether [`LF_REFRESH`] ran to the end in `repo`.
+fn run_lf_refresh(repo: &Path) -> bool {
+    LF_REFRESH.iter().all(|args| {
+        let mut full = args.to_vec();
+        full.extend(LF_PATHS);
+        git_in(repo, &full).status.success()
+    })
+}
+
+/// COP-261: the refresh `published_compare_files_use_lf` prints keeps a
+/// staged or unstaged edit under the pinned paths, and rewrites a clean
+/// checkout made before COP-261 as LF. The scratch repo copies the real
+/// `.gitattributes` onto CRLF copies of the pinned files.
+#[test]
+fn lf_refresh_keeps_local_edits() {
+    let dir = audit_dir("lf-refresh");
+    let repo = dir.0.as_path();
+    git_ok(repo, &["init", "-q"]);
+    for (key, value) in [
+        ("core.autocrlf", "true"),
+        ("core.safecrlf", "false"),
+        ("user.name", "coppa"),
+        ("user.email", "coppa@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_ok(repo, &["config", key, value]);
+    }
+    let files = [
+        ("docs/benchmarks/comparison.md", "page\r\n"),
+        ("results/compare/link-l2.csv", "a,b\r\n"),
+        ("results/compare/metadata.md", "meta\r\n"),
+    ];
+    for (name, text) in files {
+        let path = repo.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+    }
+    git_ok(repo, &["add", "-A"]);
+    git_ok(repo, &["commit", "-q", "-m", "before COP-261"]);
+    let attributes = repo_root().join(".gitattributes");
+    fs::copy(&attributes, repo.join(".gitattributes"))
+        .unwrap_or_else(|e| panic!("copying {}: {e}", attributes.display()));
+    git_ok(repo, &["add", ".gitattributes"]);
+    git_ok(repo, &["commit", "-q", "-m", "COP-261"]);
+
+    let meta = repo.join("results/compare/metadata.md");
+    let edited = b"meta\r\nedit\r\n";
+    let staged_differs = || {
+        !git_in(repo, &["diff", "--quiet", "--cached", "--"])
+            .status
+            .success()
+    };
+
+    fs::write(&meta, edited).unwrap();
+    assert!(
+        !run_lf_refresh(repo),
+        "the refresh ran over an unstaged edit"
+    );
+    assert_eq!(fs::read(&meta).unwrap(), edited, "unstaged edit lost");
+
+    git_ok(repo, &["add", "results/compare/metadata.md"]);
+    assert!(!run_lf_refresh(repo), "the refresh ran over a staged edit");
+    assert_eq!(fs::read(&meta).unwrap(), edited, "staged edit lost");
+    assert!(staged_differs(), "staged edit lost from the index");
+
+    // Staged, then edited back to HEAD in the worktree only.
+    fs::write(&meta, "meta\r\n").unwrap();
+    assert!(!run_lf_refresh(repo), "the refresh ran over a staged edit");
+    assert!(staged_differs(), "staged edit lost from the index");
+
+    git_ok(repo, &["reset", "-q", "--", "results/compare/metadata.md"]);
+    assert!(
+        run_lf_refresh(repo),
+        "the refresh failed on a clean checkout"
+    );
+    for (name, _) in files {
+        let bytes = fs::read(repo.join(name)).unwrap();
+        assert!(!bytes.contains(&b'\r'), "{name} still has CRLF");
+    }
+    let status = git_ok(repo, &["status", "--porcelain"]);
+    assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
 }
 
 /// The body of the page's generated region `name`.
