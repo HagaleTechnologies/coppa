@@ -1,0 +1,5 @@
+# COP-261: coppa-bench compare writes the comparison page and its recorded
+# data with LF line endings, and `compare --check` compares bytes. Pin LF so a
+# core.autocrlf=true checkout does not report the page as stale.
+docs/benchmarks/comparison.md text eol=lf
+results/compare/* text eol=lf

@@ -653,16 +653,23 @@ stall scenario does (`docs/testing/bpq-session.md`).
   counts. That includes COP-227's re-record, which ran before COP-224 moved
   the count to the dial; the rows have not been re-recorded since.
 
-- **COP-259 CRLF checkouts.** The repository has no `.gitattributes`, so a
-  `core.autocrlf=true` checkout writes `docs/benchmarks/comparison.md` and
-  `results/compare/` with CRLF line endings. On such a checkout
-  `coppa-bench compare --check` reports the page as stale and exits 1,
-  because `replace_region` writes LF around each generated region. For the
-  same reason `compare` writes a page with mixed line endings there. The
-  `compare_results` tests convert CRLF to LF and give `--check` an LF copy
-  of the page through `--page`, so they pass on a CRLF checkout but do not
-  run the CLI on the default page there. They also pass for a page or CSV
-  whose committed bytes are CRLF.
+- **COP-261 CRLF comparison pages.** `.gitattributes` pins LF for
+  `docs/benchmarks/comparison.md` and `results/compare/*`, so a fresh
+  `core.autocrlf=true` checkout passes `coppa-bench compare --check`. A
+  checkout made before COP-261 keeps its CRLF copies until Git writes them
+  again. Commit or stash any edit under those paths, then run `git diff
+  --quiet HEAD -- docs/benchmarks/comparison.md results/compare && git diff
+  --quiet --cached -- docs/benchmarks/comparison.md results/compare && git rm
+  -q --cached -r -- docs/benchmarks/comparison.md results/compare && git
+  checkout HEAD -- docs/benchmarks/comparison.md results/compare` once to
+  rewrite them. Its two `git diff --quiet` steps exit 1 without touching the
+  files while the paths still hold a staged or unstaged edit, which the
+  checkout step would otherwise discard. Git does not report an edit to a
+  file marked assume-unchanged or skip-worktree, so the guard misses it and
+  the checkout overwrites it. The renderer does not normalize line
+  endings itself: a CRLF page, such as one an editor saved or one passed with
+  `--page` outside those paths, still checks as stale, and `compare` rewrites
+  it with mixed line endings.
 
 - **COP-244 KISS ring history.** COP-246 runs coppad's receive decode and floor
   detector off the event loop and drains the input ring while the job runs.
