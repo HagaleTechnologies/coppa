@@ -13,8 +13,11 @@ use coppa_bench::compare::render::{
 use coppa_bench::compare::trial::{read_csv, Outcome, HEADER};
 use coppa_bench::compare::{default_out_dir, default_page, repo_root};
 
-/// Reads a committed fixture as LF text. A `core.autocrlf=true` checkout
-/// writes CRLF (COP-259), and the page and CSV header audits compare LF text.
+/// Reads a committed file as LF text. COP-261's `.gitattributes` pins LF for
+/// the comparison page and `results/compare/`, but other files these tests
+/// read (docs, workflows) still come out as CRLF on a `core.autocrlf=true`
+/// checkout (COP-259), and the audits compare LF text.
+/// `published_compare_files_use_lf` checks the pinned files' raw bytes.
 fn read(path: &Path) -> String {
     fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
@@ -113,26 +116,15 @@ fn published_trials_follow_the_grid() {
 }
 
 /// AC6: `compare --check` exits 0 on the committed tree. COP-215 AC3: it
-/// renders all 336 trials of the 42-cell grid. COP-259: on an LF checkout
-/// the bare command checks the default page. On a CRLF checkout the page is
-/// copied with only its line endings changed and passed as `--page`, while
-/// the CSVs and metadata are still read from their default paths.
+/// renders all 336 trials of the 42-cell grid. COP-261 AC1: the bare command
+/// checks the default page and data directory, which `.gitattributes` keeps
+/// LF on a `core.autocrlf=true` checkout too.
 #[test]
 fn check_passes_on_the_committed_tree() {
-    let page_path = default_page();
-    let raw = fs::read_to_string(&page_path)
-        .unwrap_or_else(|e| panic!("reading {}: {e}", page_path.display()));
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_coppa-bench"));
-    cmd.args(["compare", "--check"]);
-    // Held until the subprocess exits, then removed on drop.
-    let _lf_page = raw.contains("\r\n").then(|| {
-        let dir = audit_dir("crlf-page");
-        let page = dir.0.join("comparison.md");
-        fs::write(&page, raw.replace("\r\n", "\n")).unwrap();
-        cmd.arg("--page").arg(&page);
-        dir
-    });
-    let out = cmd.output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_coppa-bench"))
+        .args(["compare", "--check"])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "compare --check failed ({:?}): {}",
@@ -143,6 +135,95 @@ fn check_passes_on_the_committed_tree() {
     assert!(stderr.contains("matches"), "{stderr}");
     let all = SNRS_DB.len() * Channel::ALL.len() * SIZES.len() * 8;
     assert!(stderr.contains(&format!("({all} trials)")), "{stderr}");
+}
+
+/// The published comparison data files, by name under `results/compare/`.
+const PUBLISHED_DATA: [&str; 4] = [
+    "link-l2.csv",
+    "blackbox-coppad.csv",
+    "channel-check.csv",
+    "metadata.md",
+];
+
+/// COP-261 AC2: `compare` restores a stale generated region and writes the
+/// page with LF endings only. The page and the four data files are copied
+/// byte for byte into a scratch dir, so the run records no new trial and
+/// never writes the checkout's files.
+#[test]
+fn compare_rewrites_a_stale_page_with_lf_endings() {
+    let dir = audit_dir("stale-page");
+    let published = fs::read(default_page())
+        .unwrap_or_else(|e| panic!("reading {}: {e}", default_page().display()));
+    for name in PUBLISHED_DATA {
+        let from = default_out_dir().join(name);
+        fs::copy(&from, dir.0.join(name))
+            .unwrap_or_else(|e| panic!("copying {}: {e}", from.display()));
+    }
+    let marker = b"<!-- compare:begin channel-check -->";
+    let at = published
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("comparison.md has no channel-check begin marker")
+        + marker.len();
+    let mut stale = published[..at].to_vec();
+    stale.extend_from_slice(b"COP-261 stale");
+    stale.extend_from_slice(&published[at..]);
+    let page = dir.0.join("comparison.md");
+    fs::write(&page, &stale).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_coppa-bench");
+    let check = std::process::Command::new(bin)
+        .args(["compare", "--check", "--out-dir"])
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert_eq!(check.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("region \"channel-check\""), "{stderr}");
+
+    let run = std::process::Command::new(bin)
+        .args(["compare", "--out-dir"])
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "compare failed ({:?}): {stderr}",
+        run.status.code()
+    );
+    let rewritten = fs::read(&page).unwrap();
+    assert!(
+        !rewritten.contains(&b'\r'),
+        "{} has a carriage return after compare",
+        page.display()
+    );
+    assert!(
+        rewritten == published,
+        "compare did not restore the published page bytes: {stderr}"
+    );
+}
+
+/// COP-261 AC3: the published page and data files are LF on disk, whatever
+/// `core.autocrlf` says, because `.gitattributes` pins `eol=lf` for them.
+/// The other audits read through [`read`], which hides CRLF, so this one
+/// reads raw bytes.
+#[test]
+fn published_compare_files_use_lf() {
+    let files = std::iter::once(default_page()).chain(
+        PUBLISHED_DATA
+            .iter()
+            .map(|name| default_out_dir().join(name)),
+    );
+    for path in files {
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        assert!(bytes.contains(&b'\n'), "{} has no LF", path.display());
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{} has a carriage return; .gitattributes should check it out as LF",
+            path.display()
+        );
+    }
 }
 
 /// The body of the page's generated region `name`.
