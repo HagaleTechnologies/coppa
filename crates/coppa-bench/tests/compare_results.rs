@@ -180,6 +180,9 @@ fn compare_rewrites_a_stale_page_with_lf_endings() {
     let stderr = String::from_utf8_lossy(&check.stderr);
     assert_eq!(check.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("region \"channel-check\""), "{stderr}");
+    // `--check` notes any trial the default plan has not recorded. Stop here
+    // rather than let the bare `compare` run it in a debug build.
+    assert!(!stderr.contains("compare: note:"), "{stderr}");
 
     let run = std::process::Command::new(bin)
         .args(["compare", "--out-dir"])
@@ -220,7 +223,10 @@ fn published_compare_files_use_lf() {
         assert!(bytes.contains(&b'\n'), "{} has no LF", path.display());
         assert!(
             !bytes.contains(&b'\r'),
-            "{} has a carriage return; .gitattributes should check it out as LF",
+            "{} has a carriage return. .gitattributes checks it out as LF, but a \
+             checkout made before COP-261 keeps CRLF until Git rewrites it: run \
+             git rm -q --cached -r -- docs/benchmarks/comparison.md results/compare \
+             && git checkout HEAD -- docs/benchmarks/comparison.md results/compare",
             path.display()
         );
     }

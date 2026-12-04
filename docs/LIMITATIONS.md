@@ -653,6 +653,17 @@ stall scenario does (`docs/testing/bpq-session.md`).
   counts. That includes COP-227's re-record, which ran before COP-224 moved
   the count to the dial; the rows have not been re-recorded since.
 
+- **COP-261 CRLF comparison pages.** `.gitattributes` pins LF for
+  `docs/benchmarks/comparison.md` and `results/compare/*`, so a fresh
+  `core.autocrlf=true` checkout passes `coppa-bench compare --check`. A
+  checkout made before COP-261 keeps its CRLF copies until Git writes them
+  again; `git rm -q --cached -r -- docs/benchmarks/comparison.md
+  results/compare && git checkout HEAD -- docs/benchmarks/comparison.md
+  results/compare` rewrites them once. The renderer does not normalize line
+  endings itself: a CRLF page, such as one an editor saved or one passed with
+  `--page` outside those paths, still checks as stale, and `compare` rewrites
+  it with mixed line endings.
+
 - **COP-244 KISS ring history.** COP-246 runs coppad's receive decode and floor
   detector off the event loop and drains the input ring while the job runs.
   The default 8192-sample ring now preserves the next frame when a decode takes
