@@ -654,22 +654,28 @@ stall scenario does (`docs/testing/bpq-session.md`).
   the count to the dial; the rows have not been re-recorded since.
 
 - **COP-261 CRLF comparison pages.** `.gitattributes` pins LF for
-  `docs/benchmarks/comparison.md` and `results/compare/*`, so a fresh
-  `core.autocrlf=true` checkout passes `coppa-bench compare --check`. A
-  checkout made before COP-261 keeps its CRLF copies until Git writes them
+  `docs/benchmarks/comparison.md` and everything under `results/compare/`,
+  so a fresh `core.autocrlf=true` checkout passes `coppa-bench compare --check`.
+  A checkout made before COP-261 keeps its CRLF copies until Git writes them
   again. Commit or stash any edit under those paths, then run `git diff
-  --quiet HEAD -- docs/benchmarks/comparison.md results/compare && git diff
-  --quiet --cached -- docs/benchmarks/comparison.md results/compare && git rm
-  -q --cached -r -- docs/benchmarks/comparison.md results/compare && git
-  checkout HEAD -- docs/benchmarks/comparison.md results/compare` once to
-  rewrite them. Its two `git diff --quiet` steps exit 1 without touching the
-  files while the paths still hold a staged or unstaged edit, which the
-  checkout step would otherwise discard. Git does not report an edit to a
-  file marked assume-unchanged or skip-worktree, so the guard misses it and
-  the checkout overwrites it. The renderer does not normalize line
-  endings itself: a CRLF page, such as one an editor saved or one passed with
-  `--page` outside those paths, still checks as stale, and `compare` rewrites
-  it with mixed line endings.
+  --name-status --exit-code HEAD -- docs/benchmarks/comparison.md
+  results/compare && git diff --name-status --exit-code --cached --
+  docs/benchmarks/comparison.md results/compare && git rm -q --cached -r
+  -- docs/benchmarks/comparison.md results/compare && git checkout HEAD --
+  docs/benchmarks/comparison.md results/compare` once
+  to rewrite them. On a clean checkout it prints nothing. While the paths
+  still hold a staged or unstaged edit, which the checkout step would
+  otherwise discard, one of its two `git diff` steps lists the edited files
+  and exits 1 without touching them. Git does not report an edit to a file
+  marked assume-unchanged or skip-worktree, so the guard misses it and the
+  checkout overwrites it. If the last step fails or is interrupted, the index
+  may already lack the paths, so a rerun lists each one as `D` and stops, and
+  a file may be missing. Fix what made it fail, run `git checkout HEAD --
+  docs/benchmarks/comparison.md results/compare` to restore
+  the index and the files as LF, then run the refresh again. The renderer does
+  not normalize line endings itself: a CRLF page, such as one an editor saved
+  or one passed with `--page` outside those paths, still checks as stale, and
+  `compare` rewrites it with mixed line endings.
 
 - **COP-244 KISS ring history.** COP-246 runs coppad's receive decode and floor
   detector off the event loop and drains the input ring while the job runs.

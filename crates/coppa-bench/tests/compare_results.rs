@@ -225,28 +225,39 @@ fn published_compare_files_use_lf() {
             !bytes.contains(&b'\r'),
             "{} has a carriage return. .gitattributes checks it out as LF, but a \
              checkout made before COP-261 keeps CRLF until Git rewrites it: run \
-             {}. It stops before changing anything while Git reports staged or \
-             unstaged edits under those paths, so commit or stash them first. Git \
+             {}. While Git reports staged or unstaged edits under those paths \
+             it lists them and stops before changing anything, so commit or stash \
+             them first. Git \
              does not report an edit to a file marked assume-unchanged or \
-             skip-worktree, and the checkout overwrites it.",
+             skip-worktree, and the checkout overwrites it. If the last step \
+             fails, fix the cause, run {}, then run the refresh again.",
             path.display(),
-            lf_refresh_command()
+            lf_refresh_command(),
+            lf_recovery_command()
         );
     }
 }
 
-/// The paths `.gitattributes` pins to LF, as Git pathspecs.
+/// The paths `.gitattributes` pins to LF, as Git pathspecs. Like the
+/// `results/compare/**` pattern, `results/compare` covers subdirectories.
 const LF_PATHS: [&str; 2] = ["docs/benchmarks/comparison.md", "results/compare"];
+
+const LF_FILES: [(&str, &str); 4] = [
+    ("docs/benchmarks/comparison.md", "page\r\n"),
+    ("results/compare/link-l2.csv", "a,b\r\n"),
+    ("results/compare/metadata.md", "meta\r\n"),
+    ("results/compare/sub/nested.csv", "x,y\r\n"),
+];
 
 /// The one-time LF refresh for a checkout made before COP-261: `git` runs
 /// each argument list on [`LF_PATHS`], in order, until one fails, as `&&`
-/// does. The two `diff --quiet` steps fail, before the paths are touched,
-/// when they hold a staged or unstaged edit that the checkout would discard.
+/// does. The two `diff --exit-code` steps list edited files and fail before
+/// the paths are touched. `--exit-code` also keeps Git from starting a pager.
 /// They miss an edit to a file marked assume-unchanged or skip-worktree,
 /// because `git diff` does not report one.
 const LF_REFRESH: [&[&str]; 4] = [
-    &["diff", "--quiet", "HEAD", "--"],
-    &["diff", "--quiet", "--cached", "--"],
+    &["diff", "--name-status", "--exit-code", "HEAD", "--"],
+    &["diff", "--name-status", "--exit-code", "--cached", "--"],
     &["rm", "-q", "--cached", "-r", "--"],
     &["checkout", "HEAD", "--"],
 ];
@@ -255,9 +266,18 @@ const LF_REFRESH: [&[&str]; 4] = [
 fn lf_refresh_command() -> String {
     LF_REFRESH
         .iter()
-        .map(|args| format!("git {} {}", args.join(" "), LF_PATHS.join(" ")))
+        .map(|args| git_command(args))
         .collect::<Vec<_>>()
         .join(" && ")
+}
+
+fn git_command(args: &[&str]) -> String {
+    format!("git {} {}", args.join(" "), LF_PATHS.join(" "))
+}
+
+/// Restores index entries and any files removed by a failed checkout, as LF.
+fn lf_recovery_command() -> String {
+    git_command(LF_REFRESH[LF_REFRESH.len() - 1])
 }
 
 /// Runs `git -C repo args` with no hooks: `core.hooksPath` names a dir that
@@ -297,22 +317,38 @@ fn git_ok(repo: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
-/// Whether [`LF_REFRESH`] ran to the end in `repo`.
-fn run_lf_refresh(repo: &Path) -> bool {
-    LF_REFRESH.iter().all(|args| {
+/// The failing step's output, or None if [`LF_REFRESH`] finished.
+fn run_lf_refresh(repo: &Path) -> Option<std::process::Output> {
+    LF_REFRESH.iter().find_map(|args| {
         let mut full = args.to_vec();
         full.extend(LF_PATHS);
-        git_in(repo, &full).status.success()
+        let out = git_in(repo, &full);
+        (!out.status.success()).then_some(out)
     })
 }
 
-/// COP-261: the refresh `published_compare_files_use_lf` prints keeps a
-/// staged or unstaged edit under the pinned paths, and rewrites a clean
-/// checkout made before COP-261 as LF. The scratch repo copies the real
-/// `.gitattributes` onto CRLF copies of the pinned files.
-#[test]
-fn lf_refresh_keeps_local_edits() {
-    let dir = audit_dir("lf-refresh");
+fn tool_available(tool: &str, ci: bool) -> bool {
+    if std::process::Command::new(tool)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return true;
+    }
+    assert!(
+        !ci,
+        "{tool} is not runnable, and CI is set: install it rather than skip this test"
+    );
+    eprintln!("skipping: {tool} is not runnable; install it to run this test");
+    false
+}
+
+fn git_available() -> bool {
+    tool_available("git", std::env::var_os("CI").is_some())
+}
+
+fn pre_cop261_repo(tag: &str) -> AuditDir {
+    let dir = audit_dir(tag);
     let repo = dir.0.as_path();
     git_ok(repo, &["init", "-q"]);
     for (key, value) in [
@@ -324,15 +360,10 @@ fn lf_refresh_keeps_local_edits() {
     ] {
         git_ok(repo, &["config", key, value]);
     }
-    let files = [
-        ("docs/benchmarks/comparison.md", "page\r\n"),
-        ("results/compare/link-l2.csv", "a,b\r\n"),
-        ("results/compare/metadata.md", "meta\r\n"),
-    ];
-    for (name, text) in files {
+    for (name, contents) in LF_FILES {
         let path = repo.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, text).unwrap();
+        fs::write(&path, contents).unwrap();
     }
     git_ok(repo, &["add", "-A"]);
     git_ok(repo, &["commit", "-q", "-m", "before COP-261"]);
@@ -341,6 +372,37 @@ fn lf_refresh_keeps_local_edits() {
         .unwrap_or_else(|e| panic!("copying {}: {e}", attributes.display()));
     git_ok(repo, &["add", ".gitattributes"]);
     git_ok(repo, &["commit", "-q", "-m", "COP-261"]);
+    dir
+}
+
+fn assert_refreshed(repo: &Path) {
+    for (name, _) in LF_FILES {
+        let bytes = fs::read(repo.join(name)).unwrap();
+        assert!(!bytes.contains(&b'\r'), "{name} still has CRLF");
+    }
+    let status = git_ok(repo, &["status", "--porcelain"]);
+    assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
+}
+
+/// COP-261: the refresh `published_compare_files_use_lf` prints keeps a
+/// staged or unstaged edit under the pinned paths, and rewrites a clean
+/// checkout made before COP-261 as LF. The scratch repo copies the real
+/// `.gitattributes` onto CRLF copies of the pinned files.
+#[test]
+fn lf_refresh_keeps_local_edits() {
+    if !git_available() {
+        return;
+    }
+    let dir = pre_cop261_repo("lf-refresh");
+    let repo = dir.0.as_path();
+    let refused = |what: &str| {
+        let out = run_lf_refresh(repo).unwrap_or_else(|| panic!("the refresh ran over {what}"));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("results/compare/metadata.md"),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    };
 
     let meta = repo.join("results/compare/metadata.md");
     let edited = b"meta\r\nedit\r\n";
@@ -351,33 +413,97 @@ fn lf_refresh_keeps_local_edits() {
     };
 
     fs::write(&meta, edited).unwrap();
-    assert!(
-        !run_lf_refresh(repo),
-        "the refresh ran over an unstaged edit"
-    );
+    refused("an unstaged edit");
     assert_eq!(fs::read(&meta).unwrap(), edited, "unstaged edit lost");
 
     git_ok(repo, &["add", "results/compare/metadata.md"]);
-    assert!(!run_lf_refresh(repo), "the refresh ran over a staged edit");
+    refused("a staged edit");
     assert_eq!(fs::read(&meta).unwrap(), edited, "staged edit lost");
     assert!(staged_differs(), "staged edit lost from the index");
 
     // Staged, then edited back to HEAD in the worktree only.
     fs::write(&meta, "meta\r\n").unwrap();
-    assert!(!run_lf_refresh(repo), "the refresh ran over a staged edit");
+    refused("a staged edit");
     assert!(staged_differs(), "staged edit lost from the index");
 
     git_ok(repo, &["reset", "-q", "--", "results/compare/metadata.md"]);
     assert!(
-        run_lf_refresh(repo),
+        run_lf_refresh(repo).is_none(),
         "the refresh failed on a clean checkout"
     );
-    for (name, _) in files {
-        let bytes = fs::read(repo.join(name)).unwrap();
-        assert!(!bytes.contains(&b'\r'), "{name} still has CRLF");
+    assert_refreshed(repo);
+}
+
+#[test]
+fn lf_refresh_recovers_from_a_failed_checkout() {
+    if !git_available() {
+        return;
     }
-    let status = git_ok(repo, &["status", "--porcelain"]);
-    assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
+    let dir = pre_cop261_repo("lf-recover");
+    let repo = dir.0.as_path();
+    for (key, value) in [
+        ("filter.coppa-fail.clean", "cat"),
+        ("filter.coppa-fail.smudge", "false"),
+        ("filter.coppa-fail.required", "true"),
+    ] {
+        git_ok(repo, &["config", key, value]);
+    }
+    let info_attributes = repo.join(".git/info/attributes");
+    fs::create_dir_all(info_attributes.parent().unwrap()).unwrap();
+    fs::write(
+        &info_attributes,
+        "results/compare/metadata.md filter=coppa-fail\n",
+    )
+    .unwrap();
+
+    assert!(run_lf_refresh(repo).is_some(), "checkout should fail");
+    let deleted = git_ok(repo, &["diff", "--cached", "--name-status", "HEAD", "--"]);
+    for (name, _) in LF_FILES {
+        assert!(
+            String::from_utf8_lossy(&deleted).contains(&format!("D\t{name}")),
+            "{name} was not removed from index"
+        );
+    }
+    let rerun = run_lf_refresh(repo).expect("half-run refresh should refuse");
+    for (name, _) in LF_FILES {
+        assert!(
+            String::from_utf8_lossy(&rerun.stdout).contains(name),
+            "rerun did not name {name}"
+        );
+    }
+    fs::remove_file(info_attributes).unwrap();
+    let mut recovery = LF_REFRESH[LF_REFRESH.len() - 1].to_vec();
+    recovery.extend(LF_PATHS);
+    git_ok(repo, &recovery);
+    assert!(git_in(repo, &["diff", "--cached", "--quiet", "HEAD", "--"])
+        .status
+        .success());
+    assert!(
+        run_lf_refresh(repo).is_none(),
+        "refresh should rerun after recovery"
+    );
+    assert_refreshed(repo);
+}
+
+#[test]
+fn limitations_documents_the_lf_refresh() {
+    let limitations = read(&repo_root().join("docs/LIMITATIONS.md"));
+    let comparison = section(&limitations, "## COP-170 same-simulator comparison")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for command in [lf_refresh_command(), lf_recovery_command()] {
+        assert!(
+            comparison.contains(&format!("`{command}`")),
+            "LIMITATIONS lacks `{command}`"
+        );
+    }
+}
+
+#[test]
+fn a_missing_tool_skips_locally_and_fails_in_ci() {
+    assert!(!tool_available("coppa-no-such-tool", false));
+    assert!(std::panic::catch_unwind(|| tool_available("coppa-no-such-tool", true)).is_err());
 }
 
 /// The body of the page's generated region `name`.
