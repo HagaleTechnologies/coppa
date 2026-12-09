@@ -63,7 +63,7 @@ initial_prompt: |
   tools/gen_nr_bg2, with a root `coppa` package holding workspace-level
   integration tests. CoppaTransceiver (coppa-protocol) is the main encode/decode
   pipeline; CoppaCore (coppa-engine) is a thin wrapper around it.
-  Read CLAUDE.md first -- the short agent brief -- then docs/LIMITATIONS.md, which is
+  Read AGENTS.md first -- the short agent brief -- then docs/LIMITATIONS.md, which is
   the long, current, and authoritative list of what is measured, unproven, or
   deliberately unfixed -- then
   wiki/INDEX.md for the page map (overview, per-crate deep-dives, 8 numbered

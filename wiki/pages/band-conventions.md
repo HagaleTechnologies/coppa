@@ -5,7 +5,7 @@ kind: interface
 status: current
 maintainer: agent
 sources:
-  - CLAUDE.md
+  - AGENTS.md
   - docs/LIMITATIONS.md
   - crates/coppa-engine/src/**
   - crates/coppa-codec/src/ofdm/**
