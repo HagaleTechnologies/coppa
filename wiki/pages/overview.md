@@ -7,7 +7,7 @@ maintainer: agent
 sources:
   - README.md
   - ARCHITECTURE.md
-  - CLAUDE.md
+  - AGENTS.md
 verified:
   commit: d04f6f3
   date: 2026-11-11

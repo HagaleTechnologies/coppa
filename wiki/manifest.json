@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-11-29T14:10:16Z",
-  "head_commit": "8a79dd9",
+  "generated_at": "2026-12-06T00:03:43Z",
+  "head_commit": "8e0756d",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -232,7 +232,7 @@
       "maintainer": "agent",
       "path": "pages/band-conventions.md",
       "sources": [
-        "CLAUDE.md",
+        "AGENTS.md",
         "docs/LIMITATIONS.md",
         "crates/coppa-engine/src/**",
         "crates/coppa-codec/src/ofdm/**"
@@ -422,7 +422,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:e186712614ef0fb057571802295095b7d79c41e2588e7a433d60ac24dd8884dd",
+      "hash": "sha256:fe6884bf3757267595ea05fe3d58278ed6c1a05fbf15d66b16183edae5f91186",
       "id": "cp-negotiation-gotchas",
       "kind": "gotcha",
       "links": [
@@ -642,7 +642,7 @@
       "sources": [
         "README.md",
         "ARCHITECTURE.md",
-        "CLAUDE.md"
+        "AGENTS.md"
       ],
       "status": "current",
       "title": "Coppa \u2014 what is this and where do things live?",

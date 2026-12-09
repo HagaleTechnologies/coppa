@@ -33,7 +33,7 @@ own action variant is named `ContentAction::ApplyAsConfirmer` and its tracing
 string says `"CP profile switched (proposer role, own receiver)"`, which reads
 as a contradiction until you notice the collision.
 
-Both `CLAUDE.md`'s Known Limitations bullet and the PR #67 body inverted the
+Both `AGENTS.md`'s Known Limitations bullet and the PR #67 body inverted the
 roles as a direct result, and both had to be corrected in COP-1.
 
 **Rule: trust the wire direction, not the word.** A sends the payload literally
