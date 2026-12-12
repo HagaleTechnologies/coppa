@@ -14,3 +14,17 @@ coppa-engine = { path = "../coppa-engine" }
 
 [build-dependencies]
 cbindgen = "0.29"
+
+# COP-265. This crate cannot inherit `[workspace.lints]` (root Cargo.toml):
+# the workspace forbids `unsafe_code`, the C ABI needs it, and Cargo rejects
+# `workspace = true` plus a local override. Keep the shared entries here in
+# step with `[workspace.lints]`; the extra entries allow unsafe code and
+# require a `// SAFETY:` comment on every explicit `unsafe {}` block and
+# `unsafe impl`. Bodies of `unsafe fn` need no block in Rust 2021, so the
+# lint does not reach them; see docs/LIMITATIONS.md (COP-265).
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+return_self_not_must_use = "warn"
+undocumented_unsafe_blocks = "deny"

@@ -19,3 +19,16 @@ hound = { workspace = true, optional = true }
 default = ["cpal-backend", "file-backend"]
 cpal-backend = ["dep:cpal"]
 file-backend = ["dep:hound"]
+
+# COP-265. This crate cannot inherit `[workspace.lints]` (root Cargo.toml):
+# the workspace forbids `unsafe_code`, which rejects the crate's five
+# `unsafe impl Send` declarations, and Cargo rejects `workspace = true` plus a
+# local override. Keep the shared entries here in step with
+# `[workspace.lints]`; the extra entries allow unsafe code and require a
+# `// SAFETY:` comment on every `unsafe {}` block and `unsafe impl`.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+return_self_not_must_use = "warn"
+undocumented_unsafe_blocks = "deny"
