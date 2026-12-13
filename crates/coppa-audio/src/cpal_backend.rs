@@ -249,16 +249,18 @@ pub fn list_cpal_devices() -> Result<Vec<AudioDevice>> {
     Ok(devices)
 }
 
-/// Wrapper around `cpal::Stream` that allows `Send` with a debug-mode
-/// assertion that the stream is dropped on the same thread it was created on.
+/// Wrapper around `cpal::Stream` that is `Send`, with a debug-mode assertion
+/// that the stream is dropped on the same thread it was created on.
 ///
 /// # Safety
-/// `cpal::Stream` is `!Send` on macOS because CoreAudio ties streams to their
-/// creation thread. We mark `SendStream` as `Send` because:
-/// 1. The stream is only created in `start()` and dropped in `stop()` / `Drop`
-///    on the same async runtime thread.
-/// 2. The ring buffer endpoints (`rtrb` Producer/Consumer) are themselves `Send`.
-/// 3. In debug builds, a thread-id assertion catches cross-thread drops early.
+/// `Send` rests on the wrapped stream alone: cpal 0.18.1 (the locked version)
+/// asserts `Send` for its ALSA, CoreAudio and WASAPI `Stream` types with
+/// `assert_stream_send!`, the workspace enables no optional cpal host, and the
+/// debug-only `created_on` is a `ThreadId`.
+/// Creating and dropping a stream on one thread is Coppa's runtime convention
+/// (the daemon builds each source and sink on the worker thread that uses
+/// it). The debug drop check enforces that convention; it is not what makes
+/// moving the wrapper sound.
 struct SendStream {
     inner: cpal::Stream,
     #[cfg(debug_assertions)]
@@ -293,7 +295,17 @@ impl std::ops::Deref for SendStream {
     }
 }
 
-// Safety: see SendStream doc comment above.
+// SAFETY: every field is `Send`. `inner` is a `cpal::Stream`, which cpal
+// 0.18.1 (the locked version) asserts is `Send` on the ALSA, CoreAudio and
+// WASAPI hosts CI builds (`assert_stream_send!` on each host's `Stream` type).
+// The workspace enables none of cpal's optional hosts (JACK, PulseAudio,
+// PipeWire, ASIO), so no other host's stream is in `cpal::Stream`. That holds
+// only while no crate in the build turns one on: Cargo feature unification
+// would add that host's stream, and cpal 0.18.1 asserts `Send` for neither
+// PulseAudio's nor PipeWire's. The debug-only `created_on` is a
+// `std::thread::ThreadId`, which is `Send`. The same-thread drop check in
+// `Drop` is a convention, not a requirement. Recheck this when cpal is
+// upgraded or one of its host features is enabled.
 unsafe impl Send for SendStream {}
 
 /// CPAL-based audio source for capturing audio from hardware.
@@ -724,11 +736,21 @@ impl AudioSink for CpalSink {
     }
 }
 
-// Safety for CpalSource/CpalSink Send: cpal::Stream is wrapped in SendStream
-// (which is Send). cpal::Device may be !Send on some platforms (e.g. macOS
-// CoreAudio), but we only use it in start() to build a stream and never
-// access it from a different thread concurrently.
+// SAFETY: every field of `CpalSource` is `Send`. `consumer` is an
+// `AudioRingConsumer` and `stream` an `Option<SendStream>`, both `Send` by the
+// impls above. `device` is a `cpal::Device`, which in the locked cpal 0.18.1,
+// with no optional host enabled, holds owned strings, a direction enum and an
+// `Arc` of a unit context on ALSA, a device ID and a `bool` on CoreAudio, and
+// carries cpal's own `unsafe impl Send` on WASAPI. `sample_rate`, `config` (a
+// plain-data `cpal::StreamConfig`) and `channel` are plain values.
 unsafe impl Send for CpalSource {}
+// SAFETY: every field of `CpalSink` is `Send`. `producer` is an
+// `AudioRingProducer` and `stream` an `Option<SendStream>`, both `Send` by the
+// impls above. `progress` is an `Option<Arc<ProgressShared>>`, and
+// `ProgressShared` holds only atomics and an `Instant`, so it is `Send + Sync`.
+// `device` is a `cpal::Device`, `Send` on each host as for `CpalSource`.
+// `sample_rate`, `flush_request`, `flushed_reported`, `config` (a plain-data
+// `cpal::StreamConfig`) and `channel` are plain values.
 unsafe impl Send for CpalSink {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

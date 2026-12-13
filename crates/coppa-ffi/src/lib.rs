@@ -1772,6 +1772,8 @@ mod tests {
     #[test]
     fn test_version() {
         let ptr = coppa_version();
+        // SAFETY: `coppa_version` returns a pointer to a static NUL-terminated string that lives
+        // for the whole program.
         let version = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
         assert_eq!(version, env!("CARGO_PKG_VERSION"));
     }
@@ -1780,6 +1782,9 @@ mod tests {
     fn test_create_destroy() {
         let mut handle = coppa_engine_create();
         assert!(!handle.is_null());
+        // SAFETY: `handle` is the non-null engine `coppa_engine_create` just returned, and
+        // `&mut handle` points to the slot holding it, as `coppa_engine_destroy` requires. Nothing
+        // uses it afterwards.
         unsafe {
             coppa_engine_destroy(&mut handle);
         }
@@ -1791,6 +1796,9 @@ mod tests {
         let mut out_len: usize = 0;
         let msg = c"hello".as_ptr();
         let result =
+            // SAFETY: `coppa_encode` checks `handle` first and returns -1 for null without reading
+            // any other argument. `msg` is a C string literal and both out-params point to writable
+            // locals in any case.
             unsafe { coppa_encode(std::ptr::null_mut(), msg, &mut out_samples, &mut out_len) };
         assert_eq!(result, -1);
     }
@@ -1804,19 +1812,29 @@ mod tests {
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`, `msg` is a NUL-terminated C
+        // string literal, and both out-params point to writable locals.
         let result = unsafe { coppa_encode(handle, msg, &mut out_samples, &mut out_len) };
         assert_eq!(result, 0);
         assert!(!out_samples.is_null());
         assert!(out_len > 0);
 
         let mut out_message: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `handle` is still live. `out_samples` and `out_len` are the buffer and exact
+        // length `coppa_encode` just returned, so the pointer covers `out_len` initialized f32
+        // values. `out_message` is a writable local.
         let result = unsafe { coppa_decode(handle, out_samples, out_len, &mut out_message) };
         assert_eq!(result, 0);
         assert!(!out_message.is_null());
 
+        // SAFETY: `coppa_decode` returned 0 and a non-null `out_message`: a NUL-terminated string
+        // it allocated, valid until `coppa_free_string` below.
         let decoded = unsafe { CStr::from_ptr(out_message) }.to_str().unwrap();
         assert_eq!(decoded, "Hello");
 
+        // SAFETY: Each pointer is freed once by its matching function: the samples with the exact
+        // `out_len` from `coppa_encode`, the string from `coppa_decode`, and the engine through its
+        // slot. Nothing reads them afterwards.
         unsafe {
             coppa_free_samples(out_samples, out_len);
             coppa_free_string(out_message);
@@ -1828,6 +1846,9 @@ mod tests {
     fn test_decode_null_handle() {
         let mut out_message: *mut c_char = std::ptr::null_mut();
         let samples = [0.0f32; 10];
+        // SAFETY: `coppa_decode` rejects the null handle with -1 before reading `samples`.
+        // `samples` is a live 10-element array passed with its exact length, and `out_message` is a
+        // writable local.
         let result = unsafe {
             coppa_decode(
                 std::ptr::null_mut(),
@@ -1846,21 +1867,31 @@ mod tests {
         assert!(!handle.is_null());
 
         let samples = [0.0f32; 1000];
+        // SAFETY: `handle` is a live stream from `coppa_start_stream`, and `samples` is a live
+        // array passed with its exact length.
         let result = unsafe { coppa_feed_samples(handle, samples.as_ptr(), samples.len()) };
         assert_eq!(result, 0);
 
+        // SAFETY: `handle` is a live stream from `coppa_start_stream`.
         let msg = unsafe { coppa_get_decoded(handle) };
         assert!(msg.is_null());
 
+        // SAFETY: `handle` came from `coppa_start_stream`, no other call on it is in progress, and
+        // it is not used after this.
         unsafe { coppa_stop_stream(handle) };
     }
 
     #[test]
     #[allow(deprecated)]
     fn test_stream_null_handle() {
+        // SAFETY: `coppa_feed_samples` rejects the null handle with -1 before reading `samples`.
+        // The one-element array temporary lives to the end of the statement and is passed with
+        // length 1.
         let result = unsafe { coppa_feed_samples(std::ptr::null_mut(), [0.0f32].as_ptr(), 1) };
         assert_eq!(result, -1);
 
+        // SAFETY: `coppa_get_decoded` checks for a null handle and returns null without
+        // dereferencing it.
         let msg = unsafe { coppa_get_decoded(std::ptr::null_mut()) };
         assert!(msg.is_null());
     }
@@ -1868,11 +1899,15 @@ mod tests {
     #[test]
     fn test_double_destroy() {
         // Test that passing a null pointer-to-pointer is a safe no-op.
+        // SAFETY: `coppa_engine_destroy` allows a null `handle_ptr` and returns without
+        // dereferencing it.
         unsafe {
             coppa_engine_destroy(std::ptr::null_mut());
         }
         // Test that passing a pointer to a null handle is a safe no-op.
         let mut null_handle: *mut CoppaHandle = std::ptr::null_mut();
+        // SAFETY: `&mut null_handle` points to a live slot holding null. `coppa_engine_destroy`
+        // reads the slot and frees nothing when the handle in it is null.
         unsafe {
             coppa_engine_destroy(&mut null_handle);
         }
@@ -1883,6 +1918,9 @@ mod tests {
         let handle = coppa_engine_create();
         assert!(!handle.is_null());
         let mut handle_slot = handle;
+        // SAFETY: `handle_slot` holds the live engine from `coppa_engine_create`. The first destroy
+        // frees it and writes null back into the slot, so the second call reads a null handle and
+        // is a documented no-op.
         unsafe {
             coppa_engine_destroy(&mut handle_slot);
             assert!(
@@ -1899,6 +1937,9 @@ mod tests {
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
         let bad_msg = [0xFF, 0xFE, 0x00];
+        // SAFETY: `handle` is live. `bad_msg` is a live array ending in a NUL byte, so it is a
+        // NUL-terminated C string (invalid UTF-8 on purpose). Both out-params point to writable
+        // locals.
         let result = unsafe {
             coppa_encode(
                 handle,
@@ -1908,16 +1949,21 @@ mod tests {
             )
         };
         assert_eq!(result, -2, "Invalid UTF-8 should return -2");
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_create`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
     #[test]
     fn test_free_null_samples() {
+        // SAFETY: `coppa_free_samples` frees nothing when `samples` is null, so null with length 0
+        // is a no-op.
         unsafe { coppa_free_samples(std::ptr::null_mut(), 0) };
     }
 
     #[test]
     fn test_free_null_string() {
+        // SAFETY: `coppa_free_string` frees nothing when `s` is null.
         unsafe { coppa_free_string(std::ptr::null_mut()) };
     }
 
@@ -1940,30 +1986,45 @@ mod tests {
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`, `msg` is a NUL-terminated C
+        // string literal, and both out-params point to writable locals.
         let result = unsafe { coppa_encode(handle, msg, &mut out_samples, &mut out_len) };
         assert_eq!(result, 0);
 
         let stream = coppa_start_stream();
         assert!(!stream.is_null());
 
+        // SAFETY: `coppa_encode` returned 0, so `out_samples` points to `out_len` initialized f32
+        // values it allocated. The slice is last read before `coppa_free_samples` frees that buffer
+        // at the end of the test.
         let encoded = unsafe { std::slice::from_raw_parts(out_samples, out_len) };
         let mut sample_slice = vec![0.0f32; 8192];
         sample_slice.extend_from_slice(encoded);
         sample_slice.extend(std::iter::repeat_n(0.0f32, 2048));
 
         let result =
+            // SAFETY: `stream` is a live handle from `coppa_start_stream`, and `sample_slice` is a
+            // live Vec passed with its exact length.
             unsafe { coppa_feed_samples(stream, sample_slice.as_ptr(), sample_slice.len()) };
         assert_eq!(result, 0);
 
+        // SAFETY: `stream` is a live handle from `coppa_start_stream`.
         let decoded = unsafe { coppa_get_decoded(stream) };
         assert!(
             !decoded.is_null(),
             "streaming receiver should have decoded the fed frame"
         );
+        // SAFETY: `decoded` was checked non-null above. It is a NUL-terminated string from
+        // `coppa_get_decoded`, valid until `coppa_free_string` below.
         let decoded_str = unsafe { CStr::from_ptr(decoded) }.to_str().unwrap();
         assert_eq!(decoded_str, "Test");
+        // SAFETY: `decoded` came from `coppa_get_decoded` and is freed exactly once. `decoded_str`,
+        // which borrows it, is not used afterwards.
         unsafe { coppa_free_string(decoded) };
 
+        // SAFETY: Each pointer is released once: the samples with the exact `out_len` from
+        // `coppa_encode`, the stream with no other call on it in progress, and the engine through
+        // its slot. None is used afterwards.
         unsafe {
             coppa_free_samples(out_samples, out_len);
             coppa_stop_stream(stream);
@@ -1980,9 +2041,14 @@ mod tests {
         let msg = c"Chunked FFI stream".as_ptr();
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`, `msg` is a NUL-terminated C
+        // string literal, and both out-params point to writable locals.
         let result = unsafe { coppa_encode(handle, msg, &mut out_samples, &mut out_len) };
         assert_eq!(result, 0);
 
+        // SAFETY: `coppa_encode` returned 0, so `out_samples` points to `out_len` initialized f32
+        // values it allocated. The slice is last read before `coppa_free_samples` frees that buffer
+        // at the end of the test.
         let encoded = unsafe { std::slice::from_raw_parts(out_samples, out_len) };
         let mut full = vec![0.0f32; 8192];
         full.extend_from_slice(encoded);
@@ -1999,16 +2065,25 @@ mod tests {
             let want = chunk_sizes[chunk_idx % chunk_sizes.len()];
             chunk_idx += 1;
             let end = (i + want).min(full.len());
+            // SAFETY: `stream` is a live handle from `coppa_start_stream`. `full[i..end]` is an
+            // in-bounds subslice of a live Vec (`end <= full.len()`), and `end - i` is its exact
+            // length.
             let result = unsafe { coppa_feed_samples(stream, full[i..end].as_ptr(), end - i) };
             assert_eq!(result, 0);
+            // SAFETY: `stream` is a live handle from `coppa_start_stream`.
             let decoded = unsafe { coppa_get_decoded(stream) };
             if !decoded.is_null() {
                 decoded_str = Some(
+                    // SAFETY: `decoded` was checked non-null above. It is a NUL-terminated string
+                    // from `coppa_get_decoded`, copied into an owned `String` before
+                    // `coppa_free_string` frees it below.
                     unsafe { CStr::from_ptr(decoded) }
                         .to_str()
                         .unwrap()
                         .to_string(),
                 );
+                // SAFETY: `decoded` came from `coppa_get_decoded` and is freed exactly once. Only
+                // the owned copy is kept.
                 unsafe { coppa_free_string(decoded) };
             }
             i = end;
@@ -2016,6 +2091,9 @@ mod tests {
 
         assert_eq!(decoded_str.as_deref(), Some("Chunked FFI stream"));
 
+        // SAFETY: Each pointer is released once: the samples with the exact `out_len` from
+        // `coppa_encode`, the stream with no other call on it in progress, and the engine through
+        // its slot. None is used afterwards.
         unsafe {
             coppa_free_samples(out_samples, out_len);
             coppa_stop_stream(stream);
@@ -2038,9 +2116,15 @@ mod tests {
                     let mut out_len: usize = 0;
 
                     let result =
+                        // SAFETY: `handle` is the live engine this thread created and never shares,
+                        // `msg` is a C string literal, and both out-params point to this thread's
+                        // writable locals.
                         unsafe { coppa_encode(handle, msg, &mut out_samples, &mut out_len) };
                     assert_eq!(result, 0);
 
+                    // SAFETY: This thread frees its own samples with the exact `out_len` from
+                    // `coppa_encode`, then destroys its own handle through its slot. No other
+                    // thread ever sees either pointer.
                     unsafe {
                         coppa_free_samples(out_samples, out_len);
                         coppa_engine_destroy(&mut handle);
@@ -2064,6 +2148,8 @@ mod tests {
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
+        // SAFETY: `handle` is live. `large` is a live Vec of 50 `b'A'` bytes followed by a NUL
+        // byte, so it is a NUL-terminated C string. Both out-params point to writable locals.
         let result = unsafe {
             coppa_encode(
                 handle,
@@ -2076,13 +2162,21 @@ mod tests {
         assert!(out_len > 0);
 
         let mut out_message: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `handle` is still live. `out_samples` and `out_len` are the buffer and exact
+        // length `coppa_encode` just returned, so the pointer covers `out_len` initialized f32
+        // values. `out_message` is a writable local.
         let result = unsafe { coppa_decode(handle, out_samples, out_len, &mut out_message) };
         assert_eq!(result, 0);
 
+        // SAFETY: `coppa_decode` returned 0, which means it stored a NUL-terminated string it
+        // allocated in `out_message`. That string stays valid until `coppa_free_string` below.
         let decoded = unsafe { CStr::from_ptr(out_message) }.to_str().unwrap();
         assert_eq!(decoded.len(), 50);
         assert!(decoded.chars().all(|c| c == 'A'));
 
+        // SAFETY: Each pointer is freed once by its matching function: the samples with the exact
+        // `out_len` from `coppa_encode`, the string from `coppa_decode`, and the engine through its
+        // slot. Nothing reads them afterwards.
         unsafe {
             coppa_free_samples(out_samples, out_len);
             coppa_free_string(out_message);
@@ -2123,6 +2217,9 @@ mod tests {
         let data = b"FFI v2 binary round trip";
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`. `data` is a live
+        // byte-string literal passed with its exact length, and both out-params point to writable
+        // locals.
         let result = unsafe {
             coppa_encode_bytes(
                 handle,
@@ -2136,10 +2233,15 @@ mod tests {
         assert!(!out_samples.is_null());
         assert!(out_len > 0);
 
+        // SAFETY: `coppa_encode_bytes` returned 0 and a non-null `out_samples` covering `out_len`
+        // initialized f32 values. That buffer is freed only at the end of the test, after the last
+        // read of this slice.
         let encoded = unsafe { std::slice::from_raw_parts(out_samples, out_len) };
         let padded = with_lead_and_trail(encoded);
 
         let feed_result =
+            // SAFETY: `handle` is a live engine, and `padded` is a live Vec passed with its exact
+            // length.
             unsafe { coppa_engine_feed_samples(handle, padded.as_ptr(), padded.len()) };
         assert_eq!(feed_result, 0);
 
@@ -2151,11 +2253,16 @@ mod tests {
             speed_level: 0,
             seq: 0,
         };
+        // SAFETY: `handle` is a live engine, and `&mut frame` points to a writable, initialized
+        // `CoppaFrame` local.
         let pop_result = unsafe { coppa_next_frame(handle, &mut frame) };
         assert_eq!(pop_result, 0, "a frame should have been popped");
         assert!(!frame.payload.is_null());
         assert_eq!(frame.payload_len, data.len());
 
+        // SAFETY: `coppa_next_frame` returned 0 and set a non-null `frame.payload` covering
+        // `frame.payload_len` initialized bytes it allocated. They stay valid until
+        // `coppa_free_frame_payload` below.
         let payload = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_len) };
         assert_eq!(payload, data);
         assert!(
@@ -2169,6 +2276,9 @@ mod tests {
         );
         assert_eq!(frame.seq, 0, "first frame queued on this handle");
 
+        // SAFETY: Each pointer is freed once: the payload with the exact `payload_len` from
+        // `coppa_next_frame`, the samples with the exact `out_len` from `coppa_encode_bytes`, and
+        // the engine through its slot. Nothing reads them afterwards.
         unsafe {
             coppa_free_frame_payload(frame.payload, frame.payload_len);
             coppa_free_samples(out_samples, out_len);
@@ -2186,6 +2296,8 @@ mod tests {
 
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`. `data` is a live Vec passed
+        // with its exact length, and both out-params point to writable locals.
         let result = unsafe {
             coppa_encode_bytes(
                 handle,
@@ -2197,9 +2309,14 @@ mod tests {
         };
         assert_eq!(result, 0);
 
+        // SAFETY: `coppa_encode_bytes` returned 0, so `out_samples` covers `out_len` initialized
+        // f32 values. That buffer is freed only at the end of the test, after the last read of this
+        // slice.
         let encoded = unsafe { std::slice::from_raw_parts(out_samples, out_len) };
         let padded = with_lead_and_trail(encoded);
         let feed_result =
+            // SAFETY: `handle` is a live engine, and `padded` is a live Vec passed with its exact
+            // length.
             unsafe { coppa_engine_feed_samples(handle, padded.as_ptr(), padded.len()) };
         assert_eq!(feed_result, 0);
 
@@ -2211,11 +2328,18 @@ mod tests {
             speed_level: 0,
             seq: 0,
         };
+        // SAFETY: `handle` is a live engine, and `&mut frame` points to a writable, initialized
+        // `CoppaFrame` local.
         let pop_result = unsafe { coppa_next_frame(handle, &mut frame) };
         assert_eq!(pop_result, 0);
+        // SAFETY: `coppa_next_frame` returned 0, so `frame.payload` covers `frame.payload_len`
+        // initialized bytes it allocated. They stay valid until `coppa_free_frame_payload` below.
         let payload = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_len) };
         assert_eq!(payload, data.as_slice());
 
+        // SAFETY: Each pointer is freed once: the payload with the exact `payload_len` from
+        // `coppa_next_frame`, the samples with the exact `out_len` from `coppa_encode_bytes`, and
+        // the engine through its slot. Nothing reads them afterwards.
         unsafe {
             coppa_free_frame_payload(frame.payload, frame.payload_len);
             coppa_free_samples(out_samples, out_len);
@@ -2236,6 +2360,8 @@ mod tests {
             speed_level: 9,
             seq: 9,
         };
+        // SAFETY: `handle` is a live engine, and `&mut frame` points to a writable local. Its
+        // sentinel payload pointer is only overwritten, never read.
         let result = unsafe { coppa_next_frame(handle, &mut frame) };
         assert_eq!(
             result, 1,
@@ -2249,6 +2375,9 @@ mod tests {
         assert_eq!(frame.seq, 0);
 
         // Freeing the zeroed (null-payload) frame must be a safe no-op.
+        // SAFETY: `coppa_next_frame` returned 1 and wrote a null payload with length 0, which
+        // `coppa_free_frame_payload` treats as a no-op. The engine is destroyed once through its
+        // slot and not used afterwards.
         unsafe {
             coppa_free_frame_payload(frame.payload, frame.payload_len);
             coppa_engine_destroy(&mut handle);
@@ -2262,6 +2391,9 @@ mod tests {
         for msg in [&b"one"[..], &b"two"[..], &b"three"[..]] {
             let mut out_samples: *mut f32 = std::ptr::null_mut();
             let mut out_len: usize = 0;
+            // SAFETY: `handle` is a live engine from `coppa_engine_create`. `msg` is a static
+            // byte-string slice passed with its exact length, and both out-params point to this
+            // iteration's writable locals.
             let result = unsafe {
                 coppa_encode_bytes(
                     handle,
@@ -2272,13 +2404,20 @@ mod tests {
                 )
             };
             assert_eq!(result, 0);
+            // SAFETY: `coppa_encode_bytes` returned 0, so `out_samples` covers `out_len`
+            // initialized f32 values. The slice is copied out before `coppa_free_samples` frees the
+            // buffer two lines down.
             let encoded = unsafe { std::slice::from_raw_parts(out_samples, out_len) };
             all_samples.extend_from_slice(encoded);
             all_samples.extend(std::iter::repeat_n(0.0f32, 4096));
+            // SAFETY: `out_samples` and `out_len` are this iteration's buffer and exact length from
+            // `coppa_encode_bytes`, freed once. Only the copy in `all_samples` is kept.
             unsafe { coppa_free_samples(out_samples, out_len) };
         }
         let padded = with_lead_and_trail(&all_samples);
         let feed_result =
+            // SAFETY: `handle` is a live engine, and `padded` is a live Vec passed with its exact
+            // length.
             unsafe { coppa_engine_feed_samples(handle, padded.as_ptr(), padded.len()) };
         assert_eq!(feed_result, 0);
 
@@ -2292,11 +2431,16 @@ mod tests {
                 speed_level: 0,
                 seq: 0,
             };
+            // SAFETY: `handle` is a live engine, and `&mut frame` points to this iteration's
+            // writable, initialized `CoppaFrame` local.
             let result = unsafe { coppa_next_frame(handle, &mut frame) };
             if result != 0 {
                 break;
             }
             seqs.push(frame.seq);
+            // SAFETY: This is the success branch, so `frame.payload` and `frame.payload_len` are
+            // the buffer and exact length `coppa_next_frame` just returned. Each payload is freed
+            // once.
             unsafe { coppa_free_frame_payload(frame.payload, frame.payload_len) };
         }
         assert!(!seqs.is_empty(), "expected at least one decoded frame");
@@ -2307,12 +2451,16 @@ mod tests {
             );
         }
 
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_create`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
     #[test]
     fn test_coppa_engine_feed_samples_null_handle() {
         let samples = [0.0f32; 4];
+        // SAFETY: `coppa_engine_feed_samples` rejects the null handle with -1 before reading
+        // `samples`, a live 4-element array passed with its exact length.
         let result = unsafe {
             coppa_engine_feed_samples(std::ptr::null_mut(), samples.as_ptr(), samples.len())
         };
@@ -2324,6 +2472,9 @@ mod tests {
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
         let data = [1u8, 2, 3];
+        // SAFETY: `coppa_encode_bytes` rejects the null handle with -1 before reading the other
+        // arguments. `data` is a live array passed with its exact length, and both out-params point
+        // to writable locals.
         let result = unsafe {
             coppa_encode_bytes(
                 std::ptr::null_mut(),
@@ -2348,13 +2499,19 @@ mod tests {
             seq: 0,
         };
         assert_eq!(
+            // SAFETY: `coppa_next_frame` rejects the null handle with -1 before touching `out`,
+            // which points to a writable local anyway.
             unsafe { coppa_next_frame(std::ptr::null_mut(), &mut frame) },
             -1
         );
         assert_eq!(
+            // SAFETY: `handle` is a live engine. `coppa_next_frame` rejects the null `out` with -1
+            // before writing anything.
             unsafe { coppa_next_frame(handle, std::ptr::null_mut()) },
             -1
         );
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_create`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2362,6 +2519,8 @@ mod tests {
 
     #[test]
     fn test_new_with_null_cfg_returns_null() {
+        // SAFETY: `coppa_engine_new_with` documents a null `cfg` as allowed and returns null for
+        // it.
         let handle = unsafe { coppa_engine_new_with(std::ptr::null()) };
         assert!(handle.is_null());
     }
@@ -2369,8 +2528,12 @@ mod tests {
     #[test]
     fn test_new_with_default_config() {
         let cfg = null_config();
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields are
+        // null, which the function allows.
         let mut handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!handle.is_null());
+        // SAFETY: `handle` is the live, non-null engine `coppa_engine_new_with` returned. No other
+        // reference to it exists, and this shared borrow ends before `coppa_engine_destroy` below.
         let speed_level = unsafe { handle.as_ref() }
             .unwrap()
             .engine
@@ -2382,6 +2545,8 @@ mod tests {
             speed_level, 1,
             "empty config should match EngineConfig::default()"
         );
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2394,8 +2559,12 @@ mod tests {
             speed_level: 0,
             callsign: std::ptr::null(),
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         let mut handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!handle.is_null());
+        // SAFETY: `handle` is the live, non-null engine `coppa_engine_new_with` returned. No other
+        // reference to it exists, and this shared borrow ends before `coppa_engine_destroy` below.
         let speed_level = unsafe { handle.as_ref() }
             .unwrap()
             .engine
@@ -2404,6 +2573,8 @@ mod tests {
             .config()
             .speed_level;
         assert_eq!(speed_level, coppa_engine::HF_ROBUST.speed_level);
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2416,8 +2587,12 @@ mod tests {
             speed_level: 3,
             callsign: std::ptr::null(),
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         let mut handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!handle.is_null());
+        // SAFETY: `handle` is the live, non-null engine `coppa_engine_new_with` returned. No other
+        // reference to it exists, and this shared borrow ends before `coppa_engine_destroy` below.
         let speed_level = unsafe { handle.as_ref() }
             .unwrap()
             .engine
@@ -2429,6 +2604,8 @@ mod tests {
             speed_level, 3,
             "explicit speed_level should override the profile's own"
         );
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2450,13 +2627,19 @@ mod tests {
             speed_level: 0,
             ..high
         };
+        // SAFETY: `&high` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         let mut h1 = unsafe { coppa_engine_new_with(&high) };
+        // SAFETY: `&low` points to a live, fully initialized `CoppaConfig` with the same static
+        // profile string and a null callsign.
         let mut h2 = unsafe { coppa_engine_new_with(&low) };
         assert!(!h1.is_null() && !h2.is_null());
 
         let data = b"HF at level eight";
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
+        // SAFETY: `h1` was checked non-null and is live. `data` is a live byte-string literal
+        // passed with its exact length, and both out-params point to writable locals.
         let result = unsafe {
             coppa_encode_bytes(
                 h1,
@@ -2469,15 +2652,23 @@ mod tests {
         assert_eq!(result, 0);
 
         let mut out_message: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `h2` was checked non-null and is live. `out_samples` and `out_len` are the buffer
+        // and exact length `coppa_encode_bytes` returned on `h1`, and `out_message` is a writable
+        // local.
         let result = unsafe { coppa_decode(h2, out_samples, out_len, &mut out_message) };
         assert_eq!(
             result, 0,
             "a level-1 HF_ROBUST handle must decode a level-8 HF_ROBUST handle's \
              frame -- both must be on hf_standard"
         );
+        // SAFETY: `coppa_decode` returned 0, which means it stored a NUL-terminated string it
+        // allocated in `out_message`. That string stays valid until `coppa_free_string` below.
         let decoded = unsafe { CStr::from_ptr(out_message) }.to_str().unwrap();
         assert_eq!(decoded.as_bytes(), data);
 
+        // SAFETY: Each pointer is freed once: the samples with the exact `out_len` from
+        // `coppa_encode_bytes`, the string from `coppa_decode`, and each engine through its own
+        // slot. Nothing reads them afterwards.
         unsafe {
             coppa_free_samples(out_samples, out_len);
             coppa_free_string(out_message);
@@ -2495,6 +2686,8 @@ mod tests {
             speed_level: 0,
             callsign: std::ptr::null(),
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         let handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(
             handle.is_null(),
@@ -2509,7 +2702,11 @@ mod tests {
             speed_level: 9,
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
+        // SAFETY: The temporary `CoppaConfig` is fully initialized and lives to the end of this
+        // statement. Its `profile` is a static C string literal and `callsign` is null.
         let mut hf = unsafe {
             coppa_engine_new_with(&CoppaConfig {
                 speed_level: 8,
@@ -2517,8 +2714,11 @@ mod tests {
             })
         };
         assert!(!hf.is_null());
+        // SAFETY: `hf` was checked non-null and is a live engine from `coppa_engine_new_with`.
         assert_eq!(unsafe { coppa_engine_set_speed_level(hf, 9) }, -6);
         assert_eq!(
+            // SAFETY: `hf` is the live, non-null engine checked above. No other reference to it
+            // exists, and this shared borrow ends before `coppa_engine_destroy` below.
             unsafe { hf.as_ref() }
                 .unwrap()
                 .engine
@@ -2527,8 +2727,12 @@ mod tests {
                 .speed_level(),
             8
         );
+        // SAFETY: `&mut hf` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut hf) };
 
+        // SAFETY: The temporary `CoppaConfig` is fully initialized and lives to the end of this
+        // statement. Its `profile` is a static C string literal and `callsign` is null.
         let mut vhf = unsafe {
             coppa_engine_new_with(&CoppaConfig {
                 profile: c"VHF_FAST".as_ptr(),
@@ -2537,7 +2741,10 @@ mod tests {
             })
         };
         assert!(!vhf.is_null());
+        // SAFETY: `vhf` was checked non-null and is a live engine from `coppa_engine_new_with`.
         assert_eq!(unsafe { coppa_engine_set_speed_level(vhf, 9) }, 0);
+        // SAFETY: `&mut vhf` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut vhf) };
     }
 
@@ -2547,6 +2754,8 @@ mod tests {
             speed_level: 10,
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields are
+        // null, which the function allows.
         let handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(
             handle.is_null(),
@@ -2560,6 +2769,8 @@ mod tests {
             speed_level: 200,
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields are
+        // null, which the function allows.
         let handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(handle.is_null());
     }
@@ -2571,6 +2782,8 @@ mod tests {
             profile: bad.as_ptr() as *const c_char,
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live `CoppaConfig`. `profile` points to the live `bad` array,
+        // which ends in a NUL byte (invalid UTF-8 on purpose), and `callsign` is null.
         let handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(handle.is_null());
     }
@@ -2582,6 +2795,8 @@ mod tests {
             callsign: bad.as_ptr() as *const c_char,
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live `CoppaConfig`. `callsign` points to the live `bad` array,
+        // which ends in a NUL byte (invalid UTF-8 on purpose), and `profile` is null.
         let handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(handle.is_null());
     }
@@ -2593,8 +2808,12 @@ mod tests {
             callsign: callsign.as_ptr(),
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live `CoppaConfig`. `callsign` is a NUL-terminated C string
+        // literal and `profile` is null.
         let mut handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!handle.is_null());
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2604,8 +2823,12 @@ mod tests {
             sample_rate: 48_000,
             ..null_config()
         };
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields are
+        // null, which the function allows.
         let mut handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!handle.is_null());
+        // SAFETY: `handle` is the live, non-null engine `coppa_engine_new_with` returned. No other
+        // reference to it exists, and this shared borrow ends before `coppa_engine_destroy` below.
         let sample_rate = unsafe { handle.as_ref() }
             .unwrap()
             .engine
@@ -2614,6 +2837,8 @@ mod tests {
             .config()
             .sample_rate;
         assert_eq!(sample_rate, 48_000);
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_new_with`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2622,21 +2847,32 @@ mod tests {
         // v2-constructed handles must work with every v1 function too --
         // one handle type, shared by both API generations.
         let cfg = null_config();
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields are
+        // null, which the function allows.
         let mut handle = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!handle.is_null());
 
         let msg = c"v1 on a v2 handle";
         let mut out_samples: *mut f32 = std::ptr::null_mut();
         let mut out_len: usize = 0;
+        // SAFETY: `handle` was checked non-null and is live. `msg` is a NUL-terminated C string
+        // literal, and both out-params point to writable locals.
         let result = unsafe { coppa_encode(handle, msg.as_ptr(), &mut out_samples, &mut out_len) };
         assert_eq!(result, 0);
 
         let mut out_message: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `handle` is still live. `out_samples` and `out_len` are the buffer and exact
+        // length `coppa_encode` just returned, and `out_message` is a writable local.
         let result = unsafe { coppa_decode(handle, out_samples, out_len, &mut out_message) };
         assert_eq!(result, 0);
+        // SAFETY: `coppa_decode` returned 0, which means it stored a NUL-terminated string it
+        // allocated in `out_message`. That string stays valid until `coppa_free_string` below.
         let decoded = unsafe { CStr::from_ptr(out_message) }.to_str().unwrap();
         assert_eq!(decoded, "v1 on a v2 handle");
 
+        // SAFETY: Each pointer is freed once by its matching function: the samples with the exact
+        // `out_len` from `coppa_encode`, the string from `coppa_decode`, and the engine through its
+        // slot. Nothing reads them afterwards.
         unsafe {
             coppa_free_samples(out_samples, out_len);
             coppa_free_string(out_message);
@@ -2648,6 +2884,8 @@ mod tests {
 
     #[test]
     fn test_set_speed_level_null_handle() {
+        // SAFETY: `coppa_engine_set_speed_level` checks for a null handle and returns -1 without
+        // dereferencing it.
         let result = unsafe { coppa_engine_set_speed_level(std::ptr::null_mut(), 2) };
         assert_eq!(result, -1);
     }
@@ -2655,8 +2893,11 @@ mod tests {
     #[test]
     fn test_set_speed_level_valid() {
         let mut handle = coppa_engine_create();
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`.
         let result = unsafe { coppa_engine_set_speed_level(handle, 4) };
         assert_eq!(result, 0);
+        // SAFETY: `handle` is the live, non-null engine from `coppa_engine_create`. No other
+        // reference to it exists, and this shared borrow ends before `coppa_engine_destroy` below.
         let speed_level = unsafe { handle.as_ref() }
             .unwrap()
             .engine
@@ -2665,16 +2906,23 @@ mod tests {
             .config()
             .speed_level;
         assert_eq!(speed_level, 4);
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_create`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
     #[test]
     fn test_set_speed_level_rejects_out_of_range() {
         let mut handle = coppa_engine_create();
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`.
         assert_eq!(unsafe { coppa_engine_set_speed_level(handle, 10) }, -6);
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`.
         assert_eq!(unsafe { coppa_engine_set_speed_level(handle, 0) }, -6);
+        // SAFETY: `handle` is a live engine from `coppa_engine_create`.
         assert_eq!(unsafe { coppa_engine_set_speed_level(handle, 255) }, -6);
         // A rejected level must not have mutated the config.
+        // SAFETY: `handle` is the live, non-null engine from `coppa_engine_create`. No other
+        // reference to it exists, and this shared borrow ends before `coppa_engine_destroy` below.
         let speed_level = unsafe { handle.as_ref() }
             .unwrap()
             .engine
@@ -2683,6 +2931,8 @@ mod tests {
             .config()
             .speed_level;
         assert_eq!(speed_level, 1, "default engine config is speed_level 1");
+        // SAFETY: `&mut handle` points to the slot holding the live engine from
+        // `coppa_engine_create`. Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut handle) };
     }
 
@@ -2746,6 +2996,9 @@ mod tests {
         if p.is_null() {
             None
         } else {
+            // SAFETY: `coppa_last_error` returned a non-null pointer to this thread's
+            // NUL-terminated message, valid until the thread's next `coppa_*` call. It is copied
+            // into an owned `String` before any such call.
             Some(unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned())
         }
     }
@@ -2778,6 +3031,9 @@ mod tests {
         let mut msg: *mut c_char = std::ptr::null_mut();
         let mut frame = std::mem::MaybeUninit::<CoppaFrame>::uninit();
         let one = [0.0f32; 1];
+        // SAFETY: Every call passes a null handle, which each function rejects with -1 before
+        // reading or writing any other argument. Those arguments are valid anyway: static C
+        // strings, live arrays with matching lengths, and writable locals.
         let cases: Vec<(&str, i32)> = unsafe {
             vec![
                 (
@@ -2812,6 +3068,10 @@ mod tests {
             // re-run each case's check right after the call.
         }
         // Check each message individually.
+        // SAFETY: Every call passes a null handle, which each function rejects before reading or
+        // writing any other argument: the `i32` functions return -1 and `coppa_get_decoded` returns
+        // null. Those arguments are valid anyway: static C strings, live arrays with matching
+        // lengths, and writable locals.
         unsafe {
             coppa_encode(null, c"x".as_ptr(), &mut s, &mut n);
             assert_eq!(
@@ -2857,12 +3117,17 @@ mod tests {
     fn test_null_out_param_names_the_parameter() {
         let mut h = coppa_engine_create();
         let mut n: usize = 0;
+        // SAFETY: `h` is a live engine from `coppa_engine_create`. The one-byte array temporary is
+        // passed with length 1, and `coppa_encode_bytes` rejects the null `out_samples` with -1
+        // before writing anything.
         let rc = unsafe { coppa_encode_bytes(h, [1u8].as_ptr(), 1, std::ptr::null_mut(), &mut n) };
         assert_eq!(rc, COPPA_ERR_NULL_ARG);
         assert_eq!(
             last_error().as_deref(),
             Some("coppa_encode_bytes: out_samples is null")
         );
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_create`.
+        // Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
@@ -2872,12 +3137,17 @@ mod tests {
         let mut s: *mut f32 = std::ptr::null_mut();
         let mut n: usize = 0;
         let bad = [0xFFu8, 0xFE, 0x00];
+        // SAFETY: `h` is a live engine. `bad` is a live array ending in a NUL byte, so it is a
+        // NUL-terminated C string (invalid UTF-8 on purpose). Both out-params point to writable
+        // locals.
         let rc = unsafe { coppa_encode(h, bad.as_ptr() as *const c_char, &mut s, &mut n) };
         assert_eq!(rc, COPPA_ERR_INVALID_UTF8);
         assert_eq!(
             last_error().as_deref(),
             Some("coppa_encode: message is not valid UTF-8")
         );
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_create`.
+        // Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
@@ -2887,12 +3157,16 @@ mod tests {
         let mut s: *mut f32 = std::ptr::null_mut();
         let mut n: usize = 0;
         let big = vec![0xABu8; 4096];
+        // SAFETY: `h` is a live engine. `big` is a live Vec passed with its exact length, and both
+        // out-params point to writable locals.
         let rc = unsafe { coppa_encode_bytes(h, big.as_ptr(), big.len(), &mut s, &mut n) };
         assert_eq!(rc, COPPA_ERR_CODEC);
         assert_eq!(
             last_error().as_deref(),
             Some("coppa_encode_bytes: payload too large for this speed level (max 56 bytes)")
         );
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_create`.
+        // Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
@@ -2900,6 +3174,7 @@ mod tests {
     fn test_set_speed_level_message() {
         let mut h = coppa_engine_create();
         assert_eq!(
+            // SAFETY: `h` is a live engine from `coppa_engine_create`.
             unsafe { coppa_engine_set_speed_level(h, 77) },
             COPPA_ERR_INVALID_PARAM
         );
@@ -2907,23 +3182,32 @@ mod tests {
             last_error().as_deref(),
             Some("coppa_engine_set_speed_level: Invalid speed level: 77")
         );
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_create`.
+        // Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
 
         let cfg = cfg_with(c"HF_ROBUST".as_ptr(), 0, 0);
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         let mut h = unsafe { coppa_engine_new_with(&cfg) };
         assert!(!h.is_null());
         assert_eq!(
+            // SAFETY: `h` was checked non-null and is a live engine from `coppa_engine_new_with`.
             unsafe { coppa_engine_set_speed_level(h, 9) },
             COPPA_ERR_INVALID_PARAM
         );
         assert!(last_error()
             .unwrap()
             .contains("is not available on an HF profile"));
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_new_with`.
+        // Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
     #[test]
     fn test_new_with_messages() {
+        // SAFETY: `coppa_engine_new_with` documents a null `cfg` as allowed and returns null for
+        // it.
         assert!(unsafe { coppa_engine_new_with(std::ptr::null()) }.is_null());
         assert_eq!(
             last_error().as_deref(),
@@ -2931,6 +3215,8 @@ mod tests {
         );
 
         let cfg = cfg_with(c"NOPE".as_ptr(), 0, 0);
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
         assert_eq!(
             last_error().as_deref(),
@@ -2939,6 +3225,8 @@ mod tests {
 
         let bad = [0xFFu8, 0xFE, 0x00];
         let cfg = cfg_with(bad.as_ptr() as *const c_char, 0, 0);
+        // SAFETY: `&cfg` points to a live `CoppaConfig`. `profile` points to the live `bad` array,
+        // which ends in a NUL byte (invalid UTF-8 on purpose), and `callsign` is null.
         assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
         assert_eq!(
             last_error().as_deref(),
@@ -2947,6 +3235,8 @@ mod tests {
 
         let mut cfg = cfg_with(std::ptr::null(), 0, 0);
         cfg.callsign = bad.as_ptr() as *const c_char;
+        // SAFETY: `&cfg` points to a live `CoppaConfig`. `callsign` points to the live `bad` array,
+        // which ends in a NUL byte (invalid UTF-8 on purpose), and `profile` is null.
         assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
         assert_eq!(
             last_error().as_deref(),
@@ -2954,6 +3244,8 @@ mod tests {
         );
 
         let cfg = cfg_with(c"HF_ROBUST".as_ptr(), 9, 0);
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig`. `profile` is a
+        // NUL-terminated C string literal and `callsign` is null.
         assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
         let e = last_error().unwrap();
         assert!(
@@ -2966,6 +3258,8 @@ mod tests {
     fn test_new_with_rejects_unsupported_sample_rate() {
         for rate in [8000u32, 44100, 96000] {
             let cfg = cfg_with(std::ptr::null(), 0, rate);
+            // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields
+            // are null, which the function allows.
             assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
             assert_eq!(
                 last_error(),
@@ -2974,9 +3268,13 @@ mod tests {
         }
         for rate in [0u32, 48000] {
             let cfg = cfg_with(std::ptr::null(), 0, rate);
+            // SAFETY: `&cfg` points to a live, fully initialized `CoppaConfig` whose string fields
+            // are null, which the function allows.
             let mut h = unsafe { coppa_engine_new_with(&cfg) };
             assert!(!h.is_null(), "rate {rate}");
             assert_eq!(last_error(), None);
+            // SAFETY: `&mut h` points to the slot holding the live engine from
+            // `coppa_engine_new_with`. Nothing uses it afterwards.
             unsafe { coppa_engine_destroy(&mut h) };
         }
     }
@@ -2984,6 +3282,8 @@ mod tests {
     #[test]
     fn test_success_clears_last_error() {
         assert_eq!(
+            // SAFETY: `coppa_engine_set_speed_level` checks for a null handle and returns -1
+            // without dereferencing it.
             unsafe { coppa_engine_set_speed_level(std::ptr::null_mut(), 1) },
             -1
         );
@@ -2993,12 +3293,19 @@ mod tests {
         let mut s: *mut f32 = std::ptr::null_mut();
         let mut n: usize = 0;
         assert_eq!(
+            // SAFETY: `coppa_engine_set_speed_level` checks for a null handle and returns -1
+            // without dereferencing it.
             unsafe { coppa_engine_set_speed_level(std::ptr::null_mut(), 1) },
             -1
         );
+        // SAFETY: `h` is a live engine from `coppa_engine_create`. The four-byte array temporary
+        // lives to the end of the statement and is passed with length 4. Both out-params point to
+        // writable locals.
         let rc = unsafe { coppa_encode_bytes(h, [1u8, 2, 3, 4].as_ptr(), 4, &mut s, &mut n) };
         assert_eq!(rc, 0);
         assert_eq!(last_error(), None);
+        // SAFETY: `s` and `n` are the buffer and exact length `coppa_encode_bytes` returned, freed
+        // once. The engine is destroyed once through its slot. Nothing uses either afterwards.
         unsafe {
             coppa_free_samples(s, n);
             coppa_engine_destroy(&mut h);
@@ -3009,15 +3316,20 @@ mod tests {
     #[allow(deprecated)]
     fn test_get_decoded_distinguishes_empty_from_error() {
         let h = coppa_start_stream();
+        // SAFETY: `h` is a live stream handle from `coppa_start_stream`.
         let p = unsafe { coppa_get_decoded(h) };
         assert!(p.is_null());
         assert_eq!(last_error(), None);
+        // SAFETY: `coppa_get_decoded` checks for a null handle and returns null without
+        // dereferencing it.
         let p = unsafe { coppa_get_decoded(std::ptr::null_mut()) };
         assert!(p.is_null());
         assert_eq!(
             last_error().as_deref(),
             Some("coppa_get_decoded: handle is null")
         );
+        // SAFETY: `h` came from `coppa_start_stream`, no other call on it is in progress, and it is
+        // not used after this.
         unsafe { coppa_stop_stream(h) };
     }
 
@@ -3026,10 +3338,14 @@ mod tests {
         let mut h = coppa_engine_create();
         let mut frame = std::mem::MaybeUninit::<CoppaFrame>::uninit();
         assert_eq!(
+            // SAFETY: `h` is a live engine. `frame.as_mut_ptr()` points to writable `CoppaFrame`
+            // storage; `coppa_next_frame` only writes it, never reads it.
             unsafe { coppa_next_frame(h, frame.as_mut_ptr()) },
             COPPA_NONE_PENDING
         );
         assert_eq!(last_error(), None);
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_create`.
+        // Nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
@@ -3038,6 +3354,8 @@ mod tests {
         let (to_b, from_a) = std::sync::mpsc::channel::<()>();
         let (to_a, from_b) = std::sync::mpsc::channel::<Option<String>>();
         let a = std::thread::spawn(move || {
+            // SAFETY: `coppa_engine_set_speed_level` checks for a null handle and returns -1
+            // without dereferencing it.
             unsafe { coppa_engine_set_speed_level(std::ptr::null_mut(), 1) };
             to_b.send(()).unwrap();
             let b_saw = from_b.recv().unwrap();
@@ -3061,17 +3379,24 @@ mod tests {
         let addr = h as usize;
         let _ = std::thread::spawn(move || {
             let h = addr as *mut CoppaHandle;
+            // SAFETY: `h` is the live engine the parent thread created. The parent blocks in `join`
+            // until this thread exits and destroys the handle only afterwards, and no `&mut` to it
+            // exists meanwhile, so this shared borrow is valid.
             let _guard = unsafe { h.as_ref() }.unwrap().engine.lock();
             panic!("poison the engine lock on purpose");
         })
         .join();
         let mut s: *mut f32 = std::ptr::null_mut();
         let mut n: usize = 0;
+        // SAFETY: `h` is still live (only its lock is poisoned). The one-byte array temporary is
+        // passed with length 1, and both out-params point to writable locals.
         let rc = unsafe { coppa_encode_bytes(h, [1u8].as_ptr(), 1, &mut s, &mut n) };
         assert_eq!(rc, COPPA_ERR_POISONED);
         let e = last_error().unwrap();
         assert!(e.contains("poisoned"), "{e}");
         assert!(e.contains("destroy it and create a new one"), "{e}");
+        // SAFETY: `&mut h` points to the slot holding the live engine from `coppa_engine_create`.
+        // The thread that borrowed it has been joined, and nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
@@ -3092,15 +3417,21 @@ mod tests {
 
     #[test]
     fn test_strerror_covers_every_code() {
+        // SAFETY: `coppa_engine_set_speed_level` checks for a null handle and returns -1 without
+        // dereferencing it.
         unsafe { coppa_engine_set_speed_level(std::ptr::null_mut(), 1) };
         let before = last_error();
         for code in [1, 0, -1, -2, -3, -4, -5, -6, -7] {
             let p = coppa_strerror(code);
             assert!(!p.is_null());
+            // SAFETY: `coppa_strerror` returned a non-null pointer to a static NUL-terminated
+            // string.
             let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
             assert!(!s.is_empty());
             assert_ne!(s, "unknown coppa error code", "code {code}");
         }
+        // SAFETY: `coppa_strerror` always returns a pointer to a static NUL-terminated string,
+        // including for unknown codes.
         let s = unsafe { CStr::from_ptr(coppa_strerror(-42)) }
             .to_str()
             .unwrap();
@@ -3223,8 +3554,14 @@ mod tests {
                 for _ in 0..20 {
                     let mut s: *mut f32 = std::ptr::null_mut();
                     let mut n: usize = 0;
+                    // SAFETY: `h` is the shared live engine. It is destroyed only after every
+                    // thread is joined, and the crate's thread-safety contract serializes
+                    // concurrent calls on one handle with its internal locks. The array temporary
+                    // is passed with length 8, and both out-params are this thread's locals.
                     let rc = unsafe { coppa_encode_bytes(h, [7u8; 8].as_ptr(), 8, &mut s, &mut n) };
                     assert_eq!(rc, 0);
+                    // SAFETY: `s` and `n` are the buffer and exact length this thread's
+                    // `coppa_encode_bytes` call just returned, freed once.
                     unsafe { coppa_free_samples(s, n) };
                 }
             }));
@@ -3232,6 +3569,9 @@ mod tests {
                 let h = addr as *mut CoppaHandle;
                 let silence = [0.0f32; 960];
                 for _ in 0..200 {
+                    // SAFETY: `h` is the shared live engine, destroyed only after every thread is
+                    // joined; concurrent calls on it are serialized by its internal locks.
+                    // `silence` is a live 960-element array passed with length 960.
                     let rc = unsafe { coppa_engine_feed_samples(h, silence.as_ptr(), 960) };
                     assert_eq!(rc, 0);
                 }
@@ -3240,10 +3580,18 @@ mod tests {
                 let h = addr as *mut CoppaHandle;
                 for _ in 0..2000 {
                     let mut f = std::mem::MaybeUninit::<CoppaFrame>::uninit();
+                    // SAFETY: `h` is the shared live engine, destroyed only after every thread is
+                    // joined; concurrent calls on it are serialized by its internal locks.
+                    // `f.as_mut_ptr()` points to writable `CoppaFrame` storage.
                     let rc = unsafe { coppa_next_frame(h, f.as_mut_ptr()) };
                     assert!(rc == 0 || rc == 1, "rc {rc}");
                     if rc == 0 {
+                        // SAFETY: This branch runs only when `coppa_next_frame` returned 0, and on
+                        // that path it writes a complete `CoppaFrame` through `out`, so `f` is
+                        // initialized.
                         let f = unsafe { f.assume_init() };
+                        // SAFETY: `f.payload` and `f.payload_len` are the buffer and exact length
+                        // `coppa_next_frame` returned on success, freed once.
                         unsafe { coppa_free_frame_payload(f.payload, f.payload_len) };
                     }
                 }
@@ -3252,6 +3600,8 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
+        // SAFETY: Every thread that used `h` has been joined, so no other call on it is in
+        // progress. `&mut h` points to its slot, and nothing uses it afterwards.
         unsafe { coppa_engine_destroy(&mut h) };
     }
 
@@ -3269,11 +3619,15 @@ mod tests {
 
     #[test]
     fn test_link_new_rejects_bad_config() {
+        // SAFETY: `coppa_link_new` documents a null `cfg` as allowed and returns null for it.
         assert!(unsafe { coppa_link_new(std::ptr::null()) }.is_null());
         assert_eq!(last_error().as_deref(), Some("coppa_link_new: cfg is null"));
 
         let mut cfg = link_cfg(c"N0AAA".as_ptr());
         cfg.struct_size = 0;
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig` with a static
+        // NUL-terminated callsign and a null profile. `coppa_link_new` rejects the too-small
+        // `struct_size` before reading the other fields.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         let need = std::mem::size_of::<CoppaLinkConfig>();
         assert_eq!(
@@ -3282,6 +3636,8 @@ mod tests {
         );
 
         let cfg = link_cfg(std::ptr::null());
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig`. Both strings are
+        // null, and `coppa_link_new` rejects the null callsign without dereferencing it.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert_eq!(
             last_error().as_deref(),
@@ -3289,6 +3645,8 @@ mod tests {
         );
 
         let cfg = link_cfg(c"N0 CALL".as_ptr());
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig`. `callsign` is a
+        // NUL-terminated C string literal and `profile` is null.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert_eq!(
             last_error().as_deref(),
@@ -3297,6 +3655,8 @@ mod tests {
 
         let mut cfg = link_cfg(c"N0AAA".as_ptr());
         cfg.profile = c"NOPE".as_ptr();
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig`. `callsign` and
+        // `profile` are both NUL-terminated C string literals.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert!(last_error()
             .unwrap()
@@ -3304,6 +3664,8 @@ mod tests {
 
         let mut cfg = link_cfg(c"N0AAA".as_ptr());
         cfg.speed_level = 77;
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig`. `callsign` is a
+        // NUL-terminated C string literal and `profile` is null.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert!(last_error().unwrap().contains("Invalid speed level: 77"));
     }
@@ -3311,9 +3673,13 @@ mod tests {
     #[test]
     fn test_link_state_errors() {
         let cfg = link_cfg(c"N0AAA".as_ptr());
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig`. `callsign` is a
+        // NUL-terminated C string literal and `profile` is null.
         let mut l = unsafe { coppa_link_new(&cfg) };
         assert!(!l.is_null());
         assert_eq!(
+            // SAFETY: `l` is a live link from `coppa_link_new`. The one-byte array temporary is
+            // readable for the length 1 passed.
             unsafe { coppa_link_send(l, [1u8].as_ptr(), 1) },
             COPPA_ERR_INVALID_STATE
         );
@@ -3322,10 +3688,14 @@ mod tests {
             Some("coppa_link_send: link is not connected (state IDLE)")
         );
         assert_eq!(
+            // SAFETY: `l` was checked non-null and is a live link from `coppa_link_new`.
             unsafe { coppa_link_disconnect(l, 0) },
             COPPA_ERR_INVALID_STATE
         );
+        // SAFETY: `l` was checked non-null and is a live link from `coppa_link_new`.
         assert_eq!(unsafe { coppa_link_state(l) }, COPPA_LINK_STATE_IDLE);
+        // SAFETY: `&mut l` points to the slot holding the live link from `coppa_link_new`. No other
+        // call on it is in progress, and nothing uses it afterwards.
         unsafe { coppa_link_destroy(&mut l) };
         assert!(l.is_null());
     }
@@ -3333,8 +3703,13 @@ mod tests {
     #[test]
     fn test_link_now_ms_must_not_go_backwards() {
         let cfg = link_cfg(c"N0AAA".as_ptr());
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
         let mut l = unsafe { coppa_link_new(&cfg) };
         let mut tx = [0.0f32; 960];
+        // SAFETY: `l` is the link `coppa_link_new` returned: live, or null, which the function
+        // rejects. `rx` is null with length 0, which is allowed. `tx` borrows a live, writable
+        // 960-float array and passes length 960. A null `tx_active` is allowed.
         let p = |l, t, tx: &mut [f32; 960]| unsafe {
             coppa_link_process(
                 l,
@@ -3352,6 +3727,8 @@ mod tests {
             last_error().as_deref(),
             Some("coppa_link_process: now_ms 900 is earlier than the previous call's 1000; pass a monotonic clock")
         );
+        // SAFETY: `&mut l` points to the slot holding the link from `coppa_link_new` (or null,
+        // which is a no-op). No other call on it is in progress, and nothing uses it afterwards.
         unsafe { coppa_link_destroy(&mut l) };
     }
 
@@ -3360,6 +3737,13 @@ mod tests {
         let n = std::ptr::null_mut::<CoppaLink>();
         let mut len = 0usize;
         let mut ev = std::mem::MaybeUninit::<CoppaLinkEvent>::uninit();
+        // SAFETY: Every call in `cases` passes a null link, which `with_link` rejects with -1
+        // before any other argument is read or written; those arguments are valid anyway (a static
+        // C string, a one-byte array temporary with length 1, writable `len` and `ev`). Then `&cfg`
+        // is a live config with a static callsign, `l` is the link it created or null (which every
+        // call accepts), the first `coppa_link_process` is rejected for its null `rx` with nonzero
+        // length before any read, the second passes null buffers with zero lengths, and `l` is
+        // destroyed once through its slot and not used afterwards.
         unsafe {
             let cases: [(&str, i32); 9] = [
                 ("coppa_link_listen", coppa_link_listen(n, true)),
@@ -3447,6 +3831,10 @@ mod tests {
         let mut b_next = vec![0.0f32; 960];
         for tick in start_tick..start_tick + max_ticks {
             let now = tick * 20;
+            // SAFETY: `a` and `b` are live links the caller keeps alive until this function returns
+            // (in the threaded test, until this thread is joined); calls on one link from several
+            // threads are serialized by its lock. `b_out` and `a_out` are live 960-float Vecs,
+            // `a_next` and `b_next` are writable 960-float Vecs, and a null `tx_active` is allowed.
             unsafe {
                 assert_eq!(
                     coppa_link_process(
@@ -3484,12 +3872,20 @@ mod tests {
 
     fn next_event(l: *mut CoppaLink) -> Option<(i32, i32, String)> {
         let mut ev = std::mem::MaybeUninit::<CoppaLinkEvent>::uninit();
+        // SAFETY: `l` is a live link the caller keeps alive across this call, and `ev.as_mut_ptr()`
+        // points to writable `CoppaLinkEvent` storage.
         let rc = unsafe { coppa_link_next_event(l, ev.as_mut_ptr()) };
         assert!(rc == 0 || rc == 1, "rc {rc}");
         if rc == 1 {
             return None;
         }
+        // SAFETY: The assert and the early return leave only `rc == 0`, and on that path
+        // `coppa_link_next_event` writes a complete `CoppaLinkEvent` through `out`, so `ev` is
+        // initialized.
         let ev = unsafe { ev.assume_init() };
+        // SAFETY: `ev.remote` is a 16-byte array inside the initialized event, and
+        // `coppa_link_next_event` copies at most 15 bytes into its zeroed buffer, so it is
+        // NUL-terminated. The `CStr` is copied into an owned `String` while `ev` is still in scope.
         let remote = unsafe { CStr::from_ptr(ev.remote.as_ptr()) }
             .to_str()
             .unwrap()
@@ -3500,13 +3896,21 @@ mod tests {
     #[test]
     fn test_link_pair_through_ffi() {
         let (ca, cb) = (link_cfg(c"N0AAA".as_ptr()), link_cfg(c"N0BBB".as_ptr()));
+        // SAFETY: `&ca` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
         let mut a = unsafe { coppa_link_new(&ca) };
+        // SAFETY: `&cb` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
         let mut b = unsafe { coppa_link_new(&cb) };
         assert!(!a.is_null() && !b.is_null());
+        // SAFETY: `a` and `b` were checked non-null and are live links from `coppa_link_new`. The
+        // remote callsign is a NUL-terminated C string literal.
         unsafe {
             assert_eq!(coppa_link_listen(b, true), 0);
             assert_eq!(coppa_link_connect(a, c"N0BBB".as_ptr(), 0), 0);
         }
+        // SAFETY: `a` and `b` are live links that are destroyed only at the end of this test, after
+        // the last `ffi_cable` call returns.
         let mut t = ffi_cable(a as usize, b as usize, 0, 1500, |_| unsafe {
             coppa_link_state(a) == COPPA_LINK_STATE_CONNECTED
                 && coppa_link_state(b) == COPPA_LINK_STATE_CONNECTED
@@ -3522,23 +3926,31 @@ mod tests {
 
         let msg = b"hello over a coppa link";
         assert_eq!(msg.len(), 23);
+        // SAFETY: `a` is a live link, and `msg` is a byte-string literal passed with its exact
+        // length.
         assert_eq!(unsafe { coppa_link_send(a, msg.as_ptr(), msg.len()) }, 0);
         let mut got = Vec::new();
         t = ffi_cable(a as usize, b as usize, t, 3000, |_| {
             let mut buf = [0u8; 64];
             let mut n = 0usize;
             assert_eq!(
+                // SAFETY: `b` is a live link. `buf` is a writable 64-byte array passed with
+                // capacity 64, and `&mut n` points to a writable local.
                 unsafe { coppa_link_recv(b, buf.as_mut_ptr(), 64, &mut n) },
                 0
             );
             got.extend_from_slice(&buf[..n]);
             let mut pending = usize::MAX;
+            // SAFETY: `a` is a live link, and `&mut pending` points to a writable local.
             assert_eq!(unsafe { coppa_link_pending(a, &mut pending) }, 0);
             got.len() == msg.len() && pending == 0
         });
         assert_eq!(got, msg);
 
+        // SAFETY: `a` is a live link from `coppa_link_new`.
         assert_eq!(unsafe { coppa_link_disconnect(a, t * 20) }, 0);
+        // SAFETY: `a` and `b` are live links that are destroyed only at the end of this test, after
+        // this `ffi_cable` call returns.
         ffi_cable(a as usize, b as usize, t, 3000, |_| unsafe {
             coppa_link_state(a) == COPPA_LINK_STATE_IDLE
                 && coppa_link_state(b) == COPPA_LINK_STATE_IDLE
@@ -3559,6 +3971,8 @@ mod tests {
                 "N0AAA".into()
             ))
         );
+        // SAFETY: Each link is destroyed once through its own slot. No other call on either is in
+        // progress, and nothing uses them afterwards (the slots are now null).
         unsafe {
             coppa_link_destroy(&mut a);
             coppa_link_destroy(&mut b);
@@ -3569,8 +3983,14 @@ mod tests {
     #[test]
     fn test_link_shared_between_threads() {
         let (ca, cb) = (link_cfg(c"N0AAA".as_ptr()), link_cfg(c"N0BBB".as_ptr()));
+        // SAFETY: `&ca` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
         let mut a = unsafe { coppa_link_new(&ca) };
+        // SAFETY: `&cb` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
         let mut b = unsafe { coppa_link_new(&cb) };
+        // SAFETY: `a` and `b` are the links `coppa_link_new` returned: live, or null, which every
+        // `coppa_link_*` call rejects. The remote callsign is a NUL-terminated C string literal.
         unsafe {
             assert_eq!(coppa_link_listen(b, true), 0);
             assert_eq!(coppa_link_connect(a, c"N0BBB".as_ptr(), 0), 0);
@@ -3587,6 +4007,9 @@ mod tests {
             let (a, b) = (aa as *mut CoppaLink, ba as *mut CoppaLink);
             let msg = b"threads share a link";
             loop {
+                // SAFETY: `a` is a live link shared with the cable thread. It is destroyed only
+                // after both threads are joined, and calls on one link from several threads are
+                // serialized by its lock.
                 let s = unsafe { coppa_link_state(a) };
                 assert!(s >= 0);
                 if s == COPPA_LINK_STATE_CONNECTED {
@@ -3594,12 +4017,19 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            // SAFETY: `a` is a live link shared with the cable thread (destroyed only after both
+            // are joined; calls are serialized by its lock). `msg` is a byte-string literal passed
+            // with its exact length.
             assert_eq!(unsafe { coppa_link_send(a, msg.as_ptr(), msg.len()) }, 0);
             let mut got = Vec::new();
             while got.len() < msg.len() {
                 let mut buf = [0u8; 64];
                 let mut n = 0usize;
                 assert_eq!(
+                    // SAFETY: `b` is a live link shared with the cable thread (destroyed only after
+                    // both are joined; calls are serialized by its lock). `buf` is a writable
+                    // 64-byte array passed with capacity 64, and `&mut n` points to a writable
+                    // local.
                     unsafe { coppa_link_recv(b, buf.as_mut_ptr(), 64, &mut n) },
                     0
                 );
@@ -3612,6 +4042,8 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         cable.join().unwrap();
         assert!(ok);
+        // SAFETY: Both threads that used the links have been joined, so no other call on either is
+        // in progress. Each link is destroyed once through its own slot and not used afterwards.
         unsafe {
             coppa_link_destroy(&mut a);
             coppa_link_destroy(&mut b);
@@ -3649,6 +4081,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<CoppaLinkConfig>(), 32);
         let mut cfg = link_cfg(c"N0AAA".as_ptr());
         cfg.struct_size = 8;
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig` with a static
+        // NUL-terminated callsign. `coppa_link_new` rejects the too-small `struct_size` before
+        // reading the other fields.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert!(last_error().unwrap().contains("(32 bytes)"));
     }
