@@ -25,13 +25,12 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.85.0"
 repository = "https://github.com/HagaleTechnologies/coppa"
 
-# COP-90 (H-135). Inherited by every package except coppa-audio (five
-# `unsafe impl Send`) and coppa-ffi (the C ABI). Cargo cannot combine
-# `[lints] workspace = true` with local overrides, so crate-specific lints
-# (missing_docs and friends) live in each crate's lib.rs instead. Those two
-# crates copy this set into their own `[lints]` tables (COP-265), allow
-# `unsafe_code` and deny `clippy::undocumented_unsafe_blocks`; change them
-# together with this table.
+# COP-90 (H-135). Inherited by every package except coppa-ffi (the C ABI).
+# Cargo cannot combine `[lints] workspace = true` with local overrides, so
+# crate-specific lints (missing_docs and friends) live in each crate's lib.rs
+# instead. coppa-ffi copies this set into its own `[lints]` table (COP-265),
+# allows `unsafe_code` and denies `clippy::undocumented_unsafe_blocks`;
+# change it together with this table.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

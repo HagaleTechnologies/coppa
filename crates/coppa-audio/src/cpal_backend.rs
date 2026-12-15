@@ -249,18 +249,17 @@ pub fn list_cpal_devices() -> Result<Vec<AudioDevice>> {
     Ok(devices)
 }
 
-/// Wrapper around `cpal::Stream` that is `Send`, with a debug-mode assertion
-/// that the stream is dropped on the same thread it was created on.
+/// Wrapper around `cpal::Stream` with a debug-mode assertion that the
+/// stream is dropped on the same thread it was created on.
 ///
-/// # Safety
-/// `Send` rests on the wrapped stream alone: cpal 0.18.1 (the locked version)
-/// asserts `Send` for its ALSA, CoreAudio and WASAPI `Stream` types with
-/// `assert_stream_send!`, the workspace enables no optional cpal host, and the
-/// debug-only `created_on` is a `ThreadId`.
-/// Creating and dropping a stream on one thread is Coppa's runtime convention
-/// (the daemon builds each source and sink on the worker thread that uses
-/// it). The debug drop check enforces that convention; it is not what makes
-/// moving the wrapper sound.
+/// The compiler derives `Send` from the fields: `cpal::Stream`, which cpal
+/// asserts is `Send` for each host it ships, and the debug-only `ThreadId`.
+/// The `cpal_types_are_send` test names this type, so a cpal upgrade or
+/// host feature that makes the stream non-`Send` fails the build here.
+/// Creating and dropping a stream on one thread is Coppa's runtime
+/// convention (the daemon builds each source and sink on the worker thread
+/// that uses it). The debug drop check enforces that convention; it is not
+/// what makes moving the wrapper sound.
 struct SendStream {
     inner: cpal::Stream,
     #[cfg(debug_assertions)]
@@ -294,19 +293,6 @@ impl std::ops::Deref for SendStream {
         &self.inner
     }
 }
-
-// SAFETY: every field is `Send`. `inner` is a `cpal::Stream`, which cpal
-// 0.18.1 (the locked version) asserts is `Send` on the ALSA, CoreAudio and
-// WASAPI hosts CI builds (`assert_stream_send!` on each host's `Stream` type).
-// The workspace enables none of cpal's optional hosts (JACK, PulseAudio,
-// PipeWire, ASIO), so no other host's stream is in `cpal::Stream`. That holds
-// only while no crate in the build turns one on: Cargo feature unification
-// would add that host's stream, and cpal 0.18.1 asserts `Send` for neither
-// PulseAudio's nor PipeWire's. The debug-only `created_on` is a
-// `std::thread::ThreadId`, which is `Send`. The same-thread drop check in
-// `Drop` is a convention, not a requirement. Recheck this when cpal is
-// upgraded or one of its host features is enabled.
-unsafe impl Send for SendStream {}
 
 /// CPAL-based audio source for capturing audio from hardware.
 pub struct CpalSource {
@@ -735,23 +721,6 @@ impl AudioSink for CpalSink {
         Ok(())
     }
 }
-
-// SAFETY: every field of `CpalSource` is `Send`. `consumer` is an
-// `AudioRingConsumer` and `stream` an `Option<SendStream>`, both `Send` by the
-// impls above. `device` is a `cpal::Device`, which in the locked cpal 0.18.1,
-// with no optional host enabled, holds owned strings, a direction enum and an
-// `Arc` of a unit context on ALSA, a device ID and a `bool` on CoreAudio, and
-// carries cpal's own `unsafe impl Send` on WASAPI. `sample_rate`, `config` (a
-// plain-data `cpal::StreamConfig`) and `channel` are plain values.
-unsafe impl Send for CpalSource {}
-// SAFETY: every field of `CpalSink` is `Send`. `producer` is an
-// `AudioRingProducer` and `stream` an `Option<SendStream>`, both `Send` by the
-// impls above. `progress` is an `Option<Arc<ProgressShared>>`, and
-// `ProgressShared` holds only atomics and an `Instant`, so it is `Send + Sync`.
-// `device` is a `cpal::Device`, `Send` on each host as for `CpalSource`.
-// `sample_rate`, `flush_request`, `flushed_reported`, `config` (a plain-data
-// `cpal::StreamConfig`) and `channel` are plain values.
-unsafe impl Send for CpalSink {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioDirection {
@@ -1199,6 +1168,16 @@ impl AudioSink for LiveSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpal_types_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<CpalSource>();
+        assert_send::<CpalSink>();
+        assert_send::<SendStream>();
+        assert_send::<cpal::Stream>();
+        assert_send::<cpal::Device>();
+    }
 
     #[test]
     fn cpal_ranges_convert_with_channels_rates_and_f32_flag() {
