@@ -44,7 +44,7 @@ crc = "3.2"
 rand = "0.10"
 num-complex = "0.4"
 rustfft = "6.2"
-approx = "0.7"
+approx = { version = "0.7", default-features = false }
 smallvec = "1.13"
 rtrb = "0.4"
 cpal = "0.18"
