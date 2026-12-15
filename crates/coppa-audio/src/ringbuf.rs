@@ -108,20 +108,16 @@ impl AudioRingConsumer {
     }
 }
 
-// SAFETY: both fields are `Send`. `inner` is an `rtrb::Producer<f32>`, which
-// rtrb implements `Send` for any `T: Send`, and `f32` is `Send`.
-// `overflow_count` is an `Arc<AtomicU64>`, which is `Send` because `AtomicU64`
-// is `Send + Sync`. Moving the producer moves its only handle to the write end.
-unsafe impl Send for AudioRingProducer {}
-// SAFETY: both fields are `Send`. `inner` is an `rtrb::Consumer<f32>`, which
-// rtrb implements `Send` for any `T: Send`, and `f32` is `Send`.
-// `overflow_count` is an `Arc<AtomicU64>`, which is `Send` because `AtomicU64`
-// is `Send + Sync`. Moving the consumer moves its only handle to the read end.
-unsafe impl Send for AudioRingConsumer {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_halves_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<AudioRingProducer>();
+        assert_send::<AudioRingConsumer>();
+    }
 
     #[test]
     fn test_ring_write_read() {
