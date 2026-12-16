@@ -18588,7 +18588,7 @@ mod tests {
             let (read_half, write_half) = stream.into_split();
             let mut reader = BufReader::new(read_half);
 
-            let greeting = read_line(&mut reader).await;
+            let greeting = read_reply_line(&mut reader).await;
             assert!(
                 greeting.starts_with("VERSION"),
                 "expected a VERSION greeting first, got: {}",
@@ -18609,6 +18609,68 @@ mod tests {
                     .expect("reading a VARA response line should not error");
             assert!(n > 0, "connection closed before a response line arrived");
             String::from_utf8(line).expect("VARA response lines are UTF-8")
+        }
+
+        /// COP-268: how long `read_reply_line` spins before it reports a silent
+        /// daemon. Only short turns of this thread count (`REPLY_WAIT_SLICE`).
+        const REPLY_WAIT_BUDGET: Duration = Duration::from_secs(10);
+        /// COP-268: the most one turn of the wait adds to its budget. A longer
+        /// turn means this thread was frozen, not that the reply was late.
+        const REPLY_WAIT_SLICE: Duration = Duration::from_millis(10);
+
+        /// COP-268: read one `\r`-terminated reply that the daemon sends without
+        /// waiting on a timer. On a paused clock Tokio auto-advances whenever the
+        /// runtime idles, and that idle check cannot see a reply the kernel is
+        /// still delivering over loopback, so a virtual timeout can expire first
+        /// (PR #335's macOS Platform Check). This wait never lets the runtime
+        /// idle: it polls the read, then yields, so virtual time and every daemon
+        /// timer stay frozen until the line arrives. A silent daemon still fails,
+        /// after `REPLY_WAIT_BUDGET` of real time, and its message names the
+        /// calling line. Waits that need virtual time to pass (`IAMALIVE`) use
+        /// `read_line`.
+        #[track_caller]
+        fn read_reply_line(
+            reader: &mut BufReader<OwnedReadHalf>,
+        ) -> impl std::future::Future<Output = String> + '_ {
+            read_reply_line_within(reader, REPLY_WAIT_BUDGET)
+        }
+
+        /// `read_reply_line` with its own budget. A plain `fn` returning the
+        /// future, because `#[track_caller]` has no effect on an `async fn`.
+        #[track_caller]
+        fn read_reply_line_within(
+            reader: &mut BufReader<OwnedReadHalf>,
+            budget: Duration,
+        ) -> impl std::future::Future<Output = String> + '_ {
+            let caller = std::panic::Location::caller();
+            async move {
+                let mut line = Vec::new();
+                let mut spent = Duration::ZERO;
+                let mut last = std::time::Instant::now();
+                loop {
+                    // `read_until` keeps a partial line in `line` across attempts.
+                    if let Ok(read) =
+                        tokio::time::timeout(Duration::ZERO, reader.read_until(b'\r', &mut line))
+                            .await
+                    {
+                        let n = read.expect("reading a VARA response line should not error");
+                        assert!(n > 0, "connection closed before a response line arrived");
+                        return String::from_utf8(line).expect("VARA response lines are UTF-8");
+                    }
+                    let now = std::time::Instant::now();
+                    spent += now.duration_since(last).min(REPLY_WAIT_SLICE);
+                    last = now;
+                    assert!(
+                        spent < budget,
+                        "no VARA response line within {budget:?} at {caller}: {:?} so far",
+                        String::from_utf8_lossy(&line)
+                    );
+                    // Let other threads run too (the kernel's loopback delivery,
+                    // an encode on the blocking pool) before polling again.
+                    std::thread::yield_now();
+                    tokio::task::yield_now().await;
+                }
+            }
         }
 
         /// Drain every line currently available within a short per-line window,
@@ -18632,6 +18694,61 @@ mod tests {
                 }
             }
             lines
+        }
+
+        /// COP-268: a client reader over a real loopback connection, and the
+        /// peer's blocking socket that writes the reply.
+        async fn loopback_reply_pair() -> (std::net::TcpStream, BufReader<OwnedReadHalf>) {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            let (read_half, _write_half) = client.into_split();
+            (peer, BufReader::new(read_half))
+        }
+
+        /// COP-268: a reply that spends real time in flight is read, and the
+        /// paused clock does not move while it waits, so no timer can win.
+        #[tokio::test(start_paused = true)]
+        async fn read_reply_line_waits_for_a_reply_still_in_flight() {
+            use std::io::Write;
+            let (mut peer, mut reader) = loopback_reply_pair().await;
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                peer.write_all(b"OK\r").unwrap();
+                peer
+            });
+            let started = tokio::time::Instant::now();
+            let _pending_timer = tokio::spawn(tokio::time::sleep(Duration::from_secs(2)));
+            assert_eq!(read_reply_line(&mut reader).await, "OK\r");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            drop(writer.join().unwrap());
+        }
+
+        /// COP-268: a freeze of the runtime thread longer than the budget does
+        /// not fail the wait; only short turns count against it.
+        #[tokio::test(start_paused = true)]
+        async fn read_reply_line_does_not_count_a_frozen_thread() {
+            use std::io::Write;
+            let (mut peer, mut reader) = loopback_reply_pair().await;
+            let budget = Duration::from_millis(500);
+            let freeze = tokio::spawn(async move {
+                std::thread::sleep(budget * 3 / 2);
+                tokio::task::yield_now().await;
+                peer.write_all(b"OK\r").unwrap();
+                peer
+            });
+            assert_eq!(read_reply_line_within(&mut reader, budget).await, "OK\r");
+            drop(freeze.await.unwrap());
+        }
+
+        /// COP-268: a peer that never answers still fails the wait.
+        #[tokio::test(start_paused = true)]
+        #[should_panic(expected = "no VARA response line within")]
+        async fn read_reply_line_fails_when_no_reply_arrives() {
+            let (_peer, mut reader) = loopback_reply_pair().await;
+            read_reply_line_within(&mut reader, Duration::from_millis(50)).await;
         }
 
         pub(super) fn session_config() -> DaemonConfig {
@@ -19242,7 +19359,7 @@ mod tests {
                         .unwrap();
                     let mut replies = Vec::new();
                     for _ in 0..7 {
-                        replies.push(read_line(&mut reader).await.trim_end().to_string());
+                        replies.push(read_reply_line(&mut reader).await.trim_end().to_string());
                     }
                     let version = format!("VERSION Coppa {}", env!("CARGO_PKG_VERSION"));
                     assert_eq!(
@@ -19259,7 +19376,7 @@ mod tests {
                     // so each subsequent VERSION query must produce a fresh reply.
                     for _ in 0..2 {
                         write_half.write_all(b"VERSION\r").await.unwrap();
-                        assert_eq!(read_line(&mut reader).await.trim_end(), version);
+                        assert_eq!(read_reply_line(&mut reader).await.trim_end(), version);
                         assert!(
                             read_available_lines(&mut reader).await.is_empty(),
                             "each VERSION query must produce exactly one reply"
@@ -19273,8 +19390,9 @@ mod tests {
         /// outcome (`DISCONNECTED` on failure, PTT lines once the CONNECT_REQ
         /// goes on air) — never `WRONG`, which would hang Pat's dial. Also
         /// covers `DISCONNECT`'s `OK` on this port.
-        // COP-238: the 2 s reply waits use virtual time, so a runner stall
-        // cannot expire them; a silent daemon still times out at once.
+        // COP-238: a paused clock, so a runner stall cannot close the quiet
+        // windows. COP-268: the replies are read with `read_reply_line`, which
+        // keeps virtual time frozen until each line crosses the loopback socket.
         #[tokio::test(start_paused = true)]
         async fn connect_gets_ok_before_its_outcome() {
             let config = session_config();
@@ -19291,7 +19409,7 @@ mod tests {
                 .run_until(async move {
                     // DISCONNECT with no session: exactly one line, its OK.
                     write_half.write_all(b"DISCONNECT\r").await.unwrap();
-                    assert_eq!(read_line(&mut reader).await.trim_end(), "OK");
+                    assert_eq!(read_reply_line(&mut reader).await.trim_end(), "OK");
                     assert!(
                         read_available_lines(&mut reader).await.is_empty(),
                         "a session-less DISCONNECT produces nothing but its OK"
@@ -19302,8 +19420,11 @@ mod tests {
                         .write_all(b"CONNECT VK3ABC NOT/A/CALL\r")
                         .await
                         .unwrap();
-                    assert_eq!(read_line(&mut reader).await.trim_end(), "OK");
-                    assert_eq!(read_line(&mut reader).await.trim_end(), "DISCONNECTED");
+                    assert_eq!(read_reply_line(&mut reader).await.trim_end(), "OK");
+                    assert_eq!(
+                        read_reply_line(&mut reader).await.trim_end(),
+                        "DISCONNECTED"
+                    );
 
                     // A well-formed CONNECT: OK first, the CONNECT_REQ on air
                     // (PTT ON among the later lines), and no WRONG anywhere.
@@ -19311,22 +19432,29 @@ mod tests {
                         .write_all(b"CONNECT VK3ABC W1AW\r")
                         .await
                         .unwrap();
-                    assert_eq!(read_line(&mut reader).await.trim_end(), "OK");
-                    let mut saw_ptt_on = false;
-                    for line in read_available_lines(&mut reader).await {
-                        let line = line.trim_end();
-                        if line == "PTT ON" {
-                            saw_ptt_on = true;
-                        }
+                    assert_eq!(read_reply_line(&mut reader).await.trim_end(), "OK");
+                    // COP-268: wait for PTT ON itself. A 300 ms virtual window
+                    // could close while the line is still on the socket.
+                    let mut seen = Vec::new();
+                    while seen.last().map(String::as_str) != Some("PTT ON") {
+                        let line = read_reply_line(&mut reader).await.trim_end().to_string();
                         assert_ne!(
                             line, "WRONG",
                             "a well-formed CONNECT is never answered WRONG"
                         );
+                        seen.push(line);
+                        assert!(
+                            seen.len() <= 16,
+                            "the CONNECT_REQ must go on air after the OK (PTT ON), saw {seen:?}"
+                        );
                     }
-                    assert!(
-                        saw_ptt_on,
-                        "the CONNECT_REQ must go on air after the OK (PTT ON)"
-                    );
+                    for line in read_available_lines(&mut reader).await {
+                        assert_ne!(
+                            line.trim_end(),
+                            "WRONG",
+                            "a well-formed CONNECT is never answered WRONG"
+                        );
+                    }
                 })
                 .await;
         }
@@ -19349,7 +19477,7 @@ mod tests {
             local
                 .run_until(async move {
                     write_half.write_all(b"DISCONNECT\r").await.unwrap();
-                    assert_eq!(read_line(&mut reader).await.trim_end(), "OK");
+                    assert_eq!(read_reply_line(&mut reader).await.trim_end(), "OK");
                     assert!(
                         read_available_lines(&mut reader).await.is_empty(),
                         "a session-less DISCONNECT produces nothing but its OK"
@@ -19372,7 +19500,7 @@ mod tests {
             let (read_b, _write_b) = stream_b.into_split();
             let mut reader_b = BufReader::new(read_b);
             assert!(
-                read_line(&mut reader_b).await.starts_with("VERSION"),
+                read_reply_line(&mut reader_b).await.starts_with("VERSION"),
                 "client B should also get the greeting"
             );
 
@@ -19384,7 +19512,7 @@ mod tests {
             local
                 .run_until(async move {
                     write_a.write_all(b"FOOBAR\r").await.unwrap();
-                    assert_eq!(read_line(&mut reader_a).await.trim_end(), "WRONG");
+                    assert_eq!(read_reply_line(&mut reader_a).await.trim_end(), "WRONG");
                     let b_lines = read_available_lines(&mut reader_b).await;
                     assert!(
                         b_lines.iter().all(|l| l.trim_end() != "WRONG"),
