@@ -41,6 +41,9 @@ pub mod morse;
 pub mod profiles;
 
 pub use config::{EngineConfig, OfdmBand, HF_MAX_SPEED_LEVEL};
+/// COP-278: failed-frame reports from the streaming receiver, read through
+/// [`ReceiveHalf::take_failed_frames`] and [`CoppaCore::take_failed_frames`].
+pub use coppa_protocol::modem::streaming::{FailedFrame, FrameFailureKind};
 /// The air-protocol version (`docs/SPEC.md` §0.3), re-exported from
 /// `coppa-protocol`; equal to [`WIRE_FORMAT_VERSION`].
 pub use coppa_protocol::AIR_PROTOCOL_VERSION;
