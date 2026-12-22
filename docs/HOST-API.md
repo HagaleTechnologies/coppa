@@ -328,8 +328,11 @@ start; `BUSY` and `SNR` lines are left out.
 - **One session at a time.** While one exists, a dial from any host is refused and other
   stations' connect requests go unanswered (a crossed call from the station being dialled is
   answered; see [Commands](#commands))
-  ([OPERATING.md](OPERATING.md#connected-sessions-delivery-and-buffer)). An idle session does
-  not time out; a host must send `DISCONNECT`.
+  ([OPERATING.md](OPERATING.md#connected-sessions-delivery-and-buffer)). A connect request from
+  the connected station itself, 30 s or more after the session connected, means that station
+  restarted: the host gets `DISCONNECTED`, then `PENDING`, then `CONNECTED`. An idle session
+  ends with `DISCONNECTED` once coppad has heard nothing from the other station for 180 s
+  ([ADR-015](adr/015-cop271-session-restart-and-idle-liveness.md)).
 - **Listening starts off.** Only VARA `LISTEN ON` or ARDOP `LISTEN TRUE` turns it on. There is
   no config key and no WebSocket request for it. Until a host turns it on, coppad ignores every
   connect request except a crossed call ([Commands](#commands)).

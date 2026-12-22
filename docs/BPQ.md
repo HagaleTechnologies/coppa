@@ -201,9 +201,10 @@ with LISTEN OFF, coppa cancels the pending attempt without transmitting on
 the frequency the scanner has left. On reconnect LinBPQ resends its startup
 block. If the gateway dies during a session, Pat can wait several minutes
 for dead-link detection before a later connection succeeds. An idle link
-with no outstanding data may keep sending keepalives indefinitely after
-its peer dies; explicitly ABORT it before redialling. The restart lab
-interrupts an outstanding B2F write.
+ends by itself 180 to 185 s after coppa last heard its peer, and LinBPQ
+gets DISCONNECTED. A caller that restarts and dials again 30 s or more
+after it connected gets straight back in: LinBPQ gets DISCONNECTED, then
+PENDING and CONNECTED. The restart lab interrupts an outstanding B2F write.
 A caller that never sends RETRIES (Pat, ARDOP `ARQCALL`) gets the unset default above.
 RF, Raspberry Pi, BPQ32, a physical rig and CMS forwarding remain untested.
 
