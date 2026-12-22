@@ -2249,8 +2249,10 @@ callsign, and its `ssid` matches (`session_id_for_frame`,
   wait after transmitting `Disconnect`.
 - A station ends an idle established session (nothing in flight, nothing
   queued) when it has decoded no frame from the peer for 180 s: it sends
-  one `Disconnect` and removes the session (ADR-015). With data in flight,
-  the COP-68 fade hold applies instead. The 120 s
+  one `Disconnect` and removes the session (ADR-015). It waits at least
+  375 s after the peer's last data frame, because a peer whose data stopped
+  getting through may still be in its fade hold. With data in flight, the
+  COP-68 fade hold applies instead. The 120 s
   `DEFAULT_SESSION_TIMEOUT_SECS` timer remains, but a station's own
   keepalives refresh it, so it does not end an established session.
 

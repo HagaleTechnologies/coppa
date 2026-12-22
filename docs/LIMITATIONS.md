@@ -520,8 +520,9 @@ four requests while the speed level is automatic, one with a pinned level. LinBP
 filesystem allocates inode numbers above 2**32. See [BPQ.md](BPQ.md).
 
 Since COP-271 (ADR-015) an idle session ends 180 to 185 s after the last
-frame coppad decoded from its peer: coppad keys one DISCONNECT and the host
-gets DISCONNECTED. A caller that restarts can reconnect once the session is
+frame coppad decoded from its peer, and at least 375 s after the peer's
+last data frame: coppad keys one DISCONNECT and the host gets
+DISCONNECTED. A caller that restarts can reconnect once the session is
 30 s old. The COP-172 restart probes above predate this and were not rerun;
 before COP-271 one stayed up for the full 400 s harness limit when the
 gateway was killed before the BBS banner. The restart experiment interrupts
@@ -533,7 +534,11 @@ session). A peer that still resets its keepalive timer on receipt (coppad
 built before COP-271, or the library `Link`) stays quiet, so coppad ends an
 idle session with it after about 180 s. A one-way fade longer than 180 s
 ends an idle session from the side that cannot hear. Decodable header-only
-traffic from a third station delays the idle end. A restart request inside
+traffic from a third station delays the idle end. Both stations key
+keepalives on their own 30 s timers with nothing to re-phase them, so two
+keepalives that start within the busy-channel detector's latency can
+collide period after period and end a working session after 180 s; this
+was not measured. A restart request inside
 the first 30 s is ignored as a late copy, so a dial that keys one request
 must be dialled again. The idle end's DISCONNECT can cancel a redial the
 peer starts at that moment. None of it has run on air, on the live `run()`

@@ -1150,8 +1150,8 @@ station's host gets every byte once, in order.
   A host `CONNECT` is answered `DISCONNECTED`, to the dialling host only. Send
   `DISCONNECT` to end the current session before dialling again. An idle
   connected session ends by itself once coppad has heard nothing from the
-  other station for 180 s (it sends one `DISCONNECT`, and the host gets
-  `DISCONNECTED`), so a listening station whose peer vanished takes callers
+  other station for 180 s and no data from it for 375 s (it sends one
+  `DISCONNECT`, and the host gets `DISCONNECTED`), so a listening station whose peer vanished takes callers
   again about 3 minutes later.
 - `[engine] arq_enabled` does not affect connected sessions; it only enables
   ARQ for sessionless traffic (`[host] sessionless_tx_enabled`).

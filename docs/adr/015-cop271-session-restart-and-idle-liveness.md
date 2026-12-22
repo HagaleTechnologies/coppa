@@ -87,7 +87,12 @@ opened a session and a real restart of the caller look the same on the air.
    link has no fade hold, nothing in flight, no backlog and no fragment
    transmission, and coppad has decoded nothing from the peer for
    `SESSION_FALLBACK_NO_EVIDENCE` (180 s, the COP-68 clock). A session with
-   data in flight stays with the COP-68 fade hold. No host-visible setting is
+   data in flight stays with the COP-68 fade hold. After the peer's last data
+   frame (`Data` or `OuterData`) the rule also waits `SESSION_PEER_HOLD_BOUND`
+   (375 s): a peer whose data stopped getting through in a two-way fade may
+   still be in its retransmit budget and fade hold, which end at worst
+   ~195 s + 180 s after it last heard us, and ending sooner would drop a
+   transfer that recovers inside that hold. No host-visible setting is
    added.
 5. **Idle end keys one DISCONNECT.** It goes through `end_session`, which
    drops the link, keys a best-effort DISCONNECT with the closing CW ID when
@@ -109,8 +114,9 @@ The tests in `crates/coppa-daemon/src/event_loop.rs`
 `receiving_a_keepalive_does_not_defer_our_own`,
 `the_restart_guard_runs_from_establishment`,
 `the_old_rules_still_refuse_a_restart`,
-`a_restart_on_the_floor_is_answered_on_the_floor` and
-`the_idle_rule_leaves_data_in_flight_to_the_fade_hold`.
+`a_restart_on_the_floor_is_answered_on_the_floor`,
+`the_idle_rule_leaves_data_in_flight_to_the_fade_hold` and
+`the_idle_rule_waits_out_the_peers_fade_hold_after_its_data`.
 `floor_connect::floor_daemon_duplicate_handshake` asserts that its replayed
 floor CONNECT_REQ reaches the responder inside the guard (measured 23.62 s
 after the link was built).
@@ -150,6 +156,15 @@ after the link was built).
   flight.
 - Decodable header-only traffic from a third station delays the idle end,
   because COP-68 counts it as evidence.
+- A peer that dies within 375 s of its last data frame is detected after
+  375 s, not 180 s.
+- Both stations now key keepalives on their own 30 s timers, and nothing
+  re-phases them. The busy-channel gate serializes two keepalives that start
+  apart, but two that start within the channel detector's latency collide,
+  and their phases can stay close period after period. If that persists for
+  180 s, the idle rule ends a session that works both ways. Tick jitter in
+  the live loop moves a period between 30 and 35 s, which breaks such a lock
+  in practice, but this was not measured.
 - A restart request inside the first 30 s is ignored as a late copy. A dial
   that keys one request (a pinned speed level with `RETRIES` unset) and lands
   inside 30 s must be dialled again by its host.

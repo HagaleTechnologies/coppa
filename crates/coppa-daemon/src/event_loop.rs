@@ -268,6 +268,15 @@ const SESSION_FALLBACK_NO_EVIDENCE: Duration = Duration::from_secs(180);
 const SESSION_RESTART_GUARD: Duration =
     Duration::from_secs(coppa_protocol::session::HANDSHAKE_TIMEOUT_SECS);
 
+/// COP-271 (ADR-015): the least time after the peer's last data frame
+/// before the idle rule may end the session. A peer whose data stopped
+/// getting through may still be in its retransmit budget and COP-68 fade
+/// hold, which end at worst ~195 s + `SESSION_FALLBACK_NO_EVIDENCE` after it
+/// last heard us (see `SESSION_FALLBACK_NO_EVIDENCE`). Ending sooner would
+/// drop an inbound transfer that recovers inside the peer's hold.
+const SESSION_PEER_HOLD_BOUND: Duration =
+    Duration::from_secs(195 + SESSION_FALLBACK_NO_EVIDENCE.as_secs());
+
 /// COP-68: retransmit-budget grant per fade-hold event (entry and every
 /// peer-evidence refresh). At the 60 s RTO cap one grant spans >= 10 min,
 /// far past `SESSION_FALLBACK_NO_EVIDENCE`, so the grant can never be what
@@ -420,6 +429,11 @@ struct SessionLink {
     /// CONNECT_ACK and the responder's CONNECT_CFM), and nothing refreshes
     /// it. The restart guard (`SESSION_RESTART_GUARD`) reads it.
     established_at: Instant,
+    /// COP-271 (ADR-015): when the peer's last data frame (`Data` or
+    /// `OuterData`) was decoded; `None` until one is. The idle rule waits
+    /// `SESSION_PEER_HOLD_BOUND` after it, so a peer still in its fade hold
+    /// keeps the session.
+    last_peer_data: Option<Instant>,
     /// One warning per link for a payload that is not a reliable
     /// `TransportPdu`, i.e. a pre-0.3.0 peer (D3).
     warned_legacy_payload: bool,
@@ -2858,8 +2872,9 @@ impl EventLoop {
     /// COP-271 (ADR-015): ends an idle established session (nothing in
     /// flight, nothing queued, no fade hold, no host DISCONNECT draining it)
     /// once this station has decoded nothing from the peer for
-    /// `SESSION_FALLBACK_NO_EVIDENCE`. A session with data in flight stays
-    /// with the COP-68 fade hold. `end_session` keys one best-effort
+    /// `SESSION_FALLBACK_NO_EVIDENCE` and no peer data frame for
+    /// `SESSION_PEER_HOLD_BOUND` (the peer may be in its own fade hold). A
+    /// session with data in flight stays with the COP-68 fade hold. `end_session` keys one best-effort
     /// DISCONNECT, so a peer that is alive but unheard ends too, and tells
     /// the host `DISCONNECTED`.
     async fn end_idle_session_without_peer(&mut self) {
@@ -2870,8 +2885,10 @@ impl EventLoop {
                 && l.tx.in_flight() == 0
                 && !l.has_backlog()
                 && l.fragment_tx.is_none()
-                && silent_for >= SESSION_FALLBACK_NO_EVIDENCE)
-                .then_some((l.session_id, silent_for))
+                && silent_for >= SESSION_FALLBACK_NO_EVIDENCE
+                && l.last_peer_data
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SESSION_PEER_HOLD_BOUND))
+            .then_some((l.session_id, silent_for))
         }) else {
             return;
         };
@@ -3859,6 +3876,7 @@ impl EventLoop {
             fallback: None,
             last_peer_evidence: clock_now(),
             established_at: clock_now(),
+            last_peer_data: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
             tx_outer: None,
@@ -8676,6 +8694,13 @@ impl EventLoop {
             .is_some_and(|l| pdu.src == l.remote)
         {
             self.note_peer_evidence();
+            // COP-271: the peer was sending data, so it may sit in its own
+            // fade hold after this; the idle rule waits that out.
+            if matches!(pdu.frame_type, MacFrameType::Data | MacFrameType::OuterData) {
+                if let Some(link) = self.session_link.as_mut() {
+                    link.last_peer_data = Some(clock_now());
+                }
+            }
         }
         match pdu.frame_type {
             MacFrameType::ConnectReq => self.handle_incoming_connect(pdu).await,
@@ -21341,6 +21366,7 @@ mod tests {
                 fallback: None,
                 last_peer_evidence: Instant::now(),
                 established_at: Instant::now(),
+                last_peer_data: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
                 tx_outer: None,
@@ -28810,6 +28836,48 @@ mod tests {
                 !lines.iter().any(|l| l == "DISCONNECTED"),
                 "the idle rule must not end a session with data in flight: {lines:?}"
             );
+        }
+
+        /// After the peer's data stops getting through (a two-way fade), the
+        /// idle rule waits out the peer's worst-case COP-68 hold, so a
+        /// transfer that recovers inside that hold still finds the session.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_data() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            b.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"inbound".to_vec(),
+            })
+            .await;
+            unstick_decoder(&mut a);
+            a.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's data frame"))
+                .await;
+            b.handle_ptt_change(false).await;
+            // A's ACK is lost in the fade, and B is never heard again.
+            assert!(keyed_samples(&mut a_ring) > 0, "A keys its ACK");
+            a.handle_ptt_change(false).await;
+            let last_data = clock_now();
+            let mut ended_at = None;
+            for _ in 0..90 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(&mut a, &mut a_ring).await;
+                if ended_at.is_none() && a.session_link.is_none() {
+                    ended_at = Some(clock_now());
+                }
+            }
+            let gap = ended_at
+                .expect("A ends the session within 450 s")
+                .saturating_duration_since(last_data);
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its data: {gap:?}"
+            );
+            assert_eq!(host_lines(&mut a_host), ["DATA inbound", "DISCONNECTED"]);
         }
 
         /// AC1 (scenario 1): after 60 s of healthy idle A's coppad restarts
