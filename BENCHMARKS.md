@@ -663,3 +663,62 @@ the 200-trial final-seed bar, negotiated sessions, connection success or fade
 recovery. The floor-aware Link/daemon controller and connection trials are
 still missing. COP-191 owns the final-seed sweeps, Poor ramp and diagnostic
 drivers.
+
+## COP-285 sync confirmation cost
+
+Ticket: receivers should confirm a frame's timing and frequency without a
+brute-force search costing a quarter of each decode. The change replaces
+`SyncDetector::try_resolve_one`'s time-domain confirmation (nine CFO
+hypotheses x 601 timing positions x a 2520-sample direct-sum correlation,
+~27 million multiply-adds, recomputing the window energy at every position)
+with an FFT cross-correlation (two hypotheses packed per complex transform,
+prefix-sum window energy, an energy floor over near-silence), stops the batch
+scan at the first confirmed candidate (`detect_first`), and lets the
+streaming receiver decode a located frame from its own candidate
+(`CoppaModem::demodulate_frame_with_sync`) instead of a second full search.
+Behaviour is pinned by golden values, a debug dual-run comparator against
+the retained reference implementation, and before/after streaming
+decode-rate tests; the waterfall brackets are unchanged.
+
+Reproduce with `cargo run --release -p coppa-protocol --example
+confirm_perf --features perf-instrument` (medians over 30 frames):
+
+```
+HF  level 8 : decode  12.31 ms/frame, confirmation 0.520 ms =  4.2% (target < 5%)
+HF  level 4 : decode  19.88 ms/frame, confirmation 0.477 ms =  2.4%
+VHF level 9 : decode   3.30 ms/frame, confirmation 0.286 ms =  8.6%
+streamed  HF level 4 :  31.79 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 2
+idle streaming, 10 s of noise (VHF level 9): 0.00783x realtime
+```
+
+Host: the implement container, AMD Ryzen 9 5950X (32 threads), 2026-12-23,
+shared and loaded, so read the ratios, not the milliseconds. Level 8's
+confirmation share is 4.2% against the ticket's 5% bar. VHF level 9 sits at
+8.6%: that profile has no RX band-pass filter to hide behind and a shorter
+frame (smaller decode denominator), so its share stays high; the ticket's
+bar is the HF engine's level 8. The streamed row's "streaming confirmations:
+2" is the pre-existing shape (the streaming detector confirms one spurious
+candidate per frame that the header peek discards), not a second search:
+`SyncDetector::detect_all`/`detect_first` calls per streamed frame are 0.
+The streamed payload decode does run one narrow re-confirmation
+(`SyncDetector::refine_anchor`: the search's own confirm step over a ±cp
+window at the candidate's hypothesis and its two neighbours) instead of
+trusting the anchor verbatim — the pre-agreed fallback, shipped on the
+evidence of the `L9_awgn12_rtx_rv0` golden vector, which a fixed anchor
+lost to the search's 1-2 sample noise jitter.
+
+Prior evidence (the research phase's scratch prototype, same tree): the
+confirmation fell from about 10 ms to 0.54-0.74 ms on that host, matching
+the original on 1447 of 1447 real confirmations across the codec, protocol
+and bench suites; the one hazard it found (FFT rounding noise divided by a
+near-zero window energy producing a false candidate in a near-silent tail)
+is what the energy floor fixes, with regression tests
+`confirm_rejects_frame_followed_by_exact_zeros` and
+`confirm_rejects_near_silent_tail`.
+
+Residual: the Pi 4 number itself was not measured here (CI cannot prove an
+aarch64 timing). The owner runs the same command on a Pi 4; the ratio
+argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
+host's, so a 4.1% share here corresponds to a share in the same band there.
+The 601-tap RX band-pass's share of the shortened decode (56-63% on the
+research host) is COP-284's, not this change's.

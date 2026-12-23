@@ -21,3 +21,9 @@ rand = { workspace = true }
 
 [lints]
 workspace = true
+
+[features]
+# COP-285: release-profile timing counters for the sync confirmation and
+# preamble searches, read by `crates/coppa-protocol/examples/confirm_perf.rs`.
+# Additive and non-default: zero code when off.
+perf-instrument = []
