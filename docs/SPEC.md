@@ -2188,10 +2188,14 @@ comes back with the responder's real callsign in `src`, which does not
 match the initiator's empty remote (§20.2), so it is dropped. An initiator
 SHOULD put the responder's callsign in `dest`. The reference responder
 supports one session. While any session exists,
-it does not answer a new `ConnectReq`, even from the current peer, and
-there is no reject frame (ADR-010 D2), except that a repeat `ConnectReq`
-from the same caller on the same SSID replaces a session still in
-`Accepting` (COP-44). A
+it does not answer a new `ConnectReq`, and there is no reject frame
+(ADR-010 D2). Two exceptions apply to the current peer on the same SSID.
+A repeat `ConnectReq` replaces a session still in `Accepting` (COP-44). A
+`ConnectReq` that arrives 30 s or more after the session reached
+`Established` ends that session without a `Disconnect` frame and is
+answered as a new call (ADR-015). A `ConnectReq` carries no nonce, so the
+reference responder treats one inside those 30 s as a late copy of the
+request that opened the session and ignores it. A
 `ConnectReq` whose payload is shorter than 7 bytes is dropped. An initiator
 that receives a `ConnectAck` with fewer than 7 capability bytes sends no
 `ConnectCfm` and stays in `Connecting` until the handshake timeout
@@ -2217,9 +2221,11 @@ callsign, and its `ssid` matches (`session_id_for_frame`,
 ### 20.3 Keepalive and teardown
 
 - `Keepalive` (MAC type 7, empty payload, 14 bytes, P08): sent by a station
-  whose established session has been idle for 30 s
-  (`DEFAULT_KEEPALIVE_SECS`, `session.rs:183`). The receiver refreshes its
-  idle timer. There is no reply and no miss counter.
+  that has transmitted nothing in its established session for 30 s
+  (`DEFAULT_KEEPALIVE_SECS`; 40 s on a floor-negotiated session). Receiving
+  a keepalive does not reset the receiver's own keepalive timer, so both
+  stations of an idle session send one (ADR-015). There is no reply and no
+  miss counter.
 - `Disconnect` (MAC type 5, empty payload, 14 bytes, P09): sent once, best
   effort, with no reply (`Session::disconnect`, `session.rs:362`). The
   receiver removes the session immediately. On a local host disconnect
@@ -2241,9 +2247,14 @@ callsign, and its `ssid` matches (`session_id_for_frame`,
   (`touch_draining_session`, `check_session_retransmits`,
   `reap_timed_out_sessions`). This timeout bounds a stalled drain, not a
   wait after transmitting `Disconnect`.
-- A session with no activity for 120 s (`DEFAULT_SESSION_TIMEOUT_SECS`)
-  is removed locally. Because keepalives refresh that timer, a peer that
-  has vanished is detected only while data is in flight.
+- A station ends an idle established session (nothing in flight, nothing
+  queued) when it has decoded no frame from the peer for 180 s: it sends
+  one `Disconnect` and removes the session (ADR-015). It waits at least
+  375 s after the peer's last data frame, because a peer whose data stopped
+  getting through may still be in its fade hold. With data in flight, the
+  COP-68 fade hold applies instead. The 120 s
+  `DEFAULT_SESSION_TIMEOUT_SECS` timer remains, but a station's own
+  keepalives refresh it, so it does not end an established session.
 
 These timer values are reference policy (informative).
 

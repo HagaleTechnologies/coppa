@@ -40,6 +40,7 @@ by the CP-control pair.
    answered `DISCONNECTED` to the dialling client alone.
    A session frame (data, ACK, CONNECT_ACK/CFM, DISCONNECT, KEEPALIVE)
    belongs to a session only when its `src`, `dest` and SSID all match it.
+   **COP-271 update (2026-12-22):** a CONNECT_REQ from the current peer on the same SSID, 30 s or more after establishment, now ends the session without a frame and is answered, and an idle session ends after 180 s with no frame from the peer. See [ADR-015](015-cop271-session-restart-and-idle-liveness.md).
 3. **Wire shape (D3).** See the table below. ACK fields in data frames are
    zero, so a retransmission is byte-identical to the first send.
 4. **Window 1, stop-and-wait (D4).** With one ACK per frame and a
@@ -98,6 +99,7 @@ The MAC header `version` stays 1.
 - An Established session with nothing in flight still never times out while
   keepalives are sent; COP-38 detects a dead link only while data is in
   flight.
+  **COP-271 update (2026-12-22):** a CONNECT_REQ from the current peer on the same SSID, 30 s or more after establishment, now ends the session without a frame and is answered, and an idle session ends after 180 s with no frame from the peer. See [ADR-015](015-cop271-session-restart-and-idle-liveness.md).
 - A lost CONNECT_CFM is still unhandled (`Session::maybe_retry_cfm` is
   unwired).
 - One session at a time, and nothing ends a session nobody closes: an idle
@@ -107,6 +109,7 @@ The MAC header `version` stays 1.
   session must send DISCONNECT before it can dial. VARA `ABORT` does nothing,
   so a host that gave up on a dial is refused for up to the 30 s handshake
   timeout if it dials again. Session ACKs do not feed `RateLoop`.
+  **COP-271 update (2026-12-22):** a CONNECT_REQ from the current peer on the same SSID, 30 s or more after establishment, now ends the session without a frame and is answered, and an idle session ends after 180 s with no frame from the peer. See [ADR-015](015-cop271-session-restart-and-idle-liveness.md).
 - `DataOut` is still `try_send`: a full host channel drops bytes that were
   already ACKed (COP-39).
 - A speed-level change mid-flight can leave a retransmission that no longer

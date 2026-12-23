@@ -14,13 +14,14 @@ Design decisions for coppa, one file per decision. Process and owner calls live 
 | [ADR-007](007-multi-codeword-frames.md) | Multi-codeword frames + intra-frame cross-codeword interleaving | Accepted | 2026-07 | Cross-referenced by ADR-008 decision 6 |
 | [ADR-008](008-phase3-system-layer.md) | Phase 3 — system layer (payload integrity, ARQ, IR-HARQ, rate loop, multi-codeword frames, SCO tracking, telemetry, benchmark program) | Accepted, partly superseded | 2026-07 | Its `BUFFER` 3,2,1,0 progression (COP-30 update, line 372) and the `session` zero-drop aspiration (COP-5 update, line 442) are superseded |
 | [ADR-009](009-cop24-speed-ladder-renumber.md) | HF speed ceiling and the 0.2.0 ladder renumber | Accepted | 2026-10-23 | Renumbers the levels used in ADR-002 to ADR-008 |
-| [ADR-010](010-cop38-session-arq.md) | Connected-session ARQ and the 0.3.0 session wire break | Accepted | 2026-10-27 | Follows ADR-009's level numbering and the ADR-003/005 no-negotiation precedent |
+| [ADR-010](010-cop38-session-arq.md) | Connected-session ARQ and the 0.3.0 session wire break | Accepted, partly superseded | 2026-10-27 | Follows ADR-009's level numbering and the ADR-003/005 no-negotiation precedent; ADR-015 (COP-271) replaces D2's no-answer rule for the current peer and its idle-session limit |
 | [ADR-011 (COP-126)](011-cop126-decimated-sync-prefilter.md) | A decimated sync pre-filter on the streaming receive path | Accepted | 2026-11-03 |  |
 | [ADR-011 (COP-139)](011-cop139-library-link.md) | A sans-IO library link in coppa-engine, exposed to C and Python | Accepted | 2026-11-03 |  |
 | [ADR-012 (COP-119)](012-cop119-session-outer-code.md) | negotiated session erasure protection | Accepted | 2026-11-06 (merge date) |  |
 | [ADR-012 (COP-128)](012-cop128-cfo-hypothesis-search.md) | Fine-stage CFO hypothesis search | Accepted | 2026-11-04 | Widens ADR-003's ±50 Hz acquisition range |
 | [ADR-013 (COP-121)](013-cop121-session-app-messages.md) | chat as a negotiated second stream inside the session ARQ | Accepted | 2026-11-08 (merge date) |  |
 | [ADR-014 (COP-190)](014-cop190-low-rate-floor.md) | COP-190 low-rate floor — air-protocol version 2 framing | Accepted, partly superseded | 2026-11-12 | Carries COP-202 and COP-210 amendments; COP-210 supersedes COP-202's no-stagger claim |
+| [ADR-015](015-cop271-session-restart-and-idle-liveness.md) | A restarted peer's connect request and idle-session liveness | Accepted | 2026-12-22 | Amends ADR-010 D2 and its Limits |
 
 The status column uses three values: `Accepted`, `Accepted, partly superseded` (a later ADR or
 an inline update replaces one claim, and the rest stands) and `Superseded by ADR-N` (the
@@ -48,7 +49,7 @@ ADR-007 and ADR-008 cite `crates/coppa-bench/examples/`, moved to
 
 ## Adding an ADR
 
-The next free number is 015. Claim it by adding your row to this table in your draft pull request. Start the file with `# ADR-NNN: <title>` and a
+The next free number is 016. Claim it by adding your row to this table in your draft pull request. Start the file with `# ADR-NNN: <title>` and a
 `## Status` section whose first line is the status, in the form ADR-009 and ADR-010 use:
 `Accepted, <ticket>, <YYYY-MM-DD>.` Then add a row to the table above. To change an existing
 decision, add a dated inline update (`**<ticket> update (<YYYY-MM-DD>):** ...`) to that ADR,

@@ -119,8 +119,10 @@ banner reaches Pat. That leaves no outstanding caller data. In both
 initial restart probes the caller sent KEEPALIVE every 30-35 s and stayed
 connected through the 400 s experiment limit. The experiment now waits
 for a nonzero BUFFER on the caller after CONNECTED, then kills the gateway.
-This proves recovery of an interrupted B2F transfer. Idle-peer liveness
-remains a limitation; the earlier 263 s observation is not a general bound.
+This proves recovery of an interrupted B2F transfer. These probes predate
+COP-271, which ends an idle session 180 to 185 s after its peer goes silent
+(ADR-015); they were not rerun. The earlier 263 s observation is not a
+general bound.
 
 ## Full real-program run
 
