@@ -88,12 +88,12 @@ opened a session and a real restart of the caller look the same on the air.
    transmission, and coppad has decoded nothing from the peer for
    `SESSION_FALLBACK_NO_EVIDENCE` (180 s, the COP-68 clock). A session with
    data in flight stays with the COP-68 fade hold. After the peer's last data
-   frame (`Data` or `OuterData`) the rule also waits `SESSION_PEER_HOLD_BOUND`
-   (375 s): a peer whose data stopped getting through in a two-way fade may
-   still be in its retransmit budget and fade hold, which end at worst
-   ~195 s + 180 s after it last heard us, and ending sooner would drop a
-   transfer that recovers inside that hold. No host-visible setting is
-   added.
+   frame (`Data`, `OuterData` or a validated floor fragment) the rule also
+   waits `SESSION_PEER_HOLD_BOUND` (375 s): a peer whose data stopped getting
+   through in a two-way fade may still be in its retransmit budget and fade
+   hold, which end at worst ~195 s + 180 s after it last heard us, and ending
+   sooner would drop a transfer that recovers inside that hold. No
+   host-visible setting is added.
 5. **Idle end keys one DISCONNECT.** It goes through `end_session`, which
    drops the link, keys a best-effort DISCONNECT with the closing CW ID when
    that is on, removes the session and tells the host `DISCONNECTED`. A peer

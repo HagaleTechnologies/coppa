@@ -429,8 +429,9 @@ struct SessionLink {
     /// CONNECT_ACK and the responder's CONNECT_CFM), and nothing refreshes
     /// it. The restart guard (`SESSION_RESTART_GUARD`) reads it.
     established_at: Instant,
-    /// COP-271 (ADR-015): when the peer's last data frame (`Data` or
-    /// `OuterData`) was decoded; `None` until one is. The idle rule waits
+    /// COP-271 (ADR-015): when the peer's last data frame (`Data`,
+    /// `OuterData` or a validated floor fragment) was decoded, set by
+    /// `note_peer_data`; `None` until one is. The idle rule waits
     /// `SESSION_PEER_HOLD_BOUND` after it, so a peer still in its fade hold
     /// keeps the session.
     last_peer_data: Option<Instant>,
@@ -3502,6 +3503,8 @@ impl EventLoop {
         }
         self.tx_frame_count = 0;
         self.note_peer_evidence();
+        // COP-271: the air path reaches here without `handle_mac_pdu`.
+        self.note_peer_data();
     }
 
     async fn drain_session_link(&mut self) {
@@ -4710,6 +4713,7 @@ impl EventLoop {
             let ack = session_ack_frame(link);
             self.floor.received(LinkPhyMode::Floor);
             self.note_validated_fragment();
+            self.note_peer_data();
             self.send_floor_fragment_reply(ack).await;
             return;
         }
@@ -4726,6 +4730,7 @@ impl EventLoop {
                 }
                 self.floor.received(LinkPhyMode::Floor);
                 self.note_validated_fragment();
+                self.note_peer_data();
                 let reply = MacPdu::new(
                     MacFrameType::FloorFragmentAck,
                     pdu.src,
@@ -4738,6 +4743,8 @@ impl EventLoop {
             }
             Receive::Complete(segment) => {
                 self.note_validated_fragment();
+                // COP-271: `handle_session_data` below skips `handle_mac_pdu`.
+                self.note_peer_data();
                 // The ordinary data path owns stream routing, duplicate
                 // suppression, incomplete RS cleanup and the final ACK.
                 self.handle_session_data(MacPdu::new_data(
@@ -8682,6 +8689,18 @@ impl EventLoop {
         }
     }
 
+    /// COP-271 (ADR-015): the peer sent this station data, so it may sit in
+    /// its own fade hold after this; the idle rule waits
+    /// `SESSION_PEER_HOLD_BOUND` after the last call. Every receive path for
+    /// peer data calls it: `Data` and `OuterData` through `handle_mac_pdu`,
+    /// over-the-air `OuterData` in `handle_session_outer_data`, and each
+    /// validated floor fragment in `handle_floor_fragment`.
+    fn note_peer_data(&mut self) {
+        if let Some(link) = self.session_link.as_mut() {
+            link.last_peer_data = Some(clock_now());
+        }
+    }
+
     async fn handle_mac_pdu(&mut self, pdu: MacPdu) {
         // COP-68: every fully decoded MAC PDU from the session's peer is
         // evidence the link is alive -- ACK, KEEPALIVE, Data and
@@ -8694,12 +8713,8 @@ impl EventLoop {
             .is_some_and(|l| pdu.src == l.remote)
         {
             self.note_peer_evidence();
-            // COP-271: the peer was sending data, so it may sit in its own
-            // fade hold after this; the idle rule waits that out.
             if matches!(pdu.frame_type, MacFrameType::Data | MacFrameType::OuterData) {
-                if let Some(link) = self.session_link.as_mut() {
-                    link.last_peer_data = Some(clock_now());
-                }
+                self.note_peer_data();
             }
         }
         match pdu.frame_type {
@@ -28878,6 +28893,137 @@ mod tests {
                 "A holds the session for the peer's fade hold after its data: {gap:?}"
             );
             assert_eq!(host_lines(&mut a_host), ["DATA inbound", "DISCONNECTED"]);
+        }
+
+        /// Ticks `station` alone (its peer is never heard again) for 450 s
+        /// and returns how long after `last_data` it ended the session.
+        async fn idle_end_after(
+            station: &mut EventLoop,
+            ring: &mut coppa_audio::AudioRingConsumer,
+            last_data: Instant,
+        ) -> Duration {
+            let mut ended_at = None;
+            for _ in 0..90 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(station, ring).await;
+                if ended_at.is_none() && station.session_link.is_none() {
+                    ended_at = Some(clock_now());
+                }
+            }
+            ended_at
+                .expect("the station ends the session within 450 s")
+                .saturating_duration_since(last_data)
+        }
+
+        /// The rs12-6 variant: over the air an `OuterData` packet goes from
+        /// `decode_and_dispatch_audio` straight to `handle_session_outer_data`,
+        /// never through `handle_mac_pdu`, and still starts the peer-hold wait.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_outer_data() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            let (session_id, local, remote, ssid) = {
+                let link = a.session_link.as_ref().unwrap();
+                (
+                    link.session_id,
+                    link.local.clone(),
+                    link.remote.clone(),
+                    link.ssid,
+                )
+            };
+            let caps = a
+                .session_mgr
+                .get_mut(session_id)
+                .unwrap()
+                .negotiated
+                .as_mut()
+                .unwrap();
+            caps.outer_code_rx = true;
+            caps.outer_code_req = true;
+            let transport = TransportPdu::new_reliable(0, 0, 0, b"outer".to_vec()).to_bytes();
+            let packets = coppa_protocol::outer_code::encode_block(0, &transport, 99).unwrap();
+            for packet in &packets[..6] {
+                a.handle_session_outer_data(
+                    MacPdu::new(
+                        MacFrameType::OuterData,
+                        local.clone(),
+                        remote.clone(),
+                        ssid,
+                        packet.to_bytes().unwrap(),
+                    ),
+                    2,
+                )
+                .await;
+            }
+            assert_eq!(a.session_link.as_ref().unwrap().rx.recv_base(), 1);
+            let last_data = clock_now();
+            // The retransmit poll keys A's delayed block ACK, which is lost
+            // in the fade, and B is never heard again.
+            tokio::time::advance(Duration::from_secs(30)).await;
+            a.check_session_retransmits().await;
+            assert!(keyed_samples(&mut a_ring) > 0, "A keys its block ACK");
+            a.handle_ptt_change(false).await;
+            let gap = idle_end_after(&mut a, &mut a_ring, last_data).await;
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its RS block: {gap:?}"
+            );
+            assert_eq!(host_lines(&mut a_host), ["DATA outer", "DISCONNECTED"]);
+        }
+
+        /// The floor-fragment variant: `dispatch_floor_payloads` hands a
+        /// fragment to `handle_floor_fragment`, and a completed segment goes
+        /// to `handle_session_data`, both outside `handle_mac_pdu`.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_floor_fragments() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            let (local, remote, ssid) = {
+                let link = a.session_link.as_ref().unwrap();
+                (link.local.clone(), link.remote.clone(), link.ssid)
+            };
+            let host = b"floor fragments, reply lost".to_vec();
+            let transport = TransportPdu::new_reliable(0, 0, 0, host.clone()).to_bytes();
+            let id = Identity::new(&transport, 0).unwrap();
+            let count = transport.len().div_ceil(session_fragments::CHUNK);
+            assert!(count > 1, "the segment needs several fragments");
+            for index in 0..count {
+                let mut payload = id.header(index as u8);
+                let start = index * session_fragments::CHUNK;
+                payload.extend_from_slice(
+                    &transport[start..(start + session_fragments::CHUNK).min(transport.len())],
+                );
+                let frame = MacPdu::new(
+                    MacFrameType::FloorFragment,
+                    local.clone(),
+                    remote.clone(),
+                    ssid,
+                    payload,
+                );
+                a.dispatch_floor_payloads(vec![frame.to_bytes()]).await;
+                // A's fragment ACK, and at the end its final ACK, are lost.
+                assert!(keyed_samples(&mut a_ring) > 0, "A answers fragment {index}");
+                a.handle_ptt_change(false).await;
+            }
+            assert_eq!(a.session_link.as_ref().unwrap().rx.recv_base(), 1);
+            let gap = idle_end_after(&mut a, &mut a_ring, clock_now()).await;
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its fragments: {gap:?}"
+            );
+            assert_eq!(
+                host_lines(&mut a_host),
+                [
+                    format!("DATA {}", String::from_utf8_lossy(&host)),
+                    "DISCONNECTED".to_string()
+                ]
+            );
         }
 
         /// AC1 (scenario 1): after 60 s of healthy idle A's coppad restarts
