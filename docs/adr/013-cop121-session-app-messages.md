@@ -75,3 +75,8 @@ Not done here: chat in the library `Link`, the C FFI and the VARA, ARDOP and
 KISS ports; persisting history across a restart; a WebSocket `listen`
 request (COP-76); ping, SNR exchange and file transfer over a session. See
 `docs/LIMITATIONS.md`.
+
+**COP-280 update (2026-12-23):** file transfer over a session is now built
+on stream 1 with `AppProtocol::FileTransfer` records (SPEC §23.9,
+[ADR-015](015-cop280-session-file-transfer.md)). D7 still holds for chat and
+file control records; file data takes turns with host bytes instead.

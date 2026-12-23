@@ -32,6 +32,7 @@ pub(super) async fn attach_dashboard(station: &mut EventLoop) -> Dashboard {
     station.set_ws_broadcast(server.broadcast_sender());
     station.set_ws_status(server.status());
     station.set_ws_chat_log(server.chat_log());
+    station.set_ws_file_board(server.file_board());
     let task = tokio::spawn(async move {
         server.run_with_listener(listener).await.unwrap();
     });
@@ -65,6 +66,10 @@ pub(super) struct ChatPair {
     pub(super) b_out: coppa_audio::AudioRingConsumer,
     pub(super) a_dash: Dashboard,
     pub(super) b_dash: Dashboard,
+    /// COP-280: transmissions `pump_until_idle` read but has not delivered
+    /// yet, kept across calls so a one-round pump loses nothing.
+    pub(super) to_a: VecDeque<Vec<f32>>,
+    pub(super) to_b: VecDeque<Vec<f32>>,
 }
 
 /// COP-121: a connected pair whose dashboards were attached before the
@@ -95,6 +100,8 @@ pub(super) async fn connected_chat_pair_configured(
         b_out,
         a_dash,
         b_dash,
+        to_a: VecDeque::new(),
+        to_b: VecDeque::new(),
     }
 }
 
@@ -173,6 +180,126 @@ pub(super) async fn request_chat(
 pub(super) fn transmitted(consumer: &mut coppa_audio::AudioRingConsumer) -> usize {
     let mut buf = vec![0.0f32; 1_000_000];
     consumer.read(&mut buf)
+}
+
+/// One stop-and-wait round: A's frame reaches B, B's ACK reaches A. Returns
+/// false when A had nothing in flight.
+pub(super) async fn relay_round(p: &mut ChatPair) -> bool {
+    if p.a.session_link.as_ref().unwrap().tx.in_flight() == 0 {
+        return false;
+    }
+    let frame = take_leg(&mut p.a_out, "A's session frame");
+    p.a.handle_ptt_change(false).await;
+    unstick_decoder(&mut p.b);
+    p.b.decode_and_dispatch_audio(&frame).await;
+    let ack = take_leg(&mut p.b_out, "B's ACK");
+    p.b.handle_ptt_change(false).await;
+    unstick_decoder(&mut p.a);
+    p.a.decode_and_dispatch_audio(&ack).await;
+    true
+}
+
+/// COP-280: send a WebSocket request from `dash` and return the reply (`ack`
+/// or `error`). On `ack`, forward the server's events to `station` until one
+/// for which `is_target` holds, as coppad's host-event loop would.
+pub(super) async fn request_and_forward(
+    dash: &mut Dashboard,
+    station: &mut EventLoop,
+    request: serde_json::Value,
+    is_target: impl Fn(&HostEvent) -> bool,
+) -> serde_json::Value {
+    let id = request["id"].clone();
+    send_json(&mut dash.ws, &request.to_string()).await;
+    let reply = next_of(&mut dash.ws, &["ack", "error"]).await;
+    assert_eq!(reply["id"], id, "{reply}");
+    if reply["type"] == "ack" {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), dash.events.recv())
+                .await
+                .expect("the server forwards an accepted request")
+                .expect("event channel open");
+            let target = is_target(&event);
+            station.handle_host_event(event).await;
+            if target {
+                break;
+            }
+        }
+    }
+    reply
+}
+
+/// COP-280: hand `to` one stream 1 segment from `from` carrying `records`,
+/// at the sequence number `to` expects next.
+pub(super) async fn inject_records(from: &EventLoop, to: &mut EventLoop, records: &[u8]) {
+    let seq = to.session_link.as_ref().unwrap().rx.recv_base();
+    let frame = session_stream_frame(
+        from.session_link.as_ref().unwrap(),
+        APP_STREAM,
+        seq,
+        records,
+    );
+    to.handle_mac_pdu(MacPdu::from_bytes(&frame).unwrap()).await;
+}
+
+/// COP-280: every file record a link has queued or in flight on stream 1,
+/// parsed with a fresh reader (the in-flight segment first).
+pub(super) fn queued_file_records(link: &SessionLink) -> Vec<coppa_protocol::app_file::FileRecord> {
+    let mut bytes = Vec::new();
+    if link.tx.in_flight() > 0 && link.tx_stream == APP_STREAM {
+        if let Some(segment) = link.tx.get_segment_data(link.tx.send_base()) {
+            bytes.extend_from_slice(segment);
+        }
+    }
+    bytes.extend(link.app_backlog.iter().copied());
+    file_records_in(&bytes)
+}
+
+/// COP-280: the file records in a run of stream 1 bytes.
+pub(super) fn file_records_in(bytes: &[u8]) -> Vec<coppa_protocol::app_file::FileRecord> {
+    RecordReader::default()
+        .push(bytes)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|pdu| pdu.protocol == AppProtocol::FileTransfer)
+        .filter_map(|pdu| coppa_protocol::app_file::FileRecord::from_payload(&pdu.payload).ok())
+        .collect()
+}
+
+/// COP-280: the audio a station put out since the last read, padded for the
+/// decoder; `None` when it transmitted nothing.
+pub(super) fn take_any(consumer: &mut coppa_audio::AudioRingConsumer) -> Option<Vec<f32>> {
+    let mut buf = vec![0.0f32; 4_000_000];
+    let read = consumer.read(&mut buf);
+    (read > 0).then(|| with_lead_and_trail(&buf[..read]))
+}
+
+/// COP-280: move each station's audio to the other until neither
+/// transmits, at most `max_rounds` times. Every transmission is read right
+/// after the call that made it, so each is decoded on its own. Returns the
+/// rounds that moved audio.
+pub(super) async fn pump_until_idle(p: &mut ChatPair, max_rounds: usize) -> usize {
+    for round in 0..max_rounds {
+        p.to_b.extend(take_any(&mut p.a_out));
+        p.to_a.extend(take_any(&mut p.b_out));
+        p.a.handle_ptt_change(false).await;
+        p.to_b.extend(take_any(&mut p.a_out));
+        p.b.handle_ptt_change(false).await;
+        p.to_a.extend(take_any(&mut p.b_out));
+        if p.to_a.is_empty() && p.to_b.is_empty() {
+            return round;
+        }
+        while let Some(audio) = p.to_b.pop_front() {
+            unstick_decoder(&mut p.b);
+            p.b.decode_and_dispatch_audio(&audio).await;
+            p.to_a.extend(take_any(&mut p.b_out));
+        }
+        while let Some(audio) = p.to_a.pop_front() {
+            unstick_decoder(&mut p.a);
+            p.a.decode_and_dispatch_audio(&audio).await;
+            p.to_b.extend(take_any(&mut p.a_out));
+        }
+    }
+    max_rounds
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -291,7 +418,7 @@ async fn daemon_refuses_chat_it_cannot_send() {
     {
         let link = p.a.session_link.as_mut().unwrap();
         for id in 1000..1032 {
-            link.chat_tx.queue(id, 8);
+            link.app_tx.queue(AppItem::Chat(id), 8);
         }
     }
     p.a.handle_host_event(HostEvent::ChatSend {
@@ -431,4 +558,5 @@ async fn an_oversized_incoming_chat_record_is_skipped() {
     assert!(history["messages"].as_array().unwrap().is_empty());
 }
 
+mod files;
 mod more;

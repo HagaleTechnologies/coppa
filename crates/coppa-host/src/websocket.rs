@@ -74,6 +74,25 @@ pub enum WsClientMessage {
     /// started, oldest first, each with its current state.
     #[serde(rename = "chat_history")]
     ChatHistory,
+    /// COP-280: offer a file to the session peer. `data` is always base64:
+    /// 1 to 65,536 bytes once decoded, at most 87,384 base64 characters.
+    /// coppad computes the size and SHA-256 itself and sanitises `name`.
+    /// Needs a session whose peer accepts application messages
+    /// (`status.chat` is `true`) and no other outgoing transfer. The offer
+    /// itself arrives as a `file_offer` push.
+    #[serde(rename = "file_offer")]
+    FileOffer { name: String, data: String },
+    /// COP-280: accept an incoming file offer that is still waiting.
+    #[serde(rename = "file_accept")]
+    FileAccept { transfer_id: u64 },
+    /// COP-280: decline an incoming file offer that is still waiting.
+    #[serde(rename = "file_decline")]
+    FileDecline { transfer_id: u64 },
+    /// COP-280: stop a live transfer in either direction, or withdraw this
+    /// station's own offer. On an incoming offer that is still waiting it
+    /// acts as `file_decline`.
+    #[serde(rename = "file_cancel")]
+    FileCancel { transfer_id: u64 },
 }
 
 /// COP-83: the `level` of a `set_speed_level` request: a speed level, or the
@@ -307,6 +326,10 @@ pub enum WsServerMessage {
         /// members are `null` with no session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phy_mode: Option<PhyModeReport>,
+        /// COP-280: live file transfers (at most one each way) with their
+        /// current state and byte count; absent when there are none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileSummary>,
     },
     /// Data received from remote station.
     #[serde(rename = "data")]
@@ -458,6 +481,273 @@ pub enum WsServerMessage {
         id: Option<u64>,
         messages: Vec<ChatEntry>,
     },
+    /// COP-280: this station queued an offer (`"direction":"out"`,
+    /// `"state":"offered"`), refused a `file_offer` request after its `ack`
+    /// (`"state":"failed"` with `reason`), or received an offer
+    /// (`"direction":"in"`, `"state":"offered"`). Reliable.
+    #[serde(rename = "file_offer")]
+    FileOffer(FileOfferEntry),
+    /// COP-280: a transfer changed state: `accepted`, or a final state.
+    /// Every transfer ends with exactly one `file_state` in a final state.
+    /// Reliable.
+    #[serde(rename = "file_state")]
+    FileState {
+        /// This station's id for the transfer (the `file_offer` push's).
+        transfer_id: u64,
+        /// `out` (sending) or `in` (receiving).
+        direction: FileDirection,
+        /// `accepted`, or a final state.
+        state: FileTransferState,
+        /// Why the transfer ended; present with every final state except
+        /// `delivered` and `complete`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Wall-clock time the state changed (Unix epoch, ms).
+        timestamp_ms: u64,
+    },
+    /// COP-280: the sender's peer acknowledged more file bytes
+    /// (`"direction":"out"`), or the receiver got more file bytes
+    /// (`"direction":"in"`). At most one per acknowledged or delivered
+    /// segment; the sender's last one has `bytes` equal to `size`. Reliable.
+    #[serde(rename = "file_progress")]
+    FileProgress {
+        /// This station's id for the transfer.
+        transfer_id: u64,
+        /// `out` (sending) or `in` (receiving).
+        direction: FileDirection,
+        /// File bytes acknowledged (sender) or received (receiver) so far.
+        bytes: u32,
+        /// The file's size in bytes.
+        size: u32,
+    },
+    /// COP-280: the receiver has every byte and the SHA-256 matches. Carries
+    /// the whole file as base64; coppad writes nothing to disk and keeps no
+    /// copy. Goes once, to the clients connected at that moment. Reliable.
+    #[serde(rename = "file_complete")]
+    FileComplete {
+        /// This station's id for the transfer.
+        transfer_id: u64,
+        /// The sanitised file name.
+        name: String,
+        /// The file's size in bytes.
+        size: u32,
+        /// The file's SHA-256, 64 lowercase hex digits.
+        sha256: String,
+        /// The whole file, base64.
+        data: String,
+        /// Always `base64`.
+        encoding: DataEncoding,
+        /// The session peer's callsign.
+        remote_call: String,
+        /// Wall-clock time the file completed (Unix epoch, ms).
+        timestamp_ms: u64,
+    },
+}
+
+/// COP-280: which way a file transfer goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FileDirection {
+    /// Sent by this station.
+    Out,
+    /// Received from the session peer.
+    In,
+}
+
+/// COP-280: a file transfer's state. `delivered` (sender), `complete`
+/// (receiver), `declined`, `unanswered`, `cancelled` and `failed` are final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FileTransferState {
+    /// Offered; the receiver has not answered yet.
+    Offered,
+    /// The receiver accepted; file data is flowing.
+    Accepted,
+    /// Sender: the peer's coppad acknowledged every byte.
+    Delivered,
+    /// Receiver: every byte arrived and the SHA-256 matches.
+    Complete,
+    /// The receiver declined the offer.
+    Declined,
+    /// Nobody answered the offer within 120 seconds.
+    Unanswered,
+    /// A client on either station cancelled the transfer.
+    Cancelled,
+    /// Refused, or the transfer could not finish.
+    Failed,
+}
+
+impl FileTransferState {
+    /// `true` for the final states: `delivered`, `complete`, `declined`,
+    /// `unanswered`, `cancelled` and `failed`.
+    pub fn is_final(self) -> bool {
+        !matches!(self, Self::Offered | Self::Accepted)
+    }
+}
+
+/// COP-280: one file offer, as the `file_offer` push carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileOfferEntry {
+    /// This station's id for the transfer; ids are per station and start at
+    /// 1 each time the daemon starts.
+    pub transfer_id: u64,
+    /// `out` (offered by this station) or `in` (offered by the peer).
+    pub direction: FileDirection,
+    /// The sanitised file name.
+    pub name: String,
+    /// The file's size in bytes.
+    pub size: u32,
+    /// The file's SHA-256, 64 lowercase hex digits; empty only on a refused
+    /// (`failed`) request.
+    pub sha256: String,
+    /// The session peer's callsign.
+    pub remote_call: String,
+    /// Wall-clock time the offer was queued, refused or received (Unix
+    /// epoch, ms).
+    pub timestamp_ms: u64,
+    /// `offered`, or `failed` for a refused request.
+    pub state: FileTransferState,
+    /// Why the request was refused; absent unless `state` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// COP-280: one live file transfer, as `status.files` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileSummary {
+    /// This station's id for the transfer.
+    pub transfer_id: u64,
+    /// `out` (sending) or `in` (receiving).
+    pub direction: FileDirection,
+    /// The sanitised file name.
+    pub name: String,
+    /// The file's size in bytes.
+    pub size: u32,
+    /// The file's SHA-256, 64 lowercase hex digits.
+    pub sha256: String,
+    /// The session peer's callsign.
+    pub remote_call: String,
+    /// `offered` or `accepted`.
+    pub state: FileTransferState,
+    /// File bytes acknowledged (sender) or received (receiver) so far.
+    pub bytes: u32,
+}
+
+/// COP-280: the live file transfers, at most one outgoing and one incoming,
+/// shared between the daemon (which writes it before each file push) and
+/// the WebSocket task (which answers `status` and pre-checks file requests
+/// from it).
+#[derive(Debug, Clone, Default)]
+pub struct FileBoard {
+    outgoing: Option<FileSummary>,
+    incoming: Option<FileSummary>,
+}
+
+impl FileBoard {
+    fn slot(&mut self, direction: FileDirection) -> &mut Option<FileSummary> {
+        match direction {
+            FileDirection::Out => &mut self.outgoing,
+            FileDirection::In => &mut self.incoming,
+        }
+    }
+
+    /// Store `summary` as its direction's live transfer. A summary in a
+    /// final state removes that direction's entry instead, when the entry
+    /// has the same `transfer_id`.
+    pub fn upsert(&mut self, summary: FileSummary) {
+        let slot = self.slot(summary.direction);
+        if summary.state.is_final() {
+            if slot
+                .as_ref()
+                .is_some_and(|s| s.transfer_id == summary.transfer_id)
+            {
+                *slot = None;
+            }
+        } else {
+            *slot = Some(summary);
+        }
+    }
+
+    /// Remove transfer `transfer_id`, whichever way it goes.
+    pub fn remove(&mut self, transfer_id: u64) {
+        for slot in [&mut self.outgoing, &mut self.incoming] {
+            if slot.as_ref().is_some_and(|s| s.transfer_id == transfer_id) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// The live transfers, outgoing first.
+    pub fn snapshot(&self) -> Vec<FileSummary> {
+        self.outgoing
+            .iter()
+            .chain(self.incoming.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// The live outgoing transfer.
+    pub fn outgoing(&self) -> Option<&FileSummary> {
+        self.outgoing.as_ref()
+    }
+
+    /// The live incoming transfer.
+    pub fn incoming(&self) -> Option<&FileSummary> {
+        self.incoming.as_ref()
+    }
+
+    /// Refuse a `file_offer` while an outgoing transfer is live.
+    pub fn check_offer(&self) -> Result<(), String> {
+        use coppa_protocol::app_file::file_reason;
+        match self.outgoing {
+            Some(_) => Err(file_reason::OUTGOING_BUSY.to_owned()),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a `file_accept` or `file_decline` unless `transfer_id` is an
+    /// incoming offer that is still waiting.
+    pub fn check_answer(&self, transfer_id: u64) -> Result<(), String> {
+        use coppa_protocol::app_file::file_reason;
+        match &self.incoming {
+            Some(s) if s.transfer_id == transfer_id && s.state == FileTransferState::Offered => {
+                Ok(())
+            }
+            _ => Err(file_reason::no_offer_waiting(transfer_id)),
+        }
+    }
+
+    /// Refuse a `file_cancel` unless `transfer_id` is live in either
+    /// direction.
+    pub fn check_cancel(&self, transfer_id: u64) -> Result<(), String> {
+        use coppa_protocol::app_file::file_reason;
+        if self.snapshot().iter().any(|s| s.transfer_id == transfer_id) {
+            Ok(())
+        } else {
+            Err(file_reason::no_transfer(transfer_id))
+        }
+    }
+}
+
+/// COP-280: check a `file_offer` request's `data` and decode it. The
+/// base64 length is checked before decoding, so an oversized request costs
+/// no decode. Each error is the `error.message` the request gets.
+///
+/// # Errors
+///
+/// More than [`coppa_protocol::app_file::FILE_MAX_BASE64_LEN`] characters,
+/// invalid base64 (the `send` request's `Invalid base64: ...` wording), or a
+/// decoded size outside 1 to 65,536 bytes.
+pub fn decode_file_offer(data: &str) -> Result<Vec<u8>, String> {
+    use coppa_protocol::app_file::{check_file_size, file_reason, FILE_MAX_BASE64_LEN};
+    if data.len() > FILE_MAX_BASE64_LEN {
+        return Err(file_reason::BASE64_TOO_LONG.to_owned());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("Invalid base64: {e}"))?;
+    check_file_size(bytes.len()).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// COP-121: which way a chat message went.
@@ -621,6 +911,29 @@ impl WsServerMessage {
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
                 encoding: DataEncoding::Base64,
             },
+        }
+    }
+
+    /// COP-280: the `file_complete` push for the finished file `data`,
+    /// base64-encoded with the standard engine.
+    pub fn file_complete(
+        transfer_id: u64,
+        name: String,
+        size: u32,
+        sha256: String,
+        data: &[u8],
+        remote_call: String,
+        timestamp_ms: u64,
+    ) -> Self {
+        Self::FileComplete {
+            transfer_id,
+            name,
+            size,
+            sha256,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+            encoding: DataEncoding::Base64,
+            remote_call,
+            timestamp_ms,
         }
     }
 }
@@ -796,6 +1109,7 @@ impl WsStatus {
             link: self.link.map(Box::new),
             chat: self.chat,
             phy_mode: self.phy_mode,
+            files: Vec::new(),
         }
     }
 
@@ -844,6 +1158,24 @@ impl WsStatus {
         }
         if self.chat == Some(false) {
             return Err(chat_reason::PEER_WITHOUT_CHAT.to_owned());
+        }
+        Ok(())
+    }
+
+    /// COP-280: refuse a `file_offer` this snapshot shows the daemon would
+    /// refuse: no session, or a peer without application messages. Checks
+    /// nothing until the daemon has published (`max_tune_s` is `Some`); the
+    /// daemon re-checks everything.
+    pub fn check_file_offer(&self) -> Result<(), String> {
+        use coppa_protocol::app_file::file_reason;
+        if self.max_tune_s.is_none() {
+            return Ok(());
+        }
+        if !self.connected {
+            return Err(file_reason::NO_SESSION.to_owned());
+        }
+        if self.chat == Some(false) {
+            return Err(file_reason::PEER_WITHOUT_FILES.to_owned());
         }
         Ok(())
     }
@@ -1101,6 +1433,9 @@ pub struct WebSocketServer {
     status: std::sync::Arc<tokio::sync::Mutex<WsStatus>>,
     /// COP-121: chat history; see [`ChatLog`] and [`Self::chat_log`].
     chat_log: Arc<Mutex<ChatLog>>,
+    /// COP-280: live file transfers; see [`FileBoard`] and
+    /// [`Self::file_board`].
+    file_board: Arc<Mutex<FileBoard>>,
     /// COP-53 handshake gate; see [`WsAuth`]. `None` refuses every handshake.
     auth: Option<std::sync::Arc<WsAuth>>,
     /// COP-79: the page served to a plain (non-upgrade) `GET /`. `None`
@@ -1133,6 +1468,7 @@ impl WebSocketServer {
             broadcast_tx,
             status: std::sync::Arc::new(tokio::sync::Mutex::new(WsStatus::default())),
             chat_log: Arc::new(Mutex::new(ChatLog::default())),
+            file_board: Arc::new(Mutex::new(FileBoard::default())),
             auth: None,
             index_html: None,
             health: None,
@@ -1224,6 +1560,13 @@ impl WebSocketServer {
         self.chat_log.clone()
     }
 
+    /// COP-280: the shared live file transfers. The daemon writes each
+    /// transfer and state change here before pushing it, and the server
+    /// answers `status` and pre-checks file requests from it.
+    pub fn file_board(&self) -> Arc<Mutex<FileBoard>> {
+        self.file_board.clone()
+    }
+
     /// Run the WebSocket server, accepting connections and piping events.
     ///
     /// Every handshake is gated by the [`WsAuth`] set with [`Self::with_auth`]
@@ -1288,6 +1631,7 @@ impl WebSocketServer {
             let event_tx = self.event_tx.clone();
             let status = self.status.clone();
             let chat_log = self.chat_log.clone();
+            let file_board = self.file_board.clone();
             let index_html = self.index_html.clone();
             let health = self.health;
             let head_read_timeout = self.head_read_timeout;
@@ -1471,7 +1815,10 @@ impl WebSocketServer {
                                                 }
                                             }
                                             WsClientMessage::Status => {
-                                                let response = status.lock().await.clone().reply(id);
+                                                let mut response = status.lock().await.clone().reply(id);
+                                                if let WsServerMessage::Status {files, ..} = &mut response {
+                                                    *files = file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+                                                }
                                                 let json = serde_json::to_string(&response).expect("status serializes");
                                                 if sink.send(tokio_tungstenite::tungstenite::Message::Text(json.into())).await.is_err() {break;}
                                                 continue;
@@ -1498,6 +1845,29 @@ impl WebSocketServer {
                                                 if sink.send(tokio_tungstenite::tungstenite::Message::Text(json.into())).await.is_err() {break;}
                                                 continue;
                                             }
+                                            WsClientMessage::FileOffer {name, data} => {
+                                                let checked = match decode_file_offer(&data) {
+                                                    Ok(bytes) => status.lock().await.check_file_offer().map(|()| bytes),
+                                                    Err(message) => Err(message),
+                                                }
+                                                .and_then(|bytes| file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check_offer().map(|()| bytes));
+                                                match checked {
+                                                    Ok(data) => host_event = Some(HostEvent::FileOffer {client_id, name, data}),
+                                                    Err(message) => error = Some(message),
+                                                }
+                                            }
+                                            WsClientMessage::FileAccept {transfer_id} => match file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check_answer(transfer_id) {
+                                                Ok(()) => host_event = Some(HostEvent::FileAccept {client_id, transfer_id}),
+                                                Err(message) => error = Some(message),
+                                            },
+                                            WsClientMessage::FileDecline {transfer_id} => match file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check_answer(transfer_id) {
+                                                Ok(()) => host_event = Some(HostEvent::FileDecline {client_id, transfer_id}),
+                                                Err(message) => error = Some(message),
+                                            },
+                                            WsClientMessage::FileCancel {transfer_id} => match file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check_cancel(transfer_id) {
+                                                Ok(()) => host_event = Some(HostEvent::FileCancel {client_id, transfer_id}),
+                                                Err(message) => error = Some(message),
+                                            },
                                         }
                                         if let Some(event) = host_event {
                                             if event_tx.send(event).await.is_err() { error = Some("Daemon unavailable".to_owned()); }
@@ -2165,6 +2535,15 @@ mod tests {
             r#"{"type":"phy_mode","tx":"floor","rx":"ofdm:2"}"#,
             r#"{"type":"phy_mode","tx":null,"rx":null}"#,
             r#"{"type":"status","id":4,"connected":true,"remote_call":"W1AW","cp_desync_episodes":0,"speed_level":2,"speed_level_mode":"auto","phy_mode":{"tx":"floor","rx":null}}"#,
+            r#"{"type":"file_offer","transfer_id":1,"direction":"out","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"W1AW","timestamp_ms":1766455200000,"state":"offered"}"#,
+            r#"{"type":"file_offer","transfer_id":4,"direction":"in","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","timestamp_ms":1766455202400,"state":"offered"}"#,
+            r#"{"type":"file_offer","transfer_id":2,"direction":"out","name":"report.txt","size":13,"sha256":"","remote_call":"W1AW","timestamp_ms":1766455203000,"state":"failed","reason":"The session is closing"}"#,
+            r#"{"type":"file_state","transfer_id":4,"direction":"in","state":"accepted","timestamp_ms":1766455210000}"#,
+            r#"{"type":"file_state","transfer_id":1,"direction":"out","state":"declined","reason":"The peer declined the file","timestamp_ms":1766455213100}"#,
+            r#"{"type":"file_state","transfer_id":1,"direction":"out","state":"delivered","timestamp_ms":1766455218500}"#,
+            r#"{"type":"file_progress","transfer_id":1,"direction":"out","bytes":13,"size":13}"#,
+            r#"{"type":"file_complete","transfer_id":4,"name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","data":"NzMgZGUgVkszQUJDCg==","encoding":"base64","remote_call":"VK3ABC","timestamp_ms":1766455216000}"#,
+            r#"{"type":"status","id":9,"connected":true,"remote_call":"VK3ABC","cp_desync_episodes":0,"chat":true,"files":[{"transfer_id":1,"direction":"out","name":"notes.txt","size":600,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","state":"accepted","bytes":512},{"transfer_id":4,"direction":"in","name":"report.txt","size":3000,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","state":"offered","bytes":0}]}"#,
         ]
     }
 
@@ -2229,6 +2608,19 @@ mod tests {
             serde_json::to_string(&WsServerMessage::data_from_bytes(&[255, 0])).unwrap(),
             r#"{"type":"data","data":"/wA=","encoding":"base64"}"#
         );
+        let complete = WsServerMessage::file_complete(
+            4,
+            "report.txt".to_owned(),
+            13,
+            "09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7".to_owned(),
+            b"73 de VK3ABC\n",
+            "VK3ABC".to_owned(),
+            1766455216000,
+        );
+        assert_eq!(
+            serde_json::to_string(&complete).unwrap(),
+            r#"{"type":"file_complete","transfer_id":4,"name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","data":"NzMgZGUgVkszQUJDCg==","encoding":"base64","remote_call":"VK3ABC","timestamp_ms":1766455216000}"#
+        );
     }
 
     #[test]
@@ -2249,6 +2641,10 @@ mod tests {
             serde_json::json!({"type":"set_speed_level","level":"auto"}),
             serde_json::json!({"type":"chat","text":"hi"}),
             serde_json::json!({"type":"chat_history"}),
+            serde_json::json!({"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg=="}),
+            serde_json::json!({"type":"file_accept","transfer_id":4}),
+            serde_json::json!({"type":"file_decline","transfer_id":4}),
+            serde_json::json!({"type":"file_cancel","transfer_id":1}),
         ] {
             let parsed: WsRequest = serde_json::from_value(request.clone()).unwrap();
             assert_eq!(parsed.id, None);
@@ -2382,6 +2778,206 @@ mod tests {
         assert_eq!(json["chat"], true);
     }
 
+    /// COP-280: a live transfer of 13 bytes named `report.txt`.
+    pub(super) fn file_summary(
+        transfer_id: u64,
+        direction: FileDirection,
+        state: FileTransferState,
+    ) -> FileSummary {
+        FileSummary {
+            transfer_id,
+            direction,
+            name: "report.txt".to_owned(),
+            size: 13,
+            sha256: "09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7".to_owned(),
+            remote_call: "W1AW".to_owned(),
+            state,
+            bytes: 0,
+        }
+    }
+
+    /// COP-280: each `file_offer` error row in the design, from the size and
+    /// base64 checks, the published status and the file board.
+    #[test]
+    fn file_offer_is_prechecked() {
+        use base64::engine::general_purpose::STANDARD;
+        use coppa_protocol::app_file::{file_reason, FILE_MAX_BASE64_LEN, FILE_MAX_BYTES};
+        // 65,537 bytes encode to exactly 87,384 characters: past the length
+        // check, refused by the size check.
+        let over = STANDARD.encode(vec![0u8; FILE_MAX_BYTES + 1]);
+        assert_eq!(over.len(), FILE_MAX_BASE64_LEN);
+        assert_eq!(
+            decode_file_offer(&over).unwrap_err(),
+            "The file is 65537 bytes; the limit is 65536"
+        );
+        let max = STANDARD.encode(vec![7u8; FILE_MAX_BYTES]);
+        assert_eq!(decode_file_offer(&max).unwrap().len(), FILE_MAX_BYTES);
+        // More than 87,384 characters is refused before decoding: these
+        // are not even base64.
+        assert_eq!(
+            decode_file_offer(&"!".repeat(FILE_MAX_BASE64_LEN + 1)).unwrap_err(),
+            file_reason::BASE64_TOO_LONG
+        );
+        assert_eq!(
+            decode_file_offer(&"A".repeat(FILE_MAX_BASE64_LEN + 4)).unwrap_err(),
+            "The file is over the 65536-byte limit"
+        );
+        assert_eq!(decode_file_offer("").unwrap_err(), "The file is empty");
+        // The `send` request's wording.
+        let decoder_message = STANDARD.decode("not base64!").unwrap_err().to_string();
+        assert_eq!(
+            decode_file_offer("not base64!").unwrap_err(),
+            format!("Invalid base64: {decoder_message}")
+        );
+        assert_eq!(
+            decode_file_offer("NzMgZGUgVkszQUJDCg==").unwrap(),
+            b"73 de VK3ABC\n"
+        );
+
+        // Session checks wait for the daemon to publish.
+        assert_eq!(WsStatus::default().check_file_offer(), Ok(()));
+        assert_eq!(
+            published_status(false, None)
+                .check_file_offer()
+                .unwrap_err(),
+            "No session: call a station first"
+        );
+        assert_eq!(
+            published_status(true, Some(false))
+                .check_file_offer()
+                .unwrap_err(),
+            "The peer's coppad does not accept files: it needs coppad 0.19.0 or later with its WebSocket API enabled"
+        );
+        assert_eq!(
+            published_status(true, Some(true)).check_file_offer(),
+            Ok(())
+        );
+
+        let mut board = FileBoard::default();
+        assert_eq!(board.check_offer(), Ok(()));
+        board.upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Accepted,
+        ));
+        assert_eq!(
+            board.check_offer(),
+            Ok(()),
+            "an incoming transfer is no bar"
+        );
+        board.upsert(file_summary(
+            1,
+            FileDirection::Out,
+            FileTransferState::Offered,
+        ));
+        assert_eq!(
+            board.check_offer().unwrap_err(),
+            "A file transfer to the peer is already in progress"
+        );
+    }
+
+    /// COP-280: `file_accept` and `file_decline` need a waiting incoming
+    /// offer; `file_cancel` needs a live transfer either way.
+    #[test]
+    fn file_answers_are_prechecked() {
+        let mut board = FileBoard::default();
+        assert_eq!(
+            board.check_answer(4).unwrap_err(),
+            "No file offer with transfer_id 4 is waiting"
+        );
+        assert_eq!(
+            board.check_cancel(9).unwrap_err(),
+            "No file transfer with transfer_id 9 is in progress"
+        );
+        // An outgoing offer cannot be answered here, only cancelled.
+        board.upsert(file_summary(
+            4,
+            FileDirection::Out,
+            FileTransferState::Offered,
+        ));
+        assert!(board.check_answer(4).is_err());
+        assert_eq!(board.check_cancel(4), Ok(()));
+        board.remove(4);
+        assert!(board.check_cancel(4).is_err());
+
+        board.upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Offered,
+        ));
+        assert_eq!(board.check_answer(4), Ok(()));
+        assert_eq!(
+            board.check_answer(5).unwrap_err(),
+            "No file offer with transfer_id 5 is waiting"
+        );
+        assert_eq!(board.check_cancel(4), Ok(()));
+        board.upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Accepted,
+        ));
+        assert!(board.check_answer(4).is_err(), "already answered");
+        assert_eq!(board.check_cancel(4), Ok(()));
+        board.upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Complete,
+        ));
+        assert!(board.check_cancel(4).is_err(), "finished");
+    }
+
+    /// COP-280: the board keeps one live transfer each way, outgoing first,
+    /// and a final state removes only the transfer it names.
+    #[test]
+    fn file_board_keeps_one_live_transfer_each_way() {
+        let mut board = FileBoard::default();
+        assert!(board.snapshot().is_empty());
+        board.upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Offered,
+        ));
+        board.upsert(file_summary(
+            1,
+            FileDirection::Out,
+            FileTransferState::Accepted,
+        ));
+        let ids: Vec<u64> = board.snapshot().iter().map(|s| s.transfer_id).collect();
+        assert_eq!(ids, [1, 4]);
+        assert_eq!(board.outgoing().map(|s| s.transfer_id), Some(1));
+        assert_eq!(board.incoming().map(|s| s.transfer_id), Some(4));
+        // A final state for another id leaves the live entry alone.
+        board.upsert(file_summary(
+            2,
+            FileDirection::Out,
+            FileTransferState::Failed,
+        ));
+        assert_eq!(board.outgoing().map(|s| s.transfer_id), Some(1));
+        board.upsert(file_summary(
+            1,
+            FileDirection::Out,
+            FileTransferState::Delivered,
+        ));
+        assert!(board.outgoing().is_none());
+        board.remove(4);
+        assert!(board.snapshot().is_empty());
+
+        use FileTransferState as S;
+        for state in [S::Offered, S::Accepted] {
+            assert!(!state.is_final(), "{state:?}");
+        }
+        for state in [
+            S::Delivered,
+            S::Complete,
+            S::Declined,
+            S::Unanswered,
+            S::Cancelled,
+            S::Failed,
+        ] {
+            assert!(state.is_final(), "{state:?}");
+        }
+    }
+
     #[derive(JsonSchema)]
     #[serde(untagged)]
     #[allow(dead_code)]
@@ -2435,6 +3031,10 @@ mod tests {
             r#"{"type":"tune","seconds":5,"single_hz":1500,"id":4}"#,
             r#"{"type":"set_speed_level","level":3,"id":5}"#,
             r#"{"type":"set_speed_level","level":"auto","id":6}"#,
+            r#"{"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}"#,
+            r#"{"type":"file_accept","transfer_id":4,"id":5}"#,
+            r#"{"type":"file_decline","transfer_id":4,"id":6}"#,
+            r#"{"type":"file_cancel","transfer_id":1,"id":7}"#,
         ] {
             assert!(
                 validator.is_valid(&serde_json::from_str(request).unwrap()),
@@ -3499,9 +4099,10 @@ mod integration_tests {
         );
     }
 
-    /// COP-121: a real server whose status snapshot and chat log the test
-    /// can reach, with one authenticated client past its `hello`.
-    use super::tests::{chat_entry, published_status};
+    /// COP-121: a real server whose status snapshot and chat log (and, for
+    /// COP-280, file board) the test can reach, with one authenticated
+    /// client past its `hello`.
+    use super::tests::{chat_entry, file_summary, published_status};
 
     async fn start_chat_server() -> (
         tokio_tungstenite::WebSocketStream<
@@ -3510,6 +4111,7 @@ mod integration_tests {
         mpsc::Receiver<HostEvent>,
         Arc<tokio::sync::Mutex<WsStatus>>,
         Arc<Mutex<ChatLog>>,
+        Arc<Mutex<FileBoard>>,
     ) {
         use futures_util::StreamExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3518,6 +4120,7 @@ mod integration_tests {
         let mut events = server.take_event_rx().unwrap();
         let status = server.status();
         let chat_log = server.chat_log();
+        let file_board = server.file_board();
         tokio::spawn(async move {
             server.run_with_listener(listener).await.unwrap();
         });
@@ -3531,7 +4134,7 @@ mod integration_tests {
         expect_connected(&mut events).await;
         let hello = ws.next().await.unwrap().unwrap();
         assert!(hello.to_text().unwrap().contains(r#""type":"hello""#));
-        (ws, events, status, chat_log)
+        (ws, events, status, chat_log, file_board)
     }
 
     async fn chat_reply(
@@ -3553,7 +4156,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn chat_request_becomes_a_chat_send_event() {
-        let (mut ws, mut events, status, _) = start_chat_server().await;
+        let (mut ws, mut events, status, _, _) = start_chat_server().await;
         *status.lock().await = published_status(true, Some(true));
         let reply = chat_reply(&mut ws, r#"{"type":"chat","text":"hi","id":9}"#).await;
         assert_eq!(reply, serde_json::json!({"type":"ack","id":9}));
@@ -3565,7 +4168,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn refused_chat_gets_an_error_with_its_id_and_no_event() {
-        let (mut ws, mut events, status, _) = start_chat_server().await;
+        let (mut ws, mut events, status, _, _) = start_chat_server().await;
         let reply = chat_reply(&mut ws, r#"{"type":"chat","text":"   ","id":13}"#).await;
         assert_eq!(
             reply,
@@ -3590,7 +4193,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn chat_history_is_answered_from_the_shared_log() {
-        let (mut ws, mut events, _, chat_log) = start_chat_server().await;
+        let (mut ws, mut events, _, chat_log, _) = start_chat_server().await;
         {
             let mut log = chat_log.lock().unwrap();
             log.push(chat_entry(1, ChatState::Delivered));
@@ -3613,6 +4216,145 @@ mod integration_tests {
             }
             other => panic!("expected chat_history, got {other:?}"),
         }
+        expect_no_event(&mut events).await;
+    }
+
+    /// COP-280: `status.files` mirrors the shared board, and is absent when
+    /// the board is empty.
+    #[tokio::test]
+    async fn status_lists_live_file_transfers() {
+        let (mut ws, mut events, status, _, file_board) = start_chat_server().await;
+        *status.lock().await = published_status(true, Some(true));
+        let reply = chat_reply(&mut ws, r#"{"type":"status","id":8}"#).await;
+        assert!(reply.get("files").is_none(), "{reply}");
+        {
+            let mut board = file_board.lock().unwrap();
+            board.upsert(file_summary(
+                4,
+                FileDirection::In,
+                FileTransferState::Offered,
+            ));
+            board.upsert(FileSummary {
+                bytes: 5,
+                ..file_summary(1, FileDirection::Out, FileTransferState::Accepted)
+            });
+        }
+        let reply = chat_reply(&mut ws, r#"{"type":"status","id":9}"#).await;
+        assert_eq!(reply["id"], 9);
+        let message: WsServerMessage = serde_json::from_value(reply).unwrap();
+        match message {
+            WsServerMessage::Status { files, .. } => {
+                assert_eq!(files, file_board.lock().unwrap().snapshot());
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[0].transfer_id, 1);
+                assert_eq!(files[0].bytes, 5);
+                assert_eq!(files[1].transfer_id, 4);
+                assert_eq!(files[1].state, FileTransferState::Offered);
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+        expect_no_event(&mut events).await;
+    }
+
+    /// COP-280: once the board shows the offer accepted, a second
+    /// `file_accept` gets an error and no event.
+    #[tokio::test]
+    async fn a_second_answer_gets_an_error() {
+        let (mut ws, mut events, _, _, file_board) = start_chat_server().await;
+        file_board.lock().unwrap().upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Offered,
+        ));
+        let reply = chat_reply(&mut ws, r#"{"type":"file_accept","transfer_id":4,"id":5}"#).await;
+        assert_eq!(reply, serde_json::json!({"type":"ack","id":5}));
+        match events.recv().await.unwrap() {
+            HostEvent::FileAccept { transfer_id, .. } => assert_eq!(transfer_id, 4),
+            other => panic!("expected FileAccept, got {other:?}"),
+        }
+        file_board.lock().unwrap().upsert(file_summary(
+            4,
+            FileDirection::In,
+            FileTransferState::Accepted,
+        ));
+        let reply = chat_reply(&mut ws, r#"{"type":"file_accept","transfer_id":4,"id":6}"#).await;
+        assert_eq!(
+            reply,
+            serde_json::json!({"type":"error","message":"No file offer with transfer_id 4 is waiting","id":6})
+        );
+        let reply = chat_reply(&mut ws, r#"{"type":"file_decline","transfer_id":4,"id":7}"#).await;
+        assert_eq!(
+            reply["message"],
+            "No file offer with transfer_id 4 is waiting"
+        );
+        expect_no_event(&mut events).await;
+    }
+
+    /// COP-280: the four file requests reach the daemon as host events once
+    /// their checks pass, and a refused one gets an error with its id.
+    #[tokio::test]
+    async fn file_requests_become_host_events() {
+        let (mut ws, mut events, status, _, file_board) = start_chat_server().await;
+        *status.lock().await = published_status(true, Some(true));
+        let reply = chat_reply(
+            &mut ws,
+            r#"{"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}"#,
+        )
+        .await;
+        assert_eq!(reply, serde_json::json!({"type":"ack","id":20}));
+        match events.recv().await.unwrap() {
+            HostEvent::FileOffer { name, data, .. } => {
+                assert_eq!(name, "report.txt");
+                assert_eq!(data, b"73 de VK3ABC\n");
+            }
+            other => panic!("expected FileOffer, got {other:?}"),
+        }
+        {
+            let mut board = file_board.lock().unwrap();
+            board.upsert(file_summary(
+                1,
+                FileDirection::Out,
+                FileTransferState::Offered,
+            ));
+            board.upsert(file_summary(
+                4,
+                FileDirection::In,
+                FileTransferState::Offered,
+            ));
+        }
+        let reply = chat_reply(
+            &mut ws,
+            r#"{"type":"file_offer","name":"b.txt","data":"NzMgZGUgVkszQUJDCg==","id":21}"#,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            serde_json::json!({"type":"error","message":coppa_protocol::app_file::file_reason::OUTGOING_BUSY,"id":21})
+        );
+        let reply = chat_reply(
+            &mut ws,
+            r#"{"type":"file_offer","name":"c.txt","data":"","id":22}"#,
+        )
+        .await;
+        assert_eq!(reply["message"], "The file is empty");
+        expect_no_event(&mut events).await;
+        let reply = chat_reply(&mut ws, r#"{"type":"file_decline","transfer_id":4,"id":6}"#).await;
+        assert_eq!(reply, serde_json::json!({"type":"ack","id":6}));
+        match events.recv().await.unwrap() {
+            HostEvent::FileDecline { transfer_id, .. } => assert_eq!(transfer_id, 4),
+            other => panic!("expected FileDecline, got {other:?}"),
+        }
+        let reply = chat_reply(&mut ws, r#"{"type":"file_cancel","transfer_id":1,"id":7}"#).await;
+        assert_eq!(reply, serde_json::json!({"type":"ack","id":7}));
+        match events.recv().await.unwrap() {
+            HostEvent::FileCancel { transfer_id, .. } => assert_eq!(transfer_id, 1),
+            other => panic!("expected FileCancel, got {other:?}"),
+        }
+        let reply = chat_reply(&mut ws, r#"{"type":"file_cancel","transfer_id":9,"id":8}"#).await;
+        assert_eq!(
+            reply["message"],
+            "No file transfer with transfer_id 9 is in progress"
+        );
         expect_no_event(&mut events).await;
     }
 

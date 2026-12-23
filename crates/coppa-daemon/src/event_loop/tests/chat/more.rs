@@ -14,23 +14,6 @@ fn letters(len: usize, seed: u32) -> String {
         .collect()
 }
 
-/// One stop-and-wait round: A's frame reaches B, B's ACK reaches A. Returns
-/// false when A had nothing in flight.
-async fn relay_round(p: &mut ChatPair) -> bool {
-    if p.a.session_link.as_ref().unwrap().tx.in_flight() == 0 {
-        return false;
-    }
-    let frame = take_leg(&mut p.a_out, "A's session frame");
-    p.a.handle_ptt_change(false).await;
-    unstick_decoder(&mut p.b);
-    p.b.decode_and_dispatch_audio(&frame).await;
-    let ack = take_leg(&mut p.b_out, "B's ACK");
-    p.b.handle_ptt_change(false).await;
-    unstick_decoder(&mut p.a);
-    p.a.decode_and_dispatch_audio(&ack).await;
-    true
-}
-
 #[tokio::test]
 async fn chat_spanning_two_segments_is_receipted_after_the_last_ack() {
     let one_codeword = |c: &mut DaemonConfig| c.session.max_codewords_per_frame = 1;
