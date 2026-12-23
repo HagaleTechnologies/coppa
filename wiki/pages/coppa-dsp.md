@@ -7,8 +7,8 @@ maintainer: agent
 sources:
   - crates/coppa-dsp/**
 verified:
-  commit: 56361d6
-  date: 2026-10-28
+  commit: ed44fd6
+  date: 2026-12-23
 links:
   - overview
   - coppa-dsp-skimmer-interface
@@ -23,7 +23,7 @@ repo consumes it directly for FFT and filtering (see [[coppa-dsp-skimmer-interfa
 The crate provides six modules:
 - `fft::FftProcessor` — FFT/IFFT via `rustfft`-backed helpers with plan caching
 - `fir` — windowed-sinc FIR design (`design_bandpass`, `design_hilbert`) and
-  filtering (`Fir`, `StreamingFir`)
+  filtering (`Fir`, `StreamingFir`, `DecimatingFir`)
 - `filter::RrcFilter` — root-raised-cosine FIR pulse shaping
 - `agc::AdaptiveAgc` — block-adaptive, asymmetric attack/release
 - `carrier_recovery::CostasLoop` — Costas carrier recovery
@@ -32,6 +32,18 @@ The crate provides six modules:
 The 601-tap bandpasses on the waveform's TX/RX paths and the test SSB filter
 are built from `design_bandpass` inside `coppa-codec`, `coppa-protocol` and
 `coppa-channel`. The crate has no resampler and no IIR filter.
+
+`Fir::filter_block` has two paths (COP-284). A filter of 64 or more taps, given
+a long block (at least 1,748 samples for 601 taps) of finite samples with a
+peak in `[1e-25, 1e25]`, runs FFT overlap-save, two real blocks per complex
+transform. Its output is within `1e-5` of the input peak of the direct sum,
+not bit-identical (measured at most about 2e-6). Every other block, including
+any block holding a NaN or infinity, gets an exact register-tiled direct form,
+bit for bit the old scalar loop. `StreamingFir` and `DecimatingFir` use the
+same exact tiling and stay bit-identical, which the sync detector and the
+locked COP-191 floor sweeps (through `VirtualCable`) rely on. The accuracy
+contract is in the `filter_block` doc comment; the measurements are in
+`docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
 
 All operations are on `f32` or `Complex<f32>`. There is no internal state shared
 across threads; callers own and pass their own state structs.

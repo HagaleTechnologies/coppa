@@ -312,7 +312,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:571fcce6275f5b9c1263d33c8bd5117af489d97c62bec2dd1f63ab8e475e23a6",
+      "hash": "sha256:79fa200b0dc7795ac844e8f8332f92884a058810c913e8dbd31fb09266c8e2fa",
       "id": "coppa-dsp",
       "kind": "subsystem",
       "links": [
@@ -327,8 +327,8 @@
       ],
       "status": "current",
       "title": "How does coppa-dsp work and what does it expose?",
-      "verified_commit": "56361d6",
-      "verified_date": "2026-10-28",
+      "verified_commit": "ed44fd6",
+      "verified_date": "2026-12-23",
       "visibility": "public"
     },
     {
