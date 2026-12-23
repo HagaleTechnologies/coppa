@@ -244,3 +244,25 @@ fade_protection = "accept"
 # idle_timeout_s = 120
 # Max frames per TX turn before yielding (default 4) -- not yet a real key
 # max_frames_per_turn = 4
+
+# --- Received-audio recording (COP-278) ---
+# Records exactly what the receiver is fed (48 kHz mono, 16-bit WAV) and a
+# JSON-lines decode log with the same name, so a failed contact can be
+# replayed with `coppa rx` and attached to a field report. Off by default.
+# Recordings can contain other stations' traffic: files are created
+# owner-only (mode 600) and are never uploaded. Changes need a restart.
+[recording]
+enabled = false
+# Absolute path. coppad creates it (mode 700) when it is missing. Under the
+# packaged systemd unit, also add ReadWritePaths= for it (docs/OPERATING.md,
+# "Recording received audio").
+directory = ""
+# Upper bound on all recordings in `directory`, in decimal megabytes
+# (1 MB = 1,000,000 bytes), counting both files of every pair. The oldest
+# recordings are deleted first, and only files coppad named itself. One
+# pair is at most half of this.
+max_total_mb = 1000
+# Start a new pair after this many minutes of audio (1-60). A pair also
+# ends when a connected session ends. 10 minutes is 57.6 MB; 3 keeps each
+# WAV under GitHub's 25 MB attachment limit.
+max_file_minutes = 10

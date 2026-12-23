@@ -1,7 +1,8 @@
 //! Coppa daemon library: the `coppad` event loop and the components it runs
 //! (config, logging, audio output, level metering, PTT guardian, TX chunking,
-//! VARA wiring, ARDOP wiring, startup report), shared with the `coppad`
-//! binary and `coppa-cli`. The KISS TNC (`tnc`) needs the `kiss-tnc` feature,
+//! VARA wiring, ARDOP wiring, startup report, received-audio recording
+//! (`recording`, COP-278)), shared with the `coppad` binary and `coppa-cli`.
+//! The KISS TNC (`tnc`) needs the `kiss-tnc` feature,
 //! the spectrum stream (`spectrum`) needs `websocket`, and the ARDOP host
 //! wiring (`ardop_wiring`) needs `ardop`; none is on by default.
 
@@ -22,6 +23,7 @@ pub mod level_meter;
 pub mod logging;
 pub mod mdns;
 pub mod ptt_guardian;
+pub mod recording;
 mod session_fragments;
 mod session_outer;
 pub mod signals;

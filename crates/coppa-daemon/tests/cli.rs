@@ -794,7 +794,14 @@ fn print_default_config_prints_only_the_default_toml() {
     let printed = out.stdout;
 
     assert!(printed.ends_with("\n") && !printed.ends_with("\n\n"));
-    for section in ["[audio]", "[radio]", "[host]", "[engine]", "[station_id]"] {
+    for section in [
+        "[audio]",
+        "[radio]",
+        "[host]",
+        "[engine]",
+        "[station_id]",
+        "[recording]",
+    ] {
         assert!(printed.contains(section), "missing {section}:\n{printed}");
     }
     for line in [
@@ -808,6 +815,7 @@ fn print_default_config_prints_only_the_default_toml() {
         "id_interval_secs = 540",
         "ptt_guardian = true",
         "fade_protection = \"accept\"",
+        "max_file_minutes = 10",
     ] {
         assert!(printed.contains(line), "missing {line:?}:\n{printed}");
     }

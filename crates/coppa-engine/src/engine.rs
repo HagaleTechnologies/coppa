@@ -9,7 +9,7 @@ use coppa_protocol::compression::huffman::HuffmanCodec;
 use coppa_protocol::compression::lz4::{lz4_compress, lz4_decompress};
 use coppa_protocol::cp_negotiator::CpMode;
 use coppa_protocol::modem::floor::{FloorFrame, FloorStream};
-use coppa_protocol::modem::streaming::StreamingReceiver;
+use coppa_protocol::modem::streaming::{FailedFrame, StreamingReceiver};
 use coppa_protocol::modem::transceiver::{CoppaTransceiver, HarqPolicy, MAX_CODEWORDS};
 
 use std::sync::Arc;
@@ -368,6 +368,23 @@ impl ReceiveHalf {
     /// Decode completed floor PDUs from an audio chunk.
     pub fn push_floor_samples(&mut self, chunk: &[f32]) -> Vec<Vec<u8>> {
         self.floor_stream.push(chunk)
+    }
+
+    /// COP-278: pass-through of [`StreamingReceiver::take_failed_frames`],
+    /// the frames whose header decoded and whose full decode failed since the
+    /// last call, oldest first. Independent of
+    /// [`CoppaCore::take_failed_headers`]' queue.
+    pub fn take_failed_frames(&mut self) -> Vec<FailedFrame> {
+        self.streaming.take_failed_frames()
+    }
+
+    /// COP-278: pass-through of [`StreamingReceiver::samples_pushed`], the
+    /// samples fed to this half's streaming receiver since it was built: the
+    /// end of the coordinate [`StreamFrame::frame_start`] and
+    /// [`FailedFrame::frame_start`] use. A chunk the squelch rejects is not
+    /// fed to the receiver and is not counted.
+    pub fn samples_pushed(&self) -> u64 {
+        self.streaming.samples_pushed()
     }
 }
 
@@ -801,6 +818,17 @@ impl CoppaCore {
         self.receive
             .as_mut()
             .map_or_else(Vec::new, |rx| rx.streaming.take_failed_headers())
+    }
+
+    /// COP-278: pass-through of [`StreamingReceiver::take_failed_frames`],
+    /// the frames whose header decoded and whose full decode failed since
+    /// the last call, oldest first. Empty while the receive half is taken out
+    /// (read [`ReceiveHalf::take_failed_frames`] then). A rebuild drops the
+    /// backlog.
+    pub fn take_failed_frames(&mut self) -> Vec<FailedFrame> {
+        self.receive
+            .as_mut()
+            .map_or_else(Vec::new, |rx| rx.streaming.take_failed_frames())
     }
 
     /// COP-168: pass-through of
@@ -1259,6 +1287,138 @@ mod tests {
         let frames = core.push_samples(&samples);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].payload.as_ref().unwrap(), b"new profile");
+    }
+
+    /// COP-278 fixture: a level-1, 39-byte frame behind 4,800 zero samples
+    /// with its last 70 percent zeroed (the header survives, the payload does
+    /// not), then 13,000 zeros.
+    fn damaged_frame_stream(core: &CoppaCore) -> Vec<f32> {
+        let payload: Vec<u8> = (0..39u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(1))
+            .collect();
+        let mut frame = core.encode_bytes_at_level(&payload, 1).unwrap();
+        let keep = frame.len() * 3 / 10;
+        frame[keep..].fill(0.0);
+        let mut stream = vec![0.0f32; 4_800];
+        stream.extend_from_slice(&frame);
+        stream.extend(std::iter::repeat_n(0.0f32, 13_000));
+        stream
+    }
+
+    /// COP-278 (AC16): a taken receive half reports its failed frames and
+    /// its sample count; the core reads nothing while the half is out, and
+    /// nothing after it returns, because the half was already drained.
+    #[test]
+    fn receive_half_hands_over_failed_frames_and_samples_pushed() {
+        let mut core = CoppaCore::new();
+        let stream = damaged_frame_stream(&core);
+        let mut half = core.take_receive().unwrap();
+        let mut frames = Vec::new();
+        for chunk in stream.chunks(960) {
+            frames.extend(half.push_samples(chunk));
+        }
+        assert!(frames.is_empty(), "the damaged frame must not decode");
+        assert_eq!(half.samples_pushed(), stream.len() as u64);
+        assert!(
+            core.take_failed_frames().is_empty(),
+            "empty while the half is taken out"
+        );
+        let failed = half.take_failed_frames();
+        assert_eq!(failed.len(), 1, "one failed frame: {failed:?}");
+        assert_eq!(failed[0].header.speed_level, 1);
+        assert_eq!(failed[0].header.payload_len, 39);
+        assert!(failed[0].snr_db.is_some_and(f32::is_finite));
+        assert!(failed[0].frame_start < half.samples_pushed());
+        core.put_receive(half);
+        assert!(
+            core.take_failed_frames().is_empty(),
+            "already drained from the half"
+        );
+
+        // Resident again, the core reports a new failure itself.
+        assert!(core.push_samples(&stream).is_empty());
+        let failed = core.take_failed_frames();
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(
+            failed[0].kind,
+            crate::FrameFailureKind::LdpcNotConverged | crate::FrameFailureKind::CrcMismatch
+        ));
+    }
+
+    /// COP-278 (AC16, Decision 3): `stream_pos - (samples_pushed -
+    /// frame_start)` places each frame on the caller's stream, exactly before
+    /// a receiver rebuild and within 48 samples (1 ms) after one, against a
+    /// reference core that decoded the whole stream without a rebuild.
+    #[test]
+    fn frame_offsets_map_onto_the_stream_across_a_rebuild() {
+        const TOLERANCE: u64 = 48;
+        let encoder = CoppaCore::new();
+        // Deterministic low-level noise (xorshift32, about -60 dBFS).
+        let mut state = 0x2545_F491u32;
+        let mut noise = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32 - 0.5) * 0.002
+        };
+        let levels = [2u8, 4, 1, 3];
+        let mut stream: Vec<f32> = Vec::new();
+        let mut frame_ends = Vec::new();
+        for (i, &level) in levels.iter().enumerate() {
+            stream.extend((0..20_000 + 1_000 * i).map(|_| noise()));
+            let payload = format!("COP-278 frame {i} at level {level}");
+            for s in encoder
+                .encode_bytes_at_level(payload.as_bytes(), level)
+                .unwrap()
+            {
+                stream.push(s + noise());
+            }
+            frame_ends.push(stream.len() as u64);
+        }
+        stream.extend((0..20_000).map(|_| noise()));
+        // Rebuild in the gap between the second and third frame.
+        let rebuild_at = frame_ends[1] + 10_000;
+
+        // Reference: one receiver, no rebuild, the same chunking.
+        let mut reference = CoppaCore::new();
+        let mut expected = Vec::new();
+        for chunk in stream.chunks(960) {
+            expected.extend(reference.push_samples(chunk));
+        }
+        assert_eq!(expected.len(), 4, "the reference decodes all four frames");
+
+        let mut core = CoppaCore::new();
+        let mut stream_pos = 0u64;
+        let mut rebuilt = false;
+        let mut mapped: Vec<(Vec<u8>, u64)> = Vec::new();
+        for chunk in stream.chunks(960) {
+            if !rebuilt && stream_pos >= rebuild_at {
+                core.set_speed_level(3).unwrap();
+                rebuilt = true;
+            }
+            let mut half = core.take_receive().unwrap();
+            let frames = half.push_samples(chunk);
+            stream_pos += chunk.len() as u64;
+            for f in frames {
+                let offset = stream_pos - (half.samples_pushed() - f.frame_start);
+                mapped.push((f.payload.unwrap(), offset));
+            }
+            core.put_receive(half);
+        }
+        assert!(rebuilt);
+        assert_eq!(mapped.len(), 4, "all four frames decode across the rebuild");
+        for (i, (want, (payload, offset))) in expected.iter().zip(&mapped).enumerate() {
+            assert_eq!(want.payload.as_ref().unwrap(), payload, "frame {i} order");
+            let diff = offset.abs_diff(want.frame_start);
+            if i < 2 {
+                assert_eq!(diff, 0, "frame {i} before the rebuild maps exactly");
+            } else {
+                assert!(
+                    diff <= TOLERANCE,
+                    "frame {i} after the rebuild maps within {TOLERANCE} samples, off by {diff}"
+                );
+            }
+        }
     }
 
     /// COP-258 (AC5): every moved synchronous entry point produces the same
