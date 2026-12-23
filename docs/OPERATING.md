@@ -46,6 +46,7 @@ INFO coppad: PTT method="rigctld 127.0.0.1:4532" active=rigctld state="released"
 | | `active` | The backend actually in control: `none`, `vox`, `rigctld`, `serial`, `gpio` or `cm108`. An unreachable rigctld shows `active=none`. |
 | | `state` | `released` (the startup release succeeded), `release failed: <error>`, or `not controlled` (none, VOX, or an unreachable rigctld, where coppad drives no PTT line). |
 | | `guardian` | `running, pid <n>`, `failed to start: <error>`, `off ([radio] ptt_guardian = false)`, or `not used`. See [The PTT guardian](#the-ptt-guardian). |
+| `Recording received audio` | `directory`, `file`, `max_total_mb`, `max_file_minutes` | Only with `[recording] enabled = true`. The recording directory, the name of the first WAV file, and the two limits. Nothing is logged when recording is off. See [Recording received audio](#recording-received-audio). |
 
 The `PTT` line is a WARN when PTT keeps the daemon from calling itself ready.
 `--log-level warn` hides the INFO summary lines but not the WARN ones. Set
@@ -320,7 +321,7 @@ key until a restart:
 | `[session] max_codewords_per_frame` | the next frame |
 | `[host] sessionless_tx_enabled` | the next host send |
 
-Restart-only: all of `[audio]`; `[host]` ports, `bind_address`, every
+Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_address`, every
 `*_enabled` switch, `websocket_token`, `websocket_allowed_origins`,
 `mdns_enabled`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
 `frequency_hz`, `band`; `[engine] profile`, `arq_enabled`,
@@ -467,6 +468,271 @@ operator dashboard at `GET /` on the WebSocket port draws it as a meter. See
 | `state` | `ok`, `clipping` or `underdrive` (RX, after this window, using the thresholds above). TX is only ever `ok` or `clipping` |
 | `duration_ms` | Audio span the reading covers |
 | `timestamp_ms` | Wall-clock time the message was sent (Unix epoch, ms) |
+
+## Recording received audio
+
+coppad can record what its receiver hears, so a failed contact can be
+replayed with `coppa rx` and attached to a field report (COP-278). Recording
+is off by default and is not available in `coppad --tnc` mode. coppad never
+uploads a recording.
+
+### What is recorded
+
+Each recording is a pair of files with the same name:
+
+- A WAV file, 48 kHz, mono, 16-bit PCM. It holds exactly the samples the
+  receiver is fed, in the order it gets them. That includes audio coppad held
+  back while a slow decode ran.
+- A JSON-lines decode log (`.jsonl`) that places every frame on the WAV's
+  timeline.
+
+The tap is the receiver's input, not the sound card, because a replay must
+see what the receiver saw. When the input ring overflows, the lost samples
+are missing from both the receiver and the WAV, and a `ring_overflow` line
+marks the place. The 16-bit conversion is the one `coppa-audio` uses, and
+`coppa rx` reads it back as the same frames.
+
+This station's own transmit spans are marked, not muted. The WAV keeps the
+audio received while keyed, and the log brackets each span with a `tx_on`
+line and a `tx_off` line. The receiver keeps decoding while keyed, so a
+muted WAV would no longer replay to the frames the log lists. The marks are
+accurate to within one input ring drain (`[audio] buffer_size` samples).
+
+### Settings
+
+```toml
+[recording]
+enabled = true
+directory = "/var/lib/coppa/recordings"
+max_total_mb = 1000
+max_file_minutes = 10
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns recording on. |
+| `directory` | `""` | Absolute path, required when `enabled = true`. coppad creates it when it is missing (mode 700 on Unix) and leaves an existing directory's mode alone. |
+| `max_total_mb` | `1000` | Upper bound on all recordings in `directory`, in decimal megabytes (1 MB = 1,000,000 bytes), counting both files of every pair. At least 1. One pair is at most half of this. |
+| `max_file_minutes` | `10` | Start a new pair after this many minutes of audio, 1-60. Ten minutes of WAV is 57.6 MB. 3 keeps each WAV under GitHub's 25 MB attachment limit. |
+
+All four keys are restart-only. Startup checks the ranges even when
+recording is off, so an out-of-range value stops coppad either way.
+
+### File names and when a new pair starts
+
+```
+$ sudo ls -l /var/lib/coppa/recordings
+-rw------- 1 coppa coppa 57600044 Dec 22 17:25 coppa-rx-20261222T171500Z-000001.wav
+-rw------- 1 coppa coppa    61417 Dec 22 17:25 coppa-rx-20261222T171500Z-000001.jsonl
+-rw------- 1 coppa coppa 21504044 Dec 22 17:29 coppa-rx-20261222T172500Z-000002.wav
+-rw------- 1 coppa coppa    18833 Dec 22 17:29 coppa-rx-20261222T172500Z-000002.jsonl
+```
+
+A name is `coppa-rx-<UTC start>-<sequence>.wav` or `.jsonl`. The UTC start
+has the form `YYYYMMDDTHHMMSSZ`, and the sequence has 6 or more digits. The
+sequence continues from the highest one already in the directory, so the
+order survives a restart and a clock that was wrong until NTP set it. Sort by
+sequence, not by time stamp.
+
+A pair ends, and the next one starts, for one of these reasons. The log's
+last line names it.
+
+| `reason` | When |
+|---|---|
+| `session_end` | A connected session ended. |
+| `max_minutes` | The pair holds `max_file_minutes` of audio. |
+| `max_size` | The pair reached half of `max_total_mb`. |
+| `shutdown` | coppad stopped. |
+
+A session-end or minute roll waits until the receiver has decoded all the
+audio before it, so a frame is logged in the file that holds it. A size roll
+happens at once. The WAV header is rewritten every second of audio and the
+log is flushed after every line, so a file cut short by a crash still opens
+and holds all but about its last second. It has no `end` line.
+
+### Disk budget
+
+Before it opens a pair, coppad deletes the oldest closed pairs, lowest
+sequence first, until the closed pairs plus one full pair fit in
+`max_total_mb`. So the recordings in the directory never exceed
+`max_total_mb`. Recordings left by an earlier run count, and are pruned at
+startup.
+
+coppad counts and deletes only regular files whose whole name matches the
+pattern above. It never touches other files or symlinks, and they do not
+count against the budget, so leave room for them on the disk.
+
+### Permissions and privacy
+
+Recordings can contain other stations' traffic. On Unix, coppad creates the
+files with mode 600 (owner only) and a missing directory with mode 700. On
+Windows the files take the directory's default ACL. The decode log carries
+each payload's length and CRC-32, never the payload bytes, so a log pasted
+into an issue does not expose message text. The WAV is the full record.
+
+### Under the packaged systemd unit
+
+`contrib/coppad.service` sets `ProtectSystem=strict`, so coppad cannot write
+the recording directory until a drop-in allows it. Create the directory
+first, because systemd refuses to start a unit whose `ReadWritePaths=`
+target is missing:
+
+```bash
+sudo install -d -o coppa -g coppa -m 700 /var/lib/coppa/recordings
+sudo systemctl edit coppad
+```
+
+In the editor, add:
+
+```ini
+[Service]
+ReadWritePaths=/var/lib/coppa/recordings
+```
+
+Set `[recording]` in `/etc/coppa/coppad.toml`, then restart and check:
+
+```bash
+sudo systemctl restart coppad
+journalctl -u coppad -n 20 | grep 'Recording received audio'
+```
+
+### What coppad logs
+
+With `enabled = true`, startup logs one line:
+
+```
+INFO coppa_daemon::event_loop: Recording received audio directory="/var/lib/coppa/recordings" file="coppa-rx-20261222T171500Z-000001.wav" max_total_mb=1000 max_file_minutes=10
+```
+
+Startup refuses a bad `[recording]` section before it opens any hardware,
+and refuses a directory it cannot create or write. coppad then exits 1 with
+one of:
+
+```
+Error: [recording] enabled = true needs [recording] directory set to an absolute path
+Error: [recording] max_total_mb = 0 is not supported; set at least 1
+Error: [recording] max_file_minutes = 61 is outside 1-60
+Error: [recording] directory "/var/lib/coppa/recordings": Read-only file system (os error 30)
+```
+
+Under the systemd unit, `Read-only file system` usually means the
+`ReadWritePaths=` drop-in is missing.
+
+A write that fails after startup, such as a full disk or a removed
+directory, logs exactly one warning. coppad keeps receiving and
+transmitting without recording, and does not retry:
+
+```
+WARN coppa_daemon::event_loop: Recording stopped; coppad keeps running without it. Restart coppad to record again path="/var/lib/coppa/recordings/coppa-rx-20261222T172500Z-000002.wav" error="No space left on device (os error 28)"
+```
+
+Fix the cause, then restart coppad to record again.
+
+### The decode log
+
+One JSON object per line. Every `sample` is an offset in samples into this
+file's WAV; divide by 48,000 for seconds. The first line describes the
+recording and the last line says why the file ended. An example, with
+made-up values:
+
+```json
+{"event":"start","log_format":1,"coppad_version":"0.18.0","git_sha":"eb4f0aed5be6","profile":"HF_STANDARD","band":"hf","cp_mode":"long","sample_rate":48000,"channels":1,"bits_per_sample":16,"started_utc":"2026-12-22T17:15:00Z","wav":"coppa-rx-20261222T171500Z-000001.wav","seq":1,"tx_audio":"marked"}
+{"event":"frame","sample":5070,"level":2,"snr_db":25.4,"cfo_hz":0.02,"payload_len":11,"payload_crc32":"0db35d7b"}
+{"event":"tx_on","sample":60000}
+{"event":"tx_off","sample":88000}
+{"event":"frame","sample":91829,"level":4,"snr_db":27.1,"cfo_hz":0.04,"payload_len":150,"payload_crc32":"10709edd"}
+{"event":"frame_failed","sample":120270,"level":1,"seq":0,"codewords":1,"payload_len":39,"kind":"ldpc_not_converged","snr_db":8.3,"cfo_hz":0.01}
+{"event":"frame","sample":152102,"level":1,"snr_db":25.4,"cfo_hz":0.02,"payload_len":40,"payload_crc32":"a6b215fd"}
+{"event":"ring_overflow","sample":200000,"dropped":3328}
+{"event":"gap","sample":230000,"samples":96000,"reason":"queue_full"}
+{"event":"frame","sample":241325,"level":3,"snr_db":27.8,"cfo_hz":0.05,"payload_len":100,"payload_crc32":"e5cbe543"}
+{"event":"receiver","sample":250000,"band":"hf","cp_mode":"short"}
+{"event":"floor_frame","sample_end":398400,"payload_len":21,"payload_crc32":"5b1f0c2a"}
+{"event":"end","sample":4800000,"reason":"session_end"}
+```
+
+| `event` | Meaning |
+|---|---|
+| `start` | Always line 1: `coppad_version`, `git_sha`, `profile` (`[engine] profile`, the name `coppa rx --profile` takes), `band` (`hf`/`vhf`), `cp_mode` (`long`/`short`), `sample_rate`, `channels`, `bits_per_sample`, `started_utc`, the paired `wav` name, `seq`, and `tx_audio: "marked"`. |
+| `frame` | An OFDM frame the daemon decoded: preamble-anchor offset, speed level, S/N and CFO as `coppa rx` reports them, payload length and CRC-32 (zlib/ISO-HDLC) of the payload bytes. Never the payload itself. A frame whose compressed payload failed to decompress has `"payload_len":0,"payload_crc32":null,"decompress_error":true`. |
+| `frame_failed` | A frame whose protected header decoded but whose full decode failed: offset, the header's `level`, `seq`, `codewords` and `payload_len`, `kind` (`ldpc_not_converged`, `crc_mismatch`, `header_corrupt` or `sync_failed`), `snr_db` (the equalizer's estimate before FEC, `null` when the full-frame resync found nothing), `cfo_hz`. Candidates whose header never decoded are not logged. |
+| `floor_frame` | A floor-waveform PDU (COP-190). Only `sample_end` (where decoding finished) is known; `coppa rx` does not decode floor frames. |
+| `tx_on`, `tx_off` | This station keyed or unkeyed PTT. The audio in between is kept, not muted. Accurate to within one input-ring drain (`[audio] buffer_size` samples). |
+| `ring_overflow` | The input ring dropped `dropped` samples before coppad read them. Neither the receiver nor the WAV has them; the WAV is joined at that point, exactly as the receiver saw it. |
+| `gap` | The recorder's queue was full, so `samples` samples were dropped from the recording only. The receiver did see them; the WAV holds that many zero samples there, so later offsets stay right. |
+| `receiver` | The receiver switched band or CP mode from this offset on. |
+| `end` | Last line of a closed file: samples in the WAV and `reason` (`session_end`, `max_minutes`, `max_size`, `shutdown`). A file cut short by a crash has no `end` line. |
+
+A negative `sample` means the frame began in the previous file (it
+straddled a roll) and cannot be replayed from this file alone.
+
+### Replaying a recording
+
+Take the `profile` from the log's first line and pass it to `coppa rx`:
+
+```
+$ coppa rx --json --profile HF_STANDARD coppa-rx-20261222T171500Z-000001.wav
+{"payload_text":"hello coppa","payload_hex":"68656c6c6f20636f707061","snr_db":25.356123,"cfo_hz":0.020992786,"frame_start":5070,"speed_level":2}
+...
+```
+
+`coppa rx` prints one line per frame it decodes. `frame_start` equals the
+log's `sample`, `speed_level` equals `level`, and the CRC-32 of the
+`payload_hex` bytes equals `payload_crc32`:
+
+```bash
+python3 -c 'import zlib; print(format(zlib.crc32(bytes.fromhex("68656c6c6f20636f707061")), "08x"))'
+# 0db35d7b
+```
+
+A recording with no decodable frame makes `coppa rx` exit 1 with
+`no frames decoded from ...`. That is expected for a contact that failed
+completely; the `frame_failed` lines still say what the receiver heard.
+Some frames do not replay: spans received in short-CP mode, floor frames,
+frames that straddle a roll, and frames that decoded only by combining with
+a copy in an earlier file. `docs/LIMITATIONS.md`, "COP-278 received-audio
+recording", lists them.
+
+### Attaching a recording to a field report
+
+The field-report issue form has an optional `Recording of the failure`
+field. To fill it:
+
+1. Find the pair whose time covers the failure. The UTC stamp in a name is
+   when that pair started, and its `end` line's `sample` divided by 48,000
+   is how many seconds it holds. `frame_failed` lines mark frames the
+   receiver heard but could not decode:
+
+   ```bash
+   sudo ls -l /var/lib/coppa/recordings
+   sudo grep -rl frame_failed /var/lib/coppa/recordings
+   ```
+
+2. Copy the pair out as root and take ownership of the copies. The files are
+   mode 600 and owned by `coppa`, so your own user cannot read them in
+   place:
+
+   ```bash
+   sudo cp /var/lib/coppa/recordings/coppa-rx-20261222T172500Z-000002.{wav,jsonl} ~/
+   sudo chown "$USER": ~/coppa-rx-20261222T172500Z-000002.{wav,jsonl}
+   ```
+
+3. Zip the `.wav` and `.jsonl` together. GitHub does not accept a `.jsonl`
+   attachment on its own, and the pair is only useful together:
+
+   ```bash
+   cd ~ && zip coppa-rx-20261222T172500Z-000002.zip coppa-rx-20261222T172500Z-000002.wav coppa-rx-20261222T172500Z-000002.jsonl
+   ```
+
+4. Drag the zip into the form's `Recording of the failure` field. If the
+   field does not take it, attach it in a comment on the issue instead.
+
+5. GitHub refuses an attachment over 25 MB. Upload a larger zip to a file
+   host and paste the link. To keep future files attachable, set
+   `max_file_minutes = 3`.
+
+A recording can contain other stations' traffic. Attach only what you would
+post publicly.
 
 ## Monitoring and discovery
 

@@ -34,6 +34,9 @@ pub struct DaemonConfig {
     /// parameter stays negotiated with the peer; this section holds the
     /// operator-side knobs.
     pub session: SessionConfig,
+    /// Received-audio recording (COP-278): a WAV of what the receiver is fed
+    /// plus a JSON-lines decode log. Off by default; restart-only.
+    pub recording: RecordingConfig,
 }
 
 /// Audio configuration section.
@@ -731,6 +734,44 @@ impl SessionConfig {
     }
 }
 
+/// COP-278: the `[recording]` section. Records exactly what the receiver is
+/// fed (engine rate, mono, 16-bit WAV) plus a JSON-lines decode log with the
+/// same name, written by [`crate::recording::Recorder`]. Every key needs a
+/// restart (none is in [`RELOADABLE_KEYS`]); run mode checks the section with
+/// [`DaemonConfig::check_recording`] whether or not it is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordingConfig {
+    /// Record received audio and the decode log. Off by default.
+    pub enabled: bool,
+    /// Absolute path of the recordings directory. coppad creates it (mode
+    /// 700 on Unix) when it is missing and leaves an existing one as it is.
+    /// Must be set when `enabled = true`.
+    pub directory: String,
+    /// Upper bound on all recordings in `directory`, in decimal megabytes
+    /// (1 MB = 1,000,000 bytes), counting both files of every pair. The
+    /// oldest pairs are deleted first, and only files coppad named itself.
+    /// One pair is at most half of this. At least 1.
+    pub max_total_mb: u64,
+    /// Start a new pair after this many minutes of audio (1-60). A pair also
+    /// ends when a connected session ends.
+    pub max_file_minutes: u32,
+}
+
+/// COP-278: the longest `[recording] max_file_minutes` run mode accepts.
+pub const MAX_RECORDING_FILE_MINUTES: u32 = 60;
+
+impl Default for RecordingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: String::new(),
+            max_total_mb: 1000,
+            max_file_minutes: 10,
+        }
+    }
+}
+
 // Sub-structs have non-trivial defaults (custom port numbers, strings, etc.),
 // so we keep explicit Default impls rather than deriving.
 #[allow(clippy::derivable_impls)]
@@ -743,6 +784,7 @@ impl Default for DaemonConfig {
             engine: EngineSection::default(),
             station_id: StationIdConfig::default(),
             session: SessionConfig::default(),
+            recording: RecordingConfig::default(),
         }
     }
 }
@@ -1233,6 +1275,7 @@ impl DaemonConfig {
         self.check_audio_selectors()?;
         self.check_session()?;
         self.check_station_id()?;
+        self.check_recording()?;
         self.check_websocket_auth()?;
         self.check_websocket_built(cfg!(feature = "websocket"))?;
         self.check_ardop_built(cfg!(feature = "ardop"))?;
@@ -1312,6 +1355,33 @@ impl DaemonConfig {
             "[station_id] cwid_wpm = {wpm} is outside {MIN_CWID_WPM}-{MAX_CWID_WPM}; \
              47 CFR 97.119(b)(1) caps an automatic CW ID at 20 WPM"
         ))
+    }
+
+    /// COP-278: validate the `[recording]` section, naming the key on
+    /// failure. The ranges are checked whether or not recording is enabled;
+    /// the directory only when it is. Called by run mode before any hardware
+    /// or socket is touched; `--check` does not call it. Whether the
+    /// directory is usable is checked later, by `Recorder::start`.
+    pub fn check_recording(&self) -> Result<(), String> {
+        let recording = &self.recording;
+        if recording.enabled && !Path::new(&recording.directory).is_absolute() {
+            return Err(
+                "[recording] enabled = true needs [recording] directory set to an absolute path"
+                    .to_string(),
+            );
+        }
+        if recording.max_total_mb == 0 {
+            return Err(
+                "[recording] max_total_mb = 0 is not supported; set at least 1".to_string(),
+            );
+        }
+        let minutes = recording.max_file_minutes;
+        if !(1..=MAX_RECORDING_FILE_MINUTES).contains(&minutes) {
+            return Err(format!(
+                "[recording] max_file_minutes = {minutes} is outside 1-{MAX_RECORDING_FILE_MINUTES}"
+            ));
+        }
+        Ok(())
     }
 
     /// COP-36: `[audio] buffer_size` sizes the RX and TX audio rings, and a
@@ -3482,6 +3552,132 @@ beacon_interval_secs = 600
         let host = text.split("[host]").nth(1).unwrap();
         assert!(host.contains("# kiss_enabled = true"));
         assert!(host.contains("# kiss_port = 8100"));
+    }
+
+    /// COP-278 (AC14): the example documents every `[recording]` key with
+    /// its default, recording off, and still parses to the defaults.
+    #[test]
+    fn example_config_documents_the_recording_keys() {
+        let text = include_str!("../../../coppad.toml.example");
+        let parsed: DaemonConfig = toml::from_str(text).unwrap();
+        assert_eq!(parsed.recording, RecordingConfig::default());
+        let section = text.split("\n[recording]").nth(1).unwrap();
+        let section = section.split("\n[").next().unwrap();
+        for line in [
+            "enabled = false",
+            "directory = \"\"",
+            "max_total_mb = 1000",
+            "max_file_minutes = 10",
+        ] {
+            assert!(
+                section.lines().any(|l| l.trim() == line),
+                "[recording] in coppad.toml.example lacks {line:?}"
+            );
+        }
+    }
+
+    /// COP-278 (AC14): `[recording]` is off by default, parses, and rejects
+    /// an unknown key by name.
+    #[test]
+    fn recording_section_defaults_off() {
+        let recording = DaemonConfig::default().recording;
+        assert_eq!(
+            recording,
+            RecordingConfig {
+                enabled: false,
+                directory: String::new(),
+                max_total_mb: 1000,
+                max_file_minutes: 10,
+            }
+        );
+        let config: DaemonConfig =
+            toml::from_str("[recording]\nenabled = true\ndirectory = \"/r\"").unwrap();
+        assert!(config.recording.enabled);
+        assert_eq!(config.recording.directory, "/r");
+        assert_eq!(config.recording.max_total_mb, 1000);
+        assert_eq!(config.recording.max_file_minutes, 10);
+        let error = toml::from_str::<DaemonConfig>("[recording]\nmax_total_gb = 1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("max_total_gb"), "{error}");
+    }
+
+    /// COP-278 (AC14): run mode refuses a bad `[recording]` section, naming
+    /// the key.
+    #[test]
+    fn check_recording_names_the_key() {
+        let with = |edit: &dyn Fn(&mut RecordingConfig)| {
+            let mut config = DaemonConfig::default();
+            edit(&mut config.recording);
+            config
+        };
+        type Edit<'a> = &'a dyn Fn(&mut RecordingConfig);
+        let cases: [(Edit, &str); 5] = [
+            (
+                &|r| {
+                    r.enabled = true;
+                    r.directory = String::new();
+                },
+                "[recording] directory",
+            ),
+            (
+                &|r| {
+                    r.enabled = true;
+                    r.directory = "rel/dir".to_string();
+                },
+                "[recording] directory",
+            ),
+            (&|r| r.max_total_mb = 0, "[recording] max_total_mb"),
+            (&|r| r.max_file_minutes = 0, "[recording] max_file_minutes"),
+            (&|r| r.max_file_minutes = 61, "[recording] max_file_minutes"),
+        ];
+        for (edit, key) in cases {
+            let config = with(edit);
+            let error = config.check_for_run().unwrap_err();
+            assert!(error.contains(key), "{error} should name {key}");
+            assert_eq!(config.check_recording().unwrap_err(), error);
+        }
+        assert_eq!(
+            with(&|r| r.max_file_minutes = 61).check_recording(),
+            Err("[recording] max_file_minutes = 61 is outside 1-60".to_string())
+        );
+        assert_eq!(
+            with(&|r| r.max_total_mb = 0).check_recording(),
+            Err("[recording] max_total_mb = 0 is not supported; set at least 1".to_string())
+        );
+        assert_eq!(
+            with(&|r| r.enabled = true).check_recording(),
+            Err(
+                "[recording] enabled = true needs [recording] directory set to an absolute path"
+                    .to_string()
+            )
+        );
+        assert!(DaemonConfig::default().check_for_run().is_ok());
+        let absolute = std::env::temp_dir().join("coppa-recordings");
+        let enabled = with(&|r| {
+            r.enabled = true;
+            r.directory = absolute.to_string_lossy().into_owned();
+            r.max_file_minutes = 60;
+            r.max_total_mb = 1;
+        });
+        assert_eq!(enabled.check_for_run(), Ok(()));
+    }
+
+    /// COP-278 (AC14): a reload keeps the running `[recording]` values and
+    /// lists the changed keys as restart-only.
+    #[test]
+    fn reload_treats_recording_keys_as_restart_only() {
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.recording.enabled = true;
+        file.recording.max_total_mb = 50;
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(
+            plan.restart_required,
+            ["[recording] enabled", "[recording] max_total_mb"]
+        );
+        assert_eq!(plan.effective.recording, running.recording);
     }
 }
 

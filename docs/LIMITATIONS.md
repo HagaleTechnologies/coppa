@@ -789,3 +789,31 @@ stall scenario does (`docs/testing/bpq-session.md`).
 ## COP-262 trusted dispatch
 
 - **Heads the Codex gate's trust guard blocks (fork, untrusted author, draft, unknown input) get only the fast `ci.yml` tier via the native `pull_request` path, not the full suite.** `wait-for-codex.yml` dispatches `ci-full.yml` only for a head in this repository, opened by a trusted author, and not a draft (see `docs/DECISIONS/2026-12-03-codex-gate-trusted-dispatch.md`). manta runs its full suite natively for those PRs (MAN-243 decision D3); coppa deliberately does not, because `ci-full.yml` has no `pull_request` trigger and adding one changes cost, required-check topology and risks the HAG-106/108 double-check-run problem. So full-suite coverage for an outside contribution requires a maintainer's manual `workflow_dispatch` of `ci-full.yml` with the head SHA — the blocked-case comment on the PR says exactly that. The guard is proven only by the mocked pre-merge harness (`tests/codex_gate_trusted_dispatch.rs`), which is the same evidence standard COP-141 set, because a PR that edits this workflow never runs its own change under `pull_request_target`.
+
+## COP-278 received-audio recording
+
+- A frame that straddles a roll (a new pair started while the frame was on
+  the air) is logged in the later file with a negative `sample`. It replays
+  from neither file.
+- A frame that decoded only by HARQ combining with an earlier copy can fail
+  on replay when that copy is in an earlier file, because a replay of one
+  file has nothing to combine it with.
+- After a receiver rebuild (for example a speed level change), the logged
+  `sample` of a later frame can differ from the `frame_start` that `coppa rx`
+  reports by a few samples. The planning probe measured 1 and 10 samples.
+  Offsets before the first rebuild match exactly.
+- Spans received in short-CP mode do not replay, because `coppa rx` has no CP
+  option. A `receiver` line in the log marks where the CP mode changed.
+- Floor frames are logged with only `sample_end`, the position where decoding
+  finished, and `coppa rx` does not decode floor frames.
+- Candidates whose protected header never decoded are not logged, so a frame
+  lost before its header leaves no line. Logging them would log every noise
+  burst.
+- `tx_on`, `tx_off` and `ring_overflow` positions are accurate to one input
+  ring drain (`[audio] buffer_size` samples), not to the sample.
+- No daemon code enables squelch today. If a later change does, the offset
+  mapping must count squelched chunks, or every later `sample` drifts.
+- Owner-only modes (0700 directory, 0600 files) are applied on Unix only.
+  On Windows the files take the directory's default ACL.
+- Recording is not available in TNC mode (`coppad --tnc`), and coppad never
+  uploads recordings.

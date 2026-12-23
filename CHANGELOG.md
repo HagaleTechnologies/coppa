@@ -16,6 +16,22 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-278: coppad can record what its receiver hears. A new `[recording]`
+  section (`enabled`, `directory`, `max_total_mb`, `max_file_minutes`) writes
+  a 48 kHz mono 16-bit WAV and a JSON-lines decode log with the same name,
+  `coppa-rx-<UTC start>-<sequence>.wav` and `.jsonl`. The log lists every
+  decoded frame, every frame whose header decoded but whose payload failed,
+  floor frames, this station's transmit spans and input overflows, each at its
+  offset in the WAV, so `coppa rx --json --profile <profile>` replays the
+  frames the log lists. Recording is off by default; files are owner-only,
+  the directory stays under `max_total_mb`, and a write failure stops
+  recording with one warning while the modem keeps running. Under the packaged
+  systemd unit the directory needs a `ReadWritePaths=` drop-in
+  (`docs/OPERATING.md`, "Recording received audio"). The field-report form
+  gains an optional `Recording of the failure` field. `coppa-protocol` and
+  `coppa-engine` add the additive receive API `FailedFrame`,
+  `FrameFailureKind`, `MAX_FAILED_FRAMES`, `take_failed_frames` and
+  `samples_pushed`.
 - COP-271: coppad answers a connect request from the station it is already
   connected to once the session is 30 s old, so a caller whose station
   crashed can reconnect at once; the host sees `DISCONNECTED`, `PENDING`,

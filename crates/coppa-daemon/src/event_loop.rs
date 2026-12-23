@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use coppa_audio::{AudioRingConsumer, AudioRingProducer};
-use coppa_engine::{CoppaCore, EngineError, OfdmBand, StreamFrame, TransmitHalf};
+use coppa_engine::{CoppaCore, EngineError, FailedFrame, OfdmBand, StreamFrame, TransmitHalf};
 use coppa_host::vara::{
     queue_data, queue_response, DataQueued, Queued, RigCommand, VaraCommand, VaraResponse,
     COMMAND_QUEUE_DEPTH, DATA_QUEUE_DEPTH,
@@ -44,6 +44,7 @@ use crate::audio_output::{
 };
 use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
+use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
 use crate::session_fragments::{self, Identity, Receive};
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
@@ -943,6 +944,40 @@ enum WaitCut {
     Shutdown,
 }
 
+/// What one receive decode job found (COP-278 added `failed` and
+/// `samples_pushed` for the recording log).
+#[derive(Default)]
+struct RxDecodeResult {
+    frames: Vec<StreamFrame>,
+    floor: Vec<Vec<u8>>,
+    failed: Vec<FailedFrame>,
+    /// The receiver's sample count after the job; `None` when no receive
+    /// half was available and nothing was decoded.
+    samples_pushed: Option<u64>,
+}
+
+/// CRC-32 (zlib/ISO-HDLC) of a payload, as the recording log writes it
+/// (COP-278), so a log can be matched to `coppa rx` output without carrying
+/// the payload itself.
+const RECORDING_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+
+/// The recording log's name for a receiver band (COP-278).
+fn band_name(vhf: bool) -> &'static str {
+    if vhf {
+        "vhf"
+    } else {
+        "hf"
+    }
+}
+
+/// The recording log's name for a CP mode (COP-278).
+fn cp_mode_name(mode: CpMode) -> &'static str {
+    match mode {
+        CpMode::LongCp => "long",
+        CpMode::ShortCp => "short",
+    }
+}
+
 /// The main daemon event loop.
 pub struct EventLoop {
     config: DaemonConfig,
@@ -1267,6 +1302,17 @@ pub struct EventLoop {
     /// doc (Finding 1 fix, Phase 4 Task 3 review). Empty outside of a busy
     /// wait; no data is lost, decode is just deferred.
     pending_busy_wait_audio: Vec<f32>,
+    /// COP-278: the opt-in received-audio recorder (`[recording]`). Fed in
+    /// `observe_raw_rx`, so it gets every sample the receiver gets, in the
+    /// same order. `None` when recording is off (the default).
+    recording: Option<Recorder>,
+    /// COP-278: samples passed to `decode_and_dispatch_audio` so far. This
+    /// is the recorder's stream coordinate for the frames the receiver
+    /// reports, whatever receiver rebuilds happened in between.
+    rx_decoded_samples: u64,
+    /// COP-278: the receiver band (`true` for VHF) and CP mode last written
+    /// to the recording log, so a change is logged once.
+    recorded_receiver: Option<(bool, CpMode)>,
     /// Optional receive-job delay for deterministic ring-drain tests.
     rx_decode_stall: Option<Duration>,
     /// Optional transmit-encode-job delay for deterministic ring-drain tests
@@ -1406,6 +1452,11 @@ impl EventLoop {
             describe_cw_id(config.station_id.cwid, cw_id_on, config.station_id.cwid_wpm)
         );
 
+        let recording = Self::start_recording(&config, &engine)?;
+        let recorded_receiver = recording
+            .as_ref()
+            .map(|_| (engine.on_vhf_profile(), engine.cp_mode()));
+
         Ok(Self {
             config,
             engine,
@@ -1503,6 +1554,9 @@ impl EventLoop {
             last_id_time: None,
             last_beacon_time: clock_now(),
             pending_busy_wait_audio: Vec::new(),
+            recording,
+            rx_decoded_samples: 0,
+            recorded_receiver,
             rx_decode_stall: None,
             tx_encode_stall: None,
             #[cfg(feature = "websocket")]
@@ -2607,6 +2661,13 @@ impl EventLoop {
         let disconnected = matches!(notice, SessionNotice::Disconnected);
         let session_over = (disconnected || matches!(notice, SessionNotice::PendingCancelled))
             && self.live_session_id().is_none();
+        if disconnected && session_over {
+            // COP-278: the recording starts a new file once the audio heard
+            // so far has been decoded.
+            if let Some(recorder) = self.recording.as_mut() {
+                recorder.request_roll(RollReason::SessionEnd);
+            }
+        }
         if session_over {
             tracing::debug!(
                 tx = ?self.phy_tx,
@@ -5423,6 +5484,15 @@ impl EventLoop {
                     cumulative_dropped = overflow,
                     "Audio input buffer overflow"
                 );
+                // COP-278: neither the receiver nor the recording has these
+                // samples; mark the join after the chunk just read.
+                if let Some(recorder) = self.recording.as_mut() {
+                    let chunk_len = chunk.as_ref().map_or(0, Vec::len) as u64;
+                    recorder.event(RecordEvent::RingOverflow {
+                        at: recorder.position() + chunk_len,
+                        dropped: overflow - self.audio_in_overflow_count,
+                    });
+                }
                 self.audio_in_overflow_count = overflow;
             }
         }
@@ -5490,7 +5560,9 @@ impl EventLoop {
     /// to run full dispatch again.
     async fn observe_busy_gate_from_audio_input(&mut self) {
         if let Some(buf) = self.drain_audio_input_ring() {
-            self.observe_raw_rx(&buf).await;
+            // Parked audio is not decoded yet, so a recording roll must not
+            // fall before it (COP-278).
+            self.observe_raw_rx(&buf, false).await;
             self.pending_busy_wait_audio.extend_from_slice(&buf);
         }
     }
@@ -6319,7 +6391,10 @@ impl EventLoop {
     }
 
     async fn handle_audio_in(&mut self, samples: &[f32]) {
-        self.observe_raw_rx(samples).await;
+        // COP-278: a recording roll may fall before this chunk only when no
+        // parked audio is still waiting to be decoded.
+        let decoded_before = self.pending_busy_wait_audio.is_empty();
+        self.observe_raw_rx(samples, decoded_before).await;
         #[cfg(feature = "websocket")]
         self.maybe_broadcast_spectrum(samples);
         self.decode_and_dispatch_audio(samples).await;
@@ -6329,8 +6404,14 @@ impl EventLoop {
     /// and `observe_busy_gate_from_audio_input`). Each raw sample passes
     /// through exactly one of them, so everything here sees every sample
     /// exactly once; decode stays split out (Finding 1) and is not part of
-    /// this.
-    async fn observe_raw_rx(&mut self, samples: &[f32]) {
+    /// this. That includes the COP-278 recorder, so a recording holds every
+    /// sample the receiver gets, in order. `decoded_before` is `true` when
+    /// every earlier sample has been through the decoder, which is when the
+    /// recorder may start a new file before this chunk.
+    async fn observe_raw_rx(&mut self, samples: &[f32], decoded_before: bool) {
+        if let Some(recorder) = self.recording.as_mut() {
+            recorder.audio(samples, decoded_before);
+        }
         // Spectral-occupancy busy gate (decision 8): fed every incoming audio
         // block, regardless of whether it ends up containing a decodable frame.
         // Only emits telemetry on an actual BUSY ON/OFF transition.
@@ -6484,9 +6565,12 @@ impl EventLoop {
 
     /// Decode a chunk on the blocking pool while continuing to drain input.
     /// The completed frames dispatch before the next parked chunk is decoded.
-    async fn run_rx_decode_job(&mut self, samples: &[f32]) -> (Vec<StreamFrame>, Vec<Vec<u8>>) {
+    /// Also returns the frames whose header decoded but whose payload failed
+    /// and the receiver's own sample count after this chunk (COP-278), which
+    /// together place every frame on the recording's timeline.
+    async fn run_rx_decode_job(&mut self, samples: &[f32]) -> RxDecodeResult {
         let Some(mut rx) = self.engine.take_receive() else {
-            return (Vec::new(), Vec::new());
+            return RxDecodeResult::default();
         };
         let chunk: Arc<[f32]> = samples.into();
         let stall = self.rx_decode_stall;
@@ -6496,9 +6580,11 @@ impl EventLoop {
             }
             let frames = rx.push_samples(&chunk);
             let floor = rx.push_floor_samples(&chunk);
-            (rx, frames, floor)
+            let failed = rx.take_failed_frames();
+            let samples_pushed = rx.samples_pushed();
+            (rx, frames, floor, failed, samples_pushed)
         });
-        let (rx, frames, floor) = loop {
+        let (rx, frames, floor, failed, samples_pushed) = loop {
             match tokio::time::timeout(RX_DRAIN_TICK, &mut job).await {
                 Ok(Ok(done)) => break done,
                 Ok(Err(err)) => std::panic::resume_unwind(err.into_panic()),
@@ -6506,7 +6592,121 @@ impl EventLoop {
             }
         };
         self.engine.put_receive(rx);
-        (frames, floor)
+        RxDecodeResult {
+            frames,
+            floor,
+            failed,
+            samples_pushed: Some(samples_pushed),
+        }
+    }
+
+    /// COP-278: log a receiver band or CP change once, at the position the
+    /// next decoded chunk starts.
+    fn record_receiver_change(&mut self) {
+        let Some(recorder) = self.recording.as_mut() else {
+            return;
+        };
+        let now = (self.engine.on_vhf_profile(), self.engine.cp_mode());
+        if self.recorded_receiver != Some(now) {
+            self.recorded_receiver = Some(now);
+            recorder.event(RecordEvent::Receiver {
+                at: self.rx_decoded_samples,
+                band: band_name(now.0),
+                cp_mode: cp_mode_name(now.1),
+            });
+        }
+    }
+
+    /// COP-278: log what one decode job found at its place in the recording.
+    /// A frame's `frame_start` counts samples since its receiver was built;
+    /// `samples_pushed - frame_start` is how far before the end of this
+    /// chunk it began, which holds across receiver rebuilds.
+    fn record_decode_results(&mut self, result: &RxDecodeResult) {
+        let Some(recorder) = self.recording.as_mut() else {
+            return;
+        };
+        let decoded = self.rx_decoded_samples;
+        let at = |frame_start: u64| match result.samples_pushed {
+            Some(pushed) => decoded.saturating_sub(pushed.saturating_sub(frame_start)),
+            None => decoded,
+        };
+        for frame in &result.frames {
+            let (payload_len, payload_crc32, decompress_error) = match &frame.payload {
+                Ok(payload) => (payload.len(), Some(RECORDING_CRC.checksum(payload)), false),
+                Err(_) => (0, None, true),
+            };
+            recorder.event(RecordEvent::Frame {
+                at: at(frame.frame_start),
+                level: frame.speed_level,
+                snr_db: frame.snr_db,
+                cfo_hz: frame.cfo_hz,
+                payload_len,
+                payload_crc32,
+                decompress_error,
+            });
+        }
+        for failed in &result.failed {
+            recorder.event(RecordEvent::FrameFailed {
+                at: at(failed.frame_start),
+                level: failed.header.speed_level,
+                seq: failed.header.seq_num,
+                codewords: failed.header.codewords,
+                payload_len: failed.header.payload_len,
+                kind: failed.kind.as_str(),
+                snr_db: failed.snr_db,
+                cfo_hz: failed.cfo_hz,
+            });
+        }
+        for payload in &result.floor {
+            recorder.event(RecordEvent::FloorFrame {
+                at_end: decoded,
+                payload_len: payload.len(),
+                payload_crc32: RECORDING_CRC.checksum(payload),
+            });
+        }
+        // In production `decoded <= recorder.position()`: `observe_raw_rx`
+        // offers every sample to the recorder before it is decoded. Tests
+        // that call `decode_and_dispatch_audio` directly (the
+        // `connected_pair_configured` handshake) skip that tap, so this is
+        // not asserted.
+    }
+
+    /// The recording's control handle (COP-278): integration tests and tools
+    /// wait on it for the writer to catch up. `None` when recording is off.
+    pub fn recording_control(&self) -> Option<RecordingControl> {
+        self.recording.as_ref().map(Recorder::control)
+    }
+
+    /// COP-278: start the recorder when `[recording] enabled = true`. A
+    /// directory that cannot be used fails startup and names the section.
+    fn start_recording(config: &DaemonConfig, engine: &CoppaCore) -> Result<Option<Recorder>> {
+        let section = &config.recording;
+        if !section.enabled {
+            return Ok(None);
+        }
+        let header = RecordingHeader {
+            coppad_version: env!("CARGO_PKG_VERSION").to_string(),
+            git_sha: crate::build_info::GIT_SHA.to_string(),
+            profile: config.engine.profile.clone(),
+            band: band_name(engine.on_vhf_profile()).to_string(),
+            cp_mode: cp_mode_name(engine.cp_mode()).to_string(),
+            sample_rate: engine.config().sample_rate,
+        };
+        // The error already reads `[recording] directory "<dir>": <cause>`.
+        let recorder = Recorder::start(section, header)?;
+        let file = recorder
+            .first_file()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        tracing::info!(
+            directory = %section.directory,
+            file = %file,
+            max_total_mb = section.max_total_mb,
+            max_file_minutes = section.max_file_minutes,
+            "Recording received audio"
+        );
+        Ok(Some(recorder))
     }
 
     /// Encode on the blocking pool while continuing to drain input (COP-258),
@@ -6667,8 +6867,18 @@ impl EventLoop {
         // refreshed unconditionally (COP-38 D2: one link per daemon): worst
         // case a third station's decodable traffic DELAYS teardown -- it can
         // only delay, never corrupt delivery.
+        self.record_receiver_change();
         let header_only_before = self.engine.header_only_decodes();
-        let (frames, floor_payloads) = self.run_rx_decode_job(samples).await;
+        let result = self.run_rx_decode_job(samples).await;
+        self.rx_decoded_samples += samples.len() as u64;
+        // COP-278: logged before dispatch, so they precede any roll a
+        // dispatched frame triggers.
+        self.record_decode_results(&result);
+        let RxDecodeResult {
+            frames,
+            floor: floor_payloads,
+            ..
+        } = result;
         if self.engine.header_only_decodes() > header_only_before {
             self.note_peer_evidence();
         }
@@ -9494,6 +9704,17 @@ impl EventLoop {
     /// does.
     async fn set_ptt(&mut self, tx: bool) {
         let state = if tx { PttState::Tx } else { PttState::Rx };
+        // COP-278: transmit spans are marked in the recording, not muted.
+        if tx != self.is_transmitting {
+            if let Some(recorder) = self.recording.as_mut() {
+                let at = recorder.position();
+                recorder.event(if tx {
+                    RecordEvent::TxOn { at }
+                } else {
+                    RecordEvent::TxOff { at }
+                });
+            }
+        }
         if tx {
             if let Some(guardian) = self.ptt_guardian.as_mut() {
                 guardian.report(true);
@@ -26984,7 +27205,7 @@ mod tests {
 
         /// PTT backend recording every edge with its (virtual) time.
         #[derive(Clone, Default)]
-        struct PttLog(Edges);
+        pub(super) struct PttLog(Edges);
 
         impl PttControl for PttLog {
             fn set_ptt(&mut self, state: PttState) -> anyhow::Result<()> {
@@ -27022,7 +27243,7 @@ mod tests {
             }
         }
 
-        fn install_ptt_log(station: &mut EventLoop) -> PttLog {
+        pub(super) fn install_ptt_log(station: &mut EventLoop) -> PttLog {
             let log = PttLog::default();
             station.ptt = PttBackend::Other(Box::new(log.clone()));
             log
@@ -27030,7 +27251,7 @@ mod tests {
 
         /// A real ARQ data frame from a peer `CoppaCore`, padded for the
         /// streaming receiver.
-        fn peer_data_frame() -> Vec<f32> {
+        pub(super) fn peer_data_frame() -> Vec<f32> {
             let peer = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
             let pdu = TransportPdu::new_reliable(5, 0, 0, b"hello coppa".to_vec());
             with_lead_and_trail(&peer.encode_bytes(&pdu.to_bytes()).unwrap())
@@ -27038,7 +27259,7 @@ mod tests {
 
         /// ARQ on, with `TEST_CALLSIGN` (COP-37) so the station may
         /// transmit at all.
-        fn arq_config() -> DaemonConfig {
+        pub(super) fn arq_config() -> DaemonConfig {
             let mut config = tx_config();
             config.engine.arq_enabled = true;
             config
@@ -27431,7 +27652,7 @@ mod tests {
 
         /// A `tracing` layer that records WARN events as the console line's
         /// `message key=value` text (COP-258 AC4's warning capture).
-        struct WarnLines(Arc<std::sync::Mutex<Vec<String>>>);
+        pub(super) struct WarnLines(pub(super) Arc<std::sync::Mutex<Vec<String>>>);
 
         impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnLines {
             fn on_event(
@@ -32759,6 +32980,523 @@ mod tests {
             for station in [&a.station, &b.station] {
                 assert_eq!(station.session_mgr.active_sessions().len(), 1);
             }
+        }
+    }
+
+    /// COP-278: the opt-in received-audio recorder, wired into the event loop.
+    mod cop278_recording {
+        use super::cop60_turnaround::{arq_config, install_ptt_log, peer_data_frame, WarnLines};
+        use super::*;
+        use crate::recording::parse_recording_name;
+        use coppa_engine::profiles::get_profile;
+        use std::path::{Path, PathBuf};
+        use tracing_subscriber::prelude::*;
+
+        const WAIT: Duration = Duration::from_secs(10);
+
+        /// A per-test scratch directory, removed when dropped.
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new(tag: &str) -> Self {
+                static NEXT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("cop278-el-{tag}-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                Self(dir)
+            }
+
+            /// Where the recordings go; not created beforehand.
+            fn recordings(&self) -> PathBuf {
+                self.0.join("recordings")
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn enable(config: &mut DaemonConfig, dir: &Path) {
+            config.recording.enabled = true;
+            config.recording.directory = dir.to_string_lossy().into_owned();
+        }
+
+        fn recording_config(dir: &Path) -> DaemonConfig {
+            let mut config = tx_config();
+            enable(&mut config, dir);
+            config
+        }
+
+        fn sync(station: &EventLoop) {
+            let control = station.recording_control().expect("recording is on");
+            assert!(control.sync(WAIT), "the recording writer must catch up");
+        }
+
+        /// Every `(wav, jsonl)` pair in `dir`, lowest sequence first.
+        fn pairs(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+            let mut seqs: Vec<u64> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                    parse_recording_name(&name).map(|(seq, _)| seq)
+                })
+                .collect();
+            seqs.sort_unstable();
+            seqs.dedup();
+            seqs.into_iter()
+                .map(|seq| {
+                    let stem = std::fs::read_dir(dir)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.extension().is_some_and(|ext| ext == "wav")
+                                && parse_recording_name(
+                                    &path.file_name().unwrap().to_string_lossy(),
+                                )
+                                .is_some_and(|(s, _)| s == seq)
+                        })
+                        .expect("every recording has a WAV");
+                    let log = stem.with_extension("jsonl");
+                    assert!(log.exists(), "{} has no log", stem.display());
+                    (stem, log)
+                })
+                .collect()
+        }
+
+        fn log_lines(path: &Path) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+                .collect()
+        }
+
+        fn events<'a>(lines: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+            lines.iter().filter(|line| line["event"] == kind).collect()
+        }
+
+        fn wav_samples(path: &Path) -> Vec<i16> {
+            let mut reader = hound::WavReader::open(path).unwrap();
+            let spec = reader.spec();
+            assert_eq!(
+                (spec.channels, spec.sample_rate, spec.bits_per_sample),
+                (1, 48_000, 16)
+            );
+            reader.samples::<i16>().map(Result::unwrap).collect()
+        }
+
+        fn pcm16(samples: &[f32]) -> Vec<i16> {
+            samples
+                .iter()
+                .map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        }
+
+        /// Deterministic low-level audio, so misordered samples show.
+        fn texture(len: usize, seed: usize) -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7919 + seed * 104_729) % 2001) as f32 - 1000.0) * 1e-5)
+                .collect()
+        }
+
+        fn crc32(bytes: &[u8]) -> String {
+            format!("{:08x}", RECORDING_CRC.checksum(bytes))
+        }
+
+        /// A `tracing` layer keeping INFO events as `message key=value` text.
+        struct InfoLines(Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for InfoLines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() != tracing::Level::INFO {
+                    return;
+                }
+                struct Visit(String);
+                impl tracing::field::Visit for Visit {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0.insert_str(0, &format!("{value:?}"));
+                        } else {
+                            self.0.push_str(&format!(" {}={value:?}", field.name()));
+                        }
+                    }
+                }
+                let mut visit = Visit(String::new());
+                event.record(&mut visit);
+                self.0.lock().unwrap().push(visit.0);
+            }
+        }
+
+        #[test]
+        fn recording_is_off_by_default() {
+            let station = EventLoop::new(DaemonConfig::default()).unwrap();
+            assert!(station.recording.is_none());
+            assert!(station.recording_control().is_none());
+        }
+
+        #[test]
+        fn recording_with_an_unusable_directory_fails_startup() {
+            let scratch = Scratch::new("unusable");
+            std::fs::create_dir_all(&scratch.0).unwrap();
+            let file = scratch.0.join("a-file");
+            std::fs::write(&file, b"not a directory").unwrap();
+            let config = recording_config(&file.join("recordings"));
+            let err = EventLoop::new(config).err().expect("startup must fail");
+            let text = err.to_string();
+            assert!(text.starts_with("[recording] directory \""), "{text}");
+            assert_eq!(
+                text.matches("[recording]").count(),
+                1,
+                "the section is named once: {text}"
+            );
+        }
+
+        #[test]
+        fn recording_start_logs_the_directory_and_file() {
+            let scratch = Scratch::new("start-log");
+            let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            keep_tracing_in_multi_dispatch_mode();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(InfoLines(Arc::clone(&captured))),
+            );
+            let station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            drop(guard);
+            let lines = captured.lock().unwrap().clone();
+            let line = lines
+                .iter()
+                .find(|line| line.starts_with("Recording received audio"))
+                .unwrap_or_else(|| panic!("no start line in {lines:?}"));
+            let file = station
+                .recording
+                .as_ref()
+                .unwrap()
+                .first_file()
+                .to_path_buf();
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(line.contains(&format!("file={name}")), "{line}");
+            assert!(
+                line.contains(&format!("directory={}", scratch.recordings().display())),
+                "{line}"
+            );
+            assert!(line.contains("max_total_mb=1000"), "{line}");
+            assert!(line.contains("max_file_minutes=10"), "{line}");
+            assert!(file.exists());
+        }
+
+        /// AC7: audio parked while a slow decode runs is recorded too, in
+        /// the order the receiver gets it.
+        #[tokio::test(start_paused = true)]
+        async fn recording_holds_every_sample_including_audio_parked_during_a_decode() {
+            const CHUNK: usize = 960;
+            let scratch = Scratch::new("parked");
+            let mut config = arq_config();
+            config.radio.ptt_pre_delay_ms = 0;
+            enable(&mut config, &scratch.recordings());
+            let mut station = EventLoop::new(config).unwrap();
+            install_ptt_log(&mut station);
+            station.rx_decode_stall = Some(Duration::from_millis(400));
+            let (mut producer, consumer) = coppa_audio::audio_ring(8192);
+            station.set_audio_in(consumer);
+            let frame = peer_data_frame();
+            let filler = texture(27 * CHUNK, 1);
+            let next = peer_data_frame();
+            let mut expected = frame.clone();
+            expected.extend_from_slice(&filler);
+            expected.extend_from_slice(&next);
+            let writer = async {
+                for chunk in filler.chunks(CHUNK).chain(next.chunks(CHUNK)) {
+                    producer.write(chunk);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let total = filler.len() + next.len();
+            let driver = async {
+                for _ in 0..((total.div_ceil(CHUNK) as u64) * 4 + 8) {
+                    tokio::time::advance(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(station.handle_audio_in(&frame), writer, driver);
+            assert!(
+                !station.pending_busy_wait_audio.is_empty(),
+                "the slow decode parked audio"
+            );
+            station.rx_decode_stall = None;
+            for _ in 0..64 {
+                station.poll_audio_input().await;
+                let available = station
+                    .audio_in
+                    .as_ref()
+                    .map_or(0, |input| input.available());
+                if station.pending_busy_wait_audio.is_empty() && available == 0 {
+                    break;
+                }
+            }
+            assert_eq!(station.audio_in.as_ref().unwrap().overflow_count(), 0);
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(wav_samples(&pairs[0].0), pcm16(&expected));
+            assert!(events(&log_lines(&pairs[0].1), "gap").is_empty());
+        }
+
+        /// AC10: decoded frames are logged at their offset in the WAV.
+        #[tokio::test]
+        async fn recording_logs_decoded_frames_at_their_wav_offset() {
+            let scratch = Scratch::new("frames");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let mut audio = peer_data_frame();
+            audio.extend(std::iter::repeat_n(0.0f32, 20_000));
+            audio.extend_from_slice(&peer_data_frame());
+            for chunk in audio.chunks(960) {
+                station.handle_audio_in(chunk).await;
+            }
+            sync(&station);
+
+            let mut reference = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
+            let mut expected = Vec::new();
+            for chunk in audio.chunks(960) {
+                expected.extend(reference.push_samples(chunk));
+            }
+            assert_eq!(expected.len(), 2, "both peer frames decode");
+
+            let pairs = pairs(&scratch.recordings());
+            assert_eq!(pairs.len(), 1);
+            let lines = log_lines(&pairs[0].1);
+            let frames = events(&lines, "frame");
+            assert_eq!(frames.len(), expected.len(), "{lines:?}");
+            for (line, frame) in frames.iter().zip(&expected) {
+                let payload = frame.payload.as_ref().unwrap();
+                let sample = line["sample"].as_i64().unwrap();
+                assert!(
+                    (sample - frame.frame_start as i64).abs() <= 48,
+                    "logged {sample}, receiver {}",
+                    frame.frame_start
+                );
+                assert_eq!(line["level"], u64::from(frame.speed_level));
+                assert_eq!(line["payload_len"], payload.len() as u64);
+                assert_eq!(line["payload_crc32"], crc32(payload));
+            }
+            assert_eq!(wav_samples(&pairs[0].0), pcm16(&audio));
+        }
+
+        /// AC3: a frame whose header decoded and payload failed is logged
+        /// once, with its offset, failure kind and S/N, under a start line
+        /// naming the version, profile and sample rate.
+        #[tokio::test]
+        async fn recording_logs_a_failed_payload_with_offset_kind_and_snr() {
+            let scratch = Scratch::new("failed");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let peer = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
+            let pdu = TransportPdu::new_reliable(5, 0, 0, b"hello coppa".to_vec());
+            let mut raw = peer.encode_bytes(&pdu.to_bytes()).unwrap();
+            corrupt_after_header(&mut raw);
+            let audio = with_lead_and_trail(&raw);
+            for chunk in audio.chunks(960) {
+                station.handle_audio_in(chunk).await;
+            }
+            sync(&station);
+
+            let mut reference = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
+            let mut decoded = Vec::new();
+            for chunk in audio.chunks(960) {
+                decoded.extend(reference.push_samples(chunk));
+            }
+            assert!(decoded.is_empty());
+            let failed = reference.take_failed_frames();
+            assert_eq!(failed.len(), 1, "{failed:?}");
+
+            let pairs = pairs(&scratch.recordings());
+            assert_eq!(pairs.len(), 1);
+            let lines = log_lines(&pairs[0].1);
+            let start = &lines[0];
+            assert_eq!(start["event"], "start");
+            assert_eq!(start["coppad_version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(start["profile"], "HF_STANDARD");
+            assert_eq!(start["sample_rate"], 48_000);
+            assert!(events(&lines, "frame").is_empty(), "{lines:?}");
+            let entries = events(&lines, "frame_failed");
+            assert_eq!(entries.len(), 1, "{lines:?}");
+            let entry = entries[0];
+            assert_eq!(
+                entry["sample"].as_i64().unwrap(),
+                failed[0].frame_start as i64
+            );
+            let kind = entry["kind"].as_str().unwrap();
+            assert!(
+                kind == "ldpc_not_converged" || kind == "crc_mismatch",
+                "{kind}"
+            );
+            assert!(
+                entry["snr_db"].as_f64().is_some_and(f64::is_finite),
+                "{entry}"
+            );
+        }
+
+        /// AC10: a floor PDU is logged with the position its decode ended.
+        #[tokio::test]
+        async fn recording_logs_floor_frames_with_their_end_position() {
+            let scratch = Scratch::new("floor");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let core = CoppaCore::new();
+            let floor = core.floor().encode(b"cop278 floor").unwrap();
+            // The floor detector tries one window per second of audio.
+            let mut audio = with_lead_and_trail(&floor);
+            audio.extend(std::iter::repeat_n(0.0f32, 48_000));
+            for chunk in audio.chunks(48_000) {
+                station.handle_audio_in(chunk).await;
+            }
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            let lines = log_lines(&pairs[0].1);
+            let entries = events(&lines, "floor_frame");
+            assert_eq!(entries.len(), 1, "{lines:?}");
+            assert_eq!(entries[0]["payload_len"], 12);
+            assert_eq!(entries[0]["payload_crc32"], crc32(b"cop278 floor"));
+            let end = entries[0]["sample_end"].as_i64().unwrap();
+            assert!(end >= (8192 + floor.len()) as i64, "{end}");
+        }
+
+        /// AC9: keying marks the log and keeps the audio.
+        #[tokio::test]
+        async fn recording_marks_transmit_spans_without_muting() {
+            let scratch = Scratch::new("ptt");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            install_ptt_log(&mut station);
+            let ramp: Vec<f32> = (0..28_800).map(|i| i as f32 / 28_800.0 * 0.5).collect();
+            station.handle_audio_in(&ramp[..9_600]).await;
+            station.set_ptt(true).await;
+            station.handle_audio_in(&ramp[9_600..19_200]).await;
+            station.set_ptt(false).await;
+            station.handle_audio_in(&ramp[19_200..]).await;
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            let lines = log_lines(&pairs[0].1);
+            let on = events(&lines, "tx_on");
+            let off = events(&lines, "tx_off");
+            assert_eq!(on.len(), 1, "{lines:?}");
+            assert_eq!(off.len(), 1, "{lines:?}");
+            assert_eq!(on[0]["sample"], 9_600);
+            assert_eq!(off[0]["sample"], 19_200);
+            assert_eq!(wav_samples(&pairs[0].0), pcm16(&ramp));
+        }
+
+        /// AC10: a ring overflow is marked with the number of samples lost.
+        #[tokio::test(start_paused = true)]
+        async fn recording_marks_a_ring_overflow() {
+            const CHUNK: usize = 960;
+            let scratch = Scratch::new("overflow");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let (mut producer, consumer) = coppa_audio::audio_ring(8192);
+            station.set_audio_in(consumer);
+            for _ in 0..12 {
+                producer.write(&[0.0; CHUNK]);
+            }
+            station.observe_busy_gate_from_audio_input().await;
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            let lines = log_lines(&pairs[0].1);
+            let entries = events(&lines, "ring_overflow");
+            assert_eq!(entries.len(), 1, "{lines:?}");
+            assert_eq!(entries[0]["dropped"], 3_328);
+            assert_eq!(entries[0]["sample"], 8_192);
+        }
+
+        /// AC11: the end of a session starts a new pair.
+        #[tokio::test]
+        async fn recording_starts_a_new_file_when_the_session_ends() {
+            let scratch = Scratch::new("session-end");
+            let dir = scratch.recordings();
+            let (mut a, mut b, mut a_consumer, _b_consumer) =
+                connected_pair_configured(0, |_| {}, |b| enable(b, &dir)).await;
+            a.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+                .await;
+            a.handle_ptt_change(false).await;
+            a.flush_pending_audio_out();
+            let leg = take_leg(&mut a_consumer, "the disconnect frame");
+            for chunk in leg.chunks(960) {
+                b.handle_audio_in(chunk).await;
+            }
+            assert!(b.live_session_id().is_none(), "b's session ended");
+            b.handle_audio_in(&[0.0; 960]).await;
+            sync(&b);
+            let pairs = pairs(&dir);
+            assert_eq!(pairs.len(), 2, "{pairs:?}");
+            let first = log_lines(&pairs[0].1);
+            let end = first.last().unwrap();
+            assert_eq!(end["event"], "end", "{first:?}");
+            assert_eq!(end["reason"], "session_end");
+            assert_eq!(log_lines(&pairs[1].1)[0]["event"], "start");
+        }
+
+        /// AC6: a recording that cannot write does not stop delivery, and
+        /// warns once.
+        #[tokio::test]
+        async fn recording_write_failure_delivers_the_frame_and_warns_once() {
+            let scratch = Scratch::new("write-fault");
+            let dir = scratch.recordings();
+            let (mut a, mut b, mut a_consumer, _b_consumer) =
+                connected_pair_configured(0, |_| {}, |b| enable(b, &dir)).await;
+            let header = RecordingHeader {
+                coppad_version: env!("CARGO_PKG_VERSION").to_string(),
+                git_sha: "test".to_string(),
+                profile: "HF_STANDARD".to_string(),
+                band: "hf".to_string(),
+                cp_mode: "long".to_string(),
+                sample_rate: 48_000,
+            };
+            b.recording =
+                Some(Recorder::start_with_write_fault(&b.config.recording, header).unwrap());
+            let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+            b.set_response_tx(data_tx);
+
+            let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            keep_tracing_in_multi_dispatch_mode();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(WarnLines(Arc::clone(&captured))),
+            );
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"hello".to_vec(),
+            })
+            .await;
+            a.handle_ptt_change(false).await;
+            let leg = take_leg(&mut a_consumer, "data frame");
+            for chunk in leg.chunks(960) {
+                b.handle_audio_in(chunk).await;
+            }
+            assert_eq!(drain_data_out(&mut data_rx), vec![b"hello".to_vec()]);
+
+            let recorder_stopped = || b.recording.as_ref().unwrap().is_stopped();
+            for _ in 0..500 {
+                if recorder_stopped() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(recorder_stopped(), "the write fault stops the recording");
+            for _ in 0..3 {
+                b.handle_audio_in(&[0.0; 960]).await;
+            }
+            let lines = captured.lock().unwrap().clone();
+            let stopped: Vec<_> = lines
+                .iter()
+                .filter(|line| line.starts_with("Recording stopped"))
+                .collect();
+            assert_eq!(stopped.len(), 1, "{lines:?}");
+            assert_eq!(b.recording.as_ref().unwrap().queued_samples(), 0);
         }
     }
 }
