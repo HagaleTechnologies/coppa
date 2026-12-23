@@ -248,10 +248,34 @@ const RX_DRAIN_TICK: Duration = Duration::from_millis(5);
 /// Watterson-Good level-1 decodability returning (~480 s) by up to ~112 s,
 /// so 180 s covers the measured worst gap with margin; and it bounds a dead
 /// channel's cost to ~3 fallback frames (1.365 s airtime each) at the 60 s
-/// RTO cap. A peer that stays decodable in either direction holds the link
-/// indefinitely (the IONOS never-drop property); a dead one still ends in
-/// bounded time (worst case ~195 s + 180 s).
+/// RTO cap. A peer this station keeps hearing within the bound holds the
+/// link indefinitely (the IONOS never-drop property); a dead one still ends
+/// in bounded time (worst case ~195 s + 180 s).
+///
+/// COP-271 (ADR-015) also uses it as the idle bound
+/// (`end_idle_session_without_peer`): an idle established session ends after
+/// 180 s with no peer evidence. Both ends of an idle session key a keepalive
+/// every 30 s, so each side must hear the other within the bound.
 const SESSION_FALLBACK_NO_EVIDENCE: Duration = Duration::from_secs(180);
+
+/// COP-271 (ADR-015): how long after establishment a CONNECT_REQ from the
+/// session's own peer starts counting as that station restarting instead of
+/// a late copy of the request that opened the session. A CONNECT_REQ carries
+/// no nonce; every copy the caller keys precedes the CONNECT_ACK it hears, so
+/// after establishment a copy is late only by this station's receive lag.
+/// 30 s (the handshake timeout) is shorter than the default dial's 35.5 s, so
+/// a caller that restarts at once is still answered on its last request.
+const SESSION_RESTART_GUARD: Duration =
+    Duration::from_secs(coppa_protocol::session::HANDSHAKE_TIMEOUT_SECS);
+
+/// COP-271 (ADR-015): the least time after the peer's last data frame
+/// before the idle rule may end the session. A peer whose data stopped
+/// getting through may still be in its retransmit budget and COP-68 fade
+/// hold, which end at worst ~195 s + `SESSION_FALLBACK_NO_EVIDENCE` after it
+/// last heard us (see `SESSION_FALLBACK_NO_EVIDENCE`). Ending sooner would
+/// drop an inbound transfer that recovers inside the peer's hold.
+const SESSION_PEER_HOLD_BOUND: Duration =
+    Duration::from_secs(195 + SESSION_FALLBACK_NO_EVIDENCE.as_secs());
 
 /// COP-68: retransmit-budget grant per fade-hold event (entry and every
 /// peer-evidence refresh). At the 60 s RTO cap one grant spans >= 10 min,
@@ -400,6 +424,17 @@ struct SessionLink {
     /// refreshes it. Initialized at link creation (creation itself follows a
     /// decoded peer frame).
     last_peer_evidence: Instant,
+    /// COP-271 (ADR-015): when this link was built. A link is built at
+    /// establishment on both ends (`reset_session_link` from the initiator's
+    /// CONNECT_ACK and the responder's CONNECT_CFM), and nothing refreshes
+    /// it. The restart guard (`SESSION_RESTART_GUARD`) reads it.
+    established_at: Instant,
+    /// COP-271 (ADR-015): when the peer's last data frame (`Data`,
+    /// `OuterData` or a validated floor fragment) was decoded, set by
+    /// `note_peer_data`; `None` until one is. The idle rule waits
+    /// `SESSION_PEER_HOLD_BOUND` after it, so a peer still in its fade hold
+    /// keeps the session.
+    last_peer_data: Option<Instant>,
     /// One warning per link for a payload that is not a reliable
     /// `TransportPdu`, i.e. a pre-0.3.0 peer (D3).
     warned_legacy_payload: bool,
@@ -2832,6 +2867,49 @@ impl EventLoop {
             };
             self.notify_session(0, notice).await;
         }
+        self.end_idle_session_without_peer().await;
+    }
+
+    /// COP-271 (ADR-015): ends an idle established session (nothing in
+    /// flight, nothing queued, no fade hold, no host DISCONNECT draining it)
+    /// once this station has decoded nothing from the peer for
+    /// `SESSION_FALLBACK_NO_EVIDENCE` and no peer data frame for
+    /// `SESSION_PEER_HOLD_BOUND` (the peer may be in its own fade hold). A
+    /// session with data in flight stays with the COP-68 fade hold. `end_session` keys one best-effort
+    /// DISCONNECT, so a peer that is alive but unheard ends too, and tells
+    /// the host `DISCONNECTED`.
+    async fn end_idle_session_without_peer(&mut self) {
+        let now = clock_now();
+        let Some((id, silent_for)) = self.session_link.as_ref().and_then(|l| {
+            let silent_for = now.saturating_duration_since(l.last_peer_evidence);
+            (l.fallback.is_none()
+                && l.tx.in_flight() == 0
+                && !l.has_backlog()
+                && l.fragment_tx.is_none()
+                && silent_for >= SESSION_FALLBACK_NO_EVIDENCE
+                && l.last_peer_data
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SESSION_PEER_HOLD_BOUND))
+            .then_some((l.session_id, silent_for))
+        }) else {
+            return;
+        };
+        if !self
+            .session_mgr
+            .get(id)
+            .is_some_and(|s| s.state == SessionState::Established)
+            || self
+                .pending_disconnect
+                .as_ref()
+                .is_some_and(|p| p.session_id == id)
+        {
+            return;
+        }
+        tracing::warn!(
+            session_id = id,
+            ?silent_for,
+            "Idle session: nothing heard from the peer for 180 s; disconnecting"
+        );
+        self.end_session(id, 0).await;
     }
 
     /// COP-44: the sessions in `Accepting`, the inbound handshakes a host
@@ -3425,6 +3503,8 @@ impl EventLoop {
         }
         self.tx_frame_count = 0;
         self.note_peer_evidence();
+        // COP-271: the air path reaches here without `handle_mac_pdu`.
+        self.note_peer_data();
     }
 
     async fn drain_session_link(&mut self) {
@@ -3798,6 +3878,8 @@ impl EventLoop {
             warned_broken_app_stream: false,
             fallback: None,
             last_peer_evidence: clock_now(),
+            established_at: clock_now(),
+            last_peer_data: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
             tx_outer: None,
@@ -3840,9 +3922,11 @@ impl EventLoop {
     /// established beside the first would rebuild the link and drop the
     /// first session's backlog, in-flight segment and receive position
     /// without disconnecting it. That includes a second slot for the same
-    /// peer (a repeat CONNECT_REQ, or one on another SSID). A session
-    /// draining before a host DISCONNECT (COP-43) counts too: its link is
-    /// still sending, so an inbound CONNECT_REQ gets no answer during it.
+    /// peer (one on another SSID, or a repeat CONNECT_REQ inside the COP-271
+    /// restart guard; after the guard, `restartable_session` lets the peer's
+    /// own repeat end the old session and be answered). A session draining
+    /// before a host DISCONNECT (COP-43) counts too: its link is still
+    /// sending, so an inbound CONNECT_REQ gets no answer during it.
     fn active_session_remote(&self) -> Option<Callsign> {
         self.session_mgr
             .active_sessions()
@@ -3850,6 +3934,30 @@ impl EventLoop {
             .filter_map(|id| self.session_mgr.get(id))
             .find(|s| s.state != SessionState::Idle)
             .map(|s| s.remote.clone())
+    }
+
+    /// COP-271 (ADR-015): the session a CONNECT_REQ from the current peer
+    /// could restart, and its link's age. `Some` only when
+    /// `session_id_for_frame` names an `Established` session that no host
+    /// DISCONNECT is draining (COP-43) and the link belongs to that session.
+    fn restartable_session(&self, pdu: &MacPdu) -> Option<(u8, Duration)> {
+        let id = self.session_id_for_frame(pdu)?;
+        if !self
+            .session_mgr
+            .get(id)
+            .is_some_and(|s| s.state == SessionState::Established)
+            || self
+                .pending_disconnect
+                .as_ref()
+                .is_some_and(|p| p.session_id == id)
+        {
+            return None;
+        }
+        let link = self.session_link.as_ref().filter(|l| l.session_id == id)?;
+        Some((
+            id,
+            clock_now().saturating_duration_since(link.established_at),
+        ))
     }
 
     async fn set_local_callsigns(&mut self, calls: Vec<Callsign>) {
@@ -4605,6 +4713,7 @@ impl EventLoop {
             let ack = session_ack_frame(link);
             self.floor.received(LinkPhyMode::Floor);
             self.note_validated_fragment();
+            self.note_peer_data();
             self.send_floor_fragment_reply(ack).await;
             return;
         }
@@ -4621,6 +4730,7 @@ impl EventLoop {
                 }
                 self.floor.received(LinkPhyMode::Floor);
                 self.note_validated_fragment();
+                self.note_peer_data();
                 let reply = MacPdu::new(
                     MacFrameType::FloorFragmentAck,
                     pdu.src,
@@ -4633,6 +4743,8 @@ impl EventLoop {
             }
             Receive::Complete(segment) => {
                 self.note_validated_fragment();
+                // COP-271: `handle_session_data` below skips `handle_mac_pdu`.
+                self.note_peer_data();
                 // The ordinary data path owns stream routing, duplicate
                 // suppression, incomplete RS cleanup and the final ACK.
                 self.handle_session_data(MacPdu::new_data(
@@ -8577,6 +8689,18 @@ impl EventLoop {
         }
     }
 
+    /// COP-271 (ADR-015): the peer sent this station data, so it may sit in
+    /// its own fade hold after this; the idle rule waits
+    /// `SESSION_PEER_HOLD_BOUND` after the last call. Every receive path for
+    /// peer data calls it: `Data` and `OuterData` through `handle_mac_pdu`,
+    /// over-the-air `OuterData` in `handle_session_outer_data`, and each
+    /// validated floor fragment in `handle_floor_fragment`.
+    fn note_peer_data(&mut self) {
+        if let Some(link) = self.session_link.as_mut() {
+            link.last_peer_data = Some(clock_now());
+        }
+    }
+
     async fn handle_mac_pdu(&mut self, pdu: MacPdu) {
         // COP-68: every fully decoded MAC PDU from the session's peer is
         // evidence the link is alive -- ACK, KEEPALIVE, Data and
@@ -8589,6 +8713,9 @@ impl EventLoop {
             .is_some_and(|l| pdu.src == l.remote)
         {
             self.note_peer_evidence();
+            if matches!(pdu.frame_type, MacFrameType::Data | MacFrameType::OuterData) {
+                self.note_peer_data();
+            }
         }
         match pdu.frame_type {
             MacFrameType::ConnectReq => self.handle_incoming_connect(pdu).await,
@@ -8761,14 +8888,46 @@ impl EventLoop {
         };
 
         // COP-38: one session at a time (`active_session_remote`). While a
-        // session exists, a CONNECT_REQ, the current peer's included, gets
-        // no answer, so the caller's handshake times out.
+        // session exists, a CONNECT_REQ gets no answer, so the caller's
+        // handshake times out. COP-271 (ADR-015): the current peer's own
+        // request on the same SSID is refused inside the restart guard (a
+        // late copy of the request that opened the session) and, after it,
+        // means that station restarted: the old session ends and the request
+        // is answered as a new call.
         if let Some(active) = self.active_session_remote() {
+            let Some((id, age)) = self.restartable_session(&pdu) else {
+                tracing::info!(
+                    remote = %pdu.src, active = %active,
+                    "CONNECT_REQ refused: another session is active"
+                );
+                return;
+            };
+            if age < SESSION_RESTART_GUARD {
+                tracing::info!(
+                    remote = %pdu.src, session_id = id, ?age,
+                    "CONNECT_REQ from the session's peer inside the restart guard; ignoring it as a late copy"
+                );
+                return;
+            }
+            if LinkCapabilities::from_bytes(&pdu.payload).is_err() {
+                tracing::debug!(remote = %pdu.src, "Unreadable restart CONNECT_REQ; ignoring");
+                return;
+            }
             tracing::info!(
-                remote = %pdu.src, active = %active,
-                "CONNECT_REQ refused: another session is active"
+                remote = %pdu.src, session_id = id, ?age,
+                "CONNECT_REQ from the session's peer after the restart guard; ending the old session and answering"
             );
-            return;
+            // Two traps. No DISCONNECT frame goes out: the restarted peer's
+            // `handle_incoming_disconnect` would remove whatever session
+            // matches, its new dial included. And `notify_session` resets the
+            // floor and clears `phy_rx` once no session is live, so the
+            // waveform this request arrived on is saved and restored for the
+            // CONNECT_ACK below.
+            let rx_mode = self.phy_rx;
+            self.session_mgr.remove(id);
+            self.discard_session_tx(id).await;
+            self.notify_session(0, SessionNotice::Disconnected).await;
+            self.phy_rx = rx_mode;
         }
 
         let remote = pdu.src.clone();
@@ -9299,10 +9458,12 @@ impl EventLoop {
         }
     }
 
+    /// A keepalive is peer evidence (`handle_mac_pdu` stamped it before
+    /// dispatch) but does not reset this station's own keepalive timer, so
+    /// both ends of an idle session key one and each hears the other inside
+    /// `SESSION_FALLBACK_NO_EVIDENCE` (COP-271, ADR-015).
     fn handle_keepalive_rx(&mut self, pdu: MacPdu) {
-        let session_id = self.session_id_for_frame(&pdu);
-        if let Some(session) = session_id.and_then(|id| self.session_mgr.get_mut(id)) {
-            session.touch(clock_now());
+        if self.session_id_for_frame(&pdu).is_some() {
             self.note_validated_rx();
         }
     }
@@ -21001,10 +21162,13 @@ mod tests {
 
         /// COP-38: one session at a time. A CONNECT_REQ while a session is
         /// established (from another station, from the same peer on another
-        /// SSID, or a repeat from the peer itself) gets no session, so its
-        /// CFM cannot rebuild the established session's link (backlog,
-        /// in-flight segment, seq); a host dial is refused with
-        /// `DISCONNECTED`.
+        /// SSID, or a repeat from the peer itself inside the COP-271 restart
+        /// guard; after the guard the peer's own repeat is answered, see
+        /// `cop271_session_liveness`) gets no session, so its CFM cannot
+        /// rebuild the established session's link (backlog, in-flight
+        /// segment, seq); a host dial is refused with `DISCONNECTED`. This
+        /// test's link is brand new, so the peer's repeat lands inside the
+        /// guard.
         #[tokio::test]
         async fn a_second_session_is_refused_while_one_is_active() {
             let mut station = EventLoop::new(session_config()).unwrap();
@@ -21216,6 +21380,8 @@ mod tests {
                 warned_broken_app_stream: false,
                 fallback: None,
                 last_peer_evidence: Instant::now(),
+                established_at: Instant::now(),
+                last_peer_data: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
                 tx_outer: None,
@@ -28458,6 +28624,693 @@ mod tests {
         }
     }
 
+    /// COP-271 (ADR-015): a restarted caller gets back in, an idle session
+    /// with a silent peer ends, a healthy idle one stays up, and a late copy
+    /// of the opening request changes nothing. Paused clock throughout; the
+    /// keepalive ticks mirror the run loop's 5 s `session_cleanup` arm.
+    mod cop271_session_liveness {
+        use super::*;
+
+        /// Every host response queued on `rx`, in order: a status line as
+        /// is, delivered data as `DATA <text>`.
+        fn host_lines(rx: &mut mpsc::UnboundedReceiver<coppa_host::HostResponse>) -> Vec<String> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|resp| match resp {
+                    coppa_host::HostResponse::StatusUpdate { status, .. } => status,
+                    coppa_host::HostResponse::DataOut { data, .. } => {
+                        format!("DATA {}", String::from_utf8_lossy(&data))
+                    }
+                })
+                .collect()
+        }
+
+        /// How many samples `ring` holds; reads them all.
+        fn keyed_samples(ring: &mut coppa_audio::AudioRingConsumer) -> usize {
+            let mut buf = vec![0.0f32; 65_536];
+            let mut total = 0;
+            loop {
+                let read = ring.read(&mut buf);
+                if read == 0 {
+                    return total;
+                }
+                total += read;
+            }
+        }
+
+        /// One pass of the run loop's `session_cleanup` arm. Returns whether
+        /// the station keyed, and releases its PTT when it did.
+        async fn cleanup_tick(
+            station: &mut EventLoop,
+            ring: &mut coppa_audio::AudioRingConsumer,
+        ) -> bool {
+            station.reap_timed_out_sessions().await;
+            station.send_due_keepalives().await;
+            let keyed = keyed_samples(ring) > 0;
+            if keyed {
+                station.handle_ptt_change(false).await;
+            }
+            keyed
+        }
+
+        /// How long since the station last heard its peer, on the paused
+        /// clock (`clock_now`, never std `Instant::now`).
+        fn evidence_age(station: &EventLoop) -> Option<Duration> {
+            station
+                .session_link
+                .as_ref()
+                .map(|l| clock_now().saturating_duration_since(l.last_peer_evidence))
+        }
+
+        /// A CONNECT_REQ from `src` on `ssid` to W1AW, as a fresh caller keys
+        /// it (the `a_second_session_is_refused_while_one_is_active` pattern).
+        fn peer_connect_req(src: &str, ssid: u8, caps: LinkCapabilities) -> MacPdu {
+            coppa_protocol::session::Session::new(
+                0,
+                Callsign::new(src).unwrap(),
+                Callsign::new("W1AW").unwrap(),
+                ssid,
+                caps,
+                std::time::Instant::now(),
+            )
+            .initiate(std::time::Instant::now())
+            .unwrap()
+        }
+
+        /// 5 s steps of `cleanup_tick` on both stations, each keyed keepalive
+        /// handed to the other station on the MAC path.
+        async fn healthy_idle(
+            a: &mut EventLoop,
+            b: &mut EventLoop,
+            a_ring: &mut coppa_audio::AudioRingConsumer,
+            b_ring: &mut coppa_audio::AudioRingConsumer,
+            steps: usize,
+        ) {
+            for _ in 0..steps {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                if cleanup_tick(a, a_ring).await {
+                    keepalive_from_peer(b).await;
+                }
+                if cleanup_tick(b, b_ring).await {
+                    keepalive_from_peer(a).await;
+                }
+            }
+        }
+
+        /// AC5: the peer's keepalive is evidence, not activity, so it does
+        /// not defer this station's own keepalive.
+        #[tokio::test(start_paused = true)]
+        async fn receiving_a_keepalive_does_not_defer_our_own() {
+            let (_a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            keepalive_from_peer(&mut b).await;
+            tokio::time::advance(Duration::from_secs(11)).await;
+            b.send_due_keepalives().await;
+            assert!(
+                keyed_samples(&mut b_ring) > 0,
+                "31 s after establishment B keys its own keepalive, though it heard A's at 20 s"
+            );
+        }
+
+        /// AC2 (scenario 2): B stops after 120 s of healthy idle. A ends the
+        /// session 180 s after the last frame it heard from B, keys one
+        /// DISCONNECT on that tick and nothing afterwards.
+        #[tokio::test(start_paused = true)]
+        async fn an_idle_session_with_a_silent_peer_ends() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            let mut b_last = clock_now();
+            let mut ended: Option<(Instant, bool)> = None;
+            let mut keyed_after_end = 0;
+            // 120 steps of 5 s: 600 s. B is ticked for the first 24 (120 s).
+            for step in 1..=120 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let a_keyed = cleanup_tick(&mut a, &mut a_ring).await;
+                if ended.is_some() {
+                    keyed_after_end += usize::from(a_keyed);
+                } else if a.session_link.is_none() {
+                    ended = Some((clock_now(), a_keyed));
+                }
+                if step <= 24 {
+                    if a_keyed {
+                        keepalive_from_peer(&mut b).await;
+                    }
+                    if cleanup_tick(&mut b, &mut b_ring).await {
+                        keepalive_from_peer(&mut a).await;
+                        b_last = clock_now();
+                    }
+                }
+            }
+            assert_eq!(host_lines(&mut a_host), vec!["DISCONNECTED".to_string()]);
+            let (ended_at, ended_tick_keyed) = ended.expect("A ends the idle session");
+            let gap = ended_at.saturating_duration_since(b_last);
+            assert!(
+                gap >= SESSION_FALLBACK_NO_EVIDENCE && gap < Duration::from_secs(185),
+                "A ends the session 180 to 185 s after it last heard B, not {gap:?}"
+            );
+            assert!(ended_tick_keyed, "the ending tick keys the DISCONNECT");
+            assert_eq!(keyed_after_end, 0, "A keys nothing after the session ended");
+            assert!(a.session_mgr.active_sessions().is_empty());
+        }
+
+        /// AC3 (scenario 3): 30 minutes of idle with keepalives getting
+        /// through both ways. Both stations key their own keepalive, each
+        /// hears the other well inside 180 s, and no host hears a line.
+        #[tokio::test(start_paused = true)]
+        async fn a_healthy_idle_session_stays_up_for_30_minutes() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            let (mut a_ka, mut b_ka) = (0usize, 0usize);
+            let (mut a_max, mut b_max) = (Duration::ZERO, Duration::ZERO);
+            for _ in 0..360 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                if cleanup_tick(&mut a, &mut a_ring).await {
+                    a_ka += 1;
+                    keepalive_from_peer(&mut b).await;
+                }
+                if cleanup_tick(&mut b, &mut b_ring).await {
+                    b_ka += 1;
+                    keepalive_from_peer(&mut a).await;
+                }
+                a_max = a_max.max(evidence_age(&a).expect("A keeps its link"));
+                b_max = b_max.max(evidence_age(&b).expect("B keeps its link"));
+            }
+            assert!(host_lines(&mut a_host).is_empty(), "A's host hears nothing");
+            assert!(host_lines(&mut b_host).is_empty(), "B's host hears nothing");
+            assert_eq!(
+                (
+                    a.session_mgr.active_sessions().len(),
+                    b.session_mgr.active_sessions().len()
+                ),
+                (1, 1)
+            );
+            assert!(a.session_link.is_some() && b.session_link.is_some());
+            assert!(
+                a_ka >= 55 && b_ka >= 55,
+                "both stations key keepalives: A {a_ka}, B {b_ka}"
+            );
+            assert!(
+                a_max < Duration::from_secs(60) && b_max < Duration::from_secs(60),
+                "each hears the other well inside 180 s: A {a_max:?}, B {b_max:?}"
+            );
+        }
+
+        /// AC9: with a segment in flight and no fade hold, the idle rule
+        /// stays out of the way; COP-68 owns that session.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_leaves_data_in_flight_to_the_fade_hold() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"lost".to_vec(),
+            })
+            .await;
+            take_leg(&mut a_ring, "the data frame that is lost");
+            a.handle_ptt_change(false).await;
+            for _ in 0..40 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(&mut a, &mut a_ring).await;
+            }
+            assert_eq!(a.session_mgr.active_sessions().len(), 1);
+            let link = a.session_link.as_ref().expect("A keeps its link");
+            assert_eq!(link.tx.in_flight(), 1);
+            let lines = host_lines(&mut a_host);
+            assert!(
+                !lines.iter().any(|l| l == "DISCONNECTED"),
+                "the idle rule must not end a session with data in flight: {lines:?}"
+            );
+        }
+
+        /// After the peer's data stops getting through (a two-way fade), the
+        /// idle rule waits out the peer's worst-case COP-68 hold, so a
+        /// transfer that recovers inside that hold still finds the session.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_data() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            b.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"inbound".to_vec(),
+            })
+            .await;
+            unstick_decoder(&mut a);
+            a.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's data frame"))
+                .await;
+            b.handle_ptt_change(false).await;
+            // A's ACK is lost in the fade, and B is never heard again.
+            assert!(keyed_samples(&mut a_ring) > 0, "A keys its ACK");
+            a.handle_ptt_change(false).await;
+            let last_data = clock_now();
+            let mut ended_at = None;
+            for _ in 0..90 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(&mut a, &mut a_ring).await;
+                if ended_at.is_none() && a.session_link.is_none() {
+                    ended_at = Some(clock_now());
+                }
+            }
+            let gap = ended_at
+                .expect("A ends the session within 450 s")
+                .saturating_duration_since(last_data);
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its data: {gap:?}"
+            );
+            assert_eq!(host_lines(&mut a_host), ["DATA inbound", "DISCONNECTED"]);
+        }
+
+        /// Ticks `station` alone (its peer is never heard again) for 450 s
+        /// and returns how long after `last_data` it ended the session.
+        async fn idle_end_after(
+            station: &mut EventLoop,
+            ring: &mut coppa_audio::AudioRingConsumer,
+            last_data: Instant,
+        ) -> Duration {
+            let mut ended_at = None;
+            for _ in 0..90 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(station, ring).await;
+                if ended_at.is_none() && station.session_link.is_none() {
+                    ended_at = Some(clock_now());
+                }
+            }
+            ended_at
+                .expect("the station ends the session within 450 s")
+                .saturating_duration_since(last_data)
+        }
+
+        /// The rs12-6 variant: over the air an `OuterData` packet goes from
+        /// `decode_and_dispatch_audio` straight to `handle_session_outer_data`,
+        /// never through `handle_mac_pdu`, and still starts the peer-hold wait.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_outer_data() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            let (session_id, local, remote, ssid) = {
+                let link = a.session_link.as_ref().unwrap();
+                (
+                    link.session_id,
+                    link.local.clone(),
+                    link.remote.clone(),
+                    link.ssid,
+                )
+            };
+            let caps = a
+                .session_mgr
+                .get_mut(session_id)
+                .unwrap()
+                .negotiated
+                .as_mut()
+                .unwrap();
+            caps.outer_code_rx = true;
+            caps.outer_code_req = true;
+            let transport = TransportPdu::new_reliable(0, 0, 0, b"outer".to_vec()).to_bytes();
+            let packets = coppa_protocol::outer_code::encode_block(0, &transport, 99).unwrap();
+            for packet in &packets[..6] {
+                a.handle_session_outer_data(
+                    MacPdu::new(
+                        MacFrameType::OuterData,
+                        local.clone(),
+                        remote.clone(),
+                        ssid,
+                        packet.to_bytes().unwrap(),
+                    ),
+                    2,
+                )
+                .await;
+            }
+            assert_eq!(a.session_link.as_ref().unwrap().rx.recv_base(), 1);
+            let last_data = clock_now();
+            // The retransmit poll keys A's delayed block ACK, which is lost
+            // in the fade, and B is never heard again.
+            tokio::time::advance(Duration::from_secs(30)).await;
+            a.check_session_retransmits().await;
+            assert!(keyed_samples(&mut a_ring) > 0, "A keys its block ACK");
+            a.handle_ptt_change(false).await;
+            let gap = idle_end_after(&mut a, &mut a_ring, last_data).await;
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its RS block: {gap:?}"
+            );
+            assert_eq!(host_lines(&mut a_host), ["DATA outer", "DISCONNECTED"]);
+        }
+
+        /// The floor-fragment variant: `dispatch_floor_payloads` hands a
+        /// fragment to `handle_floor_fragment`, and a completed segment goes
+        /// to `handle_session_data`, both outside `handle_mac_pdu`.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_floor_fragments() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            let (local, remote, ssid) = {
+                let link = a.session_link.as_ref().unwrap();
+                (link.local.clone(), link.remote.clone(), link.ssid)
+            };
+            let host = b"floor fragments, reply lost".to_vec();
+            let transport = TransportPdu::new_reliable(0, 0, 0, host.clone()).to_bytes();
+            let id = Identity::new(&transport, 0).unwrap();
+            let count = transport.len().div_ceil(session_fragments::CHUNK);
+            assert!(count > 1, "the segment needs several fragments");
+            for index in 0..count {
+                let mut payload = id.header(index as u8);
+                let start = index * session_fragments::CHUNK;
+                payload.extend_from_slice(
+                    &transport[start..(start + session_fragments::CHUNK).min(transport.len())],
+                );
+                let frame = MacPdu::new(
+                    MacFrameType::FloorFragment,
+                    local.clone(),
+                    remote.clone(),
+                    ssid,
+                    payload,
+                );
+                a.dispatch_floor_payloads(vec![frame.to_bytes()]).await;
+                // A's fragment ACK, and at the end its final ACK, are lost.
+                assert!(keyed_samples(&mut a_ring) > 0, "A answers fragment {index}");
+                a.handle_ptt_change(false).await;
+            }
+            assert_eq!(a.session_link.as_ref().unwrap().rx.recv_base(), 1);
+            let gap = idle_end_after(&mut a, &mut a_ring, clock_now()).await;
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its fragments: {gap:?}"
+            );
+            assert_eq!(
+                host_lines(&mut a_host),
+                [
+                    format!("DATA {}", String::from_utf8_lossy(&host)),
+                    "DISCONNECTED".to_string()
+                ]
+            );
+        }
+
+        /// AC1 (scenario 1): after 60 s of healthy idle A's coppad restarts
+        /// and dials B. B's host hears DISCONNECTED, PENDING, CONNECTED, and
+        /// three writes from the new A arrive once each, in order.
+        #[tokio::test(start_paused = true)]
+        async fn a_restarted_caller_gets_back_in() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            healthy_idle(&mut a, &mut b, &mut a_ring, &mut b_ring, 12).await;
+            drop(a);
+            drop(a_ring);
+
+            let (mut a2, _, mut a2_ring, _) = unconnected_pair(0, |_| {}, |_| {});
+            a2.handle_host_event(HostEvent::ConnectRequest {
+                client_id: 1,
+                source: "VK3ABC".into(),
+                destination: "W1AW".into(),
+            })
+            .await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&take_leg(&mut a2_ring, "the restarted CONNECT_REQ"))
+                .await;
+            unstick_decoder(&mut a2);
+            a2.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's CONNECT_ACK"))
+                .await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&take_leg(&mut a2_ring, "the CONNECT_CFM"))
+                .await;
+            a2.handle_ptt_change(false).await;
+            b.handle_ptt_change(false).await;
+
+            for word in ["first", "second", "third"] {
+                a2.handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: word.as_bytes().to_vec(),
+                })
+                .await;
+                unstick_decoder(&mut b);
+                b.decode_and_dispatch_audio(&take_leg(&mut a2_ring, word))
+                    .await;
+                unstick_decoder(&mut a2);
+                a2.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's ACK"))
+                    .await;
+                a2.handle_ptt_change(false).await;
+                b.handle_ptt_change(false).await;
+            }
+            assert_eq!(
+                host_lines(&mut b_host),
+                [
+                    "DISCONNECTED",
+                    "PENDING",
+                    "CONNECTED VK3ABC",
+                    "DATA first",
+                    "DATA second",
+                    "DATA third"
+                ]
+            );
+            assert_eq!(b.session_mgr.active_sessions().len(), 1);
+        }
+
+        /// AC4 (scenario 4): 5 s after establishment B decodes the same
+        /// audio of the CONNECT_REQ that opened the session. Nothing
+        /// changes, and B's unacknowledged data still arrives once.
+        #[tokio::test(start_paused = true)]
+        async fn a_late_copy_of_the_opening_request_does_not_reset_the_session() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = unconnected_pair(0, |_| {}, |_| {});
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            a.handle_host_event(HostEvent::ConnectRequest {
+                client_id: 1,
+                source: "VK3ABC".into(),
+                destination: "W1AW".into(),
+            })
+            .await;
+            let req = take_leg(&mut a_ring, "CONNECT_REQ");
+            b.decode_and_dispatch_audio(&req).await;
+            a.decode_and_dispatch_audio(&take_leg(&mut b_ring, "CONNECT_ACK"))
+                .await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&take_leg(&mut a_ring, "CONNECT_CFM"))
+                .await;
+            a.handle_ptt_change(false).await;
+            b.handle_ptt_change(false).await;
+            assert!(a.session_link.is_some() && b.session_link.is_some());
+            host_lines(&mut a_host);
+            host_lines(&mut b_host);
+
+            b.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"queued".to_vec(),
+            })
+            .await;
+            let data = take_leg(&mut b_ring, "B's data frame");
+            b.handle_ptt_change(false).await;
+            let id = b.session_link.as_ref().unwrap().session_id;
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&req).await;
+            assert_eq!(
+                evidence_age(&b),
+                Some(Duration::ZERO),
+                "B decoded the late copy"
+            );
+            assert_eq!(
+                keyed_samples(&mut b_ring),
+                0,
+                "B keys nothing for a late copy"
+            );
+            assert!(host_lines(&mut b_host).is_empty(), "B's host hears nothing");
+            let link = b.session_link.as_ref().expect("B keeps its link");
+            assert_eq!(
+                (
+                    link.session_id,
+                    link.tx.in_flight(),
+                    b.buffered_tx_bytes(),
+                    b.session_mgr.get(id).map(|s| s.state)
+                ),
+                (id, 1, 6, Some(SessionState::Established))
+            );
+
+            unstick_decoder(&mut a);
+            a.decode_and_dispatch_audio(&data).await;
+            assert_eq!(host_lines(&mut a_host), ["DATA queued"]);
+            let ack = take_leg(&mut a_ring, "A's ACK");
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&ack).await;
+            assert_eq!(b.buffered_tx_bytes(), 0, "A's ACK drains B's buffer");
+        }
+
+        /// AC6: the guard runs from establishment. The peer's request at a
+        /// link age of 29 s is ignored; at 30 s it ends the old session and
+        /// is answered.
+        #[tokio::test(start_paused = true)]
+        async fn the_restart_guard_runs_from_establishment() {
+            let (_a, mut b, _a_ring, mut b_ring) = connected_pair(0).await;
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut b_ring);
+            let (id, est) = {
+                let link = b.session_link.as_ref().unwrap();
+                (link.session_id, link.established_at)
+            };
+            tokio::time::advance(
+                Duration::from_secs(29).saturating_sub(clock_now().saturating_duration_since(est)),
+            )
+            .await;
+            b.handle_mac_pdu(peer_connect_req("VK3ABC", 0, LinkCapabilities::default()))
+                .await;
+            assert!(host_lines(&mut b_host).is_empty(), "no line at 29 s");
+            assert_eq!(keyed_samples(&mut b_ring), 0, "no answer at 29 s");
+            assert_eq!(b.session_mgr.active_sessions(), vec![id]);
+            assert_eq!(
+                b.session_mgr.get(id).map(|s| s.state),
+                Some(SessionState::Established)
+            );
+            assert_eq!(b.session_link.as_ref().map(|l| l.session_id), Some(id));
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            b.handle_mac_pdu(peer_connect_req("VK3ABC", 0, LinkCapabilities::default()))
+                .await;
+            assert_eq!(host_lines(&mut b_host), ["DISCONNECTED", "PENDING"]);
+            assert!(
+                keyed_samples(&mut b_ring) > 0,
+                "B keys a CONNECT_ACK at 30 s"
+            );
+            let ids = b.session_mgr.active_sessions();
+            assert_eq!(ids.len(), 1);
+            assert_eq!(
+                b.session_mgr.get(ids[0]).map(|s| s.state),
+                Some(SessionState::Accepting)
+            );
+        }
+
+        /// AC7: past the guard, the old rules still refuse: another
+        /// station, the peer on another SSID, an unreadable request, a
+        /// station with `LISTEN OFF`, and a session a host DISCONNECT drains.
+        #[tokio::test(start_paused = true)]
+        async fn the_old_rules_still_refuse_a_restart() {
+            for case in [
+                "another station",
+                "another SSID",
+                "unreadable capabilities",
+                "LISTEN OFF",
+                "host DISCONNECT draining",
+            ] {
+                let (_a, mut b, _a_ring, mut b_ring) = connected_pair(0).await;
+                let (b_tx, mut b_host) = mpsc::unbounded_channel();
+                b.set_response_tx(b_tx);
+                let id = b.session_link.as_ref().unwrap().session_id;
+                tokio::time::advance(Duration::from_secs(60)).await;
+                keyed_samples(&mut b_ring);
+                let peer = || peer_connect_req("VK3ABC", 0, LinkCapabilities::default());
+                let pdu = match case {
+                    "another station" => peer_connect_req("K1ABC", 0, LinkCapabilities::default()),
+                    "another SSID" => peer_connect_req("VK3ABC", 5, LinkCapabilities::default()),
+                    "unreadable capabilities" => MacPdu::new(
+                        MacFrameType::ConnectReq,
+                        Callsign::new("W1AW").unwrap(),
+                        Callsign::new("VK3ABC").unwrap(),
+                        0,
+                        vec![0; 3],
+                    ),
+                    "LISTEN OFF" => {
+                        b.listening = false;
+                        peer()
+                    }
+                    _ => {
+                        b.handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: vec![0x44; 20],
+                        })
+                        .await;
+                        take_leg(&mut b_ring, "the data leg, never delivered");
+                        b.handle_ptt_change(false).await;
+                        b.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+                            .await;
+                        peer()
+                    }
+                };
+                keyed_samples(&mut b_ring);
+                host_lines(&mut b_host);
+                let before = (
+                    b.session_mgr.get(id).map(|s| s.state),
+                    b.session_link.as_ref().map(|l| l.session_id),
+                );
+                b.handle_mac_pdu(pdu).await;
+                assert_eq!(keyed_samples(&mut b_ring), 0, "{case}: B keys nothing");
+                assert!(
+                    host_lines(&mut b_host).is_empty(),
+                    "{case}: B's host hears nothing"
+                );
+                assert_eq!(b.session_mgr.active_sessions(), vec![id], "{case}");
+                assert_eq!(
+                    (
+                        b.session_mgr.get(id).map(|s| s.state),
+                        b.session_link.as_ref().map(|l| l.session_id),
+                    ),
+                    before,
+                    "{case}"
+                );
+                if case == "host DISCONNECT draining" {
+                    assert_eq!(before.0, Some(SessionState::Disconnecting));
+                    assert!(b.pending_disconnect.is_some(), "the drain continues");
+                    assert_eq!(b.buffered_tx_bytes(), 20);
+                } else {
+                    assert_eq!(before.0, Some(SessionState::Established), "{case}");
+                }
+            }
+        }
+
+        /// AC8: a restart request that arrives on the floor is answered on
+        /// the floor; `notify_session` clearing `phy_rx` must not move the
+        /// CONNECT_ACK onto OFDM.
+        #[tokio::test(start_paused = true)]
+        async fn a_restart_on_the_floor_is_answered_on_the_floor() {
+            let (_a, mut b, _a_ring, mut b_ring) = connected_pair(0).await;
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut b_ring);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let (mut a2, _, _a2_ring, _) = unconnected_pair(0, |_| {}, |_| {});
+            let bytes = peer_connect_req("VK3ABC", 0, a2.advertised_link_caps(true)).to_bytes();
+            let floor = a2
+                .encode_session_mode(&bytes, LinkPhyMode::Floor)
+                .await
+                .expect("a floor CONNECT_REQ");
+            let mut audio = vec![0.0f32; 48_000];
+            audio.extend(floor);
+            audio.extend(vec![0.0f32; 96_000]);
+            b.decode_and_dispatch_audio(&audio).await;
+            assert_eq!(host_lines(&mut b_host), ["DISCONNECTED", "PENDING"]);
+            assert_eq!(b.phy_tx, Some(LinkPhyMode::Floor));
+            let keyed = keyed_samples(&mut b_ring);
+            assert!(
+                keyed > 300_000,
+                "a floor CONNECT_ACK is far longer than an OFDM one: {keyed} samples"
+            );
+        }
+    }
+
     // ── COP-97: the ARDOP TNC host interface ─────────────────────────────────
     //
     // These drive the real `serve_ardop` wiring (the same code `main` runs)
@@ -31838,6 +32691,23 @@ mod tests {
                 let block = i * BLOCK..(i + 1) * BLOCK;
                 play(&mut a, &mut b, &mut tx_a, &to_b[block.clone()]);
                 play(&mut b, &mut a, &mut tx_b, &to_a[block]);
+                // COP-271 (ADR-015): the replay passes only because the floor
+                // CONNECT_REQ reaches B inside the restart guard; one arriving
+                // later is a restart and would end B's session.
+                if !b_dispatched_floor && b.station.phy_rx == Some(LinkPhyMode::Floor) {
+                    let age = clock_now().saturating_duration_since(
+                        b.station
+                            .session_link
+                            .as_ref()
+                            .expect("B's session link")
+                            .established_at,
+                    );
+                    assert!(
+                        age < SESSION_RESTART_GUARD,
+                        "the replayed floor CONNECT_REQ reached B {age:?} after its link was \
+                         built; at or past {SESSION_RESTART_GUARD:?} it is a restart under ADR-015"
+                    );
+                }
                 b_dispatched_floor |= b.station.phy_rx == Some(LinkPhyMode::Floor);
                 drain(&mut a_host, &mut a_data, &mut a_lines);
                 drain(&mut b_host, &mut b_data, &mut b_lines);

@@ -16,6 +16,18 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-271: coppad answers a connect request from the station it is already
+  connected to once the session is 30 s old, so a caller whose station
+  crashed can reconnect at once; the host sees `DISCONNECTED`, `PENDING`,
+  then `CONNECTED`. An idle session now ends after 180 s with no decodable
+  frame from the peer (at least 375 s after the peer's last data frame):
+  coppad keys one `DISCONNECT`, and the host sees `DISCONNECTED`. Each station now keys its own keepalive after 30 s without
+  transmitting, and receiving the peer's keepalive no longer resets that
+  timer, so idle keepalive traffic doubles. An idle session with a coppad
+  built before this change, or with the library `Link`, ends after about
+  180 s. No wire-format change; the crate, host-API and C ABI versions do
+  not change. See ADR-015.
+
 - COP-251: Floor frames now peak-normalize to -6.02 dBFS, about 6 dB lower
   in peak and RMS. Normal floor transmissions no longer trigger the
   daemon's TX clipping warning.

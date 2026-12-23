@@ -1129,8 +1129,8 @@ station's host gets every byte once, in order.
   A held session shows a `BUFFER` count that is not progressing, and a host
   `DISCONNECT` still ends it immediately.
 - coppad holds one session at a time. While a session exists (connecting or
-  connected), every `CONNECT_REQ`, including a repeat from the station already
-  in the session, gets no answer, so that station's connect attempt times out.
+  connected), every other `CONNECT_REQ` gets no answer, so that station's
+  connect attempt times out.
   The one exception is a repeat from a caller whose inbound attempt is still
   pending (it did not hear the first answer): coppad answers it again (see
   "Inbound connect attempts" below).
@@ -1141,11 +1141,18 @@ station's host gets every byte once, in order.
   `CONNECT`, or `DISCONNECTED` if that handshake fails. In Auto the higher
   caller waits longer between its OFDM repeats, so it hears the lower
   station's floor request.
+  A third exception is the station already in the session restarting
+  (COP-271): a `CONNECT_REQ` from it on the same SSID, 30 s or more after the
+  session connected, ends the old session without a frame to the peer (the
+  host gets `DISCONNECTED`) and is answered as a new attempt (`PENDING`, then
+  `CONNECTED`). Inside those 30 s coppad treats it as a late copy of the
+  request that opened the session and ignores it.
   A host `CONNECT` is answered `DISCONNECTED`, to the dialling host only. Send
-  `DISCONNECT` to end the current session before dialling again. A session
-  nobody ends blocks every caller: an idle connected session does not time
-  out, so a listening station whose peer vanished refuses callers until its
-  host sends `DISCONNECT`.
+  `DISCONNECT` to end the current session before dialling again. An idle
+  connected session ends by itself once coppad has heard nothing from the
+  other station for 180 s and no data from it for 375 s (it sends one
+  `DISCONNECT`, and the host gets `DISCONNECTED`), so a listening station whose peer vanished takes callers
+  again about 3 minutes later.
 - `[engine] arq_enabled` does not affect connected sessions; it only enables
   ARQ for sessionless traffic (`[host] sessionless_tx_enabled`).
 - Dashboard chat (COP-121, see [Chat](#chat)) rides the same session but is
@@ -1467,8 +1474,11 @@ confirmation was rejected. `CANCELPENDING` is not followed by `DISCONNECTED`,
 except when the host itself sends `DISCONNECT` during the attempt: it then
 gets `CANCELPENDING` and then `DISCONNECTED`. A repeat `CONNECT_REQ` from the
 same caller while its attempt is pending is answered again, without a second
-`PENDING`. A `CONNECT_REQ` coppad ignores (not listening and not a crossed
-call, addressed to another callsign, or unreadable) produces no line.
+`PENDING`. A `CONNECT_REQ` from the station already connected, 30 s or more
+after the session connected, is a restart: the host gets `DISCONNECTED`, then
+`PENDING`, then `CONNECTED` (see "Connected sessions" above). A `CONNECT_REQ`
+coppad ignores (not listening and not a crossed call, addressed to another
+callsign, or unreadable) produces no line.
 
 ## Host clients that stop reading
 
