@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-06T00:03:43Z",
-  "head_commit": "8e0756d",
+  "generated_at": "2026-12-23T14:55:17Z",
+  "head_commit": "4fe106b",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -580,7 +580,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:360df077f92acd52ae7ad252652950ba3f1bf03d33c09b16cb3400a179ade756",
+      "hash": "sha256:719a8f4253392c162594336b281d1c1cc4085a4811396521c6ab03c335acb7b8",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
@@ -598,6 +598,8 @@
         "crates/coppa-bench/src/floor_candidate.rs",
         "crates/coppa-bench/src/floor_sweep.rs",
         "crates/coppa-protocol/src/modem/floor.rs",
+        "crates/coppa-codec/src/floor.rs",
+        "docs/adr/014-cop190-low-rate-floor.md",
         "crates/coppa-daemon/src/event_loop.rs",
         "crates/coppa-daemon/src/session_fragments.rs",
         "crates/coppa-protocol/src/floor_controller.rs",
