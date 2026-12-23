@@ -359,6 +359,9 @@ enum Msg {
         gap_before: u64,
         decoded_before: bool,
     },
+    /// Dropped samples no later chunk carried, forwarded before the open
+    /// pair ends.
+    Gap(u64),
     Event(RecordEvent),
     Roll(RollReason),
     Sync(Sender<()>),
@@ -617,7 +620,17 @@ impl Recorder {
     /// and `Shutdown` roll at once.
     pub fn request_roll(&mut self, reason: RollReason) {
         if self.live() {
+            self.forward_gap();
             self.send(Msg::Roll(reason));
+        }
+    }
+
+    /// Hand the writer any dropped samples not yet carried by an accepted
+    /// chunk, so the open pair zero-fills and logs them before it ends.
+    fn forward_gap(&mut self) {
+        if self.gap > 0 {
+            let gap = std::mem::take(&mut self.gap);
+            self.send(Msg::Gap(gap));
         }
     }
 
@@ -674,6 +687,7 @@ impl Recorder {
     }
 
     fn shutdown(&mut self, timeout: Duration) -> bool {
+        self.forward_gap();
         let Some(tx) = self.tx.take() else {
             return false;
         };
@@ -874,6 +888,7 @@ impl Writer {
                     gap_before,
                     decoded_before,
                 } => self.on_audio(&samples, gap_before, decoded_before),
+                Msg::Gap(samples) => self.write_gap(samples),
                 Msg::Event(event) => {
                     // A later pair's `start` line names the receiver as it
                     // is when that pair opens, not as coppad started.
@@ -959,21 +974,7 @@ impl Writer {
             });
         // The dropped audio came before this chunk, so its zeros belong to
         // the open pair, ahead of any roll this chunk triggers.
-        if gap_before > 0 {
-            let start = self.written;
-            self.write_event(|first| Line::Gap {
-                sample: start as i64 - first as i64,
-                samples: gap_before,
-                reason: "queue_full",
-            })?;
-            let zeros = vec![0.0; PIECE_SAMPLES.min(gap_before as usize)];
-            let mut left = gap_before;
-            while left > 0 {
-                let n = (left as usize).min(zeros.len());
-                self.write_samples(&zeros[..n])?;
-                left -= n as u64;
-            }
-        }
+        self.write_gap(gap_before)?;
         let in_pair = self.pair().samples;
         let mut due = None;
         if let Some((reason, since)) = self.pending {
@@ -994,6 +995,28 @@ impl Writer {
             self.roll(reason)?;
         }
         self.write_samples(samples)
+    }
+
+    /// Log a `gap` line at the current position and zero-fill `samples`
+    /// dropped samples. Nothing for 0.
+    fn write_gap(&mut self, samples: u64) -> Result<(), Fail> {
+        if samples == 0 {
+            return Ok(());
+        }
+        let start = self.written;
+        self.write_event(|first| Line::Gap {
+            sample: start as i64 - first as i64,
+            samples,
+            reason: "queue_full",
+        })?;
+        let zeros = vec![0.0; PIECE_SAMPLES.min(samples as usize)];
+        let mut left = samples;
+        while left > 0 {
+            let n = (left as usize).min(zeros.len());
+            self.write_samples(&zeros[..n])?;
+            left -= n as u64;
+        }
+        Ok(())
     }
 
     fn on_roll(&mut self, reason: RollReason) -> Result<(), Fail> {
@@ -1742,6 +1765,32 @@ mod tests {
         assert_eq!(gaps[0]["sample"], 4_800);
         assert_eq!(gaps[0]["samples"], 4_800);
         assert_eq!(gaps[0]["reason"], "queue_full");
+    }
+
+    #[test]
+    fn a_gap_still_pending_at_shutdown_is_zero_filled_and_logged() {
+        const CHUNK: usize = 960;
+        let dir = TempDir::new("gap-tail");
+        let mut recorder =
+            Recorder::start_held(&config(&dir.0, 1000, 10), header(), 4_800).unwrap();
+        // Chunks 5..10 find the queue full, and no later chunk carries
+        // their gap to the writer before shutdown.
+        for i in 0..10 {
+            recorder.audio(&ramp(CHUNK, i * CHUNK), true);
+        }
+        assert_eq!(recorder.queued_samples(), 4_800);
+        let wav = recorder.first_file().to_path_buf();
+        assert!(recorder.finish(WAIT));
+
+        let samples = wav_samples(&wav);
+        assert_eq!(samples.len(), 10 * CHUNK);
+        assert!(samples[5 * CHUNK..].iter().all(|&s| s == 0));
+        let log = lines(&wav.with_extension("jsonl"));
+        let gaps: Vec<&serde_json::Value> = log.iter().filter(|l| l["event"] == "gap").collect();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0]["sample"], 4_800);
+        assert_eq!(gaps[0]["samples"], 4_800);
+        assert_eq!(log.last().unwrap()["event"], "end");
     }
 
     /// Records WARN events as `message key=value` text.
