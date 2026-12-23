@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "coppa"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coppa-audio",
  "coppa-bench",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-audio"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "coppa-dsp",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-bench"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-channel"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "approx",
  "coppa-dsp",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-cli"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-codec"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "approx",
  "coppa-channel",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-daemon"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-dsp"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "approx",
  "num-complex",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-engine"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "approx",
  "coppa-channel",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-ffi"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "cbindgen",
  "coppa-engine",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-host"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64",
  "coppa-engine",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-ml"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "num-complex",
  "rustfft",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-protocol"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "approx",
  "coppa-bench",
@@ -716,13 +716,14 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "serde",
+ "sha2",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "coppa-radio"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "gpiocdev",
@@ -2405,6 +2406,17 @@ name = "sha1"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",

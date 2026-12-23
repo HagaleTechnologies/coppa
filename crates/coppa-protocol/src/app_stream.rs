@@ -7,6 +7,9 @@
 //! `[length: u16 BE][AppPdu]`. Records may span segments, so a receiver feeds
 //! each delivered stream 1 payload, in sequence order, to a [`RecordReader`].
 //!
+//! COP-280 adds file-transfer records (`AppProtocol::FileTransfer`, SPEC
+//! §23.9, [`crate::app_file`]) on the same stream.
+//!
 //! A sender tracks where each message ends in the stream with a
 //! [`DeliveryTracker`]: a message is delivered when the ARQ ACK for the
 //! segment holding its last byte arrives. There is no receipt frame.
@@ -142,39 +145,50 @@ impl RecordReader {
 
 /// Tracks, on the sending side, which queued messages the peer's ARQ ACKs
 /// have fully covered.
-#[derive(Debug, Default)]
-pub struct DeliveryTracker {
+///
+/// COP-280: the id type is generic so a sender can track chat messages and
+/// file records (SPEC §23.9) in one stream order; it defaults to `u64`.
+#[derive(Debug)]
+pub struct DeliveryTracker<T = u64> {
     queued: u64,
     acked: u64,
-    pending: VecDeque<(u64, u64)>,
+    pending: VecDeque<(T, u64)>,
 }
 
-impl DeliveryTracker {
+impl<T> Default for DeliveryTracker<T> {
+    fn default() -> Self {
+        Self {
+            queued: 0,
+            acked: 0,
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> DeliveryTracker<T> {
     /// Record that message `id`'s record, `record_len` bytes long, was
     /// appended to the stream after everything queued before it.
-    pub fn queue(&mut self, id: u64, record_len: usize) {
+    pub fn queue(&mut self, id: T, record_len: usize) {
         self.queued = self.queued.saturating_add(record_len as u64);
         self.pending.push_back((id, self.queued));
     }
 
     /// Account for an ACK that covered `bytes` more stream bytes, and return
     /// the ids whose last byte is now acknowledged, in queue order.
-    pub fn ack(&mut self, bytes: usize) -> Vec<u64> {
+    pub fn ack(&mut self, bytes: usize) -> Vec<T> {
         self.acked = self.acked.saturating_add(bytes as u64).min(self.queued);
         let mut done = Vec::new();
-        while let Some(&(id, end)) = self.pending.front() {
-            if end > self.acked {
-                break;
+        while self.pending.front().is_some_and(|(_, end)| *end <= self.acked) {
+            if let Some((id, _)) = self.pending.pop_front() {
+                done.push(id);
             }
-            done.push(id);
-            self.pending.pop_front();
         }
         done
     }
 
     /// Return every unacknowledged id, in queue order, and forget them and
     /// the stream position (the session ended).
-    pub fn fail_all(&mut self) -> Vec<u64> {
+    pub fn fail_all(&mut self) -> Vec<T> {
         let ids = self.pending.drain(..).map(|(id, _)| id).collect();
         self.queued = 0;
         self.acked = 0;
@@ -184,6 +198,11 @@ impl DeliveryTracker {
     /// Number of messages not yet acknowledged.
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// COP-280: every unacknowledged id, in queue order.
+    pub fn pending_ids(&self) -> impl Iterator<Item = &T> {
+        self.pending.iter().map(|(id, _)| id)
     }
 }
 
@@ -344,5 +363,30 @@ mod tests {
         assert_eq!(tracker.ack(1_000), vec![1]);
         assert_eq!(tracker.pending(), 0);
         assert!(tracker.ack(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn tracker_holds_any_copy_id_type() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Item {
+            Chat(u64),
+            File,
+        }
+        let mut t: DeliveryTracker<Item> = DeliveryTracker::default();
+        t.queue(Item::Chat(1), 10);
+        t.queue(Item::File, 5);
+        assert_eq!(t.ack(10), vec![Item::Chat(1)]);
+        assert_eq!(t.ack(5), vec![Item::File]);
+        assert_eq!(t.pending(), 0);
+    }
+
+    #[test]
+    fn pending_ids_lists_unacknowledged_ids_in_order() {
+        let mut t = DeliveryTracker::default();
+        t.queue(7, 4);
+        t.queue(8, 4);
+        t.queue(9, 4);
+        assert_eq!(t.ack(4), vec![7]);
+        assert_eq!(t.pending_ids().copied().collect::<Vec<u64>>(), vec![8, 9]);
     }
 }

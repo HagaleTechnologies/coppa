@@ -14,6 +14,7 @@ thiserror = { workspace = true }
 crc = { workspace = true }
 lz4_flex = { workspace = true }
 num-complex = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 coppa-bench = { path = "../coppa-bench" }

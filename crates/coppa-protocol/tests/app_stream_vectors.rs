@@ -8,6 +8,9 @@
 //! §21 rows in `protocol_vectors.rs` do for stream 0.
 
 use coppa_protocol::app::{AppProtocol, Compression, FragFlags};
+use coppa_protocol::app_file::{
+    self, sanitize_file_name, CancelReason, DeclineReason, FileRecord, FileRole,
+};
 use coppa_protocol::app_stream::{chat_record, RecordReader, APP_STREAM};
 use coppa_protocol::mac::{Callsign, MacPdu};
 use coppa_protocol::session::LinkCapabilities;
@@ -22,6 +25,22 @@ const VECTORS: &[(&str, &str)] = &[
     ),
     ("A03", "00c80102081600"),
     ("A04", "00c80102080600"),
+    (
+        "A05",
+        "003230000001010100000003ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad076162632e747874",
+    ),
+    ("A06", "0006300000010201"),
+    ("A07", "000730000001030100"),
+    ("A08", "000d30000001040100000000616263"),
+    ("A09", "00083000000105010000"),
+    (
+        "A10",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ),
+    (
+        "A11",
+        "003c30000001010200000003ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad112e2e2f2e2e2f6574632f70617373776407",
+    ),
 ];
 
 const SPEC: &str = include_str!("../../../docs/SPEC.md");
@@ -102,6 +121,66 @@ fn a01_to_a04_come_from_the_public_encoders() {
     assert!(!a04.app_messages);
     assert_eq!(hex(&a04.to_bytes()), vector("A04"));
     assert_eq!(a04, old.negotiate(&a03));
+}
+
+/// COP-280: A05 to A11 come from `FileRecord::to_record` and
+/// `app_file::sha256` (SPEC §23.9.4).
+#[test]
+fn a05_to_a11_come_from_the_public_encoders() {
+    let abc = app_file::sha256(b"abc");
+    assert_eq!(hex(&abc), vector("A10"));
+    let a05 = FileRecord::Offer {
+        transfer_id: 1,
+        size: 3,
+        sha256: abc,
+        name: b"abc.txt".to_vec(),
+    };
+    assert_eq!(hex(&a05.to_record().unwrap()), vector("A05"));
+    let a06 = FileRecord::Accept { transfer_id: 1 };
+    assert_eq!(hex(&a06.to_record().unwrap()), vector("A06"));
+    let a07 = FileRecord::Decline {
+        transfer_id: 1,
+        reason: DeclineReason::Declined,
+    };
+    assert_eq!(hex(&a07.to_record().unwrap()), vector("A07"));
+    let a08 = FileRecord::Data {
+        transfer_id: 1,
+        offset: 0,
+        data: b"abc".to_vec(),
+    };
+    assert_eq!(hex(&a08.to_record().unwrap()), vector("A08"));
+    let a09 = FileRecord::Cancel {
+        transfer_id: 1,
+        role: FileRole::Sender,
+        reason: CancelReason::Cancelled,
+    };
+    assert_eq!(hex(&a09.to_record().unwrap()), vector("A09"));
+    let mut raw = b"../../etc/passwd".to_vec();
+    raw.push(0x07);
+    let a11 = FileRecord::Offer {
+        transfer_id: 2,
+        size: 3,
+        sha256: abc,
+        name: raw.clone(),
+    };
+    let rec = a11.to_record().unwrap();
+    assert_eq!(hex(&rec), vector("A11"));
+
+    // Each record decodes back through the stream reader.
+    let mut reader = RecordReader::default();
+    let pdu = reader.push(&rec).remove(0).unwrap();
+    assert_eq!(pdu.protocol, AppProtocol::FileTransfer);
+    assert_eq!(FileRecord::from_payload(&pdu.payload).unwrap(), a11);
+    assert_eq!(sanitize_file_name(&raw), "passwd");
+}
+
+/// COP-280: the record code never touches the file system.
+#[test]
+fn app_file_has_no_filesystem_calls() {
+    let src = include_str!("../src/app_file.rs");
+    for banned in ["std::fs", "fs::", "File::create", "OpenOptions", "tokio::fs"] {
+        assert!(!src.contains(banned), "app_file.rs mentions `{banned}`");
+    }
 }
 
 // ── Binding to SPEC.md §23 ──

@@ -2639,7 +2639,8 @@ order. There is no ordering between the two streams.
 **(Informative)** The reference sender cuts the next segment from queued
 stream 1 bytes before queued stream 0 bytes, so a chat message waits for at
 most the segment already in flight (`drain_session_link`,
-`try_send_outer_block`, `event_loop.rs`).
+`try_send_outer_block`, `event_loop.rs`). File DATA records (§23.9) are
+pulled just in time and alternate with host bytes (§23.9.3).
 
 ### 23.3 Record format
 
@@ -2680,7 +2681,7 @@ sequence with U+FFFD.
    2–15 dropped.
 3. Skip a record whose protocol is not one the receiver handles, including
    the unassigned nibbles 8–15, by its `length`, and continue with the next
-   record. The reference handles `Text` only.
+   record. The reference handles `Text` (§23.4) and `FileTransfer` (§23.9).
 4. A `length` below 4 makes the rest of that session's stream 1 unreadable.
    The receiver MUST discard every later stream 1 byte of the session (it
    still acknowledges the segments). The reference warns once.
@@ -2759,7 +2760,7 @@ same hex.
 - Verify a retransmitted stream 1 segment is byte-identical, and that a
   stream 1 segment survives a §22 RS(12,6) block.
 
-Source: `crates/coppa-protocol/src/app_stream.rs`, `app.rs`, `session.rs`;
+Source: `crates/coppa-protocol/src/app_stream.rs`, `app.rs`, `app_file.rs`, `session.rs`;
 daemon integration in `crates/coppa-daemon/src/event_loop.rs`
 (`deliver_session_segment`, `drain_session_link`, `handle_chat_send`) and
 `session_outer.rs`.
@@ -2769,6 +2770,130 @@ MYCALL as their local callsign. A host may set RETRIES n, from 0 to 20, to
 send 1+n ConnectReq frames separated by max twice request airtime plus two
 turnarounds, or five seconds. Repeats stop at 300 s. This changes no wire field.
 Unset, coppad sends 1+3 while its speed level is automatic.
+
+### 23.9 File transfer
+
+COP-280. A station sends one file of 1 to 65,536 bytes to its session peer
+with five records of protocol `AppProtocol::FileTransfer` (3) on stream 1.
+Their `AppPdu` header is always `30 00 00 01`. No capability bit is added:
+all eight are allocated, and a receiver that does not handle these records
+skips them by `length` (§23.5 rule 3). The only sign of such a peer is that
+nobody answers the offer (§23.9.2).
+
+#### 23.9.1 Records
+
+Every payload starts with `kind: u8` and `transfer_id: u8`.
+
+| Kind | Name | Sent by | Fields after `kind`, `transfer_id` | Payload length |
+|---|---|---|---|---|
+| 1 | OFFER | file sender | `size: u32 BE`, `sha256: [u8; 32]`, `name_len: u8`, `name: [u8; name_len]` | 39 + `name_len` |
+| 2 | ACCEPT | file receiver | none | 2 |
+| 3 | DECLINE | file receiver | `reason: u8` (0 declined, 1 busy, 2 refused: outside the receiver's limits) | 3 |
+| 4 | DATA | file sender | `offset: u32 BE`, then 1 or more data bytes to the end of the payload | 6 + data |
+| 5 | CANCEL | either | `role: u8` (0: the CANCEL's sender is the file's sender; 1: it is the file's receiver), `reason: u8` (0 cancelled, 1 unanswered, 2 data refused, 3 SHA-256 mismatch) | 4 |
+
+- A transmitter MUST send `name_len` 1 to 64 with an already-sanitised
+  UTF-8 name, `size` 1 to 65,536, 1 to 256 data bytes per DATA record, and
+  DATA offsets contiguous from 0.
+- A receiver MUST ignore bytes after the defined fields of kinds 1, 2, 3
+  and 5, MUST skip kinds 0 and 6 to 255 by the record length, and MUST
+  treat an unknown DECLINE or CANCEL reason as 0.
+- `transfer_id` is chosen by the file's sender. Each station counts its own
+  ids from 1, wrapping 255 to 1. `role` tells the two directions apart when
+  both stations' ids collide.
+- A payload too short for its kind is skipped (the reference logs it at
+  debug).
+
+#### 23.9.2 Sender and receiver rules
+
+A station has at most one outgoing and one incoming transfer per session.
+
+- **Receiver, OFFER.** An OFFER outside the limits gets DECLINE 2. An OFFER
+  while an incoming transfer is waiting or running gets DECLINE 1. Neither
+  is shown to the user. Otherwise the receiver shows the offer and starts a
+  120 s timer. At its end the receiver tells its user and sends nothing.
+- **Receiver, DATA.** DATA is accepted only for the accepted transfer, at
+  exactly the offset received so far, and within `size`. Any other DATA
+  fails a waiting or accepted transfer with one CANCEL (role 1, reason 2).
+  DATA for an unknown id gets one CANCEL (role 1, reason 2). Later DATA for
+  a refused id is dropped silently. A receiver MUST NOT answer a CANCEL with
+  a CANCEL.
+- **Receiver, last byte.** At `size` bytes the receiver checks the SHA-256.
+  A mismatch fails the transfer and sends CANCEL (role 1, reason 3).
+- **Receiver, CANCEL.** CANCEL with role 0 for the live incoming transfer
+  ends it as cancelled. Reason 1 means the sender withdrew an unanswered
+  offer.
+- **Sender.** ACCEPT for the waiting offer starts DATA. DECLINE ends it.
+  ACCEPT or DECLINE for any other id is ignored. CANCEL with role 1 for the
+  live outgoing transfer ends it: reason 0 as cancelled, reasons 2 and 3 as
+  failed. The sender's 120 s offer timer starts when the ARQ acknowledges the
+  OFFER's last byte; at its end the sender sends CANCEL (role 0, reason 1).
+  The receiver's timer starts when it reads the OFFER, so it ends first.
+- **Delivered.** The sender reports the file delivered when the ARQ
+  acknowledges the last DATA byte (§23.6). There is no receipt record.
+- **Session end.** A session that ends with a transfer live fails it on both
+  stations. No CANCEL is sent, and file records received while a station
+  drains for a disconnect are dropped.
+- **Names.** A receiver MUST sanitise the OFFER name before it shows it, and
+  a sender sanitises before it sends: decode lossy UTF-8; keep the text after
+  the last `/` or `\`; remove control characters and U+200B to U+200F,
+  U+202A to U+202E, U+2066 to U+2069 and U+FEFF; trim whitespace, then strip
+  leading dots and whitespace; cut to at most 64 UTF-8 bytes on a character
+  boundary and trim trailing whitespace; use `file` if nothing is left
+  (`sanitize_file_name`). A station MUST NOT use the name as a path.
+- **SHA-256.** The digest detects accidental corruption. It does not
+  authenticate the sender, as §20's CRC-64 does not.
+
+#### 23.9.3 Link sharing (informative)
+
+The reference queues OFFER, ACCEPT, DECLINE and CANCEL with chat, ahead of
+everything. It never queues DATA ahead: when the next segment is file data's
+turn, it appends DATA records until stream 1 holds that segment's raw byte
+budget. When stream 1 holds only DATA, host bytes and file data both wait,
+and the last data segment was file data, the next segment carries host
+bytes, and the other way round; a new session starts with host bytes. Chat
+therefore waits for the segment in flight plus a few DATA bytes. File bytes
+are not counted in the host `BUFFER`. File data gets no session-compression
+gain (`session_files.rs`, `event_loop.rs`).
+
+#### 23.9.4 Vectors
+
+| ID | Content | Bytes | Hex |
+|---|---|---|---|
+| A05 | OFFER, id 1, size 3, SHA-256 of `abc`, name `abc.txt` | 52 | `003230000001010100000003ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad076162632e747874` |
+| A06 | ACCEPT, id 1 | 8 | `0006300000010201` |
+| A07 | DECLINE, id 1, reason 0 | 9 | `000730000001030100` |
+| A08 | DATA, id 1, offset 0, `abc` | 15 | `000d30000001040100000000616263` |
+| A09 | CANCEL, id 1, role 0, reason 0 | 10 | `00083000000105010000` |
+| A10 | SHA-256 of `abc` (FIPS 180-4 known answer) | 32 | `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` |
+| A11 | OFFER as a hostile peer sends it: id 2, size 3, SHA-256 of `abc`, raw name `../../etc/passwd` + U+0007 | 62 | `003c30000001010200000003ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad112e2e2f2e2e2f6574632f70617373776407` |
+
+**A05.** `00 32`: `length` 50. `30 00 00 01`: protocol 3 (`FileTransfer`),
+`Complete`. `01 01`: kind 1 (OFFER), `transfer_id` 1. `00 00 00 03`: size 3.
+The next 32 bytes are A10. `07`: `name_len` 7, then `abc.txt`.
+
+**A11.** The same layout with `transfer_id` 2 and the 17-byte raw name
+`../../etc/passwd` followed by `07`. A conforming sender never emits it; a
+receiver shows the name as `passwd`.
+
+`crates/coppa-protocol/tests/app_stream_vectors.rs` rebuilds A05 to A11 from
+`FileRecord::to_record` and `app_file::sha256`.
+
+#### 23.9.5 Conformance checklist
+
+- Verify each kind round-trips, a short payload is skipped and kinds 0 and 6
+  to 255 are skipped.
+- Verify a 65,537-byte OFFER gets DECLINE 2 and a second OFFER gets
+  DECLINE 1, neither shown to the user.
+- Verify DATA out of order, beyond `size` or not accepted fails the transfer
+  with exactly one CANCEL, and a CANCEL is never answered with a CANCEL.
+- Verify the receiver checks the SHA-256 and sanitises the name.
+- Verify an unanswered offer ends after 120 s on both stations, and a
+  session end fails a live transfer on both.
+
+Source: `crates/coppa-protocol/src/app_file.rs`; daemon integration in
+`crates/coppa-daemon/src/session_files.rs` and
+`crates/coppa-daemon/src/event_loop/files.rs`.
 
 ### Negotiated low-rate floor session policy
 
