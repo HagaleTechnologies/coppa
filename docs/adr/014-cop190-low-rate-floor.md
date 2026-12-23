@@ -53,6 +53,19 @@ receiver in `coppa-protocol` (`modem/floor.rs`). The frozen parameters:
   plus 16 real render waveforms (~0.72 MB), built once; a decode attempt
   is one matched-filter pass over the retained window plus 13 hypothesis
   views of it.
+- COP-286 amendment (2026-12-23): the bank is now block-partial. Each
+  120-sample block is correlated once against all 43 bins from one
+  phase-major 1920 × 43 table (same ~0.66 MB), and an energy row is the sum
+  of eight consecutive block results, squared. `FloorStream` keeps the block
+  results (~1.4 MB) and rows (~0.7 MB) of its retained window across calls,
+  adding one block and one row per 120 samples and dropping whole seconds on
+  a drain, so a decode attempt computes the bank for only the newest second.
+  Hypotheses read their 16 tones from the 43 bins in place (no view copies),
+  and each row's 16-tone sum is computed once per hypothesis. Rows differ
+  from the old in/out recurrence only by f32 rounding; the locked COP-191
+  sweeps reproduce byte for byte. Idle cost on the x86-64 container class
+  fell from 73.5 to 2.0 ms of CPU per audio second, and steady-state idle
+  allocation from 47.3 MB to 0 per 10 s (`docs/LIMITATIONS.md`, COP-286).
 
 ## Consequences
 

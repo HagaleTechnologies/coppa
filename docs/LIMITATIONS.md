@@ -605,6 +605,20 @@ stall scenario does (`docs/testing/bpq-session.md`).
   payloads, but both fail the sync-share clause on both channels. These sweeps
   claim no session result; the paired connect trials in the COP-169 section
   above carry the session evidence.
+- **COP-286 idle floor cost.** `FloorStream` now keeps its matched-filter
+  block results and energy rows across calls (ADR-014, COP-286 amendment).
+  On the x86-64 container class, 20 s of -26 dBFS noise in 960-sample chunks
+  costs 2.0 ms of thread CPU per audio second, down from 73.5 ms, and 10 s of
+  steady-state idle audio allocates 0 bytes, down from 47,305,120
+  (`floor_idle_cost.rs`, `coppa-ffi/tests/floor_idle_alloc.rs`). The ticket's
+  bar is 3% of one Raspberry Pi 4 core; the release test checks 7.0 ms per
+  audio second, that bar divided by the 4.33x Pi 4 to x86 ratio measured on
+  the old receiver. No Pi 4, Pi 5 or other aarch64 host has run the new
+  receiver, so its Pi figure (about 0.4 to 0.9% of a core by that ratio) is an
+  estimate until COP-283's in-repo harness runs on hardware. Whether the
+  armv7 release build vectorizes the block loop is unverified. The CPU test
+  reads a 10 ms tick clock, so its value is quantized to 0.5 ms per audio
+  second. Each `FloorStream` now holds about 2.1 MB of cached bank state.
 
 - **Full-CI hosted verdict budget (COP-200).** Local optimized groups pass below 25 minutes, but three same-revision hosted workflow verdicts below 30 minutes remain unverified. Other required jobs, runner queue time and cold caches can affect the complete result. See [full-CI measurements](testing/full-ci.md).
 - **Fast-tier duration (COP-203).** ci.yml's platform and feature jobs take 40-63.5 minutes, mostly `cargo test --workspace --lib`. The required `CI` verdict waits for them, so it cannot arrive under 30 minutes. The fan-in waits up to 75 minutes. Cutting that wall time is not done. See [the fast-tier wait](testing/full-ci.md#fast-tier-wait).

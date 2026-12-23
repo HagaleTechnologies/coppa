@@ -12,6 +12,8 @@ sources:
   - crates/coppa-bench/src/floor_candidate.rs
   - crates/coppa-bench/src/floor_sweep.rs
   - crates/coppa-protocol/src/modem/floor.rs
+  - crates/coppa-codec/src/floor.rs
+  - docs/adr/014-cop190-low-rate-floor.md
   - crates/coppa-daemon/src/event_loop.rs
   - crates/coppa-daemon/src/session_fragments.rs
   - crates/coppa-protocol/src/floor_controller.rs
@@ -77,9 +79,15 @@ receive test does not prove session establishment, floor ACKs or OFDM
 recovery.
 
 CFO search in the experimental batch and continuous receiver uses thirteen
-hypotheses from -150 to +150 Hz in 25 Hz steps. Its matched-filter recurrence
-must use separate incoming and outgoing phases: half-bin templates repeat every
-two symbols. Reusing the old one-symbol recurrence breaks the +/-75 Hz cases.
+hypotheses from -150 to +150 Hz in 25 Hz steps. The experimental receiver's
+matched-filter recurrence must use separate incoming and outgoing phases:
+half-bin templates repeat every two symbols (1,920 samples). Reusing the old
+one-symbol recurrence breaks the +/-75 Hz cases. Since COP-286 the production
+bank (`coppa-codec::floor`) has no recurrence: each 120-sample block is
+correlated once at its window-relative phase modulo 1,920, and a row sums
+eight block results. `FloorStream` caches blocks and rows across calls and
+drops whole seconds (25 template periods) on a drain, which is what keeps the
+cached phases valid; see ADR-014's COP-286 amendment.
 The bound is now sixteen sync candidates per hypothesis, or 208 per window.
 See [the regression and remaining work](../../BENCHMARKS.md#cop-189-cfo-acquisition-repair).
 COP-190 carries this search into the production floor receiver
