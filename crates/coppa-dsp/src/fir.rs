@@ -221,8 +221,13 @@ impl DecimatingFir {
         // `p % factor` and each tap reads one contiguous window. Every output
         // still sums the same products in the same order from 0.0, so the
         // result is bit-identical to the per-output loop below.
-        let span = (STREAM_TILE - 1) * factor;
-        if n + span < x.len() {
+        // Checked, so a huge `factor` skips the tile path instead of
+        // overflowing. Once `n + span < x.len()` holds, `factor` is under
+        // `x.len() / 15`, so the arithmetic below stays in range.
+        let span = (STREAM_TILE - 1)
+            .checked_mul(factor)
+            .filter(|&span| n.checked_add(span).is_some_and(|end| end < x.len()));
+        if let Some(span) = span {
             let stride = buf.len().div_ceil(factor);
             let mut poly = vec![0.0f32; factor * stride];
             for (i, &v) in buf.iter().enumerate() {
@@ -731,6 +736,19 @@ mod tests {
     }
 
     #[test]
+    fn decimating_fir_with_a_huge_factor_does_not_panic() {
+        let h = design_bandpass(121, 48_000.0, 250.0, 2850.0);
+        for factor in [usize::MAX / 8, 1_229_782_938_247_303_442, usize::MAX] {
+            let nz = NonZeroUsize::new(factor).expect("non-zero");
+            let mut fir = DecimatingFir::new(h.clone(), nz);
+            let mut out = Vec::new();
+            fir.process(&[0.5; 20], &mut out);
+            fir.process(&[0.5; 20], &mut out);
+            assert_eq!(out, old_decimating(&h, factor, &[0.5; 40], 20));
+        }
+    }
+
+    #[test]
     fn decimating_fir_with_no_taps_emits_nothing() {
         let mut fir = DecimatingFir::new(vec![], NonZeroUsize::new(4).expect("non-zero"));
         let mut out = Vec::new();
@@ -896,6 +914,9 @@ mod tests {
                 noise(FRAME, 3),
             ),
             ("no taps".into(), Vec::new(), noise(100, 4)),
+            // Antisymmetric taps on the FFT path: proves the spectrum uses
+            // the taps in `filter_block`'s (reversed) orientation.
+            ("hilbert 129".into(), design_hilbert(129), noise(FRAME, 13)),
         ];
         for len in [
             1, 2, 599, 600, 601, 602, 1_000, 1_747, 1_748, 3_496, 3_497, 7_860, FRAME, 65_520,
