@@ -1645,14 +1645,23 @@ mod tests {
             link
         };
         let mut recorder = Recorder::start(&config(&dir.0, 1, 10), header()).unwrap();
+        // The link exists only on Unix, so read our first sequence rather
+        // than assume it.
+        let first_name = recorder.first_file().file_name().unwrap();
+        let (first, _) = parse_recording_name(first_name.to_str().unwrap()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(first, 3, "the link's name advances numbering past it");
         for i in 0..150 {
             recorder.audio(&ramp(4_800, i * 4_800), true);
         }
         assert!(recorder.control().sync(WAIT));
         assert!(recorder.finish(WAIT));
         let found = pairs(&dir.0);
-        assert!(*found.keys().last().unwrap() > 4, "{found:?}");
-        assert!(!found.contains_key(&3), "our own oldest pair was pruned");
+        assert!(*found.keys().last().unwrap() > first + 1, "{found:?}");
+        assert!(
+            !found.contains_key(&first),
+            "our own oldest pair was pruned"
+        );
         assert_eq!(fs::read_to_string(&notes).unwrap(), "keep me");
         for path in &foreign {
             assert!(path.exists(), "{}", path.display());
