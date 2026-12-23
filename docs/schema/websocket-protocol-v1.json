@@ -148,6 +148,181 @@
         "base64"
       ]
     },
+    "FileDirection": {
+      "description": "COP-280: which way a file transfer goes.",
+      "oneOf": [
+        {
+          "description": "Sent by this station.",
+          "type": "string",
+          "const": "out"
+        },
+        {
+          "description": "Received from the session peer.",
+          "type": "string",
+          "const": "in"
+        }
+      ]
+    },
+    "FileOfferEntry": {
+      "description": "COP-280: one file offer, as the `file_offer` push carries it.",
+      "type": "object",
+      "properties": {
+        "direction": {
+          "description": "`out` (offered by this station) or `in` (offered by the peer).",
+          "$ref": "#/$defs/FileDirection"
+        },
+        "name": {
+          "description": "The sanitised file name.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the request was refused; absent unless `state` is `failed`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_call": {
+          "description": "The session peer's callsign.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The file's SHA-256, 64 lowercase hex digits; empty only on a refused\n(`failed`) request.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The file's size in bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "state": {
+          "description": "`offered`, or `failed` for a refused request.",
+          "$ref": "#/$defs/FileTransferState"
+        },
+        "timestamp_ms": {
+          "description": "Wall-clock time the offer was queued, refused or received (Unix\nepoch, ms).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "transfer_id": {
+          "description": "This station's id for the transfer; ids are per station and start at\n1 each time the daemon starts.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "transfer_id",
+        "direction",
+        "name",
+        "size",
+        "sha256",
+        "remote_call",
+        "timestamp_ms",
+        "state"
+      ]
+    },
+    "FileSummary": {
+      "description": "COP-280: one live file transfer, as `status.files` lists it.",
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "description": "File bytes acknowledged (sender) or received (receiver) so far.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "direction": {
+          "description": "`out` (sending) or `in` (receiving).",
+          "$ref": "#/$defs/FileDirection"
+        },
+        "name": {
+          "description": "The sanitised file name.",
+          "type": "string"
+        },
+        "remote_call": {
+          "description": "The session peer's callsign.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The file's SHA-256, 64 lowercase hex digits.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The file's size in bytes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "state": {
+          "description": "`offered` or `accepted`.",
+          "$ref": "#/$defs/FileTransferState"
+        },
+        "transfer_id": {
+          "description": "This station's id for the transfer.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "transfer_id",
+        "direction",
+        "name",
+        "size",
+        "sha256",
+        "remote_call",
+        "state",
+        "bytes"
+      ]
+    },
+    "FileTransferState": {
+      "description": "COP-280: a file transfer's state. `delivered` (sender), `complete`\n(receiver), `declined`, `unanswered`, `cancelled` and `failed` are final.",
+      "oneOf": [
+        {
+          "description": "Offered; the receiver has not answered yet.",
+          "type": "string",
+          "const": "offered"
+        },
+        {
+          "description": "The receiver accepted; file data is flowing.",
+          "type": "string",
+          "const": "accepted"
+        },
+        {
+          "description": "Sender: the peer's coppad acknowledged every byte.",
+          "type": "string",
+          "const": "delivered"
+        },
+        {
+          "description": "Receiver: every byte arrived and the SHA-256 matches.",
+          "type": "string",
+          "const": "complete"
+        },
+        {
+          "description": "The receiver declined the offer.",
+          "type": "string",
+          "const": "declined"
+        },
+        {
+          "description": "Nobody answered the offer within 120 seconds.",
+          "type": "string",
+          "const": "unanswered"
+        },
+        {
+          "description": "A client on either station cancelled the transfer.",
+          "type": "string",
+          "const": "cancelled"
+        },
+        {
+          "description": "Refused, or the transfer could not finish.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
     "HeardStation": {
       "type": "object",
       "properties": {
@@ -530,6 +705,84 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "description": "COP-280: offer a file to the session peer. `data` is always base64:\n1 to 65,536 bytes once decoded, at most 87,384 base64 characters.\ncoppad computes the size and SHA-256 itself and sanitises `name`.\nNeeds a session whose peer accepts application messages\n(`status.chat` is `true`) and no other outgoing transfer. The offer\nitself arrives as a `file_offer` push.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "file_offer"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "data"
+          ]
+        },
+        {
+          "description": "COP-280: accept an incoming file offer that is still waiting.",
+          "type": "object",
+          "properties": {
+            "transfer_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_accept"
+            }
+          },
+          "required": [
+            "type",
+            "transfer_id"
+          ]
+        },
+        {
+          "description": "COP-280: decline an incoming file offer that is still waiting.",
+          "type": "object",
+          "properties": {
+            "transfer_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_decline"
+            }
+          },
+          "required": [
+            "type",
+            "transfer_id"
+          ]
+        },
+        {
+          "description": "COP-280: stop a live transfer in either direction, or withdraw this\nstation's own offer. On an incoming offer that is still waiting it\nacts as `file_decline`.",
+          "type": "object",
+          "properties": {
+            "transfer_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_cancel"
+            }
+          },
+          "required": [
+            "type",
+            "transfer_id"
+          ]
         }
       ]
     },
@@ -580,6 +833,13 @@
               "format": "uint32",
               "default": 0,
               "minimum": 0
+            },
+            "files": {
+              "description": "COP-280: live file transfers (at most one each way) with their\ncurrent state and byte count; absent when there are none.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FileSummary"
+              }
             },
             "heard": {
               "description": "COP-83: the same snapshot the `heard` push carries.",
@@ -1274,6 +1534,162 @@
           "required": [
             "type",
             "messages"
+          ]
+        },
+        {
+          "description": "COP-280: this station queued an offer (`\"direction\":\"out\"`,\n`\"state\":\"offered\"`), refused a `file_offer` request after its `ack`\n(`\"state\":\"failed\"` with `reason`), or received an offer\n(`\"direction\":\"in\"`, `\"state\":\"offered\"`). Reliable.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "file_offer"
+            }
+          },
+          "$ref": "#/$defs/FileOfferEntry",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "COP-280: a transfer changed state: `accepted`, or a final state.\nEvery transfer ends with exactly one `file_state` in a final state.\nReliable.",
+          "type": "object",
+          "properties": {
+            "direction": {
+              "description": "`out` (sending) or `in` (receiving).",
+              "$ref": "#/$defs/FileDirection"
+            },
+            "reason": {
+              "description": "Why the transfer ended; present with every final state except\n`delivered` and `complete`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "description": "`accepted`, or a final state.",
+              "$ref": "#/$defs/FileTransferState"
+            },
+            "timestamp_ms": {
+              "description": "Wall-clock time the state changed (Unix epoch, ms).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "transfer_id": {
+              "description": "This station's id for the transfer (the `file_offer` push's).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_state"
+            }
+          },
+          "required": [
+            "type",
+            "transfer_id",
+            "direction",
+            "state",
+            "timestamp_ms"
+          ]
+        },
+        {
+          "description": "COP-280: the sender's peer acknowledged more file bytes\n(`\"direction\":\"out\"`), or the receiver got more file bytes\n(`\"direction\":\"in\"`). At most one per acknowledged or delivered\nsegment; the sender's last one has `bytes` equal to `size`. Reliable.",
+          "type": "object",
+          "properties": {
+            "bytes": {
+              "description": "File bytes acknowledged (sender) or received (receiver) so far.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "direction": {
+              "description": "`out` (sending) or `in` (receiving).",
+              "$ref": "#/$defs/FileDirection"
+            },
+            "size": {
+              "description": "The file's size in bytes.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "transfer_id": {
+              "description": "This station's id for the transfer.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_progress"
+            }
+          },
+          "required": [
+            "type",
+            "transfer_id",
+            "direction",
+            "bytes",
+            "size"
+          ]
+        },
+        {
+          "description": "COP-280: the receiver has every byte and the SHA-256 matches. Carries\nthe whole file as base64; coppad writes nothing to disk and keeps no\ncopy. Goes once, to the clients connected at that moment. Reliable.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "description": "The whole file, base64.",
+              "type": "string"
+            },
+            "encoding": {
+              "description": "Always `base64`.",
+              "$ref": "#/$defs/DataEncoding"
+            },
+            "name": {
+              "description": "The sanitised file name.",
+              "type": "string"
+            },
+            "remote_call": {
+              "description": "The session peer's callsign.",
+              "type": "string"
+            },
+            "sha256": {
+              "description": "The file's SHA-256, 64 lowercase hex digits.",
+              "type": "string"
+            },
+            "size": {
+              "description": "The file's size in bytes.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "timestamp_ms": {
+              "description": "Wall-clock time the file completed (Unix epoch, ms).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "transfer_id": {
+              "description": "This station's id for the transfer.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_complete"
+            }
+          },
+          "required": [
+            "type",
+            "transfer_id",
+            "name",
+            "size",
+            "sha256",
+            "data",
+            "encoding",
+            "remote_call",
+            "timestamp_ms"
           ]
         }
       ]

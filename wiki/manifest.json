@@ -721,7 +721,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:bb4b72d6f004630b69e6297b84d9c7edce0e4428cebd943152cb1e04a1bff18b",
+      "hash": "sha256:345617626b78e3f223319ed73415c5ee80745ac05fc054b31eeaf4be8bea78f0",
       "id": "session-chat-streams",
       "kind": "gotcha",
       "links": [
@@ -735,14 +735,16 @@
       "sources": [
         "docs/SPEC.md",
         "docs/adr/013-cop121-session-app-messages.md",
+        "docs/adr/015-cop280-session-file-transfer.md",
         "crates/coppa-protocol/src/app_stream.rs",
         "crates/coppa-daemon/src/event_loop.rs",
+        "crates/coppa-daemon/src/session_files.rs",
         "crates/coppa-daemon/src/web/index.html"
       ],
       "status": "current",
       "title": "What will bite you about session chat streams?",
-      "verified_commit": "f6e9951",
-      "verified_date": "2026-11-08",
+      "verified_commit": "eb4f0aed5be690aa6138f7e8344afb49b59a0f5a",
+      "verified_date": "2026-12-23",
       "visibility": "public"
     },
     {
