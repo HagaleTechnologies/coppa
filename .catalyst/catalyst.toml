@@ -3,6 +3,12 @@
 [project]
 linear_team = "COP"
 
+# Catalyst phase disk budget. The 24 GiB default stopped COP-280 implement three
+# times at 25-28 GiB (slot disk budget exceeded); 36 GiB matches manta. Every GiB is
+# reserved up front against the runner's free disk, so raise only with measured peaks.
+[runner]
+disk_budget_gib = 36
+
 # Mirrors .github/workflows/ci.yml and rust-toolchain.toml. CI builds and tests
 # with no environment variables, so none are declared; runtime configuration
 # lives in coppad.toml (see coppad.toml.example), not in the environment.
