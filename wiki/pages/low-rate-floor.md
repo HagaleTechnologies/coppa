@@ -12,6 +12,8 @@ sources:
   - crates/coppa-bench/src/floor_candidate.rs
   - crates/coppa-bench/src/floor_sweep.rs
   - crates/coppa-protocol/src/modem/floor.rs
+  - crates/coppa-codec/src/floor.rs
+  - docs/adr/014-cop190-low-rate-floor.md
   - crates/coppa-daemon/src/event_loop.rs
   - crates/coppa-daemon/src/session_fragments.rs
   - crates/coppa-protocol/src/floor_controller.rs
@@ -85,10 +87,10 @@ See [the regression and remaining work](../../BENCHMARKS.md#cop-189-cfo-acquisit
 COP-190 carries this search into the production floor receiver
 (`coppa-protocol::modem::floor`); session negotiation shipped in the library
 Link (COP-195) and coppad (COP-202), and fading tracking is still open.
+Since COP-286 the production bank caches blocks; drains must drop whole seconds (ADR-014).
 
 Clean SSB tests must flush the FIR tail. Truncating at the original frame
 length drops delayed payload samples and measures truncation as well as filtering.
-
 
 COP-190 production development sweeps now exercise both floor receive paths
 on identical persistent-channel captures. Favorable crossings still fail the
