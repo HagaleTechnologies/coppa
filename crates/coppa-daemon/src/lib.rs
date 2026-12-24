@@ -22,6 +22,7 @@ pub mod kiss_wiring;
 pub mod level_meter;
 pub mod logging;
 pub mod mdns;
+mod monitor;
 pub mod ptt_guardian;
 pub mod recording;
 mod session_outer;

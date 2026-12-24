@@ -403,6 +403,7 @@ silently.
 | `{"type":"log","enabled":true,"id":8}` | `ack` | the same for `log` |
 | `{"type":"chat","text":"hello","id":9}` | `ack` | 1 to 512 UTF-8 bytes with at least one non-space character; needs a session whose peer accepts chat; the message itself arrives as a `chat` push with `"state":"sending"` |
 | `{"type":"chat_history","id":10}` | `{"type":"chat_history","id":10,"messages":[...]}` | the last 100 chat messages since coppad started, oldest first |
+| `{"type":"monitor","enabled":true,"id":11}` | `ack` | opt in to (or, with `false`, out of) `monitor` messages; from 0.19.0, see [Channel monitor](#channel-monitor) |
 
 Anything else gets an `error`, with the request's `id` if it had one, for example
 `{"type":"error","message":"Invalid message: unknown variant ...","id":9}`. Binary frames are
@@ -424,7 +425,7 @@ also silent on WebSocket, as noted in the `connect` row.
 | `heard` | a full snapshot of up to 32 recent stations: session peers plus stations whose station-ID beacons were received (with the beacon's grid, when it carried one) | reliable |
 | `chat` | a message this station queued (`"direction":"out"`) or received (`"direction":"in"`) | reliable |
 | `chat_receipt` | an outgoing message's `"state"` became `delivered` or `failed` (`reason` with `failed`) | reliable |
-| `spectrum`, `audio_level`, `log` | only after the client opts in | lossy |
+| `spectrum`, `audio_level`, `log`, `monitor` | only after the client opts in | lossy |
 | `decode_fail` | a cumulative count, at most every 500 ms | lossy |
 
 Part of a two-station session driven only over WebSocket: two release coppads on the repo's
@@ -460,12 +461,84 @@ A <- {"type":"chat_history","id":17,"messages":[{"message_id":7,"direction":"out
 still unacknowledged when the session ends gets `"state":"failed"` with a `reason`. The refusal
 and failure reasons are listed in [OPERATING.md](OPERATING.md#chat).
 
+### Channel monitor
+
+From 0.19.0, a client that sends `{"type":"monitor","enabled":true}` gets one `monitor` message
+for every coppa frame this station decodes (`"direction":"rx"`) or keys (`"direction":"tx"`).
+That includes frames sent between two other stations, so a client can follow a net and tell a
+busy frequency from a dead one. Monitoring is per client: a client that has not opted in gets no
+`monitor` message, and `{"type":"monitor","enabled":false}` stops the stream for that client only.
+coppad transmits nothing because of it.
+
+```text
+-> {"type":"monitor","enabled":true,"id":11}
+<- {"type":"ack","id":11}
+<- {"type":"monitor","direction":"rx","timestamp_ms":1766612531000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":26,"payload_bytes":5,"text":"hello"}
+<- {"type":"monitor","direction":"rx","timestamp_ms":1766612533400,"source":"W1AW","destination":"VK3ABC","ssid":0,"kind":"ack","waveform":"ofdm","speed_level":2,"snr_db":25,"payload_bytes":7}
+-> {"type":"monitor","enabled":false,"id":12}
+<- {"type":"ack","id":12}
+```
+
+More examples:
+
+```text
+20 bytes that are not UTF-8 (no "text" key):
+{"type":"monitor","direction":"rx","timestamp_ms":1766612540000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":24,"payload_bytes":20,"base64":"gIGCg4SFhoeIiYqLjI2Oj5CRkpM="}
+
+This station's own station ID, prepended to a transmission:
+{"type":"monitor","direction":"tx","timestamp_ms":1766612529000,"source":"N0CCC","destination":"N0CCC","ssid":0,"kind":"beacon","waveform":"ofdm","speed_level":1,"payload_bytes":8}
+
+A floor keepalive between two other stations (no S/N, no level):
+{"type":"monitor","direction":"rx","timestamp_ms":1766612600000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"keepalive","waveform":"floor","payload_bytes":0}
+
+A broadcast KISS datagram:
+{"type":"monitor","direction":"rx","timestamp_ms":1766612642000,"source":"KD9XYZ","destination":"","ssid":0,"kind":"datagram","waveform":"ofdm","speed_level":3,"snr_db":18,"payload_bytes":2,"base64":"gsA="}
+
+One of the 12 frames of a fade-protected burst this station sent:
+{"type":"monitor","direction":"tx","timestamp_ms":1766612710000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"outer_data","waveform":"ofdm","speed_level":2,"payload_bytes":103}
+```
+
+| Field | Meaning |
+|---|---|
+| `direction` | `rx`: this station decoded the frame. `tx`: this station keyed it. |
+| `timestamp_ms` | Unix epoch ms when coppad decoded the frame (`rx`) or keyed the transmission that carries it (`tx`). |
+| `source`, `destination` | The MAC header callsigns. `destination` is `""` for a broadcast datagram. A beacon names its sender in both. |
+| `ssid` | The MAC header SSID, 0 to 15. |
+| `kind` | `data`, `ack`, `connect_req`, `connect_ack`, `connect_cfm`, `disconnect`, `beacon`, `keepalive`, `relay`, `datagram`, `outer_data` (one RS(12,6) fade-protection frame), `floor_fragment` or `floor_fragment_ack`. A client must ignore a kind it does not know. |
+| `waveform` | `ofdm` or `floor`. A client must ignore a value it does not know. |
+| `speed_level` | OFDM frames only: the level the transmitting station encoded at. Absent for floor frames. |
+| `snr_db` | Received OFDM frames only: S/N in whole dB, rounded the way the `snr` push rounds it. Absent for `tx` and for floor frames. |
+| `payload_bytes` | The bytes after the 14-byte MAC header. For `data`, the 7-byte transport header is excluded too, so the value equals the bytes the sending host wrote. |
+| `text` or `base64` | Only on `data` and `datagram` with a non-empty payload. `text` when the payload is valid UTF-8, otherwise `base64`. Never both. The payload is the same bytes `payload_bytes` counts. |
+
+There is one message per frame on the air. A retransmission is a new message, a fade-protected
+burst is 12 `outer_data` messages, and this station's own station ID shows as a `tx` `beacon`
+before the frames it was prepended to. For a fade-protected frame the message reports the frame
+only; coppad does not rebuild another pair's block.
+
+Not listed: frames with no MAC header (sessionless ARQ data and ACKs, CP-control frames, raw
+non-ARQ chunks, TUNE and CW-ID tones) and frames whose payload failed to decode.
+
+Delivery is lossy, like `spectrum`: a slow client skips messages and is never disconnected for
+it. A client sees only frames decoded or keyed after it opts in; there is no history. A coppad
+older than 0.19.0 answers the request with an `error` whose message starts with
+`Invalid message:`.
+
+In Rust (`coppa-host`, feature `websocket`) the request is `WsClientMessage::Monitor { enabled }`
+and the message is `WsServerMessage::Monitor(MonitorFrame)`. `MonitorFrame` uses
+`MonitorDirection`, `MonitorFrameKind` (non-exhaustive) and `MonitorWaveform` (non-exhaustive).
+`MonitorFrame::set_content` fills `text` or `base64` from payload bytes. The schema is in
+`docs/schema/websocket-protocol-v1.json`.
+
 ### Delivery and limits
 
 - **Reliable** messages go through a queue of 256 for each client. A client that lets it fill is
   disconnected; it never silently misses a state or data message. After a reconnect, send
   `status`.
 - **Lossy** messages share a 64-message broadcast channel that skips them for a slow client.
+- A fade-protected burst is 12 `monitor` messages at once, and they share the 64-message
+  broadcast channel with `spectrum`, `audio_level` and `log`. A client that also takes
+  `spectrum` should read promptly, or it may skip some of a burst.
 - `busy` and `snr` are reliable here but may be dropped on the VARA command port.
 - 16 clients at once; 1 MiB per message; 256 KiB per frame.
 

@@ -66,26 +66,28 @@ struct Expected {
 }
 
 /// The states `MEASURE` returns, in order. Before the first `status` the
-/// page shows the token form (input and Connect), the Station and Chat tabs
-/// (COP-121), `Auto`, TUNE (Seconds, Two-tone, Single tone) and the command
-/// box (MYCALL, Set, Call station, Call, Disconnect, Send input, Send). The
-/// Chat tab's panel is hidden, so its controls render no box. `hello` hides
+/// page shows the token form (input and Connect), the Station, Chat
+/// (COP-121) and Monitor (COP-275) tabs, `Auto`, TUNE (Seconds, Two-tone,
+/// Single tone) and the command box (MYCALL, Set, Call station, Call,
+/// Disconnect, Send input, Send). The Chat and Monitor tabs' panels are
+/// hidden, so their contents render no box; the Monitor panel has no
+/// controls of its own. `hello` hides
 /// the token form and each `status` adds one button per speed level: 8 on
 /// HF, 9 on VHF (`coppa-engine`'s `engine.rs`).
 const STATES: [Expected; 3] = [
     Expected {
         label: "before the first status",
-        controls: 15,
+        controls: 16,
         token_form_hidden: false,
     },
     Expected {
         label: "after hello and an HF status (levels 1 to 8)",
-        controls: 21,
+        controls: 22,
         token_form_hidden: true,
     },
     Expected {
         label: "after a VHF status (levels 1 to 9)",
-        controls: 22,
+        controls: 23,
         token_form_hidden: true,
     },
 ];
@@ -317,6 +319,160 @@ async fn speed_card_shows_the_active_waveform() {
         ]),
         "the Speed level card's TX and RX lines after each step"
     );
+}
+
+/// The text of every part of every Monitor row, in order, with the panel
+/// and tab state and the page width. Evaluated after the frames are played.
+const MONITOR_READ: &str = r##"(() => {
+  const rows = Array.from(document.getElementById("monitor-list").children)
+    .map((row) => Array.from(row.children).map((part) => part.textContent));
+  return {
+    monitorHidden: document.getElementById("monitor-panel").hidden,
+    monitorDisplay: getComputedStyle(document.getElementById("monitor-panel")).display,
+    stationHidden: document.getElementById("station-panel").hidden,
+    chatHidden: document.getElementById("chat-panel").hidden,
+    selected: document.getElementById("tab-monitor").getAttribute("aria-selected"),
+    count: document.getElementById("monitor-count").textContent,
+    images: document.querySelectorAll("#monitor-list img").length,
+    title: document.title,
+    innerWidth: window.innerWidth,
+    scrollWidth: document.documentElement.scrollWidth,
+    rows: rows,
+  };
+})()"##;
+
+/// COP-275 AC5: plays `hello`, a `status` and 250 `monitor` messages
+/// through the page's `handle()` while the Station tab is open, then opens
+/// the Monitor tab.
+const MONITOR_250: &str = r##"(() => {
+  handle({ type: "hello", version: 1 });
+  handle({ type: "status", speed_levels: [1, 2, 3, 4, 5, 6, 7, 8] });
+  for (let i = 0; i < 250; i += 1) {
+    handle({ type: "monitor", direction: "rx", timestamp_ms: Date.now(), source: "VK3ABC",
+             destination: "W1AW", ssid: 0, kind: "data", waveform: "ofdm", speed_level: 2,
+             snr_db: 10 + (i % 20), payload_bytes: i, text: "frame " + i });
+  }
+  document.getElementById("tab-monitor").click();
+  return true;
+})()"##;
+
+/// COP-275 AC5: the Monitor tab shows the newest 200 of 250 frames, oldest
+/// first, each with time, direction, stations, kind, S/N, level, size and
+/// text, and the page does not scroll sideways at 390 px.
+#[tokio::test]
+async fn monitor_tab_shows_the_newest_200_frames() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_dashboard(&binary).await;
+    let session = Some(session.as_str());
+    assert_eq!(cdp.evaluate(session, MONITOR_250).await, json!(true));
+    let page = cdp.evaluate(session, MONITOR_READ).await;
+    drop(browser);
+
+    assert_eq!(page["monitorHidden"], json!(false), "{page}");
+    assert_ne!(page["monitorDisplay"], json!("none"), "{page}");
+    assert_eq!(page["stationHidden"], json!(true), "{page}");
+    assert_eq!(page["chatHidden"], json!(true), "{page}");
+    assert_eq!(page["selected"], json!("true"), "{page}");
+    assert_eq!(
+        page["count"],
+        json!("Showing the newest 200 of 250 frames since this page opened.")
+    );
+    let rows = page["rows"].as_array().expect("the rows are an array");
+    assert_eq!(
+        rows.len(),
+        200,
+        "the Monitor list keeps the newest 200 rows"
+    );
+    for (row, i) in rows.iter().zip(50_u32..) {
+        let parts: Vec<&str> = row
+            .as_array()
+            .expect("a row is an array of parts")
+            .iter()
+            .map(|part| part.as_str().expect("a part's text"))
+            .collect();
+        assert_eq!(parts.len(), 8, "row for frame {i}: {parts:?}");
+        let time = parts[0].as_bytes();
+        assert!(
+            time.len() == 8
+                && time[2] == b':'
+                && time[5] == b':'
+                && [0, 1, 3, 4, 6, 7]
+                    .iter()
+                    .all(|&at| time[at].is_ascii_digit()),
+            "row for frame {i}: time {:?} is not HH:MM:SS",
+            parts[0]
+        );
+        let size = if i == 1 {
+            "1 byte".to_string()
+        } else {
+            format!("{i} bytes")
+        };
+        assert_eq!(
+            parts[1..],
+            [
+                "RX",
+                "VK3ABC → W1AW",
+                "data",
+                format!("S/N {} dB", 10 + (i % 20)).as_str(),
+                "level 2",
+                size.as_str(),
+                format!("frame {i}").as_str(),
+            ],
+            "row for frame {i}"
+        );
+    }
+    let scroll_width = number(&page, "scrollWidth");
+    let inner_width = number(&page, "innerWidth");
+    assert!(
+        scroll_width <= inner_width,
+        "the Monitor tab is {scroll_width} px wide at {inner_width} px, so it scrolls sideways"
+    );
+}
+
+/// COP-275 AC6: a `data` frame whose text is markup, a right-to-left
+/// override, a bell and a line feed, then a binary frame.
+const MONITOR_UNTRUSTED: &str = r##"(() => {
+  handle({ type: "hello", version: 1 });
+  handle({ type: "monitor", direction: "rx", timestamp_ms: Date.now(), source: "VK3ABC",
+           destination: "W1AW", ssid: 0, kind: "data", waveform: "ofdm", speed_level: 2,
+           snr_db: 20, payload_bytes: 51,
+           text: "<img src=x onerror=\"document.title='owned'\">\u202eevil\u0007\n" });
+  handle({ type: "monitor", direction: "rx", timestamp_ms: Date.now(), source: "VK3ABC",
+           destination: "W1AW", ssid: 0, kind: "data", waveform: "ofdm", speed_level: 2,
+           snr_db: 24, payload_bytes: 20, base64: "gIGCg4SFhoeIiYqLjI2Oj5CRkpM=" });
+  document.getElementById("tab-monitor").click();
+  return document.title;
+})()"##;
+
+/// COP-275 AC6: text off the air is shown as text and never as markup, with
+/// control and bidirectional characters replaced, and binary as `binary`.
+#[tokio::test]
+async fn monitor_rows_show_untrusted_text_as_text() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_dashboard(&binary).await;
+    let session = Some(session.as_str());
+    let title = cdp.evaluate(session, MONITOR_UNTRUSTED).await;
+    // Give a stray `onerror` the chance to run before reading the page.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let page = cdp.evaluate(session, MONITOR_READ).await;
+    drop(browser);
+
+    assert_eq!(title, json!("Coppa operator dashboard"));
+    assert_eq!(page["title"], title, "an off-air frame changed the title");
+    assert_eq!(page["images"], json!(0), "an off-air frame made an element");
+    let rows = page["rows"].as_array().expect("the rows are an array");
+    assert_eq!(rows.len(), 2, "{page}");
+    let content = rows[0][7].as_str().expect("the first row's content");
+    assert!(content.contains("<img src=x"), "{content:?}");
+    assert_eq!(
+        content, "<img src=x onerror=\"document.title='owned'\">\u{FFFD}evil\u{FFFD} ",
+        "U+202E and U+0007 show as U+FFFD and LF as a space"
+    );
+    assert_eq!(rows[1][7], json!("binary"));
 }
 
 /// Adds one line to `problems` for every way `state` misses the bar.

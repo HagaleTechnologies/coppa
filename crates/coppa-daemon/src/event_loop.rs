@@ -44,6 +44,7 @@ use crate::audio_output::{
 };
 use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
+use crate::monitor;
 use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
@@ -2864,7 +2865,8 @@ impl EventLoop {
                     if let Ok((samples, mode)) = self.encode_session_frame(&ka_bytes, None).await {
                         // COP-46: `tools/pat-loop` counts these.
                         tracing::info!(session = id, "Sending session KEEPALIVE");
-                        if self.transmit_samples_keyed(&samples).await > 0 {
+                        let frames = self.monitor_tx(&ka_bytes, mode);
+                        if self.transmit_frames_keyed(&samples, frames).await > 0 {
                             self.phy_tx = Some(mode);
                         }
                     }
@@ -3107,7 +3109,8 @@ impl EventLoop {
             Ok(samples) => {
                 tracing::info!(bytes, level, codewords, "Sending KISS datagram");
                 // PTT release drains this queue again through transmit_samples.
-                Box::pin(self.transmit_samples(&samples)).await;
+                let frames = self.monitor_tx(&pdu, LinkPhyMode::Ofdm { level });
+                Box::pin(self.transmit_frames(&samples, frames)).await;
             }
             Err(error) => tracing::warn!(%error, bytes, "KISS datagram encode failed; dropped"),
         }
@@ -3395,7 +3398,8 @@ impl EventLoop {
             return false;
         }
         let generation = self.tx_generation;
-        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+        let frames = self.monitor_tx_burst(&addresses.0, &addresses.1, addresses.2, level);
+        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         if self.tx_generation == generation {
             self.session_tx_held_by_frequency_gate = true;
             return true;
@@ -3451,7 +3455,10 @@ impl EventLoop {
             Ok(samples) => {
                 let doubled = [samples.as_slice(), samples.as_slice()].concat();
                 let generation = self.tx_generation;
-                if Box::pin(self.transmit_samples_keyed(&doubled)).await > 0 {
+                // COP-275: two ACK copies on the air, two monitor records.
+                let mut frames = self.monitor_tx(&ack, LinkPhyMode::Ofdm { level });
+                frames.extend(self.monitor_tx(&ack, LinkPhyMode::Ofdm { level }));
+                if Box::pin(self.transmit_frames_keyed(&doubled, frames)).await > 0 {
                     self.phy_tx = Some(LinkPhyMode::Ofdm { level });
                 }
                 if self.tx_generation != generation {
@@ -3724,7 +3731,8 @@ impl EventLoop {
         // cycle `try_drain_tx_queue` documents; one edge needs indirection
         // to give the compiler a finite-sized future.
         let generation = self.tx_generation;
-        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+        let frames = self.monitor_tx(&frame, mode);
+        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         if keyed > 0 {
             self.phy_tx = Some(mode);
             if let Some(link) = self.session_link.as_mut() {
@@ -4105,6 +4113,101 @@ impl EventLoop {
     #[cfg(not(feature = "websocket"))]
     async fn publish_phy_mode(&mut self) {}
 
+    /// COP-275: report one decoded MAC frame to the channel monitor.
+    /// `snr_db` is the OFDM frame's S/N; floor frames have none.
+    #[cfg(feature = "websocket")]
+    fn monitor_rx(&self, pdu: &MacPdu, phy: LinkPhyMode, snr_db: Option<f32>) {
+        let Some(ref ws_tx) = self.ws_broadcast else {
+            return;
+        };
+        let frame = monitor::AirFrame::from_pdu(pdu, phy);
+        if let Some(message) = frame.to_ws(
+            coppa_host::websocket::MonitorDirection::Rx,
+            snr_db,
+            crate::ws_log::timestamp_ms(),
+        ) {
+            if let Ok(json) = serde_json::to_string(&message) {
+                let _ = ws_tx.send(json);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_rx(&self, _pdu: &MacPdu, _phy: LinkPhyMode, _snr_db: Option<f32>) {}
+
+    /// COP-275: the channel-monitor record of the MAC frame `bytes`, encoded
+    /// on `phy`, for [`Self::transmit_frames`]. Empty without a WebSocket
+    /// host, so a station nobody monitors builds no record.
+    #[cfg(feature = "websocket")]
+    fn monitor_tx(&self, bytes: &[u8], phy: LinkPhyMode) -> Vec<monitor::AirFrame> {
+        if self.ws_broadcast.is_none() {
+            return Vec::new();
+        }
+        let pdu = match phy {
+            LinkPhyMode::Floor => MacPdu::from_floor_bytes(bytes),
+            _ => MacPdu::from_bytes(bytes),
+        };
+        pdu.map(|pdu| vec![monitor::AirFrame::from_pdu(&pdu, phy)])
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_tx(&self, _bytes: &[u8], _phy: LinkPhyMode) -> Vec<monitor::AirFrame> {
+        Vec::new()
+    }
+
+    /// COP-275: the records of one fade-protection burst from `local` to
+    /// `remote` at `level`, under the rule of [`Self::monitor_tx`].
+    #[cfg(feature = "websocket")]
+    fn monitor_tx_burst(
+        &self,
+        remote: &Callsign,
+        local: &Callsign,
+        ssid: u8,
+        level: u8,
+    ) -> Vec<monitor::AirFrame> {
+        if self.ws_broadcast.is_none() {
+            return Vec::new();
+        }
+        monitor::AirFrame::outer_burst(remote, local, ssid, level)
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_tx_burst(
+        &self,
+        _remote: &Callsign,
+        _local: &Callsign,
+        _ssid: u8,
+        _level: u8,
+    ) -> Vec<monitor::AirFrame> {
+        Vec::new()
+    }
+
+    /// COP-275: report a committed transmission's frames as `tx`: the
+    /// prepended station ID first, then `frames`, all at one timestamp.
+    #[cfg(feature = "websocket")]
+    fn monitor_report_tx(&self, id: Option<MacPdu>, frames: Vec<monitor::AirFrame>) {
+        let Some(ref ws_tx) = self.ws_broadcast else {
+            return;
+        };
+        let timestamp_ms = crate::ws_log::timestamp_ms();
+        let id = id.map(|pdu| monitor::AirFrame::from_pdu(&pdu, LinkPhyMode::Ofdm { level: 1 }));
+        for frame in id.into_iter().chain(frames) {
+            if let Some(message) = frame.to_ws(
+                coppa_host::websocket::MonitorDirection::Tx,
+                None,
+                timestamp_ms,
+            ) {
+                if let Ok(json) = serde_json::to_string(&message) {
+                    let _ = ws_tx.send(json);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_report_tx(&self, _id: Option<MacPdu>, _frames: Vec<monitor::AirFrame>) {}
+
     fn turnaround(&self) -> Duration {
         Duration::from_millis(self.config.radio.turnaround_ms)
     }
@@ -4147,7 +4250,7 @@ impl EventLoop {
     async fn station_id_allowance(&mut self) -> Duration {
         self.encode_id_beacon_frame()
             .await
-            .map_or(Duration::ZERO, |id| {
+            .map_or(Duration::ZERO, |(id, _)| {
                 Duration::from_secs_f64(id.len() as f64 / self.engine.config().sample_rate as f64)
             })
     }
@@ -4238,7 +4341,8 @@ impl EventLoop {
                         .map(|s| s.remote.to_string())
                         .unwrap_or_default();
 
-                    let sent = self.transmit_samples_keyed(&samples).await;
+                    let frames = self.monitor_tx(&dial.request, mode);
+                    let sent = self.transmit_frames_keyed(&samples, frames).await;
                     if sent == 0 {
                         self.pending_dial = Some(dial);
                         return;
@@ -4479,7 +4583,13 @@ impl EventLoop {
                     .await
                 {
                     Ok((samples, _)) => {
-                        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+                        let frames = self.monitor_tx_burst(
+                            &addresses.0,
+                            &addresses.1,
+                            addresses.2,
+                            outer.level,
+                        );
+                        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
                         if keyed > 0 {
                             self.phy_tx = Some(LinkPhyMode::Ofdm { level: outer.level });
                         }
@@ -4551,7 +4661,8 @@ impl EventLoop {
             match encoded {
                 Ok((samples, mode)) => {
                     tracing::debug!(seq, attempt, ?mode, "Retransmitting session frame");
-                    let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+                    let frames = self.monitor_tx(&frame, mode);
+                    let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
                     if keyed > 0 {
                         self.phy_tx = Some(mode);
                     }
@@ -4659,7 +4770,8 @@ impl EventLoop {
         let Ok(samples) = self.encode_session_mode(&frame, LinkPhyMode::Floor).await else {
             return;
         };
-        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+        let frames = self.monitor_tx(&frame, LinkPhyMode::Floor);
+        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         let now = clock_now();
         let own_id = Duration::from_secs_f64(
             keyed.saturating_sub(samples.len()) as f64 / self.engine.config().sample_rate as f64,
@@ -4876,7 +4988,8 @@ impl EventLoop {
 
     async fn send_floor_fragment_reply(&mut self, frame: Vec<u8>) {
         if let Ok(samples) = self.encode_session_mode(&frame, LinkPhyMode::Floor).await {
-            if Box::pin(self.transmit_samples_keyed(&samples)).await > 0 {
+            let frames = self.monitor_tx(&frame, LinkPhyMode::Floor);
+            if Box::pin(self.transmit_frames_keyed(&samples, frames)).await > 0 {
                 self.phy_tx = Some(LinkPhyMode::Floor);
             }
         }
@@ -4930,9 +5043,10 @@ impl EventLoop {
                     let pdu_bytes = disc_pdu.to_bytes();
                     // COP-202: keyed in the shared controller's waveform.
                     match self.encode_session_frame(&pdu_bytes, None).await {
-                        Ok((samples, _)) => {
+                        Ok((samples, mode)) => {
                             let samples = self.with_closing_cw_id(samples, session_id);
-                            Box::pin(self.transmit_samples(&samples)).await
+                            let frames = self.monitor_tx(&pdu_bytes, mode);
+                            Box::pin(self.transmit_frames(&samples, frames)).await
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "Failed to encode DISCONNECT")
@@ -5236,9 +5350,10 @@ impl EventLoop {
             // Boxed: `handle_ptt_change` -> `finish_drained_disconnect` ->
             // `transmit_samples` -> `handle_ptt_change` is the same async
             // call cycle `drain_session_link` documents.
-            Ok((samples, _)) => {
+            Ok((samples, mode)) => {
                 let samples = self.with_closing_cw_id(samples, pending.session_id);
-                Box::pin(self.transmit_samples(&samples)).await
+                let frames = self.monitor_tx(&pending.pdu_bytes, mode);
+                Box::pin(self.transmit_frames(&samples, frames)).await
             }
             Err(e) => tracing::warn!(error = %e, "Failed to encode DISCONNECT"),
         }
@@ -5932,7 +6047,14 @@ impl EventLoop {
                                             } else {
                                                 0
                                             });
-                                            let sent = self.transmit_samples_keyed(&samples).await;
+                                            let frames = self.monitor_tx(
+                                                &pdu_bytes,
+                                                LinkPhyMode::Ofdm {
+                                                    level: self.engine.speed_level(),
+                                                },
+                                            );
+                                            let sent =
+                                                self.transmit_frames_keyed(&samples, frames).await;
                                             if sent > 0 {
                                                 self.phy_tx = Some(LinkPhyMode::Ofdm {
                                                     level: self.engine.speed_level(),
@@ -6289,10 +6411,11 @@ impl EventLoop {
                         .await;
                     return;
                 }
-                if let Some(samples) = self.encode_id_beacon_frame().await {
+                if let Some((samples, pdu)) = self.encode_id_beacon_frame().await {
                     let id_before = self.last_id_time.replace(clock_now());
                     let generation = self.tx_generation;
-                    self.transmit_samples(&samples).await;
+                    let frames = self.monitor_tx(&pdu.to_bytes(), LinkPhyMode::Ofdm { level: 1 });
+                    self.transmit_frames(&samples, frames).await;
                     if self.tx_generation == generation {
                         // Refused (nothing keyed, `tx_generation` alone): no
                         // ID went out, so an owed ID stays owed.
@@ -7042,6 +7165,16 @@ impl EventLoop {
 
                     // Try to parse as MAC PDU for session handling
                     if let Ok(mac_pdu) = MacPdu::from_bytes(decoded_bytes) {
+                        // COP-275: every decoded MAC frame, before any
+                        // routing, so frames between other stations,
+                        // ACKs and fade-protection shards are all listed.
+                        self.monitor_rx(
+                            &mac_pdu,
+                            LinkPhyMode::Ofdm {
+                                level: frame.speed_level,
+                            },
+                            Some(snr_db),
+                        );
                         self.phy_rx = Some(LinkPhyMode::Ofdm {
                             level: frame.speed_level,
                         });
@@ -7270,6 +7403,9 @@ impl EventLoop {
             let Ok(pdu) = MacPdu::from_floor_bytes(&payload) else {
                 continue;
             };
+            // COP-275: before the fragment check and the floor gate, which
+            // drop other stations' frames.
+            self.monitor_rx(&pdu, LinkPhyMode::Floor, None);
             if matches!(
                 pdu.frame_type,
                 MacFrameType::FloorFragment | MacFrameType::FloorFragmentAck
@@ -7530,7 +7666,14 @@ impl EventLoop {
     /// `NO_CALLSIGN_TX_REFUSAL` at `ERROR` for each attempt. This covers
     /// every caller, including `TUNE`, which no upstream feature gate sees.
     async fn transmit_samples(&mut self, samples: &[f32]) {
-        self.transmit_samples_keyed(samples).await;
+        self.transmit_frames_keyed(samples, Vec::new()).await;
+    }
+
+    /// [`Self::transmit_samples`] for a transmission that carries coppa MAC
+    /// frames: `frames` are the records of the frames `samples` encodes, in
+    /// air order, for the channel monitor (COP-275).
+    async fn transmit_frames(&mut self, samples: &[f32], frames: Vec<monitor::AirFrame>) {
+        self.transmit_frames_keyed(samples, frames).await;
     }
 
     /// [`Self::transmit_samples`], returning how many samples it keyed:
@@ -7538,7 +7681,22 @@ impl EventLoop {
     /// when it refused (no callsign, ABORT during the busy-channel wait, or
     /// the wideband gate). COP-111: a session sizes the retransmit timeout of
     /// the frame it just sent from this count, so a prepended ID is covered.
+    /// COP-275: every production caller carries MAC frames and calls
+    /// [`Self::transmit_frames_keyed`]; tests key raw samples through this.
+    #[cfg(test)]
     async fn transmit_samples_keyed(&mut self, samples: &[f32]) -> usize {
+        self.transmit_frames_keyed(samples, Vec::new()).await
+    }
+
+    /// [`Self::transmit_samples_keyed`] for a transmission that carries
+    /// coppa MAC frames. COP-275: once the transmission is committed (after
+    /// every refusal), the channel monitor reports a prepended station ID
+    /// and then `frames`, in air order, as `tx`.
+    async fn transmit_frames_keyed(
+        &mut self,
+        samples: &[f32],
+        frames: Vec<monitor::AirFrame>,
+    ) -> usize {
         if self
             .session_link
             .as_ref()
@@ -7641,10 +7799,12 @@ impl EventLoop {
         // needs to identify, so "no activity -> no ID" falls out of this
         // placement for free rather than needing separate bookkeeping.
         let combined;
+        let mut id_frame = None;
         let samples: &[f32] = if self.id_due() {
             match self.encode_id_beacon_frame().await {
-                Some(id_samples) => {
+                Some((id_samples, id_pdu)) => {
                     self.last_id_time = Some(clock_now());
+                    id_frame = Some(id_pdu);
                     let mut buf = id_samples;
                     buf.extend_from_slice(samples);
                     combined = buf;
@@ -7659,6 +7819,8 @@ impl EventLoop {
         // COP-65: the complete waveform about to play, after the gate (a
         // refused transmission returned above and reports nothing).
         self.report_tx_level(samples);
+        // COP-275: same rule for the channel monitor.
+        self.monitor_report_tx(id_frame, frames);
 
         // Assert PTT before transmitting
         self.handle_ptt_change(true).await;
@@ -8029,11 +8191,13 @@ impl EventLoop {
     /// without an ID rather than dropping the real payload it was about to
     /// send). COP-258: async, and the encode runs off the loop so the input
     /// ring keeps draining while an ID is built.
-    async fn encode_id_beacon_frame(&mut self) -> Option<Vec<f32>> {
+    async fn encode_id_beacon_frame(&mut self) -> Option<(Vec<f32>, MacPdu)> {
         let pdu = self.build_beacon_mac_pdu()?;
         let bytes = pdu.to_bytes();
         match self.tx_encode_bytes_at_level(&bytes, 1).await {
-            Ok(samples) => Some(samples),
+            // COP-275: the PDU goes with the samples so the channel monitor
+            // can report the beacon when it keys.
+            Ok(samples) => Some((samples, pdu)),
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to encode station-ID/beacon frame");
                 None
@@ -8064,13 +8228,14 @@ impl EventLoop {
         if self.busy_gate.current() {
             return;
         }
-        if let Some(samples) = self.encode_id_beacon_frame().await {
+        if let Some((samples, pdu)) = self.encode_id_beacon_frame().await {
             self.last_beacon_time = clock_now();
             // A beacon already fully identifies the station; avoid also
             // prepending a redundant separate ID frame to it.
             let id_before = self.last_id_time.replace(clock_now());
             let generation = self.tx_generation;
-            self.transmit_samples(&samples).await;
+            let frames = self.monitor_tx(&pdu.to_bytes(), LinkPhyMode::Ofdm { level: 1 });
+            self.transmit_frames(&samples, frames).await;
             if self.tx_generation == generation {
                 // Refused (the wideband gate keys nothing and leaves
                 // `tx_generation` alone): no ID went out, so an ID still
@@ -9180,7 +9345,8 @@ impl EventLoop {
                             let ack_bytes = ack_pdu.to_bytes();
                             match self.encode_session_frame(&ack_bytes, rx_mode).await {
                                 Ok((samples, mode)) => {
-                                    if self.transmit_samples_keyed(&samples).await > 0 {
+                                    let frames = self.monitor_tx(&ack_bytes, mode);
+                                    if self.transmit_frames_keyed(&samples, frames).await > 0 {
                                         self.phy_tx = Some(mode);
                                     }
                                 }
@@ -9241,7 +9407,8 @@ impl EventLoop {
                     let cfm_bytes = cfm_pdu.to_bytes();
                     match self.encode_session_frame(&cfm_bytes, rx_mode).await {
                         Ok((samples, mode)) => {
-                            if self.transmit_samples_keyed(&samples).await > 0 {
+                            let frames = self.monitor_tx(&cfm_bytes, mode);
+                            if self.transmit_frames_keyed(&samples, frames).await > 0 {
                                 self.phy_tx = Some(mode);
                             }
                         }
@@ -9428,7 +9595,8 @@ impl EventLoop {
         };
         match encoded {
             Ok((samples, mode)) => {
-                if Box::pin(self.transmit_samples_keyed(&samples)).await > 0 {
+                let frames = self.monitor_tx(&ack, mode);
+                if Box::pin(self.transmit_frames_keyed(&samples, frames)).await > 0 {
                     self.phy_tx = Some(mode);
                 }
             }
@@ -9936,6 +10104,10 @@ mod tests {
     /// COP-121: dashboard chat over a session (fixtures and tests).
     #[cfg(feature = "websocket")]
     mod chat;
+
+    /// COP-275: the channel monitor (fixtures and tests).
+    #[cfg(feature = "websocket")]
+    mod monitor;
 
     #[cfg(feature = "websocket")]
     type WsClient = tokio_tungstenite::WebSocketStream<
@@ -17316,7 +17488,8 @@ mod tests {
             .event_loop
             .encode_id_beacon_frame()
             .await
-            .expect("a configured callsign builds an ID frame");
+            .expect("a configured callsign builds an ID frame")
+            .0;
         let payload = rig.event_loop.engine.encode_bytes(b"payload").unwrap();
         rig.event_loop.transmit_samples(&payload).await;
         let mut expected = id_frame;
@@ -27746,7 +27919,8 @@ mod tests {
             let id = station
                 .encode_id_beacon_frame()
                 .await
-                .expect("the ID frame rebuilds");
+                .expect("the ID frame rebuilds")
+                .0;
             let mut whole = id;
             whole.extend_from_slice(&payload);
             let mut played = vec![0.0f32; out_consumer.available()];

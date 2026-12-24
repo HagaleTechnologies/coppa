@@ -877,3 +877,34 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   time (`streaming_perf` `[1]`, 0.0060x before), under the phase-1 0.005x sync
   CPU target that COP-126's pre-filtered detector measured at 0.00557x. That
   is an x86-64 measurement; the Pi was not measured.
+
+## COP-275 channel monitor
+
+coppad's opt-in `monitor` WebSocket stream and the dashboard's Monitor tab list
+every coppa MAC frame the station decodes or keys. The message is described in
+`docs/HOST-API.md` ("Channel monitor") and the tab in `docs/OPERATING.md`
+("The Monitor tab").
+
+- **Floor frames have no S/N or level.** The floor decoder reports neither, so a
+  floor frame's message has no `snr_db` or `speed_level`, and the tab shows
+  `S/N —` and `floor`.
+- **Frames without a MAC header, and failed decodes, are not listed.**
+  Sessionless ARQ data and ACKs, CP-control frames, raw non-ARQ chunks, TUNE
+  and CW-ID tones carry no source or destination. Failed and header-only
+  decodes show only in the `decode_fail` count. A busy channel full of such
+  traffic can look quiet on the Monitor tab.
+- **Lossy delivery has no gap marker.** `monitor` shares the 64-message lossy
+  broadcast channel with `spectrum`, `audio_level` and `log`. A slow client
+  skips messages and is not told how many it missed.
+- **No history.** A client sees only frames decoded or keyed after it opts in,
+  and a dashboard reload starts with an empty list. coppad keeps no monitor log
+  and saves none to disk.
+- **RX time is decode time.** `timestamp_ms` on an `rx` message is when coppad
+  finished decoding the frame, not when it was on the air, and a floor frame can
+  surface one audio chunk later than an OFDM frame heard at the same moment.
+- **Content is shown raw or not at all.** A chat-stream segment shows as its raw
+  bytes, because a third station cannot tell whether the pair negotiated chat.
+  A fade-protected (`outer_data`) frame shows its size only; coppad does not
+  rebuild another pair's block, byte stream or files.
+- **A TX frame is reported when it is keyed.** If the transmission is cut short
+  by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.

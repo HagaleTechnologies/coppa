@@ -14,6 +14,12 @@
   COP-121: two tabs, Station (every card) and Chat. Chat messages are kept in
   a map keyed by message_id: a chat_history reply replaces it, chat and
   chat_receipt pushes update it, and a socket loss keeps it.
+
+  COP-275: a third tab, Monitor, lists every coppa frame the daemon decodes
+  or sends (the lossy `monitor` stream, opted in on every hello). Its text
+  comes off the air from any station, so every part is set with textContent
+  after monitorText() replaces control and bidirectional characters. The page
+  keeps the newest MONITOR_CAP rows while it is open; a reload starts empty.
 -->
 <html lang="en">
 <head>
@@ -84,6 +90,12 @@
   #chat-text { flex: 1; min-width: 12rem; }
   #chat-count.bad { color: var(--bad); }
   @media (max-width: 600px) { .chat-body { flex-basis: 100%; } }
+  #monitor-panel { margin: 0.75rem; }
+  #monitor-list { max-height: 60vh; overflow-y: auto; font-size: 0.85rem; }
+  .monitor-line { display: flex; flex-wrap: wrap; gap: 0 0.75rem; padding: 0.25rem 0; border-bottom: 1px solid var(--line); }
+  .monitor-line > span { min-width: 0; overflow-wrap: anywhere; }
+  .monitor-line.tx { color: var(--accent); }
+  .monitor-content { flex: 1 1 12rem; }
 </style>
 </head>
 <body>
@@ -105,6 +117,7 @@
 <nav class="tabs" role="tablist" aria-label="Views">
   <button id="tab-station" type="button" role="tab" aria-selected="true" aria-controls="station-panel">Station</button>
   <button id="tab-chat" type="button" role="tab" aria-selected="false" aria-controls="chat-panel">Chat</button>
+  <button id="tab-monitor" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel">Monitor</button>
 </nav>
 <main id="station-panel" role="tabpanel" aria-labelledby="tab-station">
   <section>
@@ -193,6 +206,12 @@
   <div id="chat-count" class="muted">0 of 512 bytes</div>
   <div id="chat-result" class="muted"></div>
 </section>
+<section id="monitor-panel" role="tabpanel" aria-labelledby="tab-monitor" hidden>
+  <h2>Monitor</h2>
+  <p class="muted">Every coppa frame this station decodes or sends, oldest first. The page keeps the newest 200 while it is open; a reload starts empty.</p>
+  <div id="monitor-count">Not connected to coppad.</div>
+  <div id="monitor-list"></div>
+</section>
 <script>
 "use strict";
 
@@ -203,6 +222,10 @@ const SNR_WINDOW_MS = 120000;
 const LOG_CAP = 500;
 const CHAT_CAP = 200;
 const CHAT_MAX_BYTES = 512;
+// COP-275: rows the Monitor tab keeps; the oldest goes first.
+const MONITOR_CAP = 200;
+// Characters of a monitor row's text shown before the cut.
+const MONITOR_TEXT_CHARS = 80;
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -251,6 +274,9 @@ const state = {
   chatKey: "",
   // `status.chat`: true, false, or undefined with no session.
   chatAvailable: undefined,
+  // COP-275: `monitor` messages since the page opened. Kept across a socket
+  // loss, like the rows.
+  monitorTotal: 0,
 };
 
 function now() { return performance.now(); }
@@ -367,6 +393,7 @@ function onHello(msg) {
   request("spectrum", { enabled: true });
   request("audio_level", { enabled: true });
   request("log", { enabled: true });
+  request("monitor", { enabled: true });
   request("status");
   request("chat_history", {}, (error) => {
     // An error reply ends the wait; the list shows what the page has.
@@ -412,6 +439,7 @@ function handle(msg) {
     case "log": addLog(msg.timestamp_ms, String(msg.level).toUpperCase(), String(msg.message)); break;
     case "spectrum": drawSpectrum(msg); break;
     case "audio_level": applyAudioLevel(msg); break;
+    case "monitor": addMonitor(msg); break;
     default: break;
   }
   render();
@@ -533,6 +561,50 @@ function addLog(timestampMs, level, text) {
   pane.appendChild(line);
   while (pane.childElementCount > LOG_CAP) pane.firstElementChild.remove();
   if (stick) pane.scrollTop = pane.scrollHeight;
+}
+
+// Off-air text for one monitor row: tab, CR and LF become a space; any other
+// control, bidirectional-override or line-separator character becomes U+FFFD,
+// so a frame cannot reorder or break the row; then the cut, with an ellipsis.
+function monitorText(s) {
+  const clean = String(s)
+    .replace(/[\t\r\n]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g, "\ufffd");
+  const chars = Array.from(clean);
+  return chars.length > MONITOR_TEXT_CHARS ? chars.slice(0, MONITOR_TEXT_CHARS).join("") + "…" : clean;
+}
+
+// One `monitor` message as one row, whichever tab is open. Every part is its
+// own element set with textContent.
+function addMonitor(msg) {
+  state.monitorTotal += 1;
+  const list = $("monitor-list");
+  const stick = list.scrollTop + list.clientHeight >= list.scrollHeight - 4;
+  const tx = msg.direction === "tx";
+  const bytes = Number(msg.payload_bytes) || 0;
+  const part = (cls, text) => {
+    const element = document.createElement("span");
+    element.className = cls;
+    element.textContent = text;
+    return element;
+  };
+  const row = document.createElement("div");
+  row.className = tx ? "monitor-line tx" : "monitor-line";
+  row.append(
+    part("monitor-time muted", clock(Number(msg.timestamp_ms) || Date.now())),
+    part("monitor-dir", tx ? "TX" : "RX"),
+    part("monitor-stations", monitorText(msg.source) + " → " + (msg.destination ? monitorText(msg.destination) : "all")),
+    part("monitor-kind", monitorText(msg.kind)),
+    part("monitor-snr", typeof msg.snr_db === "number" ? "S/N " + msg.snr_db + " dB" : "S/N —"),
+    part("monitor-level", msg.waveform === "floor" ? "floor"
+      : typeof msg.speed_level === "number" ? "level " + msg.speed_level : "level —"),
+    part("monitor-size", bytes === 1 ? "1 byte" : bytes + " bytes"),
+    part("monitor-content", typeof msg.text === "string" ? monitorText(msg.text)
+      : typeof msg.base64 === "string" ? "binary" : ""),
+  );
+  list.appendChild(row);
+  while (list.childElementCount > MONITOR_CAP) list.firstElementChild.remove();
+  if (stick) list.scrollTop = list.scrollHeight;
 }
 
 // ---- Renderers ---------------------------------------------------------
@@ -780,6 +852,20 @@ function renderChat() {
   $("chat-send").disabled = !canChat || tooLong;
 }
 
+function renderMonitor() {
+  const total = state.monitorTotal;
+  let line;
+  if (!isOpen()) {
+    line = total > 0
+      ? "Not connected to coppad. The frames below were heard before the connection dropped."
+      : "Not connected to coppad.";
+  } else if (total === 0) line = "Listening. No frames heard yet.";
+  // MONITOR_CAP is 200: past it the list holds exactly that many rows.
+  else if (total > MONITOR_CAP) line = "Showing the newest 200 of " + total + " frames since this page opened.";
+  else line = total + (total === 1 ? " frame" : " frames") + " since this page opened.";
+  $("monitor-count").textContent = line;
+}
+
 function render() {
   renderHeader();
   renderLevels();
@@ -788,6 +874,7 @@ function render() {
   renderSession();
   renderTune();
   renderChat();
+  renderMonitor();
 }
 
 // ---- Controls ----------------------------------------------------------
@@ -840,14 +927,20 @@ function showTab(name) {
   state.tab = name;
   $("station-panel").hidden = name !== "station";
   $("chat-panel").hidden = name !== "chat";
+  $("monitor-panel").hidden = name !== "monitor";
   $("tab-station").setAttribute("aria-selected", name === "station" ? "true" : "false");
   $("tab-chat").setAttribute("aria-selected", name === "chat" ? "true" : "false");
+  $("tab-monitor").setAttribute("aria-selected", name === "monitor" ? "true" : "false");
   if (name === "chat") state.chatUnread = 0;
   render();
+  // Rows added while the panel was hidden had no height to follow: open on
+  // the newest.
+  if (name === "monitor") $("monitor-list").scrollTop = $("monitor-list").scrollHeight;
 }
 
 $("tab-station").addEventListener("click", () => showTab("station"));
 $("tab-chat").addEventListener("click", () => showTab("chat"));
+$("tab-monitor").addEventListener("click", () => showTab("monitor"));
 
 $("chat-text").addEventListener("input", () => renderChat());
 
