@@ -580,7 +580,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:02ea3cf1a8e6eee2ff92aecc28db3d41beffef963daa7c48169872df35678cfc",
+      "hash": "sha256:a3a142e2bbf051ccdb209cb592a3976f3bd3908f0adf5a936d137bacdca28c4a",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
