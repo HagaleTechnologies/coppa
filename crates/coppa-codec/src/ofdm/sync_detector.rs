@@ -37,6 +37,7 @@
 //! (`docs/adr/011-cop126-decimated-sync-prefilter.md`).
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 
 use coppa_dsp::fft::FftProcessor;
 use num_complex::Complex32;
@@ -1009,7 +1010,14 @@ impl ConfirmOutcome {
 /// planning happens.
 #[derive(Debug)]
 struct ConfirmScratch {
-    fft: FftProcessor,
+    /// rustfft's `Arc<dyn Fft<f32>>` plans are not `UnwindSafe` or
+    /// `RefUnwindSafe`, and holding them bare would strip both traits from
+    /// the public `SyncDetector` (a semver break). The assertion holds
+    /// because a panic cannot leave this scratch in a state a later call
+    /// reads: the plans are only used through `&self`, `reference_spectrum`
+    /// is written once in `new`, and `packed` is zero-filled before every
+    /// use.
+    fft: AssertUnwindSafe<FftProcessor>,
     /// The reference preamble's spectrum, zero-padded to the transform size.
     reference_spectrum: Vec<Complex32>,
     /// Packing buffer for two derotated hypotheses as one complex signal.
@@ -1018,7 +1026,7 @@ struct ConfirmScratch {
 
 impl ConfirmScratch {
     fn new(size: usize, reference: &[f32]) -> Self {
-        let fft = FftProcessor::new(size);
+        let fft = AssertUnwindSafe(FftProcessor::new(size));
         let mut padded = vec![Complex32::new(0.0, 0.0); size];
         for (k, &r) in reference.iter().enumerate() {
             padded[k] = Complex32::new(r, 0.0);
@@ -1266,6 +1274,19 @@ mod tests {
     use crate::ofdm::coppa_modem::SPEED_LEVELS;
     use crate::ofdm::frame::{CoppaFrameType, CoppaHeader};
     use num_complex::Complex32;
+
+    /// `SyncDetector` is public API: dropping one of these auto traits is a
+    /// semver break that cargo-semver-checks reports. COP-285's lazily-built
+    /// confirmation scratch holds rustfft's `Arc<dyn Fft<f32>>` plans,
+    /// which are neither `UnwindSafe` nor `RefUnwindSafe`.
+    #[test]
+    fn sync_detector_keeps_its_auto_traits() {
+        fn assert_auto<
+            T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_auto::<SyncDetector>();
+    }
 
     /// The TX bandpass filter's group delay for HF profiles (`phy_mode == 0`).
     /// `CoppaModem::modulate_mapped` runs the WHOLE frame — including the

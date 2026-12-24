@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-06T00:03:43Z",
-  "head_commit": "8e0756d",
+  "generated_at": "2026-12-24T04:07:25Z",
+  "head_commit": "865296d",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -766,6 +766,28 @@
       "title": "What will bite you about session fade protection?",
       "verified_commit": "1ac3273",
       "verified_date": "2026-11-11",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:1c8053a961d535b51e6f762746241a3922d4bbaead1dce6862ad5559f5577ee2",
+      "id": "sync-confirmation-fft-and-reuse",
+      "kind": "gotcha",
+      "links": [
+        "adr-004-strongest-path-timing",
+        "adr-011-decimated-sync-prefilter"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/sync-confirmation-fft-and-reuse.md",
+      "sources": [
+        "crates/coppa-codec/src/ofdm/sync_detector.rs",
+        "crates/coppa-protocol/src/modem/streaming.rs",
+        "BENCHMARKS.md"
+      ],
+      "status": "current",
+      "title": "What will bite you changing SyncDetector's confirmation or streaming candidate reuse?",
+      "verified_commit": "865296d",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {

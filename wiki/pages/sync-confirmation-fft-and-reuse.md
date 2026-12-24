@@ -9,14 +9,15 @@ sources:
   - crates/coppa-protocol/src/modem/streaming.rs
   - BENCHMARKS.md
 verified:
-  date: 2026-12-23
+  commit: 865296d
+  date: 2026-12-24
 links:
   - adr-004-strongest-path-timing
   - adr-011-decimated-sync-prefilter
 ---
 COP-285 replaced the brute-force preamble confirmation with an FFT
 cross-correlation and stopped the streaming receiver from searching a frame
-twice. Four traps from that work will bite the next change in this area.
+twice. Five traps from that work will bite the next change in this area.
 
 ## Digest
 
@@ -47,6 +48,12 @@ twice. Four traps from that work will bite the next change in this area.
   own confirm step over a ±cp window at the candidate's hypothesis and its
   two neighbours — a few hundred thousand multiply-adds, no plateau scan,
   no second search.
+- rustfft's `Arc<dyn Fft<f32>>` plans are neither `UnwindSafe` nor
+  `RefUnwindSafe`, so storing an `FftProcessor` bare in the public
+  `SyncDetector` drops both traits. cargo-semver-checks reports that as a
+  major break and turns the required CI check red. The confirmation
+  scratch wraps it in `AssertUnwindSafe`, and
+  `sync_detector_keeps_its_auto_traits` pins the traits.
 
 ## When this bites
 
@@ -62,6 +69,10 @@ twice. Four traps from that work will bite the next change in this area.
   under the Rust test harness (tests run concurrently on separate threads
   and each other's searches land in it); `sync_detector::debug` is
   thread-local for exactly that reason.
+- Adding another field that holds an FFT plan (or any `dyn` trait object)
+  to `SyncDetector` breaks semver again unless it is wrapped the same way
+  and the wrapper's comment says why no half-written state survives a
+  panic.
 
 Sources: the comparator and floor constants in
 `crates/coppa-codec/src/ofdm/sync_detector.rs`; the reuse guards and
