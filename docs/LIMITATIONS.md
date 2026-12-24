@@ -831,3 +831,38 @@ stall scenario does (`docs/testing/bpq-session.md`).
   On Windows the files take the directory's default ACL.
 - Recording is not available in TNC mode (`coppad --tnc`), and coppad never
   uploads recordings.
+
+## COP-284 HF band-pass CPU cost
+
+`Fir::filter_block` runs the 601-tap HF band-pass by FFT overlap-save on long
+blocks. On an x86-64 host (Ryzen 9 5950X, shared), a level-4 maximum-size
+single-codeword frame encodes in 0.86 ms (17.0 ms before), and the band-pass
+is 1.0 percent of its clean decode (46.5 percent before). Measurements and
+method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
+
+- **No Raspberry Pi run.** No Pi hardware was reachable. The Pi 4 figures in
+  the log are projections through measured Pi 4 to x86-64 ratios, not
+  measurements. `cargo test --release -p coppa-engine --test hf_frame_cpu`
+  asserts the ticket's literal bars (15 ms encode, band-pass under 15 percent
+  of decode) on aarch64, so a run on a Pi 4 checks them directly.
+- **Long blocks are no longer bit-identical.** A finite block of at least
+  1,748 samples with a peak in `[1e-25, 1e25]` now differs from the direct sum
+  by up to about 2e-6 of the block peak (measured 1.8e-6 of the input peak,
+  2.1e-6 of the output peak), against the 1e-5 contract in the
+  `filter_block` doc comment. Short blocks, blocks holding a NaN or infinity,
+  blocks with an extreme peak, and filters whose taps are non-finite or whose
+  absolute sum (alone or times the peak) is outside `[1e-25, 1e25]` stay
+  bit-identical. `StreamingFir` and `DecimatingFir` stay bit-identical.
+- **armv7 was not measured.** rustfft 6.4.1 has a NEON path on aarch64 only,
+  so armv7 runs its scalar FFT, which is still O(N log N).
+- **`Fir::new` costs about 0.14 ms for 64 or more taps**, because it plans the
+  FFT. Modems and transceivers pay it once. `coppa_channel::ssb_filter` builds
+  its filter per call and pays it every call.
+- **The streaming header window is still filtered twice** (once in
+  `demodulate_header`, once in `receive_core`). That second pass now costs two
+  FFT block pairs, about 0.1 percent of a streamed frame's receive, so reusing
+  the first pass was dropped.
+- **Idle streaming sync search: x86-64 only.** It now measures 0.00095x real
+  time (`streaming_perf` `[1]`, 0.0060x before), under the phase-1 0.005x sync
+  CPU target that COP-126's pre-filtered detector measured at 0.00557x. That
+  is an x86-64 measurement; the Pi was not measured.

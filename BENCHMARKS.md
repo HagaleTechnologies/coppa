@@ -82,6 +82,7 @@ means the waterfall moved and the anchors need re-measuring.
 - **COP-132, 2026-11-04:** Synthetic impulse, clipping, AGC and tilt presets use independent-frame decoding, including the control; they are distinct from the legacy transfer baseline. [Log](docs/benchmarks/2026-11-05-cop-132-synthetic-transfer-impairments.md).
 - **COP-152, 2026-11-06 merge date:** Bounded-prefix residual screening improved held-out scores, but production adoption was withdrawn after full-loop failure. [Log](docs/benchmarks/2026-11-06-cop-152-bounded-prefix-residual.md).
 - **COP-183, 2026-11-16:** The re-measure on main equals COP-152's baseline; raise dwell 1 was adopted after passing all four pre-registered gates on both profiles. The best-fixed half is met on standard (1.1055), and the oracle half (0.7630) and the robust historical comparison stay unmet. [Log](docs/benchmarks/2026-11-16-cop-183-rate-loop-dwell.md).
+- **COP-284, 2026-12-23:** The 601-tap HF band-pass now runs FFT overlap-save on long blocks. A level-4 maximum-size frame encodes about 20x faster on x86-64, the band-pass falls from about 43% to about 1% of a clean decode, and every `waterfall_bracket` cell is unchanged. No Raspberry Pi was measured; Pi figures are projections. [Log](docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md).
 
 ## Unmet bars
 
