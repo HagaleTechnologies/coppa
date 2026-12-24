@@ -18,7 +18,7 @@ jobs: `verify`, `notices`, `linux` (x86-64, aarch64 and armv7), `windows`,
 
 | Trigger | What runs |
 |---|---|
-| A pull request that changes `release.yml`, `tools/release/**` or `about.toml` | Everything except `publish`: build, smoke-test and package all five targets |
+| A pull request that changes `release.yml`, `tools/release/**`, `tools/ffi/**`, `crates/coppa-ffi/**` or `about.toml` | Everything except `publish`: build, smoke-test and package all five targets, plus the three Linux developer archives |
 | `workflow_dispatch` (`gh workflow run release.yml --ref main`) | The same rehearsal, on the chosen ref |
 | Pushing a `v0.MINOR.PATCH` tag | Everything, then `publish` creates the GitHub Release |
 
@@ -33,8 +33,8 @@ jobs: `verify`, `notices`, `linux` (x86-64, aarch64 and armv7), `windows`,
   the check exits 2, "cannot judge", and the run fails);
 - already has a published release.
 
-`publish` creates the release as a draft, uploads the five archives and
-`SHA256SUMS`, attests build provenance for each archive, and only then makes
+`publish` creates the release as a draft, uploads the eight archives (five
+program archives and three Linux developer archives) and `SHA256SUMS`, attests build provenance for each archive, and only then makes
 the release public and marks it Latest. A failure before the last step leaves
 at most a draft, which only maintainers can see.
 
@@ -114,6 +114,19 @@ tag on:
   `coppa`, `coppad` (`.exe` on Windows), `README.md`, `LICENSE-APACHE`,
   `LICENSE-MIT`, `THIRD-PARTY-LICENSES.txt`, `coppad.toml.example` and
   `contrib/`.
+- Developer archives (COP-277) are named
+  `coppa-dev-<version>-<target>.tar.gz`, for the three Linux targets only:
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
+  `armv7-unknown-linux-gnueabihf`. `release.py asset-name --dev` prints the
+  name, and `release.py assets` lists all eight archives.
+- Each developer archive has one top directory,
+  `coppa-dev-<version>-<target>/`, holding `LICENSE-APACHE`, `LICENSE-MIT`,
+  `THIRD-PARTY-LICENSES.txt`, `include/coppa/coppa.h`, `lib/libcoppa_ffi.a`,
+  `lib/libcoppa_ffi.so.<major>.<minor>` (SONAME `libcoppa_ffi.so.<major>`),
+  the links `lib/libcoppa_ffi.so.<major>` and `lib/libcoppa_ffi.so`, and
+  `lib/pkgconfig/coppa.pc` with `prefix=${pcfiledir}/../..`. The release job
+  stages it with `tools/ffi/install.sh --relocatable`, and
+  `release.py package-dev` refuses a stage with any other layout.
 
 `cargo binstall --git` reads the `[package.metadata.binstall]` sections of
 `crates/coppa-cli/Cargo.toml` and `crates/coppa-daemon/Cargo.toml` from
@@ -122,7 +135,9 @@ including old ones. Changing an asset name, the archive format or the top
 directory therefore breaks `cargo binstall ...@<old version>` for every past
 release. If a change is unavoidable, keep the old names working with a
 per-version override in the metadata. `tools/release/test_release.py` checks
-that the metadata and `release.py` agree.
+that the metadata and `release.py` agree. cargo-binstall does not read the
+developer archives, so their names are a contract with C developers and
+their build scripts only.
 
 ## Pinned tools and packages
 
@@ -146,9 +161,11 @@ tries `deb.debian.org`, then `archive.debian.org`, then
 often answers HTTP 503.
 
 The glibc floor (2.31) is the `.2.31` suffix on the `cargo zigbuild --target`
-line in `release.yml` and the limit in `tools/release/smoke-linux.sh`. Raise
-both together, and only with a decision record: it drops Debian 11 and
-Ubuntu 20.04 users.
+line in `release.yml`, the `.2.31` suffix on the
+`tools/ffi/install.sh --target "$TARGET.2.31"` line that builds the C library,
+and the limit in `tools/release/smoke-linux.sh`, which both `inspect` and
+`inspect-lib` apply. Raise them together, and only with a decision record: it
+drops Debian 11 and Ubuntu 20.04 users.
 
 `about.toml`'s `accepted` list mirrors `deny.toml`'s `[licenses] allow`. When
 one changes, change the other.
@@ -168,7 +185,7 @@ the tagged commit, so the real control over who can publish is who can push a
 
 The Linux release matrix also builds `coppa_<version>_<arch>.deb` for amd64,
 arm64 and armhf. Each candidate stays in its own `debs-<arch>` workflow artifact,
-separate from the five public archives. The package has a first-run service and
+separate from the eight public archives. The package has a first-run service and
 browser wizard; see [the Debian appliance guide](tutorials/debian-appliance.md).
 Publication of the candidates needs a maintainer decision and a systemd install
 rehearsal on a disposable host.

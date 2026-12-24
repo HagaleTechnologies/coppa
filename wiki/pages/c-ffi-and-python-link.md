@@ -10,8 +10,9 @@ sources:
   - crates/coppa-engine/src/link.rs
   - crates/coppa-engine/src/engine.rs
   - bindings/python/coppa/_ffi.py
+  - tools/ffi/install.sh
 verified:
-  commit: 6c317cb
+  commit: f3db7cb
   date: 2026-12-24
 links:
   - overview
@@ -26,11 +27,23 @@ and [bindings/python/README.md](../../bindings/python/README.md); the design is
 [the C ABI decision](../../docs/DECISIONS/2026-11-03-c-abi-versioning.md); the gaps
 are in [LIMITATIONS](../../docs/LIMITATIONS.md). These are the traps.
 
-## A SONAME breaks `-L target/... -lcoppa_ffi` runs
+## The SONAME comes from `tools/ffi/install.sh`, not from cargo
 
 With `-Wl,-soname,libcoppa_ffi.so.1` the linked program asks the loader for
-`libcoppa_ffi.so.1`, which cargo never writes, so the tutorial and the CI smoke
-step fail at start. Leave the SONAME to packaging.
+`libcoppa_ffi.so.1`, which cargo never writes, so a SONAME in `build.rs` makes
+the tutorial and the CI smoke step fail at start. The in-tree library in
+`target/` therefore has no SONAME. `tools/ffi/install.sh` (COP-277) passes the
+flag at install time, builds into `target/ffi-install` and refuses the
+repository's `target/`, so the in-tree library never gets one. Building with
+the flag into `target/debug` or `target/release` by hand brings the trap back
+until the next plain build.
+
+In an installed prefix both `libcoppa_ffi.so` and `libcoppa_ffi.a` sit in one
+directory, and `-lcoppa_ffi` always takes the shared library, even with
+`pkg-config --static`. A static link names the archive with
+`-l:libcoppa_ffi.a`; the
+[embedding guide](../../docs/tutorials/embedding.md#use-the-c-library-from-c-or-c)
+shows the command.
 
 ## `struct_size` on `coppa_config_t` is a semver major
 

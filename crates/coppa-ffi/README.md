@@ -10,6 +10,8 @@ reference implementation. Depends on coppa-engine; no other coppa crate depends 
 Not on crates.io. Depend on it from git; see the
 [embedding guide](https://github.com/HagaleTechnologies/coppa/blob/main/docs/tutorials/embedding.md).
 API docs: `cargo doc -p coppa-ffi --open`.
+C and C++ programs on Linux can install the library with `tools/ffi/install.sh` (SONAME `libcoppa_ffi.so.1`, `coppa.pc` for pkg-config) or download a `coppa-dev-<version>-<target>.tar.gz` developer archive from a release; see
+[Use the C library from C or C++](https://github.com/HagaleTechnologies/coppa/blob/main/docs/tutorials/embedding.md#use-the-c-library-from-c-or-c).
 
 ## Versions
 
