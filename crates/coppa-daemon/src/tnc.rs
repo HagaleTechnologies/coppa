@@ -51,7 +51,7 @@ enum TncPhase {
 
 /// TNC transmit state: one keyed frame at a time, later frames queued
 /// behind it (at most `MAX_QUEUED_FRAMES`; host frames first wait for the
-/// channel in [`HostTx`], which hands one over only while
+/// channel in `HostTx`, which hands one over only while
 /// [`is_idle`](Self::is_idle)), every sample retained
 /// until the audio-out ring accepts it, and PTT released only after the
 /// frame's last sample is predicted to have played plus the 50 ms tail.
