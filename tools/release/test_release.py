@@ -804,6 +804,13 @@ class SmokeRun(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"coppad exited with status {status}", result.stderr)
 
+    def test_smoke_script_masks_no_failure(self) -> None:
+        # Under set -e a failed check fails the release step; `|| true` would
+        # let a failing command through instead.
+        for n, line in enumerate(SMOKE.read_text(encoding="utf-8").splitlines(), 1):
+            with self.subTest(line=n):
+                self.assertNotRegex(line, r"\|\|\s*true\b")
+
 
 # A two-function coppa.h in cbindgen's layout: each declaration starts on a
 # COPPA_API line, and a deprecated one carries its name two lines down.
@@ -875,6 +882,7 @@ class SmokeLib(unittest.TestCase):
         self._stage(FAKE_LIB_C + "int coppa_extra(void) { return 1; }\n")
         r = self._inspect()
         self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("functions coppa.h declares (<) against functions", r.stderr)
         self.assertIn("> coppa_extra", r.stderr)
         self.assertIn("exports differ from the functions", r.stderr)
 

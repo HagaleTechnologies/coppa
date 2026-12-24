@@ -108,7 +108,7 @@ header_functions() {
 }
 
 inspect_lib() {
-  local target=$1 prefix=$2 header major minor real link soname declared exports got highest needed
+  local target=$1 prefix=$2 header major minor real link soname declared exports mismatch got highest needed
   machine_for "$target" >/dev/null
   header="$prefix/include/coppa/coppa.h"
   [ -f "$header" ] || die "$header is missing"
@@ -131,9 +131,9 @@ inspect_lib() {
   declared=$(header_functions "$header")
   [ -n "$declared" ] || die "$header declares no COPPA_API functions"
   exports=$(nm -D --defined-only "$real" | awk '$2 == "T" {print $3}' | sort -u)
-  if [ "$declared" != "$exports" ]; then
+  if ! mismatch=$(diff <(echo "$declared") <(echo "$exports")); then
     echo "functions coppa.h declares (<) against functions $real exports (>):" >&2
-    diff <(echo "$declared") <(echo "$exports") >&2 || true
+    echo "$mismatch" >&2
     die "$real exports differ from the functions $header declares"
   fi
   echo "$real: $got, highest GLIBC_$highest, NEEDED: ${needed//$'\n'/ }," \
