@@ -836,8 +836,9 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   by up to about 2e-6 of the block peak (measured 1.8e-6 of the input peak,
   2.1e-6 of the output peak), against the 1e-5 contract in the
   `filter_block` doc comment. Short blocks, blocks holding a NaN or infinity,
-  and blocks with an extreme peak stay bit-identical. `StreamingFir` and
-  `DecimatingFir` stay bit-identical.
+  blocks with an extreme peak, and filters whose taps are non-finite or whose
+  absolute sum (alone or times the peak) is outside `[1e-25, 1e25]` stay
+  bit-identical. `StreamingFir` and `DecimatingFir` stay bit-identical.
 - **armv7 was not measured.** rustfft 6.4.1 has a NEON path on aarch64 only,
   so armv7 runs its scalar FFT, which is still O(N log N).
 - **`Fir::new` costs about 0.14 ms for 64 or more taps**, because it plans the

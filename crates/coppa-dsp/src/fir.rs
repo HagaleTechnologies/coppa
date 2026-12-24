@@ -16,12 +16,16 @@ const STREAM_TILE: usize = 16;
 /// Filters with fewer taps than this never take the FFT path: the direct form
 /// is already cheap for them.
 const FFT_MIN_TAPS: usize = 64;
-/// A block whose peak magnitude is below this goes through the direct form, so
-/// FFT intermediates (peak times tap divided by the transform size) never
-/// underflow into subnormals.
+/// A block goes through the direct form when its peak magnitude, the taps'
+/// absolute sum, or the two multiplied is below this, so FFT intermediates
+/// (the taps' spectrum divided by the transform size, and its product with
+/// the block's) do not underflow into subnormals.
 const FFT_MIN_PEAK: f32 = 1e-25;
-/// A block whose peak magnitude is above this goes through the direct form, so
-/// FFT intermediates (transform size times peak) never overflow f32.
+/// A block goes through the direct form when its peak magnitude, the taps'
+/// absolute sum, or the two multiplied is above this, so FFT intermediates
+/// never overflow f32. Each is bounded by one of: the taps' absolute sum (the
+/// taps' spectrum), `sqrt(2) * nfft * peak` (the block's spectrum), and
+/// `sqrt(2) * nfft * peak * sum` (the product and its inverse transform).
 const FFT_MAX_PEAK: f32 = 1e25;
 
 /// Odd-length linear-phase bandpass via Blackman-windowed sinc.
@@ -314,7 +318,10 @@ impl Fir {
     /// [`filter_block`](Self::filter_block) on long blocks, once.
     #[must_use]
     pub fn new(coeffs: Vec<f32>) -> Self {
-        let fast = (coeffs.len() >= FFT_MIN_TAPS).then(|| OverlapSave::new(&coeffs));
+        let fast = (coeffs.len() >= FFT_MIN_TAPS)
+            .then(|| tap_gain(&coeffs))
+            .filter(|&gain| in_fft_range(gain))
+            .map(|gain| OverlapSave::new(&coeffs, gain));
         Self { coeffs, fast }
     }
     /// Group delay in samples: (taps-1)/2.
@@ -329,20 +336,24 @@ impl Fir {
     ///
     /// Two paths compute it (COP-284):
     ///
-    /// - A filter of 64 or more taps, given a block of at least
-    ///   `(nfft - taps + 1) / 2` samples (1,748 for 601 taps, where `nfft` is
-    ///   4,096) that are all finite with a peak magnitude in `[1e-25, 1e25]`,
-    ///   uses FFT overlap-save block convolution. Each output is then within
-    ///   `1e-5 * max|x|` of the direct sum (measured at most about 2e-6).
+    /// - A filter of 64 or more finite taps whose absolute sum `g` is in
+    ///   `[1e-25, 1e25]`, given a block of at least `(nfft - taps + 1) / 2`
+    ///   samples (1,748 for 601 taps, where `nfft` is 4,096) that are all
+    ///   finite with both `max|x|` and `g * max|x|` in `[1e-25, 1e25]`, uses
+    ///   FFT overlap-save block convolution. The error grows with the taps'
+    ///   size: for the HF band-pass and the 129-tap Hilbert (`g` about 2.4
+    ///   and 2.8), each output is within `1e-5 * max|x|` of the direct sum
+    ///   (measured at most about 2e-6).
     /// - Every other block gets the direct sum, taps in ascending order, bit
     ///   for bit the same as a plain scalar loop. So a NaN or infinity spoils
-    ///   only the outputs whose window holds it, as before.
+    ///   only the outputs whose window holds it, as before, whether it is in
+    ///   the block or in the taps.
     ///
     /// With no taps the output is all zeros.
     #[must_use]
     pub fn filter_block(&self, x: &[f32]) -> Vec<f32> {
         if let Some(fast) = &self.fast {
-            if x.len() >= fast.min_len() && fits_fft_range(x) {
+            if x.len() >= fast.min_len() && fits_fft_range(x, fast.gain) {
                 return fast.filter(x);
             }
         }
@@ -350,9 +361,20 @@ impl Fir {
     }
 }
 
-/// True when every sample is finite and the peak magnitude lies in
-/// `[FFT_MIN_PEAK, FFT_MAX_PEAK]`.
-fn fits_fft_range(x: &[f32]) -> bool {
+/// The taps' absolute sum, in f64 so it cannot overflow: a bound on every
+/// value of the taps' spectrum. Infinite or NaN when a tap is.
+fn tap_gain(coeffs: &[f32]) -> f64 {
+    coeffs.iter().map(|&c| f64::from(c.abs())).sum()
+}
+
+/// True when `v` lies in `[FFT_MIN_PEAK, FFT_MAX_PEAK]` (never for NaN).
+fn in_fft_range(v: f64) -> bool {
+    (f64::from(FFT_MIN_PEAK)..=f64::from(FFT_MAX_PEAK)).contains(&v)
+}
+
+/// True when every sample is finite and both the peak magnitude and the peak
+/// times `gain` (the taps' absolute sum) lie in `[FFT_MIN_PEAK, FFT_MAX_PEAK]`.
+fn fits_fft_range(x: &[f32], gain: f64) -> bool {
     let mut peak = 0.0f32;
     for &v in x {
         if !v.is_finite() {
@@ -360,7 +382,8 @@ fn fits_fft_range(x: &[f32]) -> bool {
         }
         peak = peak.max(v.abs());
     }
-    (FFT_MIN_PEAK..=FFT_MAX_PEAK).contains(&peak)
+    let peak = f64::from(peak);
+    in_fft_range(peak) && in_fft_range(peak * gain)
 }
 
 /// The exact direct form of [`Fir::filter_block`]: output `i` sums
@@ -424,6 +447,9 @@ struct OverlapSave {
     nfft: usize,
     /// `taps - 1`: the leading outputs of each circular block that wrap.
     lead: usize,
+    /// The taps' absolute sum (see [`tap_gain`]), within
+    /// `[FFT_MIN_PEAK, FFT_MAX_PEAK]`.
+    gain: f64,
     /// The FFT of the reversed taps, zero-padded to `nfft`, each divided by
     /// `nfft` (the inverse transform's normalization, folded in). Reversed
     /// because `filter_block`'s output `i` weights `x[i - m]` by
@@ -439,8 +465,8 @@ struct OverlapSave {
 
 impl OverlapSave {
     /// Plans the transforms and computes the taps' spectrum. Needs at least
-    /// two taps.
-    fn new(coeffs: &[f32]) -> Self {
+    /// two taps, all finite, whose absolute sum `gain` is in range.
+    fn new(coeffs: &[f32], gain: f64) -> Self {
         let lead = coeffs.len() - 1;
         let nfft = (4 * lead).next_power_of_two();
         let mut planner = FftPlanner::<f32>::new();
@@ -458,6 +484,7 @@ impl OverlapSave {
         Self {
             nfft,
             lead,
+            gain,
             spectrum,
             forward: AssertUnwindSafe(forward),
             inverse: AssertUnwindSafe(inverse),
@@ -528,6 +555,7 @@ impl Clone for OverlapSave {
         Self {
             nfft: self.nfft,
             lead: self.lead,
+            gain: self.gain,
             spectrum: self.spectrum.clone(),
             forward: AssertUnwindSafe(Arc::clone(&self.forward.0)),
             inverse: AssertUnwindSafe(Arc::clone(&self.inverse.0)),
@@ -1030,6 +1058,39 @@ mod tests {
                 assert!(same_bits(a, b), "{name}: sample {i} new {a} old {b}");
             }
         }
+    }
+
+    /// Taps whose size would push FFT intermediates out of f32's normal
+    /// range take the exact path, whatever the block. The first case is the
+    /// PR #343 review's: the taps' spectrum overflowed at its DC bin, so
+    /// every output came out non-finite though the direct sum is finite.
+    #[test]
+    fn filter_block_with_out_of_range_taps_takes_the_exact_path() {
+        let scaled = |s: f32| hf_bandpass().iter().map(|c| c * s).collect::<Vec<_>>();
+        let mut nan_tap = hf_bandpass();
+        nan_tap[300] = f32::NAN;
+        let mut inf_tap = hf_bandpass();
+        inf_tap[300] = f32::INFINITY;
+        let cases: Vec<(&str, Vec<f32>, Vec<f32>)> = vec![
+            ("64 taps of 1e37", vec![1e37; 64], vec![1e-3; 256]),
+            ("nan tap", nan_tap, noise(FRAME, 14)),
+            ("+inf tap", inf_tap, noise(FRAME, 15)),
+            ("taps x1e-30", scaled(1e-30), noise(FRAME, 16)),
+            ("taps x1e30", scaled(1e30), noise(FRAME, 17)),
+            (
+                "peak times taps above range",
+                scaled(1e15),
+                noise(FRAME, 18).iter().map(|v| v * 1e15).collect(),
+            ),
+        ];
+        for (name, taps, x) in cases {
+            let new = Fir::new(taps.clone()).filter_block(&x);
+            assert_bits_eq(name, &new, &old_filter_block(&taps, &x));
+        }
+        // Control: the HF band-pass keeps its FFT path on an ordinary block.
+        let fir = Fir::new(hf_bandpass());
+        let fast = fir.fast.as_ref().expect("the HF band-pass plans the FFT");
+        assert!(fits_fft_range(&noise(FRAME, 19), fast.gain));
     }
 
     /// The AC4 filter grid: Hilbert 129, band-pass 121, band-pass 601.

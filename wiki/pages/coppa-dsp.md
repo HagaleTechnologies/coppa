@@ -36,8 +36,10 @@ are built from `design_bandpass` inside `coppa-codec`, `coppa-protocol` and
 `Fir::filter_block` has two paths (COP-284). A filter of 64 or more taps, given
 a long block (at least 1,748 samples for 601 taps) of finite samples with a
 peak in `[1e-25, 1e25]`, runs FFT overlap-save, two real blocks per complex
-transform. Its output is within `1e-5` of the input peak of the direct sum,
-not bit-identical (measured at most about 2e-6). Every other block, including
+transform, provided the taps are finite and their absolute sum, and that sum
+times the peak, also lie in `[1e-25, 1e25]` (so the FFT cannot overflow). Its
+output is within `1e-5` of the input peak of the direct sum, not bit-identical
+(measured at most about 2e-6). Every other block, including
 any block holding a NaN or infinity, gets an exact register-tiled direct form,
 bit for bit the old scalar loop. `StreamingFir` and `DecimatingFir` use the
 same exact tiling and stay bit-identical, which the sync detector and the

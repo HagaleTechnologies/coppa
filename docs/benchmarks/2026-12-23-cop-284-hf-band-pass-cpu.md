@@ -12,7 +12,9 @@ decode. COP-284 replaces its inside with two paths behind the same signature:
 - **FFT overlap-save** (textbook block convolution with the DFT, two real
   blocks per complex transform) for a filter of 64 or more taps given a block
   of at least `(nfft - taps + 1) / 2` samples (1,748 for 601 taps, `nfft` =
-  4,096), all finite, with a peak in `[1e-25, 1e25]`.
+  4,096), all finite, with a peak in `[1e-25, 1e25]`. The taps must be finite
+  too, with their absolute sum, and that sum times the peak, in the same range
+  (added after the PR #343 review, so the FFT cannot overflow on huge taps).
 - **An exact register-tiled direct form** (32 outputs per tile, taps in
   ascending order) for every other block. It is bit-identical to the old loop.
 
@@ -131,7 +133,10 @@ peak and 2.091e-6 of the old output's peak, against the 1e-5 contract.
 `Fir::filter_block` is therefore not bit-identical for long finite blocks.
 Short blocks (under 1,748 samples for 601 taps), filters under 64 taps, and
 blocks holding a NaN, an infinity or a peak outside `[1e-25, 1e25]` are
-bit-identical (`filter_block_exact_path_is_bit_identical_to_the_old_kernel`).
+bit-identical (`filter_block_exact_path_is_bit_identical_to_the_old_kernel`),
+and so are filters with non-finite taps or a tap absolute sum (alone or times
+the peak) outside that range
+(`filter_block_with_out_of_range_taps_takes_the_exact_path`).
 `StreamingFir` and `DecimatingFir` are bit-identical over the 129-tap Hilbert,
 the 121-tap and the 601-tap band-pass, decimation factors 1, 2, 3, 4 and 7,
 and chunkings of 1 to 960 samples and the whole signal
