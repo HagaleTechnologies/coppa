@@ -208,6 +208,12 @@ pub struct SyncDetector {
 
     /// Total raw samples ever pushed.
     total_pushed: u64,
+
+    /// Test-only (COP-294 AC4): when set, confirmation uses
+    /// `pre_cop294_hypothesis_search`, a copy of the pre-COP-294 real-part
+    /// selection, so a test can compare both on the same platform.
+    #[cfg(test)]
+    pre_cop294_reference: bool,
 }
 
 impl SyncDetector {
@@ -256,6 +262,8 @@ impl SyncDetector {
             retain_samples,
             pending: VecDeque::new(),
             total_pushed: 0,
+            #[cfg(test)]
+            pre_cop294_reference: false,
         }
     }
 
@@ -584,17 +592,24 @@ impl SyncDetector {
             real_winner.track(j, hypothesis, real_scores);
             mag_winner.track(j, hypothesis, mag_scores);
         }
+        let chosen = if real_winner.j == mag_winner.j {
+            real_winner
+        } else {
+            mag_winner
+        };
+        #[cfg(test)]
+        let chosen = if self.pre_cop294_reference {
+            self.pre_cop294_hypothesis_search(&analytic, lo, fine_hz, delta, n_positions)
+        } else {
+            chosen
+        };
         let HypothesisWinner {
             score: best,
             idx: best_idx,
             cfo_hz,
             scores: xcorr,
             ..
-        } = if real_winner.j == mag_winner.j {
-            real_winner
-        } else {
-            mag_winner
-        };
+        } = chosen;
 
         if best < CONFIRM_THRESHOLD {
             return true;
@@ -746,6 +761,93 @@ impl HypothesisWinner {
             self.scores = scores;
         }
     }
+}
+
+/// The pre-COP-294 confirm selection, copied from `origin/main` at `d713756`
+/// with only its inputs and return value adapted. The COP-294 AC4 test runs
+/// it on the same platform as the current rule and compares the two bit for
+/// bit, because `f32` results from `sin`, `cos` and the FFT differ by a few
+/// ULP between platforms, so bits recorded on one host cannot be compared on
+/// another.
+#[cfg(test)]
+impl SyncDetector {
+    /// The pre-COP-294 hypothesis loop: real-part score only, same peak and
+    /// tie rule. Returns its winner as a `HypothesisWinner`.
+    fn pre_cop294_hypothesis_search(
+        &self,
+        analytic: &[Complex32],
+        lo: u64,
+        fine_hz: f32,
+        delta: f32,
+        n_positions: usize,
+    ) -> HypothesisWinner {
+        let mut best = 0.0f32;
+        let mut best_idx = 0usize;
+        let mut best_j = 0i32;
+        let mut cfo_hz = fine_hz;
+        let mut xcorr = Vec::new();
+        for j in -CFO_HYPOTHESIS_STEPS..=CFO_HYPOTHESIS_STEPS {
+            let hypothesis = fine_hz + j as f32 * delta;
+            let derotated = pre_cop294_derotate_window(
+                analytic,
+                lo,
+                hypothesis,
+                self.profile.sample_rate as f32,
+            );
+            let mut scores = Vec::with_capacity(n_positions);
+            let mut peak = 0.0f32;
+            let mut peak_idx = 0;
+            for start in 0..n_positions {
+                let mut corr = 0.0f32;
+                let mut sig_e = 0.0f32;
+                for (i, &r) in self.reference.iter().enumerate() {
+                    let s = derotated[start + i];
+                    corr += s * r;
+                    sig_e += s * s;
+                }
+                let nc = corr.abs() / (self.ref_energy * sig_e).sqrt().max(1e-20);
+                scores.push(nc);
+                if nc > peak {
+                    peak = nc;
+                    peak_idx = start;
+                }
+            }
+            if peak > best + 1e-6 || ((peak - best).abs() <= 1e-6 && j.abs() < best_j.abs()) {
+                best = peak;
+                best_idx = peak_idx;
+                best_j = j;
+                cfo_hz = hypothesis;
+                xcorr = scores;
+            }
+        }
+        HypothesisWinner {
+            score: best,
+            idx: best_idx,
+            j: best_j,
+            cfo_hz,
+            scores: xcorr,
+        }
+    }
+}
+
+/// The pre-COP-294 `derotate_window`, which kept only the real part.
+#[cfg(test)]
+fn pre_cop294_derotate_window(
+    analytic: &[Complex32],
+    abs_start: u64,
+    cfo_hz: f32,
+    sample_rate: f32,
+) -> Vec<f32> {
+    use std::f32::consts::TAU;
+    analytic
+        .iter()
+        .enumerate()
+        .map(|(i, &z)| {
+            let t = abs_start as f32 + i as f32;
+            let ph = -TAU * cfo_hz * t / sample_rate;
+            (z * Complex32::new(ph.cos(), ph.sin())).re
+        })
+        .collect()
 }
 
 /// A plain O(1)-per-sample delay line: `process` emits `x[n - delay]` for each
@@ -1342,10 +1444,24 @@ mod tests {
     /// COP-294 AC4: where the real-part and magnitude scores pick the same CFO
     /// hypothesis, the detector's output is bit-identical to the pre-COP-294
     /// detector. Each fixture sits near stream position zero, where the two
-    /// scores agree. The pinned values were recorded on the pre-fix base,
-    /// `origin/main` at `d713756`, before the selection rule changed.
+    /// scores agree.
+    ///
+    /// Two checks per fixture:
+    /// - Bit for bit against `pre_cop294_hypothesis_search`, the pre-COP-294
+    ///   selection copied into this module, run on the same platform.
+    /// - Against the values recorded on the pre-fix base, `origin/main` at
+    ///   `d713756`: `frame_start` exactly, `cfo_hz` within 1e-3 Hz and
+    ///   `confirm_xcorr` within 1e-4. Exact bits are not portable: `f32`
+    ///   `sin`, `cos` and FFT results differ by a few ULP between platforms.
+    ///   On PR #345's CI, macOS drifted by up to 8.8e-8 Hz and 5.4e-7, and a
+    ///   Linux runner by 1.1e-8 Hz. A different hypothesis would move
+    ///   `cfo_hz` by a whole step: 38.1 Hz on `hf_standard`, 47.1 Hz on
+    ///   `vhf_wide`.
     #[test]
     fn confirm_matches_pre_cop294_pins_when_choices_agree() {
+        /// Tolerances against the recorded `d713756` values (see above).
+        const CFO_TOL_HZ: f32 = 1e-3;
+        const XCORR_TOL: f32 = 1e-4;
         // (profile, fixture, frame_start, cfo_hz bits, confirm_xcorr bits)
         const PINS: [(&str, &str, u64, u32, u32); 20] = [
             ("hf_standard", "clean raw", 5310, 0x3c9b_d2c5, 0x3f7e_60b3),
@@ -1417,6 +1533,60 @@ mod tests {
             ("vhf_wide", "cfo +100 raw", 4050, 0x42c7_cec3, 0x3f7c_a9b4),
             ("vhf_wide", "cfo +150 raw", 4050, 0x4315_e0e6, 0x3f7c_65cf),
         ];
+        /// Run one fixture through the current rule, or with `reference` set
+        /// through the pre-COP-294 selection.
+        fn run_fixture(
+            profile: &CoppaProfile,
+            fixture: &str,
+            clean: &[f32],
+            reference: bool,
+        ) -> Vec<SyncCandidate> {
+            let detector = |prefiltered: bool| {
+                let mut d = if prefiltered {
+                    SyncDetector::new_prefiltered(profile.clone(), 1)
+                } else {
+                    SyncDetector::new(profile.clone(), 1)
+                };
+                d.pre_cop294_reference = reference;
+                d
+            };
+            match fixture {
+                "clean raw" => push_chunked(&mut detector(false), clean, 512),
+                "clean prefiltered" => push_chunked(&mut detector(true), clean, 512),
+                "two-tap raw" => {
+                    let x = two_tap(clean, 0.6, 1.0, 96);
+                    if reference {
+                        // `detect_all` is `new` plus one `push`.
+                        detector(false).push(&x)
+                    } else {
+                        SyncDetector::detect_all(profile, 1, &x)
+                    }
+                }
+                "two-tap prefiltered" => {
+                    push_chunked(&mut detector(true), &two_tap(clean, 0.6, 1.0, 96), 512)
+                }
+                cfo => {
+                    let off: f32 = cfo
+                        .strip_prefix("cfo ")
+                        .and_then(|r| r.strip_suffix(" raw"))
+                        .and_then(|v| v.trim_start_matches('+').parse().ok())
+                        .unwrap_or_else(|| panic!("unknown fixture {cfo}"));
+                    let shifted = coppa_channel::frequency_shift(clean, off, 48_000.0);
+                    let noisy = coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF);
+                    push_chunked(&mut detector(false), &noisy, 512)
+                }
+            }
+        }
+
+        let bits =
+            |c: &SyncCandidate| (c.frame_start, c.cfo_hz.to_bits(), c.confirm_xcorr.to_bits());
+        let show = |c: &SyncCandidate| {
+            let (start, cfo, xcorr) = bits(c);
+            format!(
+                "({start}, {cfo:#010x}, {xcorr:#010x}) = ({start}, {} Hz, {})",
+                c.cfo_hz, c.confirm_xcorr
+            )
+        };
         let mut mismatches = Vec::new();
         for &(name, fixture, frame_start, cfo_bits, xcorr_bits) in &PINS {
             let profile = match name {
@@ -1425,38 +1595,32 @@ mod tests {
                 other => panic!("unknown profile {other}"),
             };
             let (_, clean) = leading_clean_frame(&profile);
-            let candidates = match fixture {
-                "clean raw" => push_chunked(&mut SyncDetector::new(profile, 1), &clean, 512),
-                "clean prefiltered" => {
-                    push_chunked(&mut SyncDetector::new_prefiltered(profile, 1), &clean, 512)
-                }
-                "two-tap raw" => {
-                    SyncDetector::detect_all(&profile, 1, &two_tap(&clean, 0.6, 1.0, 96))
-                }
-                "two-tap prefiltered" => push_chunked(
-                    &mut SyncDetector::new_prefiltered(profile, 1),
-                    &two_tap(&clean, 0.6, 1.0, 96),
-                    512,
-                ),
-                cfo => {
-                    let off: f32 = cfo
-                        .strip_prefix("cfo ")
-                        .and_then(|r| r.strip_suffix(" raw"))
-                        .and_then(|v| v.trim_start_matches('+').parse().ok())
-                        .unwrap_or_else(|| panic!("unknown fixture {cfo}"));
-                    let shifted = coppa_channel::frequency_shift(&clean, off, 48_000.0);
-                    let noisy = coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF);
-                    push_chunked(&mut SyncDetector::new(profile, 1), &noisy, 512)
-                }
-            };
+            let candidates = run_fixture(&profile, fixture, &clean, false);
+            let reference = run_fixture(&profile, fixture, &clean, true);
             assert_eq!(candidates.len(), 1, "{name} {fixture}: {candidates:?}");
-            let c = candidates[0];
-            let got = (c.frame_start, c.cfo_hz.to_bits(), c.confirm_xcorr.to_bits());
-            if got != (frame_start, cfo_bits, xcorr_bits) {
+            assert_eq!(
+                reference.len(),
+                1,
+                "{name} {fixture} reference: {reference:?}"
+            );
+            let (c, r) = (candidates[0], reference[0]);
+            if bits(&c) != bits(&r) {
                 mismatches.push(format!(
-                    "{name} {fixture}: got ({}, {:#010x}, {:#010x}) = ({}, {} Hz, {}), \
-                     pinned ({frame_start}, {cfo_bits:#010x}, {xcorr_bits:#010x})",
-                    got.0, got.1, got.2, c.frame_start, c.cfo_hz, c.confirm_xcorr
+                    "{name} {fixture}: got {}, pre-COP-294 selection on this platform {}",
+                    show(&c),
+                    show(&r)
+                ));
+            }
+            let (pin_cfo, pin_xcorr) = (f32::from_bits(cfo_bits), f32::from_bits(xcorr_bits));
+            if c.frame_start != frame_start
+                || (c.cfo_hz - pin_cfo).abs() > CFO_TOL_HZ
+                || (c.confirm_xcorr - pin_xcorr).abs() > XCORR_TOL
+            {
+                mismatches.push(format!(
+                    "{name} {fixture}: got ({}, {} Hz, {}), recorded on d713756 \
+                     ({frame_start}, {pin_cfo} Hz, {pin_xcorr}), tolerance \
+                     {CFO_TOL_HZ} Hz and {XCORR_TOL}",
+                    c.frame_start, c.cfo_hz, c.confirm_xcorr
                 ));
             }
         }

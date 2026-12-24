@@ -99,11 +99,17 @@ detector test frame 0.37 s apart at 40 dB
 | +30 | 14 of 24 | 0 |
 | +120 | 8 of 24 | 0 |
 
-`confirm_matches_pre_cop294_pins_when_choices_agree` pins `frame_start`,
-`cfo_hz` and `confirm_xcorr` bit for bit on 20 fixtures near stream position
-zero (`hf_standard` and `vhf_wide`; clean, two-tap and ±60/±100/±150 Hz;
-raw and prefiltered). The values were recorded on `d713756` and pass both
-before and after.
+`confirm_matches_pre_cop294_pins_when_choices_agree` covers 20 fixtures near
+stream position zero (`hf_standard` and `vhf_wide`; clean, two-tap and
+±60/±100/±150 Hz; raw and prefiltered). On each it compares `frame_start`,
+`cfo_hz` and `confirm_xcorr` bit for bit against a test-only copy of the
+pre-COP-294 selection, run on the same platform. It also compares them with
+the values recorded on `d713756`: `frame_start` exactly, `cfo_hz` within
+1e-3 Hz and `confirm_xcorr` within 1e-4. The recorded bits are not portable:
+on PR #345's CI, macOS differed from them by up to 47 ULP (8.8e-8 Hz) in
+`cfo_hz` and 9 ULP (5.4e-7) in `confirm_xcorr`, and a Linux runner by 3 ULP
+in `cfo_hz`. In the x86_64 Linux container that ran the remediation, the copy
+reproduced all 20 recorded values exactly.
 
 ### Two VHF_FAST daemons
 
