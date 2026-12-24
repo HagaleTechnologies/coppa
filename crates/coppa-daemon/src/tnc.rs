@@ -11,7 +11,11 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 
 use coppa_audio::AudioRingProducer;
+use coppa_host::kiss::KissChannelParams;
 use coppa_radio::{NullPtt, PttControl, PttState, VoxPtt};
+
+mod channel_access;
+use channel_access::{Access, AccessParams, ChannelAccess};
 
 use crate::audio_output::{
     discard_settled, OutputFeedback, PendingOutput, PlayoutState, PlayoutWatch,
@@ -21,10 +25,12 @@ use crate::audio_output::{
 /// PTT tail held after a TNC frame's last sample has played.
 const TNC_TAIL: Duration = Duration::from_millis(50);
 
-/// Modulated frames held behind the active one. `run_tnc` stops receiving
-/// KISS frames while this backlog is full, so a client sending faster than
-/// 1200 baud is backpressured by the KISS server's bounded channel instead
-/// of growing this queue without limit.
+/// Modulated frames held behind the active one. Host frames wait for the
+/// channel in [`HostTx`] and enter this queue only when the transmitter is
+/// idle, so the queue behind the active frame holds digipeater repeats and
+/// the frame `HostTx` has just released. `run_tnc` stops receiving host
+/// frames while `HostTx` holds one, so a client sending faster than the
+/// channel allows is backpressured by the KISS server's bounded channel.
 const MAX_QUEUED_FRAMES: usize = 1;
 
 /// Where the active TNC transmission is.
@@ -44,8 +50,9 @@ enum TncPhase {
 }
 
 /// TNC transmit state: one keyed frame at a time, later frames queued
-/// behind it (`run_tnc` queues at most `MAX_QUEUED_FRAMES`, by receiving
-/// only while [`has_room`](Self::has_room)), every sample retained
+/// behind it (at most `MAX_QUEUED_FRAMES`; host frames first wait for the
+/// channel in [`HostTx`], which hands one over only while
+/// [`is_idle`](Self::is_idle)), every sample retained
 /// until the audio-out ring accepts it, and PTT released only after the
 /// frame's last sample is predicted to have played plus the 50 ms tail.
 /// Advanced from `run_tnc`'s select loop so receive forwarding and shutdown
@@ -87,6 +94,12 @@ impl TncTx {
     /// True while a frame is keyed or queued.
     pub fn is_busy(&self) -> bool {
         self.active.is_some() || !self.frames.is_empty()
+    }
+
+    /// True when nothing is keyed or queued: a host frame may test the
+    /// channel and key.
+    pub fn is_idle(&self) -> bool {
+        !self.is_busy()
     }
 
     /// Frames keyed or queued: the transmitter's share of an AGWPE `y`
@@ -310,8 +323,10 @@ impl Digipeater {
             callsign: self.alias.0.clone(),
             ssid: self.alias.1,
         };
-        // Repeat in the configured transmit mode, like a client frame.
-        if let Some(audio) = mode.encode(&air_to_kiss(frame), baud) {
+        // Repeat in the configured transmit mode, like a client frame, but
+        // with the fixed lead-in: KISS TXDELAY does not change digipeater
+        // timing.
+        if let Some(audio) = mode.encode(&air_to_kiss(frame), baud, LeadIn::Fixed) {
             tracing::info!("Digipeated {src}>{dest} via {}", format_address(&alias));
             tx.submit(audio);
         }
@@ -388,29 +403,60 @@ impl Default for TncConfig {
     }
 }
 
+/// The lead-in before a modulated frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeadIn {
+    /// The modulators' own lead-in: 36 HDLC flags (240 ms at 1200 baud,
+    /// 30 ms at 9600 baud) or 29 IL2P bytes. Digipeater repeats use it.
+    Fixed,
+    /// This many HDLC flags, or IL2P `0x55` bytes, from KISS TXDELAY.
+    Bytes(usize),
+}
+
+/// Lead-in flags (or IL2P bytes) for a KISS TXDELAY in 10 ms units:
+/// `max(1, round(tx_delay × 10 ms × baud / 8))`. TXDELAY 30 is 45 flags at
+/// 1200 baud and 360 flags at 9600 baud, both 300 ms.
+fn lead_in_bytes(tx_delay: u8, baud: TncBaud) -> usize {
+    let bit_rate: usize = match baud {
+        TncBaud::Afsk1200 => 1200,
+        TncBaud::G3ruh9600 => 9600,
+    };
+    ((usize::from(tx_delay) * 10 * bit_rate + 4000) / 8000).max(1)
+}
+
 /// Modulate a KISS data payload for the air.
 ///
 /// KISS frames carry no FCS: the TNC adds it on transmit and checks and
 /// strips it on receive (see [`air_to_kiss`]).
-fn kiss_to_air(payload: &[u8], baud: TncBaud) -> Vec<f32> {
-    frame_to_air(&coppa_codec::afsk::append_fcs(payload), baud)
+fn kiss_to_air(payload: &[u8], baud: TncBaud, lead_in: LeadIn) -> Vec<f32> {
+    frame_to_air(&coppa_codec::afsk::append_fcs(payload), baud, lead_in)
 }
 
 /// Modulate an AX.25 frame that already carries its FCS.
-fn frame_to_air(frame: &[u8], baud: TncBaud) -> Vec<f32> {
-    match baud {
-        TncBaud::Afsk1200 => coppa_codec::afsk::modulate(frame),
-        TncBaud::G3ruh9600 => coppa_codec::g3ruh::modulate(frame),
+fn frame_to_air(frame: &[u8], baud: TncBaud, lead_in: LeadIn) -> Vec<f32> {
+    match (baud, lead_in) {
+        (TncBaud::Afsk1200, LeadIn::Fixed) => coppa_codec::afsk::modulate(frame),
+        (TncBaud::Afsk1200, LeadIn::Bytes(n)) => {
+            coppa_codec::afsk::modulate_with_preamble(frame, n)
+        }
+        (TncBaud::G3ruh9600, LeadIn::Fixed) => coppa_codec::g3ruh::modulate(frame),
+        (TncBaud::G3ruh9600, LeadIn::Bytes(n)) => {
+            coppa_codec::g3ruh::modulate_with_preamble(frame, n)
+        }
     }
 }
 
-fn kiss_to_air_with_fx25(payload: &[u8]) -> Result<Vec<f32>> {
+fn kiss_to_air_with_fx25(payload: &[u8], lead_in: LeadIn) -> Result<Vec<f32>> {
     let frame = coppa_codec::afsk::append_fcs(payload);
-    match coppa_codec::afsk::modulate_fx25(&frame) {
+    let audio = match lead_in {
+        LeadIn::Fixed => coppa_codec::afsk::modulate_fx25(&frame),
+        LeadIn::Bytes(n) => coppa_codec::afsk::modulate_fx25_with_preamble(&frame, n),
+    };
+    match audio {
         Ok(audio) => Ok(audio),
         Err(coppa_codec::afsk::Fx25Error::FrameTooLong) => {
             tracing::warn!("TNC frame exceeds FX.25 capacity; transmitting plain AX.25");
-            Ok(kiss_to_air(payload, TncBaud::Afsk1200))
+            Ok(kiss_to_air(payload, TncBaud::Afsk1200, lead_in))
         }
         Err(error) => Err(error.into()),
     }
@@ -420,12 +466,12 @@ fn kiss_to_air_with_fx25(payload: &[u8]) -> Result<Vec<f32>> {
 /// cannot be encoded. A KISS client can send arbitrary bytes (an empty
 /// data frame is not a valid AX.25 frame), so a client-input encoding
 /// error is logged and the frame is dropped; it never stops the TNC.
-fn tnc_tx_audio(payload: &[u8], fx25: bool, baud: TncBaud) -> Option<Vec<f32>> {
+fn tnc_tx_audio(payload: &[u8], fx25: bool, baud: TncBaud, lead_in: LeadIn) -> Option<Vec<f32>> {
     // FX.25 is AFSK-only; run_tnc_mode refuses it at 9600 baud.
     if !fx25 || baud != TncBaud::Afsk1200 {
-        return Some(kiss_to_air(payload, baud));
+        return Some(kiss_to_air(payload, baud, lead_in));
     }
-    match kiss_to_air_with_fx25(payload) {
+    match kiss_to_air_with_fx25(payload, lead_in) {
         Ok(audio) => Some(audio),
         Err(error) => {
             tracing::warn!(%error, "Dropping KISS frame that cannot be transmitted");
@@ -444,23 +490,94 @@ fn air_to_kiss(mut frame: Vec<u8>) -> Vec<u8> {
     frame
 }
 
-// KISS and AGWPE frames enter the same single modulation backlog; callers
-// take a frame only while `tnc_tx.has_room()`.
+/// Host (KISS and AGWPE) frames on their way to [`TncTx`]: modulated with
+/// the KISS TXDELAY lead-in, then held in a [`ChannelAccess`] stage until
+/// the channel is clear and a p-persistence draw succeeds (COP-276).
+struct HostTx {
+    access: ChannelAccess,
+    params: Arc<KissChannelParams>,
+    mode: TxMode,
+    baud: TncBaud,
+}
+
+impl HostTx {
+    fn new(
+        params: Arc<KissChannelParams>,
+        mode: TxMode,
+        baud: TncBaud,
+        draw: Box<dyn FnMut() -> u8 + Send>,
+    ) -> Self {
+        Self {
+            access: ChannelAccess::new(draw),
+            params,
+            mode,
+            baud,
+        }
+    }
+
+    /// True while another host frame may be taken.
+    fn has_room(&self) -> bool {
+        self.access.has_room()
+    }
+
+    /// True while a host frame waits for the channel.
+    fn is_waiting(&self) -> bool {
+        self.access.is_waiting()
+    }
+
+    /// Frames waiting for the channel: this stage's share of an AGWPE `y`
+    /// reply.
+    fn pending_frames(&self) -> usize {
+        self.access.pending_frames()
+    }
+
+    /// Modulate a host frame with the current TXDELAY and hold it for
+    /// channel access. AX.25, FX.25 or IL2P at the configured baud; a frame
+    /// that cannot be encoded is dropped with a warning (see TxMode::encode).
+    fn accept(&mut self, ax25: &[u8], now: Instant) {
+        let lead_in = LeadIn::Bytes(lead_in_bytes(self.params.tx_delay(), self.baud));
+        if let Some(audio) = self.mode.encode(ax25, self.baud, lead_in) {
+            self.access.accept(audio, now);
+        }
+    }
+
+    /// Test the channel for the waiting frame and, when it may key, hand it
+    /// to `tnc_tx`, which keys PTT in the same call.
+    fn service(
+        &mut self,
+        now: Instant,
+        channel_busy: bool,
+        tnc_tx: &mut TncTx,
+        out: &mut AudioRingProducer,
+        ptt: &mut dyn PttControl,
+    ) {
+        let params = AccessParams::from_kiss(&self.params);
+        match self
+            .access
+            .poll(now, channel_busy, tnc_tx.is_idle(), params)
+        {
+            Access::Key(audio) => {
+                tnc_tx.submit(audio);
+                tnc_tx.poll(now, out, ptt);
+            }
+            Access::Wait | Access::Dropped => {}
+        }
+    }
+}
+
+// KISS and AGWPE frames enter the same channel-access stage; callers take a
+// frame only while `host.has_room()`.
 fn submit_host_frame(
+    host: &mut HostTx,
     tnc_tx: &mut TncTx,
     ax25: &[u8],
     now: Instant,
+    channel_busy: bool,
     out: &mut AudioRingProducer,
     ptt: &mut dyn PttControl,
-    mode: TxMode,
-    baud: TncBaud,
 ) {
-    // AX.25, FX.25 or IL2P at the configured baud; a frame that cannot be
-    // encoded is dropped with a warning (see TxMode::encode).
-    if let Some(audio) = mode.encode(ax25, baud) {
-        tnc_tx.submit(audio);
-        tnc_tx.poll(now, out, ptt);
-    }
+    host.accept(ax25, now);
+    host.service(now, channel_busy, tnc_tx, out, ptt);
 }
 
 // Both host adapters see exactly the same FCS-free receiver output
@@ -512,11 +629,14 @@ enum TxMode {
 }
 impl TxMode {
     /// FX.25 and IL2P are AFSK formats; run_tnc_mode refuses them at 9600 baud.
-    fn encode(self, frame: &[u8], baud: TncBaud) -> Option<Vec<f32>> {
+    fn encode(self, frame: &[u8], baud: TncBaud, lead_in: LeadIn) -> Option<Vec<f32>> {
         match self {
-            Self::Ax25 => Some(kiss_to_air(frame, baud)),
-            Self::Fx25 => tnc_tx_audio(frame, true, baud),
-            Self::Il2p => match coppa_codec::il2p::modulate(frame) {
+            Self::Ax25 => Some(kiss_to_air(frame, baud, lead_in)),
+            Self::Fx25 => tnc_tx_audio(frame, true, baud, lead_in),
+            Self::Il2p => match match lead_in {
+                LeadIn::Fixed => coppa_codec::il2p::modulate(frame),
+                LeadIn::Bytes(n) => coppa_codec::il2p::modulate_with_lead_in(frame, n),
+            } {
                 Ok(audio) => Some(audio),
                 Err(error) => {
                     tracing::warn!(%error, "TNC frame cannot be encoded as IL2P; dropping frame");
@@ -591,6 +711,12 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
         modem = config.baud.modem_name(),
         "TNC mode"
     );
+    tracing::info!(
+        "TNC channel access: wait for a clear channel, then p-persistence (KISS defaults TXDELAY {}, persistence {}, slot time {})",
+        KissChannelParams::DEFAULT_TX_DELAY,
+        KissChannelParams::DEFAULT_PERSISTENCE,
+        KissChannelParams::DEFAULT_SLOT_TIME
+    );
 
     // -------------------------------------------------------------------------
     // 1. KISS server
@@ -601,6 +727,8 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
         .take_tx_receiver()
         .expect("take_tx_receiver called twice");
     let rx_sender = kiss_server.rx_sender();
+    // KISS TXDELAY, persistence, slot time and full duplex for host frames.
+    let kiss_params = kiss_server.channel_params();
 
     let kiss_addr = format!("{}:{}", config.bind_address, config.kiss_port);
     let kiss_listener = tokio::net::TcpListener::bind(&kiss_addr)
@@ -669,6 +797,7 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
     #[cfg(not(feature = "cpal-backend"))]
     let output_feedback: Option<Arc<OutputFeedback>> = None;
     let mut tnc_tx = TncTx::new(output_feedback.clone(), 48_000);
+    let mut host = HostTx::new(kiss_params, mode, config.baud, Box::new(rand::random::<u8>));
 
     // -------------------------------------------------------------------------
     // 4. Shutdown flag
@@ -683,7 +812,6 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
     let channel_busy = Arc::new(AtomicBool::new(false));
     let worker_busy = channel_busy.clone();
     let mut digipeater = config.digipeat_alias.clone().map(Digipeater::new);
-    let sense_channel = digipeater.is_some();
     let mut pending_repeat = PendingRepeat::default();
     if let Some(digi) = &digipeater {
         let alias = coppa_protocol::ax25::Ax25Address {
@@ -703,7 +831,7 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
             demod_tx,
             &demod_shutdown,
             baud,
-            sense_channel.then_some(worker_busy.as_ref()),
+            worker_busy.as_ref(),
         )
     });
 
@@ -940,12 +1068,13 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 }
             }
 
-            // TX path: KISS client sent a frame → modulate and queue it;
-            // `tnc_tx` keys PTT, paces it out and unkeys after it played.
-            // Not polled while the backlog is full, so later frames wait in
-            // the KISS server's bounded channel.
-            Some(ax25_data) = tx_receiver.recv(), if tnc_tx.has_room() => {
-                submit_host_frame(&mut tnc_tx, &ax25_data, Instant::now(), &mut audio_out_prod, ptt.as_mut(), mode, config.baud);
+            // TX path: KISS client sent a frame → modulate it and hold it
+            // in `host` until the channel is clear and a persistence draw
+            // succeeds; `tnc_tx` then keys PTT, paces it out and unkeys
+            // after it played. Not polled while a host frame waits, so later
+            // frames wait in the KISS server's bounded channel.
+            Some(ax25_data) = tx_receiver.recv(), if host.has_room() => {
+                submit_host_frame(&mut host, &mut tnc_tx, &ax25_data, Instant::now(), channel_busy.load(Ordering::Acquire), &mut audio_out_prod, ptt.as_mut());
             }
 
             Some(ax25_data) = async {
@@ -953,15 +1082,18 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                     Some(receiver) => receiver.recv().await,
                     None => std::future::pending().await,
                 }
-            }, if tnc_tx.has_room() => {
-                submit_host_frame(&mut tnc_tx, &ax25_data, Instant::now(), &mut audio_out_prod, ptt.as_mut(), mode, config.baud);
+            }, if host.has_room() => {
+                submit_host_frame(&mut host, &mut tnc_tx, &ax25_data, Instant::now(), channel_busy.load(Ordering::Acquire), &mut audio_out_prod, ptt.as_mut());
             }
 
-            _ = tx_tick.tick(), if tnc_tx.is_busy() || pending_repeat.0.is_some() => {
-                if let Some(ready) = pending_repeat.poll(Instant::now(), channel_busy.load(Ordering::Acquire), tnc_tx.can_repeat()) {
+            _ = tx_tick.tick(), if tnc_tx.is_busy() || pending_repeat.0.is_some() || host.is_waiting() => {
+                let now = Instant::now();
+                let busy = channel_busy.load(Ordering::Acquire);
+                if let Some(ready) = pending_repeat.poll(now, busy, tnc_tx.can_repeat()) {
                     if let Some(digi) = &digipeater { digi.submit(ready, &mut tnc_tx, mode, config.baud); }
                 }
-                tnc_tx.poll(Instant::now(), &mut audio_out_prod, ptt.as_mut());
+                host.service(now, busy, &mut tnc_tx, &mut audio_out_prod, ptt.as_mut());
+                tnc_tx.poll(now, &mut audio_out_prod, ptt.as_mut());
             }
 
             // Ctrl-C: graceful shutdown
@@ -978,7 +1110,10 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 break;
             }
         }
-        pending.store(tnc_tx.pending_frames(), Ordering::Release);
+        pending.store(
+            tnc_tx.pending_frames() + host.pending_frames(),
+            Ordering::Release,
+        );
     }
     pending.store(0, Ordering::Release);
     kiss_task.0.abort();
@@ -991,39 +1126,50 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
     Ok(())
 }
 
+/// Input silence (no samples at all) after which the busy flag reads clear.
+/// With no input the channel cannot be sensed, so a busy reading taken
+/// before the input stalled must not hold host frames until their 60 s drop.
+const STALLED_INPUT_CLEAR: Duration = Duration::from_millis(500);
+
 /// The demodulation worker: decode the input ring until shutdown, the
-/// input side is gone, or the main loop stops taking frames.
+/// input side is gone, or the main loop stops taking frames. The busy flag
+/// reads clear while the input is stalled and after the worker stops.
 fn run_demod_worker(
     mut audio_in: coppa_audio::AudioRingConsumer,
     demod_tx: mpsc::Sender<Vec<u8>>,
     shutdown: &AtomicBool,
     baud: TncBaud,
-    channel_busy: Option<&AtomicBool>,
+    channel_busy: &AtomicBool,
 ) {
-    let mut gate = channel_busy.map(|_| coppa_ml::busy_gate::BusyGate::new(48_000.0));
+    // Host frames and digipeater repeats both wait on this flag (COP-276).
+    let mut gate = coppa_ml::busy_gate::BusyGate::new(48_000.0);
     let mut demod = PacketReceiver::new(baud);
     let mut buf = vec![0.0f32; 1024];
-    loop {
+    let mut last_input = Instant::now();
+    'read: loop {
         if shutdown.load(Ordering::Acquire) || audio_in.is_abandoned() {
             break;
         }
         let n = audio_in.read(&mut buf);
         if n > 0 {
+            last_input = Instant::now();
             let frames = demod.process(&buf[..n]);
-            if let (Some(gate), Some(busy)) = (&mut gate, channel_busy) {
-                gate.observe(&buf[..n]);
-                busy.store(gate.current(), Ordering::Release);
-            }
+            gate.observe(&buf[..n]);
+            channel_busy.store(gate.current(), Ordering::Release);
             for frame in frames {
                 // Best-effort send; if the main loop is gone, stop.
                 if demod_tx.blocking_send(frame).is_err() {
-                    return;
+                    break 'read;
                 }
             }
         } else {
+            if last_input.elapsed() >= STALLED_INPUT_CLEAR {
+                channel_busy.store(false, Ordering::Release);
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+    channel_busy.store(false, Ordering::Release);
 }
 
 /// The input worker's loop: move captured audio into the input ring until
@@ -1075,6 +1221,7 @@ mod tests {
     use super::*;
     use crate::audio_output::test_support::{sim_progress, SimSink};
     use crate::audio_output::{OutputWorker, STALL_TIMEOUT};
+    use channel_access::MAX_CHANNEL_WAIT;
     use coppa_radio::PttState;
     use std::sync::Mutex;
 
@@ -1096,10 +1243,10 @@ mod tests {
 
     #[test]
     fn kiss_to_air_9600_is_baseband() {
-        let samples = kiss_to_air(b"COP-116", TncBaud::G3ruh9600);
+        let samples = kiss_to_air(b"COP-116", TncBaud::G3ruh9600, LeadIn::Fixed);
         assert_eq!(samples.len() % 5, 0);
         assert!(samples.iter().all(|s| (s.abs() - 0.5).abs() < 1e-6));
-        assert!(kiss_to_air(b"COP-116", TncBaud::Afsk1200)
+        assert!(kiss_to_air(b"COP-116", TncBaud::Afsk1200, LeadIn::Fixed)
             .iter()
             .any(|s| (s.abs() - 0.5).abs() > 0.01));
     }
@@ -1108,7 +1255,7 @@ mod tests {
     fn tnc_round_trips_9600() {
         let payload = b"COP-116 daemon round trip";
         let mut demod = TncDemodulator::new(TncBaud::G3ruh9600);
-        demod.process(&kiss_to_air(payload, TncBaud::G3ruh9600));
+        demod.process(&kiss_to_air(payload, TncBaud::G3ruh9600, LeadIn::Fixed));
         let frames: Vec<_> = demod.take_frames().into_iter().map(air_to_kiss).collect();
         assert_eq!(frames, vec![payload.to_vec()]);
     }
@@ -1116,7 +1263,7 @@ mod tests {
     #[test]
     fn demod_worker_selects_by_baud() {
         for baud in [TncBaud::Afsk1200, TncBaud::G3ruh9600] {
-            let audio = kiss_to_air(b"modem selection", baud);
+            let audio = kiss_to_air(b"modem selection", baud, LeadIn::Fixed);
             for selected in [TncBaud::Afsk1200, TncBaud::G3ruh9600] {
                 let mut demod = TncDemodulator::new(selected);
                 for chunk in audio.chunks(1024) {
@@ -1215,7 +1362,7 @@ mod tests {
         let mut rx = PacketReceiver::new(TncBaud::G3ruh9600);
         assert!(rx.il2p.is_none());
         let mut audio = TxMode::Ax25
-            .encode(b"COP-115 9600", TncBaud::G3ruh9600)
+            .encode(b"COP-115 9600", TncBaud::G3ruh9600, LeadIn::Fixed)
             .unwrap();
         audio.extend(vec![0.0; 4800]);
         assert_eq!(rx.process(&audio), vec![b"COP-115 9600".to_vec()]);
@@ -1232,7 +1379,11 @@ mod tests {
             .unwrap();
         let mut rx = PacketReceiver::default();
         let mut audio = TxMode::Il2p
-            .encode(&air_to_kiss(marked.clone()), TncBaud::Afsk1200)
+            .encode(
+                &air_to_kiss(marked.clone()),
+                TncBaud::Afsk1200,
+                LeadIn::Fixed,
+            )
             .unwrap();
         audio.extend(vec![0.0; 4800]);
         assert_eq!(rx.process(&audio), vec![air_to_kiss(marked)]);
@@ -1243,7 +1394,7 @@ mod tests {
         let mut digi = Digipeater::new(("N0CALL".into(), 2));
         let marked = digi.on_air_frame(Instant::now(), &repeat_frame()).unwrap();
         let mut demod = TncDemodulator::new(TncBaud::G3ruh9600);
-        let mut samples = frame_to_air(&marked, TncBaud::G3ruh9600);
+        let mut samples = frame_to_air(&marked, TncBaud::G3ruh9600, LeadIn::Fixed);
         samples.extend(vec![0.0; 4800]);
         demod.process(&samples);
         assert_eq!(demod.take_frames(), vec![marked]);
@@ -1345,7 +1496,7 @@ mod tests {
                 tx,
                 &worker_shutdown,
                 TncBaud::Afsk1200,
-                Some(&worker_busy),
+                &worker_busy,
             );
         });
         // Calibrate on silence, then feed a full AFSK frame.
@@ -1362,6 +1513,53 @@ mod tests {
         assert!(observed, "AFSK carrier must publish busy");
     }
 
+    /// A busy reading taken before the input stalled does not stick: with no
+    /// input the flag reads clear again, so host frames are not held until
+    /// their 60 s drop.
+    #[test]
+    fn demod_worker_clears_busy_when_input_stops() {
+        let (mut producer, consumer) = coppa_audio::audio_ring(262144);
+        let (tx, _rx) = mpsc::channel(64);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = shutdown.clone();
+        let worker_busy = busy.clone();
+        let worker = std::thread::spawn(move || {
+            run_demod_worker(
+                consumer,
+                tx,
+                &worker_shutdown,
+                TncBaud::Afsk1200,
+                &worker_busy,
+            );
+        });
+        // Calibrate on silence, then a long carrier with no trailing silence,
+        // so the detector's last reading is busy when the input stops.
+        let mut samples = vec![0.0; 48000];
+        samples.extend(coppa_codec::afsk::modulate_with_preamble(
+            &repeat_frame(),
+            300,
+        ));
+        assert_eq!(producer.write(&samples), samples.len());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !busy.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            busy.load(Ordering::Acquire),
+            "AFSK carrier must publish busy"
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        while busy.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cleared = !busy.load(Ordering::Acquire);
+        shutdown.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(cleared, "a stalled input must not leave the flag busy");
+        assert!(!busy.load(Ordering::Acquire));
+    }
+
     /// COP-64 review (Codex P1 on #173): when input capture has started but
     /// the output then fails to open, the input worker holds the audio ring's
     /// producer and the demodulator its consumer, so neither sees the other
@@ -1375,7 +1573,13 @@ mod tests {
         let (demod_tx, _demod_rx) = mpsc::channel::<Vec<u8>>(1);
         let demod_shutdown = shutdown.clone();
         let demod = tokio::task::spawn_blocking(move || {
-            run_demod_worker(consumer, demod_tx, &demod_shutdown, TncBaud::Afsk1200, None)
+            run_demod_worker(
+                consumer,
+                demod_tx,
+                &demod_shutdown,
+                TncBaud::Afsk1200,
+                &AtomicBool::new(false),
+            )
         });
         let input_shutdown = shutdown.clone();
         let input = tokio::task::spawn_blocking(move || {
@@ -1477,7 +1681,7 @@ mod tests {
             expected.extend(&info);
             assert_eq!(frame, expected);
             let mut h = Harness::new();
-            h.tx.submit(kiss_to_air(&frame, TncBaud::Afsk1200));
+            h.tx.submit(kiss_to_air(&frame, TncBaud::Afsk1200, LeadIn::Fixed));
             h.run_until_idle(1024);
             assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
             let mut demod = coppa_codec::afsk::Demodulator::new();
@@ -1615,16 +1819,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(h.tx.has_room());
-            submit_host_frame(
-                &mut h.tx,
-                &frame,
-                h.now,
-                &mut h.out,
-                &mut h.ptt,
-                TxMode::Ax25,
-                TncBaud::Afsk1200,
-            );
+            assert!(h.host.has_room());
+            h.submit(&frame);
             sent.push(frame);
         }
         assert_eq!(sent, vec![sabm.clone(), max_info.to_vec()]);
@@ -1674,45 +1870,32 @@ mod tests {
             u32::from_le_bytes(reply[36..40].try_into().unwrap())
         }
         let mut h = Harness::new();
-        submit_host_frame(
-            &mut h.tx,
-            b"first",
-            h.now,
-            &mut h.out,
-            &mut h.ptt,
-            TxMode::Ax25,
-            TncBaud::Afsk1200,
-        );
-        assert!(h.tx.has_room());
-        submit_host_frame(
-            &mut h.tx,
-            b"second",
-            h.now,
-            &mut h.out,
-            &mut h.ptt,
-            TxMode::Ax25,
-            TncBaud::Afsk1200,
-        );
-        assert!(!h.tx.has_room());
-        publish(h.tx.pending_frames());
+        h.submit(b"first");
+        assert!(h.host.has_room());
+        h.submit(b"second");
+        assert!(!h.host.has_room());
+        publish(h.tx.pending_frames() + h.host.pending_frames());
         assert_eq!(ask(&mut c).await, 2);
         // Run to the second frame's tail: every sample played, PTT still keyed.
         let mut ticks = 0;
-        while !(h.tx.frames.is_empty() && matches!(h.tx.active, Some(TncPhase::Tail(_)))) {
+        while !(h.host.has_room()
+            && h.tx.frames.is_empty()
+            && matches!(h.tx.active, Some(TncPhase::Tail(_))))
+        {
             h.tick(4096);
             ticks += 1;
             assert!(ticks < 200_000, "never reached the second tail");
         }
         assert_eq!(h.ptt.0.lock().unwrap().last(), Some(&PttState::Tx));
         assert_eq!(h.ptt.0.lock().unwrap().len(), 3);
-        publish(h.tx.pending_frames());
+        publish(h.tx.pending_frames() + h.host.pending_frames());
         assert_eq!(ask(&mut c).await, 1);
         h.run_until_idle(4096);
         assert_eq!(
             *h.ptt.0.lock().unwrap(),
             vec![PttState::Tx, PttState::Rx, PttState::Tx, PttState::Rx]
         );
-        publish(h.tx.pending_frames());
+        publish(h.tx.pending_frames() + h.host.pending_frames());
         assert_eq!(ask(&mut c).await, 0);
         task.abort();
         let _ = task.await;
@@ -1757,18 +1940,18 @@ mod tests {
         let mut held_back = false;
         tokio::time::timeout(Duration::from_secs(60), async {
             while submitted.len() < 6 {
-                if !h.tx.has_room() {
+                if !h.host.has_room() {
                     held_back = true;
                     h.tick(4096);
                     continue;
                 }
                 tokio::select! {
                     Some(f) = kiss_rx.recv() => {
-                        submit_host_frame(&mut h.tx, &f, h.now, &mut h.out, &mut h.ptt, TxMode::Ax25, TncBaud::Afsk1200);
+                        h.submit(&f);
                         submitted.push(f);
                     }
                     Some(f) = agw_rx.recv() => {
-                        submit_host_frame(&mut h.tx, &f, h.now, &mut h.out, &mut h.ptt, TxMode::Ax25, TncBaud::Afsk1200);
+                        h.submit(&f);
                         submitted.push(f);
                     }
                 }
@@ -1811,8 +1994,13 @@ mod tests {
         }
     }
 
+    /// Channel-busy input for the harness, read once per tick with the
+    /// tick's time.
+    type BusyAt = Box<dyn FnMut(Instant) -> bool>;
+
     struct Harness {
         tx: TncTx,
+        host: HostTx,
         out: AudioRingProducer,
         outer: coppa_audio::AudioRingConsumer,
         worker: OutputWorker,
@@ -1820,15 +2008,37 @@ mod tests {
         feedback: Arc<OutputFeedback>,
         ptt: RecordingPtt,
         now: Instant,
+        busy: BusyAt,
+        /// Harness time at which PTT first went to `Tx`.
+        first_tx: Option<Instant>,
     }
 
     impl Harness {
+        /// Host frames key at the first channel test (persistence 255) with
+        /// the 36-flag lead-in older versions used (TXDELAY 24).
         fn new() -> Self {
+            let params = Arc::new(KissChannelParams::default());
+            params.set_tx_delay(24);
+            params.set_persistence(255);
+            Self::with_host(params, Box::new(|| 0))
+        }
+
+        fn with_host(params: Arc<KissChannelParams>, draw: Box<dyn FnMut() -> u8 + Send>) -> Self {
+            Self::with_mode(params, TxMode::Ax25, TncBaud::Afsk1200, draw)
+        }
+
+        fn with_mode(
+            params: Arc<KissChannelParams>,
+            mode: TxMode,
+            baud: TncBaud,
+            draw: Box<dyn FnMut() -> u8 + Send>,
+        ) -> Self {
             // Production capacities: 65,536-sample TNC ring, 8,192 sink ring.
             let (out, outer) = coppa_audio::audio_ring(65536);
             let feedback = Arc::new(OutputFeedback::default());
             Self {
                 tx: TncTx::new(Some(feedback.clone()), 48_000),
+                host: HostTx::new(params, mode, baud, draw),
                 out,
                 outer,
                 worker: OutputWorker::new(1024, 48_000, feedback.clone()),
@@ -1836,13 +2046,42 @@ mod tests {
                 feedback,
                 ptt: RecordingPtt::default(),
                 now: Instant::now(),
+                busy: Box::new(|_| false),
+                first_tx: None,
             }
         }
 
-        /// One 5 ms tick: TNC poll, worker forwarding, a device callback.
+        fn note_ptt(&mut self) {
+            if self.first_tx.is_none() && self.ptt.0.lock().unwrap().contains(&PttState::Tx) {
+                self.first_tx = Some(self.now);
+            }
+        }
+
+        /// A host frame arrives now, as `run_tnc`'s KISS and AGWPE arms
+        /// hand it over.
+        fn submit(&mut self, ax25: &[u8]) {
+            let busy = (self.busy)(self.now);
+            submit_host_frame(
+                &mut self.host,
+                &mut self.tx,
+                ax25,
+                self.now,
+                busy,
+                &mut self.out,
+                &mut self.ptt,
+            );
+            self.note_ptt();
+        }
+
+        /// One 5 ms tick, in `run_tnc`'s order: host channel access, TNC
+        /// poll, then worker forwarding and a device callback.
         fn tick(&mut self, callback: usize) {
             self.now += PROGRESS_TICK;
+            let busy = (self.busy)(self.now);
+            self.host
+                .service(self.now, busy, &mut self.tx, &mut self.out, &mut self.ptt);
             self.tx.poll(self.now, &mut self.out, &mut self.ptt);
+            self.note_ptt();
             for _ in 0..8 {
                 self.worker
                     .step(&mut self.outer, &mut self.sink, sim_progress)
@@ -1854,12 +2093,435 @@ mod tests {
         fn run_until_idle(&mut self, callback: usize) {
             self.tx.poll(self.now, &mut self.out, &mut self.ptt);
             let mut ticks = 0;
-            while self.tx.is_busy() {
+            while self.tx.is_busy() || self.host.is_waiting() {
                 self.tick(callback);
                 ticks += 1;
                 assert!(ticks < 200_000, "TNC TX never completed");
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // COP-276: channel access for host frames
+    // -----------------------------------------------------------------
+
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    fn kiss_params(tx_delay: u8, persistence: u8) -> Arc<KissChannelParams> {
+        let params = Arc::new(KissChannelParams::default());
+        params.set_tx_delay(tx_delay);
+        params.set_persistence(persistence);
+        params
+    }
+
+    fn seeded(seed: u64) -> Box<dyn FnMut() -> u8 + Send> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        Box::new(move || rng.random::<u8>())
+    }
+
+    /// Tick until PTT first keys; panics after `limit` of harness time.
+    fn tick_until_keyed(h: &mut Harness, limit: Duration) -> Instant {
+        let until = h.now + limit;
+        while h.first_tx.is_none() {
+            assert!(h.now < until, "PTT never keyed");
+            h.tick(1024);
+        }
+        h.first_tx.unwrap()
+    }
+
+    /// Ticket scenario 1: a frame that arrives 100 ms into an 800 ms packet
+    /// does not key until the busy input reads clear.
+    #[test]
+    fn host_frame_waits_for_a_busy_channel() {
+        let clear_after = Duration::from_millis(800);
+        let cases = std::iter::once((255u8, 0u64)).chain((0..32).map(|seed| (63, seed)));
+        for (persistence, seed) in cases {
+            let mut h = Harness::with_host(kiss_params(24, persistence), seeded(seed));
+            let t0 = h.now;
+            h.busy = Box::new(move |now| now < t0 + clear_after);
+            while h.now < t0 + Duration::from_millis(100) {
+                h.tick(1024);
+            }
+            h.submit(b"COP-276 busy channel");
+            assert!(h.ptt.0.lock().unwrap().is_empty());
+            let keyed = tick_until_keyed(&mut h, Duration::from_secs(30));
+            assert!(
+                keyed >= t0 + clear_after,
+                "persistence {persistence} seed {seed} keyed at {:?}",
+                keyed - t0
+            );
+            if persistence == 255 {
+                assert_eq!(keyed, t0 + clear_after);
+            }
+            h.run_until_idle(1024);
+            assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        }
+    }
+
+    /// Ticket scenario 1 against the real detector: 1 s of silence, an
+    /// 800 ms AFSK packet, 1.5 s of silence, fed to a `BusyGate` in 1024-sample
+    /// blocks in step with the harness clock.
+    #[test]
+    fn host_frame_waits_for_the_busy_gate_on_a_real_packet() {
+        use coppa_protocol::ax25::{Ax25Address, Ax25Frame};
+        let ui = Ax25Frame {
+            dest: Ax25Address {
+                callsign: "APRS".into(),
+                ssid: 0,
+            },
+            src: Ax25Address {
+                callsign: "W1AW".into(),
+                ssid: 0,
+            },
+            digipeaters: Vec::new(),
+            info: vec![b'x'; 64],
+        };
+        let packet = coppa_codec::afsk::modulate(&ui.to_bytes());
+        let packet_ms = packet.len() as f64 / 48.0;
+        assert!((packet_ms - 800.8).abs() < 1.0, "packet is {packet_ms} ms");
+        let mut audio = vec![0.0f32; 48_000];
+        audio.extend(&packet);
+        audio.extend(vec![0.0f32; 72_000]);
+
+        let mut h = Harness::with_host(kiss_params(24, 255), seeded(0));
+        let t0 = h.now;
+        let readings = Arc::new(Mutex::new(Vec::<(Instant, bool)>::new()));
+        let log = readings.clone();
+        let mut gate = coppa_ml::busy_gate::BusyGate::new(48_000.0);
+        let mut fed = 0usize;
+        h.busy = Box::new(move |now| {
+            let due = ((now - t0).as_secs_f64() * 48_000.0) as usize;
+            while fed + 1024 <= due.min(audio.len()) {
+                gate.observe(&audio[fed..fed + 1024]);
+                fed += 1024;
+            }
+            let busy = gate.current();
+            log.lock().unwrap().push((now, busy));
+            busy
+        });
+        let arrive = t0 + Duration::from_millis(1300);
+        while h.now < arrive {
+            h.tick(1024);
+        }
+        h.submit(b"COP-276 real packet");
+        assert_eq!(
+            readings.lock().unwrap().last(),
+            Some(&(arrive, true)),
+            "the gate must read busy when the frame arrives"
+        );
+        let keyed = tick_until_keyed(&mut h, Duration::from_secs(5));
+        let readings = readings.lock().unwrap();
+        let first_clear = readings
+            .iter()
+            .find(|(at, busy)| *at >= arrive && !busy)
+            .map(|(at, _)| *at)
+            .expect("the gate reads clear after the packet");
+        assert!(first_clear > t0 + Duration::from_millis(1800));
+        assert_eq!(keyed, first_clear, "keyed at the first clear tick");
+    }
+
+    /// Ticket scenario 2: persistence 0 and slot time 10 test the channel
+    /// every 100 ms and key in the first slot whose draw is 0.
+    #[test]
+    fn persistence_and_slot_time_set_when_the_tnc_keys() {
+        let k = {
+            let mut rng = StdRng::seed_from_u64(14);
+            (0..)
+                .position(|_| rng.random::<u8>() == 0)
+                .expect("a zero draw")
+        };
+        assert!(k < 50, "seed 14 first draws 0 at {k}");
+        let draws = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let record = draws.clone();
+        let mut rng = StdRng::seed_from_u64(14);
+        let params = kiss_params(24, 0);
+        params.set_slot_time(10);
+        let mut h = Harness::with_host(
+            params,
+            Box::new(move || {
+                let value = rng.random::<u8>();
+                record.lock().unwrap().push(value);
+                value
+            }),
+        );
+        let t0 = h.now;
+        let mut draw_times = Vec::new();
+        let mut seen = 0;
+        let mut note = |h: &Harness, draw_times: &mut Vec<Duration>| {
+            let taken = draws.lock().unwrap().len();
+            for _ in seen..taken {
+                draw_times.push(h.now - t0);
+            }
+            seen = taken;
+        };
+        h.submit(b"COP-276 persistence");
+        note(&h, &mut draw_times);
+        while h.first_tx.is_none() {
+            assert!(h.now < t0 + Duration::from_secs(10), "never keyed");
+            h.tick(1024);
+            note(&h, &mut draw_times);
+        }
+        let expected: Vec<_> = (0..=k as u64)
+            .map(|i| Duration::from_millis(100 * i))
+            .collect();
+        assert_eq!(draw_times, expected);
+        assert_eq!(draws.lock().unwrap().len(), k + 1);
+        assert_eq!(draws.lock().unwrap()[k], 0);
+        assert_eq!(h.first_tx, Some(t0 + Duration::from_millis(100 * k as u64)));
+    }
+
+    #[test]
+    fn lead_in_bytes_follow_txdelay() {
+        for (tx_delay, flags) in [(0, 1), (1, 2), (24, 36), (30, 45), (50, 75)] {
+            assert_eq!(
+                lead_in_bytes(tx_delay, TncBaud::Afsk1200),
+                flags,
+                "{tx_delay}"
+            );
+        }
+        for (tx_delay, flags) in [(3, 36), (30, 360), (50, 600)] {
+            assert_eq!(
+                lead_in_bytes(tx_delay, TncBaud::G3ruh9600),
+                flags,
+                "{tx_delay}"
+            );
+        }
+    }
+
+    /// Ticket scenario 3: a KISS host's TXDELAY 30 gives 300 ms from PTT on
+    /// to the first frame bit, at 1200 and at 9600 baud.
+    #[tokio::test]
+    async fn txdelay_30_sets_a_300_ms_lead_in() {
+        use tokio::io::AsyncWriteExt;
+        for (baud, flags, flag_ms) in [
+            (TncBaud::Afsk1200, 45usize, 8000.0 / 1200.0),
+            (TncBaud::G3ruh9600, 360, 8000.0 / 9600.0),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut server = coppa_host::kiss::KissServer::new(0);
+            let params = server.channel_params();
+            let mut frames = server.take_tx_receiver().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = server.run_with_listener(listener).await;
+            });
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let payload = b"N0CALL>APRS:TXDELAY 30".to_vec();
+            let mut wire = vec![0xC0, 0x01, 0x1E, 0xC0];
+            wire.extend(coppa_host::kiss::kiss_encode_data(&payload));
+            client.write_all(&wire).await.unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame, payload);
+            assert_eq!(params.tx_delay(), 30);
+            params.set_persistence(255);
+
+            let mut h = Harness::with_mode(params, TxMode::Ax25, baud, seeded(0));
+            assert_eq!(h.outer.available(), 0);
+            h.submit(&frame);
+            // PTT keys in the poll that pushes the frame's first sample.
+            assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx]);
+            assert!(h.outer.available() > 0);
+            h.run_until_idle(1024);
+
+            let on_air = coppa_codec::afsk::append_fcs(&frame);
+            let (expected, bare) = match baud {
+                TncBaud::Afsk1200 => (
+                    coppa_codec::afsk::modulate_with_preamble(&on_air, flags),
+                    coppa_codec::afsk::modulate_with_preamble(&on_air, 0),
+                ),
+                TncBaud::G3ruh9600 => (
+                    coppa_codec::g3ruh::modulate_with_preamble(&on_air, flags),
+                    coppa_codec::g3ruh::modulate_with_preamble(&on_air, 0),
+                ),
+            };
+            assert_eq!(h.sink.captured, expected);
+            let lead_in = h.sink.captured.len() - bare.len();
+            assert_eq!(lead_in, 14_400);
+            let lead_in_ms = lead_in as f64 / 48.0;
+            assert!((lead_in_ms - 300.0).abs() <= flag_ms, "{lead_in_ms} ms");
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// Ticket scenario 4: a channel that never clears drops the frame at 60 s
+    /// with one warning, and PTT never keys.
+    #[test]
+    fn stuck_channel_drops_the_frame_after_60_s_with_one_warning() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut h = Harness::with_host(kiss_params(50, 63), seeded(1));
+        h.busy = Box::new(|_| true);
+        let t0 = h.now;
+        h.submit(b"COP-276 stuck");
+        while h.now < t0 + MAX_CHANNEL_WAIT - PROGRESS_TICK {
+            h.tick(1024);
+        }
+        assert_eq!(h.now, t0 + Duration::from_millis(59_995));
+        assert!(h.host.is_waiting());
+        assert_eq!(h.host.pending_frames(), 1);
+        h.tick(1024);
+        assert_eq!(h.now, t0 + MAX_CHANNEL_WAIT);
+        assert!(h.host.has_room());
+        assert_eq!(h.host.pending_frames(), 0);
+        h.tick(1024);
+        assert!(h.ptt.0.lock().unwrap().is_empty());
+        assert!(h.first_tx.is_none());
+        let contents = capture.contents();
+        let warnings: Vec<_> = contents.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "{contents}");
+        assert!(warnings[0].contains("TNC dropped a host frame after waiting 60 s for the channel"));
+    }
+
+    #[test]
+    fn full_duplex_keys_on_a_busy_channel() {
+        let draws = Arc::new(AtomicUsize::new(0));
+        let counter = draws.clone();
+        let params = kiss_params(24, 0);
+        params.set_full_duplex(true);
+        let mut h = Harness::with_host(
+            params.clone(),
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                0
+            }),
+        );
+        h.busy = Box::new(|_| true);
+        let t0 = h.now;
+        h.submit(b"COP-276 full duplex");
+        assert_eq!(h.first_tx, Some(t0));
+        h.run_until_idle(1024);
+        assert_eq!(draws.load(Ordering::Relaxed), 0);
+        params.set_full_duplex(false);
+        h.submit(b"COP-276 half duplex");
+        for _ in 0..200 {
+            h.tick(1024);
+        }
+        assert!(h.host.is_waiting());
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        assert_eq!(draws.load(Ordering::Relaxed), 0);
+    }
+
+    /// AGWPE frames share the KISS values and the busy wait.
+    #[tokio::test]
+    async fn agw_frame_waits_for_a_busy_channel_and_uses_kiss_txdelay() {
+        use tokio::io::AsyncWriteExt;
+        let (addr, mut tx, _rx, task) = agw_server(Arc::default()).await;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = b"agw COP-276".to_vec();
+        client
+            .write_all(&agw_request(b'K', 0, &[&[0][..], &payload].concat()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), tx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, payload);
+        let mut h = Harness::with_host(kiss_params(30, 255), seeded(0));
+        let t0 = h.now;
+        h.busy = Box::new(move |now| now < t0 + Duration::from_millis(800));
+        while h.now < t0 + Duration::from_millis(100) {
+            h.tick(1024);
+        }
+        h.submit(&frame);
+        let keyed = tick_until_keyed(&mut h, Duration::from_secs(5));
+        assert_eq!(keyed, t0 + Duration::from_millis(800));
+        h.run_until_idle(1024);
+        assert_eq!(
+            h.sink.captured,
+            coppa_codec::afsk::modulate_with_preamble(&coppa_codec::afsk::append_fcs(&frame), 45)
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Digipeater repeats keep the modulator's fixed lead-in whatever KISS
+    /// TXDELAY says.
+    #[test]
+    fn digipeated_frame_keeps_the_fixed_lead_in() {
+        let h = Harness::with_host(kiss_params(50, 255), seeded(0));
+        let mut tx = h.tx;
+        let mut digi = Digipeater::new(("N0CALL".into(), 2));
+        let marked = digi.on_air_frame(Instant::now(), &repeat_frame()).unwrap();
+        digi.submit(marked.clone(), &mut tx, TxMode::Ax25, TncBaud::Afsk1200);
+        assert_eq!(tx.frames.len(), 1);
+        assert_eq!(tx.frames[0], coppa_codec::afsk::modulate(&marked));
+        assert_eq!(
+            tx.frames[0],
+            coppa_codec::afsk::modulate_with_preamble(&marked, 36)
+        );
+    }
+
+    /// The AGWPE `y` count includes a host frame waiting for the channel.
+    #[tokio::test]
+    async fn agw_pending_count_includes_a_frame_waiting_for_the_channel() {
+        use tokio::io::AsyncWriteExt;
+        let pending = Arc::new(AtomicUsize::new(0));
+        let (addr, _tx, _rx, task) = agw_server(pending.clone()).await;
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut h = Harness::new();
+        h.busy = Box::new(|_| true);
+        h.submit(b"waiting");
+        for _ in 0..20 {
+            h.tick(1024);
+        }
+        let count = h.tx.pending_frames() + h.host.pending_frames();
+        assert_eq!(count, 1);
+        pending.store(count, Ordering::Release);
+        c.write_all(&agw_request(b'y', 0, &[])).await.unwrap();
+        let reply = agw_read(&mut c).await;
+        assert_eq!(reply[4], b'y');
+        assert_eq!(u32::from_le_bytes(reply[36..40].try_into().unwrap()), 1);
+        assert!(h.ptt.0.lock().unwrap().is_empty());
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// This thread's `tracing` output (copied from `event_loop`'s tests).
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogCapture {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            keep_tracing_in_multi_dispatch_mode();
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            )
+        }
+
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// See `event_loop`'s tests: a second dispatcher that lives for the whole
+    /// test binary keeps `tracing-core` in multi-dispatcher mode, so a scoped
+    /// subscriber sees its callsites even when another test cached them.
+    fn keep_tracing_in_multi_dispatch_mode() {
+        static KEEP_MULTI_DISPATCH: std::sync::OnceLock<tracing::Dispatch> =
+            std::sync::OnceLock::new();
+        KEEP_MULTI_DISPATCH
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
     }
 
     fn frame(fill: u8) -> Vec<f32> {
@@ -2043,7 +2705,7 @@ mod tests {
         let frame = max_info_ax25_frame();
         let payload = &frame[..frame.len() - 2];
         let mut demod = coppa_codec::afsk::Demodulator::new();
-        demod.process(&kiss_to_air(payload, TncBaud::Afsk1200));
+        demod.process(&kiss_to_air(payload, TncBaud::Afsk1200, LeadIn::Fixed));
         let decoded: Vec<Vec<u8>> = demod.take_frames().into_iter().map(air_to_kiss).collect();
         assert_eq!(decoded, vec![payload.to_vec()]);
     }
@@ -2074,11 +2736,19 @@ mod tests {
         let binary = std::fs::read(root.join("ui-max.ax25")).unwrap();
         let mut rx = PacketReceiver::default();
         assert_eq!(
-            rx.process(&TxMode::Il2p.encode(&binary, TncBaud::Afsk1200).unwrap()),
+            rx.process(
+                &TxMode::Il2p
+                    .encode(&binary, TncBaud::Afsk1200, LeadIn::Fixed)
+                    .unwrap()
+            ),
             vec![binary.clone()]
         );
         assert_eq!(
-            rx.process(&TxMode::Ax25.encode(&binary, TncBaud::Afsk1200).unwrap()),
+            rx.process(
+                &TxMode::Ax25
+                    .encode(&binary, TncBaud::Afsk1200, LeadIn::Fixed)
+                    .unwrap()
+            ),
             vec![binary]
         );
         for name in [
@@ -2120,7 +2790,7 @@ mod tests {
             f.push(0);
             f
         }] {
-            if let Some(audio) = TxMode::Il2p.encode(&invalid, TncBaud::Afsk1200) {
+            if let Some(audio) = TxMode::Il2p.encode(&invalid, TncBaud::Afsk1200, LeadIn::Fixed) {
                 h.tx.submit(audio);
             }
             h.tx.poll(h.now, &mut h.out, &mut h.ptt);
@@ -2132,7 +2802,9 @@ mod tests {
                 .join("../../testdata/il2p/maximum.ax25"),
         )
         .unwrap();
-        let audio = TxMode::Il2p.encode(&frame, TncBaud::Afsk1200).unwrap();
+        let audio = TxMode::Il2p
+            .encode(&frame, TncBaud::Afsk1200, LeadIn::Fixed)
+            .unwrap();
         assert!(audio.len() > 65536);
         h.tx.submit(audio.clone());
         h.run_until_idle(240);
@@ -2147,19 +2819,18 @@ mod tests {
     async fn host_frame_in_il2p_mode_round_trips_to_both_adapters() {
         let frame = il2p_ui_frame();
         let mut h = Harness::new();
-        submit_host_frame(
-            &mut h.tx,
-            &frame,
-            h.now,
-            &mut h.out,
-            &mut h.ptt,
-            TxMode::Il2p,
-            TncBaud::Afsk1200,
-        );
+        // TXDELAY 19 is the 29-byte IL2P lead-in `TxMode::encode` uses.
+        let params = Arc::new(KissChannelParams::default());
+        params.set_tx_delay(19);
+        params.set_persistence(255);
+        h.host = HostTx::new(params, TxMode::Il2p, TncBaud::Afsk1200, Box::new(|| 0));
+        h.submit(&frame);
         h.run_until_idle(240);
         assert_eq!(
             h.sink.captured,
-            TxMode::Il2p.encode(&frame, TncBaud::Afsk1200).unwrap()
+            TxMode::Il2p
+                .encode(&frame, TncBaud::Afsk1200, LeadIn::Fixed)
+                .unwrap()
         );
         let mut rx = PacketReceiver::default();
         let received = rx.process(&h.sink.captured);
@@ -2175,11 +2846,11 @@ mod tests {
     fn fx25_tx_mode_is_received_alongside_il2p() {
         let mut rx = PacketReceiver::default();
         let mut audio = TxMode::Fx25
-            .encode(b"COP-115+114", TncBaud::Afsk1200)
+            .encode(b"COP-115+114", TncBaud::Afsk1200, LeadIn::Fixed)
             .unwrap();
         audio.extend(
             TxMode::Il2p
-                .encode(&il2p_ui_frame(), TncBaud::Afsk1200)
+                .encode(&il2p_ui_frame(), TncBaud::Afsk1200, LeadIn::Fixed)
                 .unwrap(),
         );
         let frames: Vec<_> = audio.chunks(1024).flat_map(|c| rx.process(c)).collect();
@@ -2197,9 +2868,12 @@ mod tests {
     #[test]
     fn fx25_kiss_roundtrip_and_overflow_fallback() {
         for payload in [b"COP-114".to_vec(), vec![0xff; 200], vec![0; 400]] {
-            let audio = kiss_to_air_with_fx25(&payload).unwrap();
+            let audio = kiss_to_air_with_fx25(&payload, LeadIn::Fixed).unwrap();
             if payload.len() >= 200 {
-                assert_eq!(audio, kiss_to_air(&payload, TncBaud::Afsk1200));
+                assert_eq!(
+                    audio,
+                    kiss_to_air(&payload, TncBaud::Afsk1200, LeadIn::Fixed)
+                );
             }
             let mut demod = coppa_codec::afsk::Demodulator::new();
             for chunk in audio.chunks(1024) {
@@ -2217,16 +2891,16 @@ mod tests {
     /// `run_tnc_mode` terminated the whole TNC).
     #[test]
     fn empty_kiss_frame_is_dropped_not_fatal() {
-        assert!(kiss_to_air_with_fx25(&[]).is_err());
+        assert!(kiss_to_air_with_fx25(&[], LeadIn::Fixed).is_err());
         assert!(
-            tnc_tx_audio(&[], true, TncBaud::Afsk1200).is_none(),
+            tnc_tx_audio(&[], true, TncBaud::Afsk1200, LeadIn::Fixed).is_none(),
             "FX.25 TX drops the frame"
         );
         assert!(
-            tnc_tx_audio(&[], false, TncBaud::Afsk1200).is_some(),
+            tnc_tx_audio(&[], false, TncBaud::Afsk1200, LeadIn::Fixed).is_some(),
             "plain TX keeps the pre-FX.25 behavior"
         );
-        assert!(tnc_tx_audio(b"COP-114", true, TncBaud::Afsk1200).is_some());
+        assert!(tnc_tx_audio(b"COP-114", true, TncBaud::Afsk1200, LeadIn::Fixed).is_some());
     }
     #[test]
     fn fx25_is_refused_at_9600_baud() {
@@ -2239,7 +2913,7 @@ mod tests {
             .block_on(run_tnc_with_fx25(config))
             .unwrap_err();
         assert!(error.to_string().contains("only supported at 1200 baud"));
-        assert!(tnc_tx_audio(b"COP-114", true, TncBaud::G3ruh9600).is_some());
+        assert!(tnc_tx_audio(b"COP-114", true, TncBaud::G3ruh9600, LeadIn::Fixed).is_some());
     }
 
     #[test]
@@ -2305,5 +2979,9 @@ mod il2p_oracle;
 #[test]
 #[ignore = "requires Direwolf 1.7; set DIREWOLF to its executable"]
 fn direwolf_accepts_tnc_il2p() {
-    il2p_oracle::verify(|frame| TxMode::Il2p.encode(frame, TncBaud::Afsk1200).unwrap());
+    il2p_oracle::verify(|frame| {
+        TxMode::Il2p
+            .encode(frame, TncBaud::Afsk1200, LeadIn::Fixed)
+            .unwrap()
+    });
 }
