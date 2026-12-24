@@ -113,5 +113,14 @@ receiver in `coppa-protocol` (`modem/floor.rs`). The frozen parameters:
   the station it is dialing call it back answers when its callsign sorts
   higher, even with `LISTEN OFF`, and its host sees the call complete as its
   own `CONNECTED`.
+- COP-293 amendment (2026-12-24): the library Link now follows coppad's cut
+  rule and fragment path. A floor-negotiated Link cuts floor-sized segments
+  only while the controller is on the floor or probing, so good-channel
+  frames keep their speed level's size. It advertises bit 7 whenever it
+  advertises bit 6, and an OFDM-sized segment in flight at fallback travels
+  as floor fragments under its original sequence. Against a peer without
+  bit 7 it keeps the old whole-session floor-sized cut. The fragment codec
+  moved from coppad to `coppa_protocol::floor_fragments`
+  (`crates/coppa-protocol/src/floor_fragments.rs`), shared by both adapters.
 - Version 2 spends one of the fourteen remaining version values; the next
   incompatible format allocates 3.

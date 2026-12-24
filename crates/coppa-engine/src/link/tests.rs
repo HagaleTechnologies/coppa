@@ -971,3 +971,402 @@ fn floor_probe_chunk_fits_level_one_after_compression() {
         now
     ));
 }
+
+// ── COP-293: full-size segments on a floor session, fragments at fallback ──
+
+/// A floor-capable pair at `level` with compression off; B listens.
+fn floor_pair(level: u8, robust_floor: bool) -> Cable {
+    let mut cable = Cable::pair();
+    for link in [&mut cable.a, &mut cable.b] {
+        let mut config = link.config().clone();
+        config.engine.speed_level = level;
+        config.engine.compression_enabled = false;
+        config.robust_floor = robust_floor;
+        *link = Link::new(config).unwrap();
+    }
+    cable.b.set_listening(true);
+    cable
+}
+
+/// One cable tick that then erases every block a station played while its
+/// last keyed frame was not on the floor: OFDM is lost, the floor survives
+/// (the rule `pump(.., erase_ofdm: true)` uses in `tests/floor_session.rs`).
+fn tick_erasing_ofdm(c: &mut Cable) {
+    c.tick();
+    if c.a.phy_mode().0 != Some(LinkPhyMode::Floor) {
+        c.a_out.fill(0.0);
+    }
+    if c.b.phy_mode().0 != Some(LinkPhyMode::Floor) {
+        c.b_out.fill(0.0);
+    }
+}
+
+/// Incompressible xorshift bytes.
+fn xorshift_bytes(len: usize) -> Vec<u8> {
+    let mut x: u32 = 0x9E37_79B9;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+/// A link at `level` (compression off) with an established session to
+/// N0BBB that negotiated `caps`.
+fn established_link(level: u8, caps: LinkCapabilities) -> Link {
+    let mut config = LinkConfig::new("N0AAA");
+    config.engine.speed_level = level;
+    config.engine.compression_enabled = false;
+    let mut link = Link::new(config).unwrap();
+    let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+    session.negotiated = Some(caps);
+    link.session = Some(session);
+    link.established();
+    link
+}
+
+fn floor_caps(fragments: bool) -> LinkCapabilities {
+    LinkCapabilities {
+        robust_floor: true,
+        floor_fragments: fragments,
+        ..Default::default()
+    }
+}
+
+/// Run clean until A has cut its whole backlog and one segment is in flight.
+fn run_until_in_flight(c: &mut Cable) {
+    assert!(
+        c.run_until(Duration::from_secs(30), |a, _| {
+            a.backlog.is_empty() && a.arq.as_ref().is_some_and(|q| q.tx.in_flight() == 1)
+        }),
+        "segment never went in flight"
+    );
+}
+
+#[test]
+fn floor_clean_transfer_keeps_full_size_segments() {
+    let data = xorshift_bytes(2000);
+    let mut runs = Vec::new();
+    for robust_floor in [true, false] {
+        let mut c = floor_pair(4, robust_floor);
+        let start = c.t;
+        let mut floor_keyed = false;
+        c.a.connect("N0BBB", c.now()).unwrap();
+        let limit = c.t + Duration::from_secs(600);
+        let mut sent = false;
+        loop {
+            assert!(c.t < limit, "floor {robust_floor}: transfer did not finish");
+            c.tick();
+            floor_keyed |= c.a.phy_mode().0 == Some(LinkPhyMode::Floor)
+                || c.b.phy_mode().0 == Some(LinkPhyMode::Floor);
+            if !sent && c.a.state() == LinkState::Connected && c.b.state() == LinkState::Connected {
+                c.a.send(&data).unwrap();
+                sent = true;
+            }
+            if sent && c.b.received_len() == data.len() && c.a.pending_tx_bytes() == 0 {
+                break;
+            }
+        }
+        assert_eq!(Cable::recv_all(&mut c.b), data);
+        c.a.disconnect(c.now()).unwrap();
+        while c.a.state() != LinkState::Idle {
+            assert!(
+                c.t < limit,
+                "floor {robust_floor}: disconnect did not finish"
+            );
+            c.tick();
+            floor_keyed |= c.a.phy_mode().0 == Some(LinkPhyMode::Floor)
+                || c.b.phy_mode().0 == Some(LinkPhyMode::Floor);
+        }
+        let session = c.t - start;
+        eprintln!(
+            "level 4, floor {robust_floor}: session {:.2} s, frames A {} B {}",
+            session.as_secs_f64(),
+            c.a.frames_transmitted(),
+            c.b.frames_transmitted()
+        );
+        if robust_floor {
+            assert!(
+                !floor_keyed,
+                "a clean floor-enabled transfer keyed a floor frame"
+            );
+        }
+        runs.push(session.as_secs_f64());
+    }
+    assert!(
+        runs[0] <= 1.25 * runs[1],
+        "floor on took {:.2} s against {:.2} s with it off",
+        runs[0],
+        runs[1]
+    );
+}
+
+#[test]
+fn floor_lost_ofdm_segment_is_delivered_by_fragments() {
+    let data = xorshift_bytes(150);
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&data).unwrap();
+    run_until_in_flight(&mut c);
+    let arq = &c.a.arq.as_ref().unwrap().tx;
+    assert_eq!(
+        arq.get_segment_data(arq.send_base()).map(<[u8]>::len),
+        Some(150),
+        "the whole send must travel as one OFDM-sized segment"
+    );
+    let mut highest = None;
+    let end = c.t + Duration::from_secs(400);
+    while c.t < end {
+        tick_erasing_ofdm(&mut c);
+        if let Some(tx) = c.a.fragment_tx.as_ref() {
+            highest = highest.max(Some(tx.index));
+        }
+    }
+    assert_eq!(
+        highest,
+        Some(8),
+        "a 157-byte transport PDU takes nine fragments"
+    );
+    assert_eq!(Cable::recv_all(&mut c.b), data);
+    assert_eq!(c.a.pending_tx_bytes(), 0);
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+    assert_eq!(c.b.received_len(), 0, "the segment was delivered twice");
+}
+
+#[test]
+fn floor_fragment_of_delivered_segment_gets_the_ordinary_ack() {
+    let data = xorshift_bytes(150);
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&data).unwrap();
+    assert!(c.run_until(Duration::from_secs(30), |_, b| b.received_len() == 150));
+    assert_eq!(Cable::recv_all(&mut c.b), data);
+    // B's OFDM ACK is still behind its turnaround hold: erase it.
+    let mut highest = None;
+    let end = c.t + Duration::from_secs(200);
+    while c.t < end {
+        tick_erasing_ofdm(&mut c);
+        if let Some(tx) = c.a.fragment_tx.as_ref() {
+            highest = highest.max(Some(tx.index));
+        }
+    }
+    assert_eq!(
+        highest,
+        Some(0),
+        "the first fragment must be answered by the ACK"
+    );
+    assert_eq!(c.a.pending_tx_bytes(), 0);
+    assert_eq!(c.b.received_len(), 0, "the segment was delivered twice");
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+}
+
+#[test]
+fn floor_chunk_cut_follows_controller_and_fragment_capability() {
+    let none = LinkCapabilities::default();
+    for (caps, on_floor, expected) in [
+        (floor_caps(true), false, 156),
+        (floor_caps(true), true, 19),
+        (floor_caps(false), false, 19),
+        (floor_caps(false), true, 19),
+        (none, false, 156),
+    ] {
+        let mut link = established_link(4, caps.clone());
+        if on_floor {
+            link.floor.received(LinkPhyMode::Floor);
+        }
+        link.backlog.extend(xorshift_bytes(400));
+        assert_eq!(
+            link.fit_chunk_len(0),
+            expected,
+            "robust_floor {}, floor_fragments {}, on floor {on_floor}",
+            caps.robust_floor,
+            caps.floor_fragments
+        );
+    }
+}
+
+#[test]
+fn floor_oversized_data_without_fragments_keys_ofdm() {
+    let mut link = established_link(4, floor_caps(false));
+    link.floor.received(LinkPhyMode::Floor);
+    let frame = session_data_frame(link.session.as_ref().unwrap(), 0, &[7; 60]);
+    assert!(frame.len() > coppa_protocol::modem::floor::MAX_PAYLOAD);
+    assert!(link.key(
+        QueuedFrame {
+            kind: FrameKind::Data,
+            bytes: frame,
+            mode: None
+        },
+        Instant::now()
+    ));
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert_eq!(link.state(), LinkState::Connected);
+    assert!(link.fragment_tx.is_none());
+}
+
+#[test]
+fn floor_link_advertises_fragments_with_robust_floor() {
+    for robust_floor in [true, false] {
+        let mut config = LinkConfig::new("N0AAA");
+        config.robust_floor = robust_floor;
+        let link = Link::new(config).unwrap();
+        let session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+        assert_eq!(session.local_caps.robust_floor, robust_floor);
+        assert_eq!(session.local_caps.floor_fragments, robust_floor);
+    }
+}
+
+#[test]
+fn floor_fragment_frames_need_bit7_and_the_peer() {
+    for (bit7, source, reply) in [
+        (true, "N0BBB", true),
+        (false, "N0BBB", false),
+        (true, "N0CCC", false),
+    ] {
+        let mut link = Link::new(LinkConfig::new("N0AAA")).unwrap();
+        let now = Instant::now();
+        let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, now);
+        session.negotiated = Some(floor_caps(bit7));
+        link.session = Some(session);
+        link.established();
+        let transport = TransportPdu::new_reliable(0, 0, 0, vec![3; 40]).to_bytes();
+        let id = Identity::new(&transport, 0).unwrap();
+        let mut payload = id.header(0);
+        payload.extend_from_slice(&transport[..floor_fragments::CHUNK]);
+        let frame = MacPdu::new(
+            MacFrameType::FloorFragment,
+            Callsign::new("N0AAA").unwrap(),
+            Callsign::new(source).unwrap(),
+            0,
+            payload,
+        )
+        .to_bytes();
+        let mut audio = CoppaCore::new().floor().encode(&frame).unwrap();
+        audio.extend(std::iter::repeat_n(0.0, 2 * 48_000));
+        let mut out = vec![0.0; BLOCK];
+        let mut t = now;
+        for block in audio.chunks(BLOCK) {
+            link.process(t, block, &mut out);
+            t += TICK;
+        }
+        let case = format!("bit 7 {bit7}, from {source}");
+        assert_eq!(link.frames_transmitted(), u64::from(reply), "{case}");
+        if reply {
+            assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor), "{case}");
+            assert_eq!(link.rx_mode, Some(LinkPhyMode::Floor), "{case}");
+        } else {
+            assert_eq!(link.rx_mode, None, "{case}");
+        }
+        assert_eq!(link.received_len(), 0, "{case}");
+    }
+}
+
+#[test]
+fn floor_dead_fragment_exchange_ends_with_retries_exhausted() {
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&xorshift_bytes(150)).unwrap();
+    run_until_in_flight(&mut c);
+    let limit = c.t + Duration::from_secs(300);
+    while !c.a.fragment_tx.as_ref().is_some_and(|tx| tx.keyed) {
+        assert!(c.t < limit, "A never started a fragment exchange");
+        tick_erasing_ofdm(&mut c);
+    }
+    // From the first fragment key-up on, both stations hear only silence.
+    let start = c.t;
+    let silence = vec![0.0; BLOCK];
+    let mut seen = Vec::new();
+    let mut cfm_replayed = false;
+    loop {
+        assert!(
+            c.t - start <= Duration::from_secs(300),
+            "the dead exchange did not end the session"
+        );
+        let now = c.now();
+        let before = c.a.frames_transmitted();
+        let mut out = vec![0.0; BLOCK];
+        c.a.process(now, &silence, &mut out);
+        c.b.process(now, &silence, &mut out);
+        c.t += TICK;
+        if c.a.fragment_tx.is_some() {
+            let queued = |kind| {
+                c.a.queue
+                    .iter()
+                    .any(|f| MacPdu::from_bytes(&f.bytes).is_ok_and(|p| p.frame_type == kind))
+            };
+            assert!(
+                !queued(MacFrameType::Keepalive),
+                "a keepalive was queued during the exchange"
+            );
+        }
+        if c.a.frames_transmitted() > before && c.a.state() == LinkState::Connected {
+            assert_eq!(c.a.phy_mode().0, Some(LinkPhyMode::Floor));
+            // A is the caller and its first segment is unacknowledged, so a
+            // fragment retry first replays the CONNECT_CFM, as a Data retry
+            // does: the frame just keyed went ahead of a queued fragment.
+            cfm_replayed |=
+                c.a.awaiting_first_ack && c.a.queue.iter().any(|f| f.kind == FrameKind::Fragment);
+        }
+        seen.extend(events(&mut c.a));
+        if seen
+            .iter()
+            .any(|e| matches!(e, LinkEvent::Disconnected { .. }))
+        {
+            break;
+        }
+    }
+    assert!(
+        seen.contains(&disconnected("N0BBB", DisconnectReason::RetriesExhausted)),
+        "{seen:?}"
+    );
+    assert!(
+        cfm_replayed,
+        "no CONNECT_CFM replay before a fragment retry"
+    );
+}
+
+#[test]
+fn floor_fragment_exchange_follows_the_controller() {
+    let mut link = established_link(4, floor_caps(true));
+    let data = xorshift_bytes(150);
+    link.backlog.extend(data.iter().copied());
+    let now = Instant::now();
+    link.key_new_chunk(now);
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Ofdm { level: 4 }));
+    let seq = link.arq.as_ref().unwrap().tx.send_base();
+    let original = TransportPdu::new_reliable(0, seq, 0, data).to_bytes();
+    link.tx_samples.clear();
+    link.tx_pos = 0;
+
+    // On the floor, the expired slot's retry becomes a fragment exchange.
+    link.floor.received(LinkPhyMode::Floor);
+    link.run_retransmits(now + Duration::from_secs(21));
+    link.key_up(now + Duration::from_secs(21));
+    assert!(link.fragment_tx.is_some(), "no exchange on the floor");
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor));
+    link.tx_samples.clear();
+    link.tx_pos = 0;
+
+    // The peer is heard on OFDM: the exchange stops.
+    link.floor.received(LinkPhyMode::Ofdm { level: 4 });
+    link.run_retransmits(now + Duration::from_secs(22));
+    assert!(link.fragment_tx.is_none());
+    assert!(!link.queue.iter().any(|f| f.kind == FrameKind::Fragment));
+
+    // A second unanswered window returns to the floor: restart at index 0.
+    link.run_retransmits(now + Duration::from_secs(82));
+    link.key_up(now + Duration::from_secs(82));
+    let tx = link
+        .fragment_tx
+        .as_ref()
+        .expect("no exchange after fallback");
+    assert_eq!(tx.index, 0);
+    assert_eq!(tx.data, original);
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor));
+    assert_eq!(link.state(), LinkState::Connected);
+}

@@ -2800,13 +2800,20 @@ send a floor CONNECT_REQ. A listener accepts floor bootstrap only from a
 floor-capable peer. Handshake replies use the received waveform, and data
 requires mutual confirmed support. Both detectors remain available.
 
-Floor-capable library sessions bound plain reliable MAC PDUs to 40 bytes,
-including the 14-byte MAC and seven-byte transport headers. Application
-segments therefore carry at most 19 bytes, also bounded by negotiated payload.
-Sequences remain unchanged through fallback. Five newly acknowledged floor
-exchanges permit one OFDM level-1 data probe bound to its outstanding sequence.
-Only its matching OFDM ACK selects OFDM. Timeout restores the floor and resets
-the count; retries preserve the segment and receivers suppress duplicate delivery.
+The library Link advertises bit 7 whenever it advertises bit 6. While a
+floor-capable library session is on the floor or probing, and for the whole
+session when bit 7 was not negotiated, it cuts each data segment so its plain
+reliable MAC PDU fits one 40-byte floor frame (including the 14-byte MAC and
+seven-byte transport headers, so at most 19 application bytes, also bounded
+by negotiated payload) and its encoded payload fits one level-1 codeword.
+Otherwise it cuts at the current speed level's budget. Sequences remain
+unchanged through fallback. When a session that negotiated bit 7 falls back
+with a larger segment in flight, the library sends that segment's transport
+PDU as floor fragments under its original sequence, as described below. Five
+newly acknowledged floor exchanges permit one OFDM level-1 data probe bound to
+its outstanding sequence. Only its matching OFDM ACK selects OFDM. Timeout
+restores the floor and resets the count; retries preserve the segment and
+receivers suppress duplicate delivery. (COP-293)
 
 The library reserves two frame airtimes, two turnarounds and two seconds for
 streaming delivery in a floor handshake response window. Floor-capable ARQ
@@ -2840,6 +2847,8 @@ Reference daemon fragment timing (informative): coppad keys a fragment only with
 It
 keeps the 30 s inbound handshake timeout and does not replay a lost
 CONNECT_CFM.
+
+Reference library fragment timing (informative, COP-293): the library Link keys a fragment after its normal turnaround hold and times the reply from that key-up with the floor RTO floor, which it doubles after each unanswered fragment, to at most four times that window and at most 60 seconds. A re-key after an expired window and an accepted restart each count as one retransmission of the segment; when the last allowed one goes unanswered, the session ends with retries exhausted. While an exchange is active it sends no keepalive.
 
 Reference daemon simultaneous calls (COP-210, informative): coppad uses the
 library Link's tie break and stagger, through the shared

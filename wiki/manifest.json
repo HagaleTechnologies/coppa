@@ -580,7 +580,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:719a8f4253392c162594336b281d1c1cc4085a4811396521c6ab03c335acb7b8",
+      "hash": "sha256:02ea3cf1a8e6eee2ff92aecc28db3d41beffef963daa7c48169872df35678cfc",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
@@ -601,15 +601,16 @@
         "crates/coppa-codec/src/floor.rs",
         "docs/adr/014-cop190-low-rate-floor.md",
         "crates/coppa-daemon/src/event_loop.rs",
-        "crates/coppa-daemon/src/session_fragments.rs",
+        "crates/coppa-protocol/src/floor_fragments.rs",
         "crates/coppa-protocol/src/floor_controller.rs",
         "crates/coppa-host/src/websocket.rs",
-        "crates/coppa-daemon/src/web/index.html"
+        "crates/coppa-daemon/src/web/index.html",
+        "crates/coppa-engine/src/link.rs"
       ],
       "status": "current",
       "title": "What has the low-rate floor experiment measured?",
-      "verified_commit": "b69d40a3f71226b7f0eec0eb4e4515f9188dd7cc",
-      "verified_date": "2026-11-29",
+      "verified_commit": "d713756e156d4f580f17f3ed3323935c0fbe35b9",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {
