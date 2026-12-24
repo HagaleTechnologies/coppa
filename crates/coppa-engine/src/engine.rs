@@ -20,6 +20,9 @@ use crate::profiles::Profile;
 /// Marker byte prepended to frames to indicate compression.
 /// On decode, if the first byte of the payload is this marker, the rest is
 /// Huffman+LZ4 compressed. Otherwise the payload is raw.
+/// On encode, a compressing engine sends the envelope only when it is
+/// strictly shorter than the payload, or when the payload itself starts with
+/// this marker (SPEC §15.5 sender rule, COP-274); otherwise it sends raw.
 const COMPRESSION_MARKER: u8 = 0xFE;
 
 /// Coppa wire-format version this engine transmits and decodes
@@ -389,15 +392,23 @@ impl ReceiveHalf {
 }
 
 /// The shared compression step of the `encode_bytes` family (COP-41):
-/// optionally Huffman+LZ4-compress `data` with the marker byte prepended,
-/// otherwise return `data` unchanged. Shared by the core's payload-length
-/// queries and by [`TransmitHalf`] (COP-258), so the two can never measure
-/// and send different bytes.
+/// with compression enabled, the Huffman+LZ4 envelope with the marker byte
+/// prepended when it is strictly shorter than `data` or `data` starts with
+/// the marker, otherwise `data` unchanged (SPEC §15.5 sender rule, COP-274).
+/// Shared by the core's payload-length queries and by [`TransmitHalf`]
+/// (COP-258), so the two can never measure and send different bytes.
 fn compress_payload(data: &[u8], compression_enabled: bool) -> Vec<u8> {
     if compression_enabled {
         let huffman = HuffmanCodec::new();
         let huffman_bytes = huffman.encode(data);
         let lz4_bytes = lz4_compress(&huffman_bytes);
+        // SPEC §15.5 sender rule (COP-274): send raw when the envelope is not
+        // shorter, so incompressible data costs no more than its own size. A
+        // payload starting with the marker must keep the envelope, or a
+        // compressing receiver would misread its raw bytes as compressed.
+        if data.first() != Some(&COMPRESSION_MARKER) && 1 + lz4_bytes.len() >= data.len() {
+            return data.to_vec();
+        }
         let mut out = Vec::with_capacity(1 + lz4_bytes.len());
         out.push(COMPRESSION_MARKER);
         out.extend_from_slice(&lz4_bytes);
@@ -629,8 +640,9 @@ impl CoppaCore {
     }
 
     /// The exact payload `encode_bytes` would hand the transceiver for
-    /// `data`: optionally Huffman+LZ4-compressed with the marker byte
-    /// prepended, otherwise `data` unchanged (COP-41 refactor out of
+    /// `data`: with compression enabled, the Huffman+LZ4 envelope with the
+    /// marker byte prepended when the SPEC §15.5 sender rule chooses it
+    /// (COP-274), otherwise `data` unchanged (COP-41 refactor out of
     /// `encode_bytes`, which calls this — the two can never measure and send
     /// different bytes). Reads only the engine-held config, so it works with
     /// the transmit half taken out.
@@ -643,7 +655,9 @@ impl CoppaCore {
     /// header or synthesizing samples. Callers use this to size writes that
     /// must fit a speed level's payload budget (COP-41): a chunk whose
     /// `encoded_payload_len` is at most `max_payload_for_level(level)` is
-    /// exactly a chunk `encode_bytes` will accept at that level.
+    /// exactly a chunk `encode_bytes` will accept at that level. It is never
+    /// more than `data.len()` unless `data` starts with `0xFE`, which keeps
+    /// the envelope (SPEC §15.5 sender rule, COP-274).
     pub fn encoded_payload_len(&self, data: &[u8]) -> usize {
         self.compress_payload(data).len()
     }
@@ -749,8 +763,9 @@ impl CoppaCore {
         self.compress_payload(data).len()
     }
 
-    /// COP-68: `encode_bytes`' exact pipeline (optional Huffman+LZ4
-    /// compression with the marker byte, `CoppaFrameType::Data`, `seq_num`/
+    /// COP-68: `encode_bytes`' exact pipeline (Huffman+LZ4 compression with
+    /// the marker byte when enabled and the SPEC §15.5 sender rule chooses
+    /// it, COP-274; `CoppaFrameType::Data`, `seq_num`/
     /// `fec_type` stamped exactly like every other session frame) at an
     /// explicit `level` (1-9), overriding `self.config.speed_level` for this
     /// one call.
@@ -1718,10 +1733,12 @@ mod tests {
     }
 
     #[test]
-    fn uncompressed_encode_fits_where_the_compressed_path_does_not() {
+    fn uncompressed_encode_and_the_compressed_path_agree_on_incompressible_bytes() {
         let core = CoppaCore::from_profile(&crate::profiles::HF_STANDARD);
         let payload = datagram_test_payload();
-        assert!(core.encoded_payload_len(&payload) > 585);
+        // COP-274: the incompressible Datagram payload no longer grows on the
+        // compressing path; the sender rule sends it raw.
+        assert_eq!(core.encoded_payload_len(&payload), payload.len());
         assert!(core.encode_uncompressed_with_codewords(&payload, 5).is_ok());
     }
 
@@ -1764,7 +1781,13 @@ mod tests {
             compression_enabled: true,
             ..Default::default()
         });
-        let payload = compressed.compress_payload(b"CQ CQ DE W5AU");
+        // COP-274: long enough that the envelope is shorter than the text,
+        // so the sender rule keeps it.
+        let payload = compressed.compress_payload(b"CQ CQ CQ DE W5AU W5AU W5AU K");
+        assert_eq!(
+            payload[0], COMPRESSION_MARKER,
+            "precondition: the envelope is shorter"
+        );
         assert!(plain.appears_compressed_with_wrong_profile(&payload));
         assert!(!compressed.appears_compressed_with_wrong_profile(&payload));
         for bytes in [
@@ -1789,6 +1812,107 @@ mod tests {
         let mut corrupted = payload;
         corrupted.push(0);
         assert!(!plain.appears_compressed_with_wrong_profile(&corrupted));
+    }
+
+    /// COP-274: seeded xorshift bytes. Seed 0x00c0_ffee_0274_0001 starts 0x53,
+    /// seed 3 starts 0xc1, so neither starts with the marker.
+    fn cop274_random(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// What every sender before COP-274 emitted: always the envelope.
+    fn cop274_envelope(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![COMPRESSION_MARKER];
+        out.extend(lz4_compress(&HuffmanCodec::new().encode(data)));
+        out
+    }
+
+    #[test]
+    fn cop274_incompressible_payload_goes_out_raw() {
+        let data = cop274_random(0x00c0_ffee_0274_0001, 4096);
+        assert_ne!(data[0], COMPRESSION_MARKER);
+        let wire = compress_payload(&data, true);
+        assert_eq!(wire, data);
+        assert_eq!(decompress_if_needed(wire, true).unwrap(), data);
+    }
+
+    #[test]
+    fn cop274_marker_first_payload_keeps_the_envelope() {
+        let mut data = cop274_random(0x00c0_ffee_0274_0002, 4096);
+        data[0] = COMPRESSION_MARKER;
+        let wire = compress_payload(&data, true);
+        assert_eq!(wire, cop274_envelope(&data));
+        assert!(wire.len() > data.len(), "random bytes do not compress");
+        assert_eq!(decompress_if_needed(wire, true).unwrap(), data);
+    }
+
+    #[test]
+    fn cop274_previous_release_rule_returns_a_raw_frame_unchanged() {
+        // The receive rule as of 6c317cb, copied so a later change to
+        // `decompress_if_needed` cannot weaken this test.
+        fn previous_release_receive(payload: Vec<u8>) -> Vec<u8> {
+            if payload.first() == Some(&0xFE) {
+                HuffmanCodec::new().decode(&lz4_decompress(&payload[1..]).unwrap())
+            } else {
+                payload
+            }
+        }
+        let data = cop274_random(3, 56);
+        let wire = compress_payload(&data, true);
+        assert_eq!(wire, data, "the new sender sends incompressible bytes raw");
+        assert_eq!(previous_release_receive(wire), data);
+    }
+
+    #[test]
+    fn cop274_sender_rule_matches_spec_15_6_vectors() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        for (input, expected) in [
+            (
+                &b"CQ CQ CQ DE W1AW K"[..],
+                "43512043512043512044452057314157204b",
+            ),
+            (
+                &b"CQ CQ CQ DE W1AW W1AW W1AW PSE K"[..],
+                "fe15000000f00605b3496692cd2568bf63de5fb1ef2fd8f798e68cc0",
+            ),
+            (&[0xFE][..], "fe030000003000fffe"),
+            (&[0x7F][..], "7f"),
+            (&[][..], ""),
+        ] {
+            assert_eq!(hex(&compress_payload(input, true)), expected, "{input:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// COP-274 (SPEC §15.5): up to a full session chunk plus headers.
+        #[test]
+        fn cop274_sender_rule_round_trips_any_bytes(
+            data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=4117),
+            marker_first in proptest::prelude::any::<bool>(),
+        ) {
+            let mut data = data;
+            if marker_first && !data.is_empty() {
+                data[0] = COMPRESSION_MARKER;
+            }
+            let wire = compress_payload(&data, true);
+            let envelope = cop274_envelope(&data);
+            if data.first() == Some(&COMPRESSION_MARKER) || envelope.len() < data.len() {
+                proptest::prop_assert_eq!(&wire, &envelope);
+            } else {
+                proptest::prop_assert_eq!(&wire, &data);
+            }
+            proptest::prop_assert_eq!(decompress_if_needed(wire, true).unwrap(), data);
+        }
     }
 
     #[test]

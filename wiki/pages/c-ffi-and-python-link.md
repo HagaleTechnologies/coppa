@@ -8,10 +8,11 @@ sources:
   - crates/coppa-ffi/src/lib.rs
   - crates/coppa-ffi/cbindgen.toml
   - crates/coppa-engine/src/link.rs
+  - crates/coppa-engine/src/engine.rs
   - bindings/python/coppa/_ffi.py
 verified:
-  commit: 2526b50
-  date: 2026-11-03
+  commit: 6c317cb
+  date: 2026-12-24
 links:
   - overview
   - coppa-engine
@@ -53,10 +54,14 @@ one exchange per test, and shorten timers through `LinkConfig`.
 
 ## Both ends must share a profile
 
-`CoppaCore` compresses whenever the profile turns compression on
-(`HF_STANDARD` does, the default config does not), and a receiver with
-compression off cannot parse a compressed frame. Two links with different
-profiles connect to nothing.
+`CoppaCore` compresses when the profile turns compression on (`HF_STANDARD`
+does, the default config does not). Since COP-274 it sends a frame raw when
+the envelope would not shrink it, so the CONNECT handshake goes raw and two
+links on different profiles can connect. The compression-off end then gets
+envelope bytes (first byte `0xFE`) as data, with no error, starting with the
+first frame the envelope shrinks. Give both ends the same profile. The rule
+is SPEC §15.5, the gap is in [LIMITATIONS](../../docs/LIMITATIONS.md), and
+COP-300 tracks the fix.
 
 ## C examples avoid designated initializers
 

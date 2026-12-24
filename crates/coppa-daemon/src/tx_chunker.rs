@@ -15,9 +15,11 @@
 //! sends the fewest codewords that hold the compressed frame (COP-110).
 //!
 //! Sizing measures rather than predicts: post-compression size is
-//! content-dependent by ~2x (102 random bytes -> 182 encoded; 102 cycling
-//! unknown-high bytes -> 146), so no static chunk formula is correct for both
-//! flavors. Callers pass a `fits` closure that frames a candidate chunk
+//! content-dependent. Since COP-274 incompressible bytes encode at their own
+//! size (the sender sends them raw) and compressible text shrinks, but a
+//! chunk that starts with `0xFE` keeps the envelope and grows, which is why
+//! `fits` can be non-monotone and no static chunk formula is correct for
+//! every flavor. Callers pass a `fits` closure that frames a candidate chunk
 //! exactly as their path will (MAC PDU / TransportPdu / raw) and measures it
 //! via `CoppaCore::encoded_payload_len`.
 
@@ -304,6 +306,41 @@ mod tests {
                     "len={len} header={header_len}: every chunk must fit"
                 );
             }
+        }
+    }
+    /// COP-274 AC8: a chunk that starts with 0xFE keeps the envelope, shrinks
+    /// to fit, and every chunk round-trips through a compressing engine.
+    #[test]
+    fn cop274_chunks_split_at_the_marker_round_trip_through_a_compressing_engine() {
+        use coppa_engine::{profiles::HF_STANDARD, CoppaCore};
+        let mut core = CoppaCore::from_profile(&HF_STANDARD);
+        core.set_speed_level(2).unwrap();
+        let budget = coppa_protocol::modem::max_payload_for_level(2).unwrap();
+        let mut x: u32 = 0x2745_0274;
+        let mut data: Vec<u8> = (0..400)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        data[0] = 0xFE;
+        let chunks = chunk_to_fit(&data, 0, budget, |c| core.encoded_payload_len(c) <= budget);
+        assert!(chunks.iter().any(|c| c[0] == 0xFE));
+        assert_eq!(chunks.concat(), data);
+        for chunk in &chunks {
+            let encoded = core.encoded_payload_len(chunk);
+            if chunk[0] == 0xFE {
+                assert!(
+                    encoded > chunk.len(),
+                    "a marker-first chunk keeps the envelope"
+                );
+            } else {
+                assert_eq!(encoded, chunk.len(), "an incompressible chunk goes raw");
+            }
+            let audio = core.encode_bytes(chunk).unwrap();
+            assert_eq!(&core.decode_bytes(&audio).unwrap(), chunk);
         }
     }
 }

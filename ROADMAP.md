@@ -49,7 +49,6 @@ The CoppaCore bullet records two fixes. Only its remaining uncertainty is quoted
 this change does not retest it.
 
 - "At level 3, an RV2 retransmission never rescues a failed RV0 frame (COP-129)."
-- "Session payload compression has no store-raw fallback, so incompressible data grows on the wire."
 - "Nothing on the wire tells a MAC frame from a bare transport PDU, so some opt-in sessionless ARQ data is misclassified and dropped (COP-130)."
 - "Sessionless ARQ data PDUs move the receiving station's own send window once its `send_base` reaches 128 (COP-130)."
 - "The WebSocket API cannot turn listening on (COP-76, 2026-11-02; not fixed)."

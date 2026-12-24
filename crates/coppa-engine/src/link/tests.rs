@@ -1370,3 +1370,34 @@ fn floor_fragment_exchange_follows_the_controller() {
     assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor));
     assert_eq!(link.state(), LinkState::Connected);
 }
+
+/// COP-274 AC7: with compression on, an incompressible backlog fills the
+/// optimistic chunk (budget - 22) at levels 2, 4 and 6 (44, 79, 44 before).
+#[test]
+fn cop274_incompressible_backlog_fills_the_optimistic_chunk() {
+    for (level, expected) in [(2u8, 95usize), (4, 156), (6, 95)] {
+        let mut config = LinkConfig::new("N0AAA");
+        config.engine.compression_enabled = true;
+        config.engine.speed_level = level;
+        let mut link = Link::new(config).unwrap();
+        let session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+        link.session = Some(session);
+        link.established();
+        let mut x: u32 = 0x9E37_79B9;
+        link.backlog = (0..2000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let seq = link.arq.as_ref().unwrap().tx.next_seq();
+        let budget = coppa_protocol::modem::max_payload_for_level(level).unwrap();
+        assert_eq!(
+            expected,
+            budget - MacPdu::HEADER_SIZE - TRANSPORT_HEADER_SIZE - 1
+        );
+        assert_eq!(link.fit_chunk_len(seq), expected, "level {level}");
+    }
+}

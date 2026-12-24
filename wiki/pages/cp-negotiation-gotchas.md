@@ -10,8 +10,8 @@ sources:
   - crates/coppa-daemon/src/event_loop.rs
   - docs/adr/008-phase3-system-layer.md
 verified:
-  commit: 2efc1c1
-  date: 2026-08-05
+  commit: 6c317cb
+  date: 2026-12-24
 links:
   - adr-008-phase3-system-layer
   - coppa-protocol
@@ -108,10 +108,13 @@ Two things will bite you writing such a test:
 
 - **Decoding a station's transmitted audio needs an engine built the same way
   the daemon builds its own.** `CoppaCore::new()` differs from the daemon's
-  engine in `compression_enabled`, so decoding a daemon-transmitted frame with
+  engine in `compression_enabled`. Decoding a daemon-transmitted frame with
   it silently yields the still-compressed bytes (leading marker byte `0xFE`)
-  rather than the PDU. The pre-existing handshake test only asserts
-  `decoded.is_ok()`, which is why this never surfaced there.
+  rather than the PDU, but only for a frame the envelope shrank. Since
+  COP-274 a frame the envelope would not shrink goes raw (SPEC §15.5), so
+  short or incompressible frames decode fine and hide the mismatch. The
+  pre-existing handshake test only asserts `decoded.is_ok()`, which is why
+  this never surfaced there.
 - **A station's *second* real decode of a `CoppaCore::encode_bytes`-built frame
   fails**, per the standalone `CoppaCore` known-limitation bullet in
   `docs/LIMITATIONS.md` ("Bug B", still open). The workaround used throughout these tests

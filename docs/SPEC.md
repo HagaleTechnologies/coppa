@@ -11,6 +11,7 @@ PHY header (§4.2) and the MAC header (§17.1).
 | 5 (adds §0.3 air-protocol v1 contract, COP-178) | 2026-11-09 | 0.12.0 | COP-178 branch, based on `4237273` |
 | 6 (registers air-protocol version 2, the low-rate floor, COP-190) | 2026-11-12 | 0.14.0 | COP-190 branch, based on `cddfc25` + COP-189 `84f0d5e` |
 | 7 (names capability flag bit 5 `windowed_arq` in §20.1, COP-168) | 2026-11-12 | 0.15.0 | COP-168 branch, based on `28d4c9a`, merged over revision 6 |
+| 8 (adds §15.5's per-payload sender rule and the §15.6 sender-rule vectors, COP-274) | 2026-12-24 | 0.18.0 | COP-274 branch, based on `6c317cb` |
 
 There is no in-band version negotiation. §0.1 records the wire-break
 history; §0.3 states what air-protocol version 1 freezes from crate 0.12.0
@@ -47,6 +48,11 @@ modem; this spec describes only Coppa's own wire format.
 - **COP-121 session chat (0.11.0)** adds negotiated application records on
   transport stream 1 and CONNECT flags bit 4. See §23. PHY and MAC versions
   remain 1. Non-negotiating stations keep their existing session data format.
+- **COP-274 raw fallback (0.18.0)** lets a compressing transmitter send a
+  payload raw when the §15 envelope is not shorter, and keeps the envelope
+  for a payload that starts with `0xFE` (§15.5). Receivers are unchanged:
+  they already decompress only a payload that starts with `0xFE`. PHY and
+  MAC versions remain 1.
 
 This spec describes **wire-format version 1** — the format produced when
 `CoppaTransceiver`/`CoppaModem` are constructed with `version: 1`, which is
@@ -253,7 +259,7 @@ literals without that label.
 | Intra-codeword block interleaver | core | §7.1 | `air_v1_block_interleaver_permutation` |
 | Cross-codeword interleaver and its level gate | core | §7.2, §9.3 | multi-codeword entries `L7_awgn12_cw3`, `L9_awgn12_cw8` in `golden_vectors` |
 | Multi-codeword payload splitting | core | §9.1 | `L4_awgn12_cw3`, `L7_awgn12_cw3`, `L9_awgn12_cw8` in `golden_vectors`; unit test `split_payload_across_codewords_matches_800_byte_level6_example` in `coppa-protocol` `modem::transceiver` |
-| Payload compression envelope and fixed Huffman table | negotiated (capability flag bit 0) | §15 | `compression_vectors::huffman_vectors_match_spec_15_6`, `compression_vectors::envelope_vector_matches_spec_15_6`, `protocol_vectors::compression_envelope_over_p04_is_p29` |
+| Payload compression envelope and fixed Huffman table | negotiated (capability flag bit 0) | §15 | `compression_vectors::huffman_vectors_match_spec_15_6`, `compression_vectors::envelope_vector_matches_spec_15_6`, `compression_vectors::sender_rule_vectors_match_spec_15_6`, `protocol_vectors::compression_envelope_over_p04_is_p29` |
 | MAC header layout, callsign encoding, SSID | core | §17.1, §17.2 | `air_v1_mac_frame_type_values`; `protocol_vectors::handshake_emits_p01_to_p03_and_establishes` |
 | MAC frame types 0-10 (11-15 reserved) | core | §17.3 | `air_v1_mac_frame_type_values` |
 | Transport header and types | core | §18 | `air_v1_transport_type_values`; `protocol_vectors::transport_rows_p14_to_p17` |
@@ -1219,9 +1225,12 @@ A conforming **transmitter** MUST:
 - [ ] Use the pilot pattern of §3.3 (even/odd alternating positions, `+1`
       pilot values) on every header and payload OFDM symbol.
 - [ ] If it compresses at all (§15.5's gating is each station's own
-      configuration), apply §15.2's exact transform order — Huffman encode
-      (§15.3, table of §15.3.1) → LZ4 compress (§15.4) → prepend the `0xFE`
-      marker — and count envelope bytes in the header's `payload_len` (§15.1).
+      configuration), send the envelope for every payload whose first byte
+      is `0xFE`, and send any other payload raw when the envelope is not
+      shorter (§15.5's sender rule). Whenever it sends the envelope, apply
+      §15.2's exact transform order: Huffman encode (§15.3, table of
+      §15.3.1), then LZ4 compress (§15.4), then prepend the `0xFE` marker.
+      Count envelope bytes in the header's `payload_len` (§15.1).
 - [ ] To interoperate with coppad's connected sessions: build MAC frames
       per §17, transport PDUs per §18 and capabilities per §20.1; run the
       three-way handshake of §20.1; send session data as MAC `Data` +
@@ -1391,14 +1400,14 @@ addition category, not a break), and compression is already on the air
 
 The layering is: application payload bytes → this section's envelope
 (§15.1) → the §4.2 header's `payload_len` counts **envelope bytes, not
-plaintext bytes** when compression applies. Station-ID/beacon and Datagram frames are
-never compressed (§15.5), and the header itself is never compressed.
+plaintext bytes** when the sender rule of §15.5 chooses the envelope.
+Station-ID/beacon and Datagram frames are never compressed (§15.5), and
+the header itself is never compressed.
 
 ### 15.1 Envelope byte layout
 
 `CoppaCore::compress_payload` (`crates/coppa-engine/src/engine.rs:224-240`)
-builds, byte for byte, when the sending engine's `compression_enabled` is
-`true`:
+builds, byte for byte, whenever §15.5's sender rule chooses the envelope:
 
 ```
 +--------+----------------------------------------------------+
@@ -1416,12 +1425,14 @@ Source: `crates/coppa-engine/src/engine.rs:compress_payload` (marker
 constant `COMPRESSION_MARKER = 0xFE`, `crates/coppa-engine/src/engine.rs:20`;
 LZ4 prefix and block from `crates/coppa-protocol/src/compression/lz4.rs:11-13`,
 §15.4). A compression-disabled transmitter sends the application payload
-bytes unchanged — no marker, no envelope.
+bytes unchanged — no marker, no envelope. So does a compression-enabled
+transmitter for a payload the sender rule sends raw.
 
 ### 15.2 Transform order (fixed, not negotiated)
 
-TX: plaintext → Huffman encode (§15.3) → LZ4 compress (§15.4) → prepend
-`0xFE` (`crates/coppa-engine/src/engine.rs:224-240`).
+TX, when the envelope is chosen (§15.5): plaintext → Huffman encode
+(§15.3) → LZ4 compress (§15.4) → prepend `0xFE`
+(`crates/coppa-engine/src/engine.rs:224-240`).
 
 RX: strip `0xFE` → LZ4 decompress → Huffman decode
 (`crates/coppa-engine/src/engine.rs:458-470`).
@@ -1565,9 +1576,21 @@ the §4.2 header:
 - Station-ID/beacon frames and Datagram MAC PDUs bypass compression. A
   Datagram starts with `0x19`, so a compression-enabled receiver passes it
   through unchanged.
-- For other payloads, a transmitter compresses iff its own `compression_enabled` is set
+- For other payloads, a transmitter whose own `compression_enabled` is set
   (`crates/coppa-engine/src/config.rs:43`; library default `false`,
-  `config.rs:93`; profile override `config.rs:115`).
+  `config.rs:93`; profile override `config.rs:115`) chooses per payload,
+  under this sender rule (COP-274):
+  - If the payload's first byte is `0xFE`, it **MUST** send the §15.1
+    envelope, whatever its length. Sent raw, such a payload would be
+    misread as compressed by a compression-enabled receiver.
+  - Otherwise it **SHOULD** send the payload raw when the envelope is not
+    shorter than the payload. The reference transmitter sends the envelope
+    only when it is strictly shorter, so a tie goes raw
+    (`crates/coppa-engine/src/engine.rs:compress_payload`).
+
+  No header bit records the choice. A transmitter that always sends the
+  envelope, as every release before COP-274 did, stays conforming, because
+  every receiver applies the first-byte rule below to each payload.
 - A receiver decompresses iff its own `compression_enabled` is set **and**
   the payload's first byte is `0xFE`
   (`crates/coppa-engine/src/engine.rs:458-470`). A receiver whose
@@ -1579,7 +1602,7 @@ and VHF_FAST compress; HF_ROBUST and EMERGENCY do not; the library default
 (`EngineConfig::default()`) does not. The daemon ships HF_STANDARD, so a
 default `coppad` compresses on air.
 
-Two consequences of this asymmetry, stated rather than hidden:
+Three consequences of this asymmetry, stated rather than hidden:
 
 1. A **compression-disabled receiver** of a compressed peer's frame
    recovers the still-compressed envelope bytes (marker `0xFE` + LZ4
@@ -1589,7 +1612,15 @@ Two consequences of this asymmetry, stated rather than hidden:
    compression-disabled transmitter, is misread as compressed by a
    compression-enabled receiver (which will then fail or garble LZ4
    decompression). No marker escaping exists; this collision is a
-   documented hazard of the shipped format.
+   documented hazard of the shipped format. A compression-enabled
+   transmitter never sends such a payload raw (sender rule above), so the
+   collision needs a compression-disabled sender.
+3. Short or incompressible frames, including the §20.1 CONNECT handshake,
+   go raw under the sender rule. A compression-disabled station can
+   therefore complete a session with a compression-enabled peer, and then
+   receives the envelope bytes of every frame the envelope shrank
+   (consequence 1), which §16.2 step 3 hands to its host as raw data.
+   Stations MUST still share a profile (§1.3). See `docs/LIMITATIONS.md`.
 
 Station-ID/beacon frames are **never compressed**: they are built by
 `encode_bytes_at_level` (`crates/coppa-engine/src/engine.rs:309-332`),
@@ -1604,9 +1635,9 @@ envelope length (`encoded_payload_len`, `engine.rs:244-246`).
 
 `crates/coppa-protocol/tests/compression_vectors.rs` (run via `cargo test
 -p coppa-protocol --test compression_vectors`, or as part of `cargo test
---workspace`) locks the exact wire bytes of §15.1–§15.3, following §14's
-convention that spec vectors carry an executable check. Hexadecimal, one
-byte per two hex digits:
+--workspace`) locks the exact wire bytes of §15.1–§15.3 and of §15.5's
+sender rule, following §14's convention that spec vectors carry an
+executable check. Hexadecimal, one byte per two hex digits:
 
 Huffman layer (byte 0 = padding count P, then the MSB-first bitstream):
 
@@ -1625,10 +1656,37 @@ LZ4 block):
 fe0c000000c000b3496692cd2568bf63de66
 ```
 
+Since COP-274 the reference transmitter sends this 18-byte input raw,
+because its 18-byte envelope is not shorter (§15.5's sender rule). The
+vector stays as the exact envelope a receiver inverts, and the envelope a
+transmitter produces whenever it does envelope this input.
+
+Sender rule (§15.5): what a compression-enabled reference transmitter sends.
+
+```
+"CQ CQ CQ DE W1AW K"               → 43512043512043512044452057314157204b
+                                     raw: its 18-byte envelope above is not shorter
+"CQ CQ CQ DE W1AW W1AW W1AW PSE K" → fe15000000f00605b3496692cd2568bf63de5fb1ef2fd8f798e68cc0
+                                     envelope: 28 bytes, shorter than 32
+0xFE                               → fe030000003000fffe
+                                     envelope although 9 > 1: the first byte is 0xFE
+0x7F                               → 7f
+                                     raw: the envelope would be 9 bytes
+""                                 → (no bytes)
+                                     raw: the envelope would be 7 bytes
+```
+
+`compression_vectors::sender_rule_vectors_match_spec_15_6` checks these
+outputs against a mirror of the rule built from `coppa-protocol`'s
+primitives, and inverts each one back to its input. The engine's own test
+`cop274_sender_rule_matches_spec_15_6_vectors` in
+`crates/coppa-engine/src/engine.rs` checks that `compress_payload` emits
+the same bytes.
+
 The LZ4 block's bytes pin `lz4_flex` 0.14's output for these inputs; LZ4
 encoding is deterministic here, but a dependency upgrade that changes
-compressed bytes will fail this test — at that point the vector above and
-this test MUST be regenerated together, deliberately and publicly.
+compressed bytes will fail these tests — at that point the vectors above
+and their tests MUST be regenerated together, deliberately and publicly.
 
 ### 15.7 Discrepancy note: `AppPdu`'s unused 2-bit compression field
 
@@ -2433,7 +2491,10 @@ length 43 of the Huffman stream; the rest is the LZ4 block. The whole MAC
 frame, headers included, is inside the envelope (§16.1). Like §15.6, this
 row pins `lz4_flex` 0.14's output; it is not the only valid LZ4 encoding.
 A dependency upgrade that changes it MUST regenerate this row and the test
-together.
+together. P29 (46 bytes) is not shorter than P04 (26 bytes), so since
+COP-274 the reference transmitter sends P04 raw (§15.5). That matches
+P28's `payload_len` of 26. P29 stays the exact envelope a transmitter
+produces whenever it does envelope P04.
 
 ### 21.4 Error and tolerance rows
 
