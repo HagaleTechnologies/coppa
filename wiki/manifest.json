@@ -818,7 +818,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:c2b42e053c4b494d5eda1bb5c21db27617bd9423f482b1ecc99b13e8514027e6",
+      "hash": "sha256:fbbc4a81bb76e023d82c6b3a949eebaaff3052af06a4e71cd15b56242083f2fa",
       "id": "tnc-g3ruh-9600",
       "kind": "gotcha",
       "links": [
@@ -830,13 +830,14 @@
       "path": "pages/tnc-g3ruh-9600.md",
       "sources": [
         "crates/coppa-codec/src/g3ruh.rs",
+        "crates/coppa-daemon/src/tnc.rs",
         "docs/TNC.md",
         "docs/testing/tnc-direwolf-g3ruh-9600.md"
       ],
       "status": "current",
       "title": "What will bite you about the 9600 baud G3RUH TNC?",
-      "verified_commit": "7b00317",
-      "verified_date": "2026-11-04",
+      "verified_commit": "6c317cb",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {

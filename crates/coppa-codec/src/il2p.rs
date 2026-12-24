@@ -217,17 +217,29 @@ fn decode(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Returns [`Il2pError::InvalidFrame`] for malformed AX.25 or
 /// [`Il2pError::FrameTooLong`] when its IL2P payload exceeds 1023 bytes.
 pub fn modulate(frame_bytes: &[u8]) -> Result<Vec<f32>, Il2pError> {
-    Ok(audio(&encode(frame_bytes, true)?, false))
+    modulate_with_lead_in(frame_bytes, LEAD_IN_BYTES)
+}
+
+/// [`modulate`] with `lead_in_bytes` `0x55` bytes before the packet's own
+/// preamble byte. Each byte is 6.67 ms or 320 samples at 48 kHz.
+///
+/// # Errors
+/// As [`modulate`].
+pub fn modulate_with_lead_in(
+    frame_bytes: &[u8],
+    lead_in_bytes: usize,
+) -> Result<Vec<f32>, Il2pError> {
+    Ok(audio(&encode(frame_bytes, true)?, false, lead_in_bytes))
 }
 /// Audible 0x55 lead-in before the packet's own preamble byte: 29 bytes is
 /// about 193 ms at 1200 baud, so VOX keys and the receiver settles before the
 /// sync word (the AX.25 path sends a comparable flag preamble).
 const LEAD_IN_BYTES: usize = 29;
 
-fn audio(packet: &[u8], inverted: bool) -> Vec<f32> {
-    let mut out = Vec::with_capacity((LEAD_IN_BYTES + packet.len()) * 320 + 4800);
+fn audio(packet: &[u8], inverted: bool, lead_in_bytes: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity((lead_in_bytes + packet.len()) * 320 + 4800);
     let mut phase: f32 = 0.0;
-    for &byte in std::iter::repeat_n(&0x55, LEAD_IN_BYTES).chain(packet) {
+    for &byte in std::iter::repeat_n(&0x55, lead_in_bytes).chain(packet) {
         for bit in (0..8).rev() {
             let mark = ((byte >> bit) & 1 != 0) ^ inverted;
             let step = TAU * if mark { 1200.0 } else { 2200.0 } / 48000.0;
@@ -482,7 +494,7 @@ mod tests {
         for inverted in [false, true] {
             for offset in [0, 7, 19, 35] {
                 let mut samples = vec![0.0; offset];
-                samples.extend(audio(&packet, inverted));
+                samples.extend(audio(&packet, inverted, LEAD_IN_BYTES));
                 let mut d = Demodulator::new();
                 for chunk in samples.chunks(71) {
                     d.process(chunk);
@@ -495,6 +507,21 @@ mod tests {
             slicer.bit((i % 2) as u8);
         }
         assert!(slicer.candidates.iter().all(|c| c.bytes.len() <= 1118));
+    }
+    #[test]
+    fn modulate_with_lead_in_29_matches_modulate_and_decodes_at_45() {
+        let f = frame(20);
+        let base = modulate(&f).unwrap();
+        assert_eq!(modulate_with_lead_in(&f, 29).unwrap(), base);
+        let long = modulate_with_lead_in(&f, 45).unwrap();
+        assert_eq!(long.len(), base.len() + 16 * 320);
+        assert_eq!(
+            modulate_with_lead_in(&f, 30).unwrap().len(),
+            base.len() + 320
+        );
+        let mut rx = Demodulator::new();
+        rx.process(&long);
+        assert_eq!(rx.take_frames(), vec![f]);
     }
     #[test]
     fn transmission_starts_with_audible_lead_in() {

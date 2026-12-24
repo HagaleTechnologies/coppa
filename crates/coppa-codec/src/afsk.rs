@@ -25,7 +25,7 @@ const SPACE_FREQ: f32 = 2200.0; // space = 0 (transition in NRZI)
 const SAMPLE_RATE: u32 = 48000;
 const SAMPLES_PER_SYMBOL: u32 = SAMPLE_RATE / BAUD_RATE; // 40
 const HDLC_FLAG: u8 = 0x7E;
-const PREAMBLE_FLAGS: usize = 36; // ~300 ms at 1200 baud
+const PREAMBLE_FLAGS: usize = 36; // 240 ms at 1200 baud
 const POSTAMBLE_FLAGS: usize = 2;
 
 // ---------------------------------------------------------------------------
@@ -40,7 +40,19 @@ const POSTAMBLE_FLAGS: usize = 2;
 ///
 /// The entire bit stream is NRZI-encoded before FSK generation.  Phase is
 /// maintained continuously across symbol boundaries to avoid spectral splatter.
+///
+/// The lead-in is 36 HDLC flags (240 ms); [`modulate_with_preamble`] takes
+/// another count.
 pub fn modulate(frame_bytes: &[u8]) -> Vec<f32> {
+    modulate_with_preamble(frame_bytes, PREAMBLE_FLAGS)
+}
+
+/// [`modulate`] with `preamble_flags` HDLC flags before the frame.
+///
+/// Each flag is 8 bits at 1200 baud, 6.67 ms or 320 samples at 48 kHz. A KISS
+/// TXDELAY becomes a flag count here, so the receiver hears flags, not
+/// silence, between PTT on and the frame.
+pub fn modulate_with_preamble(frame_bytes: &[u8], preamble_flags: usize) -> Vec<f32> {
     // --- 1. Build raw bit stream -------------------------------------------
 
     // Flag bits (not bit-stuffed): 0x7E LSB-first = 0,1,1,1,1,1,1,0
@@ -49,7 +61,7 @@ pub fn modulate(frame_bytes: &[u8]) -> Vec<f32> {
     let mut bits: Vec<u8> = Vec::new();
 
     // Preamble
-    for _ in 0..PREAMBLE_FLAGS {
+    for _ in 0..preamble_flags {
         bits.extend_from_slice(&flag_bits);
     }
 
@@ -106,8 +118,18 @@ pub enum Fx25Error {
 }
 
 /// Encode a frame including its FCS as FX.25, mono 48 kHz AFSK 1200.
-/// Uses the shortest fitting profile with 32 parity bytes.
+/// Uses the shortest fitting profile with 32 parity bytes and a 36-flag
+/// (240 ms) lead-in.
 pub fn modulate_fx25(frame_bytes: &[u8]) -> Result<Vec<f32>, Fx25Error> {
+    modulate_fx25_with_preamble(frame_bytes, PREAMBLE_FLAGS)
+}
+
+/// [`modulate_fx25`] with `preamble_flags` HDLC flags (6.67 ms each) before
+/// the correlation tag.
+pub fn modulate_fx25_with_preamble(
+    frame_bytes: &[u8],
+    preamble_flags: usize,
+) -> Result<Vec<f32>, Fx25Error> {
     if !valid_fcs(frame_bytes) {
         return Err(Fx25Error::InvalidFcs);
     }
@@ -132,7 +154,7 @@ pub fn modulate_fx25(frame_bytes: &[u8]) -> Result<Vec<f32>, Fx25Error> {
     }
     let data: Vec<_> = inner.chunks_exact(8).map(bits_to_byte_lsb).collect();
     let block = crate::fx25::encode(&data, profile);
-    let mut outer = flag.repeat(PREAMBLE_FLAGS);
+    let mut outer = flag.repeat(preamble_flags);
     outer.extend(
         profile
             .tag
@@ -1024,6 +1046,43 @@ mod tests {
 
         assert_eq!(frames.len(), 1, "Expected 1 frame, got {}", frames.len());
         assert_eq!(frames[0], frame);
+    }
+
+    #[test]
+    fn modulate_with_preamble_36_matches_modulate() {
+        let frame = append_fcs(b"N0CALL>APRS:lead-in");
+        assert_eq!(modulate_with_preamble(&frame, 36), modulate(&frame));
+        assert_eq!(
+            modulate_fx25_with_preamble(&frame, 36).unwrap(),
+            modulate_fx25(&frame).unwrap()
+        );
+    }
+
+    #[test]
+    fn each_preamble_flag_adds_320_samples() {
+        let frame = append_fcs(b"N0CALL>APRS:flags");
+        let base = modulate_with_preamble(&frame, 1).len();
+        let fx_base = modulate_fx25_with_preamble(&frame, 1).unwrap().len();
+        for flags in [1usize, 2, 36, 45, 75] {
+            assert_eq!(
+                modulate_with_preamble(&frame, flags).len(),
+                base + (flags - 1) * 320
+            );
+            assert_eq!(
+                modulate_fx25_with_preamble(&frame, flags).unwrap().len(),
+                fx_base + (flags - 1) * 320
+            );
+        }
+    }
+
+    #[test]
+    fn long_preambles_still_decode() {
+        let frame = append_fcs(b"N0CALL>APRS:long lead-in");
+        for flags in [45, 75] {
+            let mut demod = Demodulator::new();
+            demod.process(&modulate_with_preamble(&frame, flags));
+            assert_eq!(demod.take_frames(), vec![frame.clone()], "{flags} flags");
+        }
     }
 
     #[test]

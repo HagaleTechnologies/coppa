@@ -39,8 +39,8 @@ measurements and any later updates.
   records "the weak-signal target failed" for `hf_narrow` level 1 on AWGN. Lower sync thresholds
   and their false-alarm trade-off were not measured.
 - **KISS TNC parity.** The [README](README.md#kiss-tnc-afsk-1200) lists remaining
-  gaps: KISS transmissions ignore TXDELAY, persistence and slot time; AGWPE has no
-  connected mode or beaconing; connected Winlink Express and Outpost sessions are unsupported.
+  gaps: AGWPE has no connected mode or beaconing; connected Winlink Express and Outpost
+  sessions are unsupported.
 
 ## Other open limitations
 

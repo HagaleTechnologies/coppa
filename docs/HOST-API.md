@@ -488,8 +488,11 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
 
 - Standard KISS framing: `FEND` (`0xC0`) around each frame, `FESC TFEND` and `FESC TFESC` for
   escaped bytes.
-- Only command byte `0x00` (port 0, data) carries frames. TXDELAY, persistence and slot time
-  are parsed and ignored.
+- Only command byte `0x00` (port 0, data) carries frames. Commands `0x01` (TXDELAY), `0x02`
+  (persistence), `0x03` (slot time) and `0x05` (full duplex) set the TNC's channel access for
+  port 0; the most recent value from any client wins. See
+  [TNC.md](TNC.md#channel-access). The OFDM datagram port (`[host] kiss_enabled`) accepts and
+  ignores them.
 - Send complete AX.25 frames without FCS. Ordinary AX.25 adds it on transmit,
   checks and strips it on receive. IL2P never adds or strips AX.25 FCS.
 - AX.25 and Direwolf 1.7 IL2P are received automatically. `coppa tnc --il2p`
