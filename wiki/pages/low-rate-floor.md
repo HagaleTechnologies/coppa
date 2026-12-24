@@ -15,13 +15,14 @@ sources:
   - crates/coppa-codec/src/floor.rs
   - docs/adr/014-cop190-low-rate-floor.md
   - crates/coppa-daemon/src/event_loop.rs
-  - crates/coppa-daemon/src/session_fragments.rs
+  - crates/coppa-protocol/src/floor_fragments.rs
   - crates/coppa-protocol/src/floor_controller.rs
   - crates/coppa-host/src/websocket.rs
   - crates/coppa-daemon/src/web/index.html
+  - crates/coppa-engine/src/link.rs
 verified:
-  commit: b69d40a3f71226b7f0eec0eb4e4515f9188dd7cc
-  date: 2026-11-29
+  commit: d713756e156d4f580f17f3ed3323935c0fbe35b9
+  date: 2026-12-24
 links:
   - coppa-protocol
   - band-conventions
@@ -142,6 +143,6 @@ like any inbound handshake, so every CANCELPENDING decision goes through
 [LIMITATIONS](../../docs/LIMITATIONS.md#cop-169-robust-low-rate-floor)
 for the stagger's cost.
 
-COP-222: coppad recovers an oversized in-flight slot with floor fragments
-(`crates/coppa-daemon/src/session_fragments.rs`); only the ordinary session ACK
-retires it. Wire rules: [SPEC floor policy](../../docs/SPEC.md#negotiated-low-rate-floor-session-policy).
+COP-222, COP-293: coppad and Link recover an oversized in-flight slot with floor fragments (`floor_fragments`);
+only the session ACK retires it. In a floor session (bit 6), Link cuts floor-sized segments only on the
+floor or probing, or always without bit 7. [Wire rules](../../docs/SPEC.md#negotiated-low-rate-floor-session-policy).

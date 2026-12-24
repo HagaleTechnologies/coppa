@@ -382,9 +382,16 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
   `coppa-protocol::modem::floor` (guarded by `air_v2_conformance.rs` and
   `floor_receive.rs`), and `CoppaCore` constructs the floor receive path
   next to its OFDM paths (`CoppaCore::floor`, `push_floor_samples`), with
-  the v1 OFDM paths untouched. The library Link now negotiates bit 6,
+  the v1 OFDM paths untouched. The library Link now negotiates bits 6 and 7,
   accepts floor handshakes, falls back after two unanswered response windows,
-  and probes OFDM after five newly acknowledged floor exchanges. Its
+  and probes OFDM after five newly acknowledged floor exchanges. It cuts
+  floor-sized (19-byte) segments only while it is on the floor or probing
+  (COP-293), so good-channel frames keep the speed level's segment size, and
+  when it falls back with an OFDM-sized segment in flight it carries that
+  segment as floor fragments under its original sequence. A Link facing a
+  peer without bit 7 keeps the whole-session 19-byte cut. On a floor session
+  a lost OFDM data frame still waits the 20 s floor RTO before its retry
+  (COP-297). A library Link has not been run against a live coppad. Its
   deterministic audio tests cover delivery and recovery, not connection
   probability. COP-202: coppad now runs the same shared `FloorController` for
   its handshake (bit 6 in Auto, floor CONNECT_REQ after two unanswered OFDM

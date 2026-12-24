@@ -45,7 +45,6 @@ use crate::audio_output::{
 use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
 use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
-use crate::session_fragments::{self, Identity, Receive};
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
 #[cfg(feature = "ardop")]
@@ -53,6 +52,7 @@ use coppa_host::ardop::{
     queue_response as queue_ardop_response, ArdopCommand, ArdopResponse, Queued as ArdopQueued,
     COMMAND_QUEUE_DEPTH as ARDOP_COMMAND_QUEUE_DEPTH,
 };
+use coppa_protocol::floor_fragments::{self as session_fragments, Identity, Receive};
 use coppa_protocol::outer_code::{
     harq_key, max_segment_len, InsertOutcome, OuterBlockRx, OuterPacket,
 };
