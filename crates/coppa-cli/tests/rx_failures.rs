@@ -97,11 +97,17 @@ fn silence_noise_and_incomplete_frames_report_zero_frames() {
 fn compressed_profile_mismatch_withholds_payload() {
     let profile = get_profile("HF_STANDARD").unwrap();
     let tx = CoppaCore::with_config(EngineConfig::from_profile(profile));
-    let wav = TempWav::new("compressed", &tx.encode("CQ CQ DE W5AU").unwrap(), 48_000);
+    // COP-274: long enough that the sender keeps the envelope (`fe13...`).
+    let text = "CQ CQ CQ DE W5AU W5AU W5AU K";
+    assert!(
+        tx.encoded_payload_len(text.as_bytes()) < text.len(),
+        "fixture must compress"
+    );
+    let wav = TempWav::new("compressed", &tx.encode(text).unwrap(), 48_000);
     let bad = rx(&wav, &[], &[]);
     assert_eq!(bad.status.code(), Some(1), "{bad:?}");
     assert!(
-        !String::from_utf8_lossy(&bad.stdout).contains("fe0a"),
+        !String::from_utf8_lossy(&bad.stdout).contains("fe13"),
         "{bad:?}"
     );
     assert!(
@@ -124,7 +130,7 @@ fn compressed_profile_mismatch_withholds_payload() {
     let good = rx(&wav, &[], &["--profile", "HF_STANDARD"]);
     assert!(good.status.success(), "{good:?}");
     assert!(
-        String::from_utf8_lossy(&good.stdout).contains("CQ CQ DE W5AU"),
+        String::from_utf8_lossy(&good.stdout).contains(text),
         "{good:?}"
     );
 
@@ -153,9 +159,14 @@ fn raw_marker_payload_is_valid_unless_decompression_is_enabled() {
 fn good_frame_followed_by_bad_payload_reports_failure_and_keeps_good_output() {
     let good = CoppaCore::new().encode("GOOD FRAME").unwrap();
     let profile = get_profile("HF_STANDARD").unwrap();
-    let bad = CoppaCore::with_config(EngineConfig::from_profile(profile))
-        .encode("BAD FRAME")
-        .unwrap();
+    // COP-274: long enough that the sender keeps the envelope (`fe13...`).
+    let bad_text = "BAD FRAME BAD FRAME BAD FRAME";
+    let tx = CoppaCore::with_config(EngineConfig::from_profile(profile));
+    assert!(
+        tx.encoded_payload_len(bad_text.as_bytes()) < bad_text.len(),
+        "fixture must compress"
+    );
+    let bad = tx.encode(bad_text).unwrap();
     let mut samples = good;
     samples.extend(std::iter::repeat_n(0.0, 48_000));
     samples.extend(bad);
@@ -164,7 +175,7 @@ fn good_frame_followed_by_bad_payload_reports_failure_and_keeps_good_output() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("GOOD FRAME") && !stdout.contains("BAD FRAME") && !stdout.contains("fe0"),
+        stdout.contains("GOOD FRAME") && !stdout.contains("BAD FRAME") && !stdout.contains("fe13"),
         "{output:?}"
     );
     assert!(

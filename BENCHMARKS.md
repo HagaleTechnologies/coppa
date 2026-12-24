@@ -84,6 +84,7 @@ means the waterfall moved and the anchors need re-measuring.
 - **COP-183, 2026-11-16:** The re-measure on main equals COP-152's baseline; raise dwell 1 was adopted after passing all four pre-registered gates on both profiles. The best-fixed half is met on standard (1.1055), and the oracle half (0.7630) and the robust historical comparison stay unmet. [Log](docs/benchmarks/2026-11-16-cop-183-rate-loop-dwell.md).
 - **COP-284, 2026-12-23:** The 601-tap HF band-pass now runs FFT overlap-save on long blocks. A level-4 maximum-size frame encodes about 20x faster on x86-64, the band-pass falls from about 43% to about 1% of a clean decode, and every `waterfall_bracket` cell is unchanged. No Raspberry Pi was measured; Pi figures are projections. [Log](docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md).
 - **COP-294, 2026-12-24:** A long-lived VHF streaming receiver now returns every clean frame: 100 of 100 at VHF levels 5, 7, 8 and 9 (54, 49, 56 and 56 before), and at -80, +120 and -150 Hz offsets (0, 0 and 64 before). Sync confirmation takes the complex-correlation magnitude's CFO hypothesis when it disagrees with the real-part score. Two `VHF_FAST` daemons move 3000 bytes on OFDM in 11.2 s with no floor frame. HF is unchanged, and so is every `waterfall_bracket` cell. [Log](docs/benchmarks/2026-12-24-cop-294-vhf-cfo-alias.md).
+- **COP-274, 2026-12-24:** With compression on, a payload the envelope would not shrink now goes out raw. 16,384 random bytes take 170.6 s of data-frame airtime at level 2 instead of 302.1 s, 56.8 s at level 4 instead of 99.7 s, and 45.4 s at level 6 instead of 80.4 s, at coppad's default of up to 8 codewords per frame. ACK frames and turnaround are not counted. [Log](docs/benchmarks/2026-12-24-cop-274-raw-fallback-airtime.md).
 
 ## Unmet bars
 
@@ -101,7 +102,6 @@ the authority; see these bullets there:
 - "Multi-codeword frames (Phase 3 Task 5) do not extend ACK addressing, turbo re-estimation, or persistent IR-HARQ combining to the per-codeword level."
 - "Phase 2 channel estimation (Task 1 delay-domain estimator + Task 7 Kalman tracker) — a real, unresolved regression, shipped anyway."
 - "At level 3, an RV2 retransmission never rescues a failed RV0 frame (COP-129)."
-- "Session payload compression has no store-raw fallback, so incompressible data grows on the wire."
 
 ## Reproduce
 

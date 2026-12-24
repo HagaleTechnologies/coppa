@@ -660,6 +660,7 @@ dependencies = [
  "coppa-dsp",
  "coppa-protocol",
  "num-complex",
+ "proptest",
  "rand 0.10.4",
  "thiserror 2.0.21",
 ]

@@ -45,6 +45,27 @@ proptest! {
         prop_assert_eq!(&data, &decoded);
     }
 
+    /// COP-274: with compression on (HF_STANDARD), any payload round-trips
+    /// through the full modem whether the sender picks raw or the envelope.
+    /// 48 bytes keeps a marker-first envelope inside level 2's 117-byte budget.
+    #[test]
+    fn prop_compressing_binary_roundtrip(
+        data in prop::collection::vec(any::<u8>(), 0..=48),
+        marker_first in any::<bool>(),
+    ) {
+        let mut data = data;
+        if marker_first && !data.is_empty() {
+            data[0] = 0xFE;
+        }
+        let core = CoppaCore::from_profile(&coppa_engine::profiles::HF_STANDARD);
+        let samples = core.encode_bytes(&data)
+            .map_err(|e| TestCaseError::fail(format!("encode_bytes failed: {}", e)))?;
+        let decoded = CoppaCore::from_profile(&coppa_engine::profiles::HF_STANDARD)
+            .decode_bytes(&samples)
+            .map_err(|e| TestCaseError::fail(format!("decode_bytes failed: {}", e)))?;
+        prop_assert_eq!(&data, &decoded);
+    }
+
     /// Frame bit serialization should roundtrip for valid payloads.
     #[test]
     fn prop_frame_bits_roundtrip(data in prop::collection::vec(any::<u8>(), 1..200)) {

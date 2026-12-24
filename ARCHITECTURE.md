@@ -62,7 +62,7 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 - **ARQ**: selective-repeat `ArqTx`/`ArqRx` carried in `TransportPdu`s, plus `rv_for_attempt` for IR-HARQ redundancy-version cycling (not called by any production path; see the gaps list)
 - **MAC, transport, application PDUs** and the **session** state machine (connect, data, disconnect, callsigns)
 - **CP negotiation** (`cp_negotiator`): the propose/confirm/switched handshake that moves both stations between long and short cyclic prefix
-- **Compression**: a fixed Huffman table tuned for ham radio text, followed by LZ4
+- **Compression**: a fixed Huffman table tuned for ham radio text, followed by LZ4. The engine skips it when the envelope would not shrink the payload, unless the payload starts with `0xFE` (COP-274, SPEC §15.5)
 - **AX.25**: a UI-frame codec, exercised by `tests/afsk_loopback.rs`
 
 #### Channel Models (`coppa-channel`)
@@ -145,6 +145,8 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 ```
 payload bytes
   → optional Huffman + LZ4 compression (0xFE marker byte)          CoppaCore::encode_bytes
+    (skipped when the envelope would not shrink the payload,
+    COP-274)                                                       SPEC §15.5
   → CoppaHeader: version, phy_mode, frame_type, bandwidth,
     redundancy version, speed_level, seq_num, payload_len, codewords  SPEC §4.2
   → split the payload across codewords                              SPEC §9.1

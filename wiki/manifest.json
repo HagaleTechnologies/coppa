@@ -266,7 +266,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:3f1a2496fc567ec226f9ebc89b64be1930e87aa819625542921a00c1a41e967d",
+      "hash": "sha256:9c384d3aa9485e9405d6d56b40b9493b62310acf6cb131c14eccbfdeaf7ec7d3",
       "id": "c-ffi-and-python-link",
       "kind": "gotcha",
       "links": [
@@ -280,12 +280,13 @@
         "crates/coppa-ffi/src/lib.rs",
         "crates/coppa-ffi/cbindgen.toml",
         "crates/coppa-engine/src/link.rs",
+        "crates/coppa-engine/src/engine.rs",
         "bindings/python/coppa/_ffi.py"
       ],
       "status": "current",
       "title": "What will bite you when calling coppa from C or Python?",
-      "verified_commit": "2526b50",
-      "verified_date": "2026-11-03",
+      "verified_commit": "6c317cb",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {
@@ -444,7 +445,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:fe6884bf3757267595ea05fe3d58278ed6c1a05fbf15d66b16183edae5f91186",
+      "hash": "sha256:cc34f1e9a93959fae2fb1438a542327fda52867996eb769968bdd4591d9335fc",
       "id": "cp-negotiation-gotchas",
       "kind": "gotcha",
       "links": [
@@ -463,8 +464,8 @@
       ],
       "status": "current",
       "title": "What will bite you about the CP-switch negotiation handshake?",
-      "verified_commit": "2efc1c1",
-      "verified_date": "2026-08-05",
+      "verified_commit": "6c317cb",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {

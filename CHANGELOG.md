@@ -16,6 +16,21 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends
+  a payload raw when the compression envelope would not shrink it. A payload
+  whose first byte is `0xFE` still gets the envelope, so a receiver cannot
+  misread it. Random or already-compressed data no longer grows on the wire,
+  and both chunkers cut larger chunks of it. 16,384 random bytes take 170.6 s
+  of data-frame airtime at level 2 instead of 302.1 s, at coppad's default of
+  up to 8 codewords per frame. `encode_bytes`, `encoded_payload_len`,
+  `coppa tx` and the C `coppa_encode_bytes` return the raw bytes for such
+  input. Receivers need no change: they already decompress only a payload
+  that starts with `0xFE`. Because the CONNECT handshake now goes raw, a
+  compressing station and a station on a compression-off profile can connect,
+  and the compression-off host then receives envelope bytes for every frame
+  the envelope shrank. Stations must still share a profile; COP-300 tracks
+  the fix. SPEC §15.5 states the sender rule and §15.6 adds its vectors.
+  Crate, air-protocol, host-API and C ABI versions do not change.
 - COP-293: a floor-capable library `Link` cuts floor-sized (19-byte)
   segments only while it is on the robust floor or probing, not for the whole
   session, so 2000 bytes at level 4 on a clean channel take 38.0 s instead of

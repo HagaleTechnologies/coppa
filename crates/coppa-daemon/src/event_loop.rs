@@ -3612,8 +3612,8 @@ impl EventLoop {
         // gets today's exact 1-codeword frames) and capped by `[session]
         // max_codewords_per_frame`. COP-110: the compressed frame, not the
         // raw backlog, decides the count. Compression can shrink a chunk
-        // (914 B of zeros become 53 B) or grow it (518 B of random data
-        // become 935 B at level 2), so the chunk is cut against the cap's
+        // (914 B of zeros become 53 B), and an incompressible chunk goes raw
+        // (COP-274), so the chunk is cut against the cap's
         // full budget first, may grow past the raw target while it still
         // fits (up to `SESSION_MAX_CHUNK_BYTES`), and the count is the
         // fewest codewords whose budget holds the encoded frame.
@@ -22697,13 +22697,13 @@ mod tests {
             assert_eq!(transport.payload, data[..SESSION_MAX_CHUNK_BYTES]);
         }
 
-        /// COP-110: an incompressible write that grows past one codeword
-        /// once compressed goes out whole in the fewest codewords that hold
-        /// it, instead of a 1-codeword frame and a second frame for the rest.
+        /// COP-110: an incompressible write larger than one codeword goes
+        /// out whole in the fewest codewords that hold it, instead of a
+        /// 1-codeword frame and a second frame for the rest.
         #[tokio::test]
         async fn drain_session_link_sends_a_small_incompressible_write_in_one_frame() {
             let (mut event_loop, mut consumer) = cop69_station();
-            let data = cop69_incompressible(100);
+            let data = cop69_incompressible(200);
             let encoded = cop69_framed_len(&event_loop, &data);
             assert!(
                 encoded > max_payload_for_level(8).unwrap(),
@@ -22742,6 +22742,114 @@ mod tests {
             assert!(
                 link.backlog.is_empty(),
                 "the remainder goes out in one frame"
+            );
+        }
+
+        /// COP-274: a frozen 2,099-byte English passage; tests use 2,000 bytes.
+        const COP274_ENGLISH: &[u8] = include_bytes!("../tests/fixtures/cop274_english.txt");
+
+        /// What every sender before COP-274 emitted: always the envelope.
+        fn cop274_envelope(data: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFE];
+            out.extend(coppa_protocol::compression::lz4_compress(
+                &coppa_protocol::compression::HuffmanCodec::new().encode(data),
+            ));
+            out
+        }
+
+        /// COP-274 test rig: `a` writes `data` to an established HF_STANDARD
+        /// OFDM session (level 2, multi_frame_ack), one stop-and-wait frame
+        /// at a time. Returns each data frame's on-air payload (before any
+        /// decompression) and the bytes `b`'s host received.
+        async fn cop274_transfer(data: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
+            let (mut a, mut b, mut a_consumer, mut b_consumer) = connected_ofdm_pair(0).await;
+            assert!(
+                a.engine.config().compression_enabled,
+                "HF_STANDARD compresses"
+            );
+            let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+            b.set_response_tx(data_tx);
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: data.to_vec(),
+            })
+            .await;
+            let (mut frames, mut delivered) = (Vec::new(), Vec::new());
+            while delivered.len() < data.len() {
+                assert!(frames.len() < 64, "transfer did not finish");
+                let audio = take_leg(&mut a_consumer, "a data frame");
+                frames.push(cop69_decode(&audio).1);
+                unstick_decoder(&mut b);
+                b.decode_and_dispatch_audio(&audio).await;
+                for chunk in drain_data_out(&mut data_rx) {
+                    delivered.extend(chunk);
+                }
+                let ack = take_leg(&mut b_consumer, "b's ACK");
+                unstick_decoder(&mut a);
+                a.decode_and_dispatch_audio(&ack).await;
+                a.handle_ptt_change(false).await;
+                b.handle_ptt_change(false).await;
+            }
+            (frames, delivered)
+        }
+
+        /// COP-274 AC2: incompressible session data goes out raw and arrives
+        /// whole.
+        #[tokio::test]
+        async fn cop274_incompressible_session_write_goes_out_raw() {
+            let data = cop69_incompressible(4096);
+            assert_ne!(data[0], 0xFE);
+            let (frames, delivered) = cop274_transfer(&data).await;
+            let mut offset = 0;
+            for (i, on_air) in frames.iter().enumerate() {
+                assert_ne!(on_air[0], 0xFE, "frame {i}: no compression marker");
+                let mac = MacPdu::from_bytes(on_air).expect("a raw MAC frame");
+                let transport = TransportPdu::from_bytes(&mac.payload).expect("a transport PDU");
+                if i == 0 {
+                    // AC7: the session chunker fills 8 level-2 codewords (936 B).
+                    assert_eq!(transport.payload.len(), 915);
+                }
+                assert_eq!(
+                    transport.payload,
+                    data[offset..offset + transport.payload.len()]
+                );
+                offset += transport.payload.len();
+            }
+            assert_eq!(offset, data.len());
+            assert_eq!(delivered, data);
+        }
+
+        /// COP-274 AC3: English text costs no more on the wire than before.
+        /// Before figures: the same rig on 6c317cb (always-envelope rule).
+        #[tokio::test]
+        async fn cop274_english_text_costs_no_more_on_the_wire() {
+            let text = &COP274_ENGLISH[..2000];
+            let mut wires = Vec::new();
+            for (sample, before) in [(text.to_vec(), 2_307), (text.to_ascii_uppercase(), 1_213)] {
+                let (frames, delivered) = cop274_transfer(&sample).await;
+                for on_air in &frames {
+                    let mac = if on_air[0] == 0xFE {
+                        coppa_protocol::compression::HuffmanCodec::new().decode(
+                            &coppa_protocol::compression::lz4_decompress(&on_air[1..]).unwrap(),
+                        )
+                    } else {
+                        on_air.clone()
+                    };
+                    assert!(on_air.len() <= cop274_envelope(&mac).len());
+                }
+                let wire: usize = frames.iter().map(Vec::len).sum();
+                assert!(
+                    wire <= before,
+                    "{wire} on-air bytes, {before} before COP-274"
+                );
+                assert_eq!(delivered, sample);
+                wires.push(wire);
+            }
+            // Upper-cased text still shrinks below its own size, headers included.
+            assert!(
+                wires[1] < 2000,
+                "upper-cased text: {} on-air bytes",
+                wires[1]
             );
         }
 
@@ -32290,8 +32398,10 @@ mod tests {
             }
             assert!(connected && clean && faded, "session probed and faded");
             let first = first_ofdm.expect("post-probe data first keyed on OFDM");
-            assert_eq!(first.segment_len, write_len - 48);
-            assert_eq!(first.frame_len, if write_len == 300 { 273 } else { 29 });
+            // COP-274: six 19-byte raw segments (seq 0 to 5, floor frames
+            // and the level-1 probe) precede the first level-2 frame.
+            assert_eq!(first.segment_len, write_len - 114);
+            assert_eq!(first.frame_len, if write_len == 300 { 207 } else { 29 });
             assert!(first.outer, "the first send used the negotiated outer code");
             // AC1/AC3: B's receive base passed the target on a validated
             // floor frame. A frame over one floor PDU can only arrive on the
@@ -32330,7 +32440,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn cop222_outer_segment_delivered_on_floor() {
-            cop222_probe_then_fade(56, 700).await;
+            cop222_probe_then_fade(122, 700).await;
         }
 
         #[tokio::test(start_paused = true)]
