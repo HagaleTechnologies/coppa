@@ -665,3 +665,97 @@ the 200-trial final-seed bar, negotiated sessions, connection success or fade
 recovery. The floor-aware Link/daemon controller and connection trials are
 still missing. COP-191 owns the final-seed sweeps, Poor ramp and diagnostic
 drivers.
+
+## COP-285 sync confirmation cost
+
+Ticket: receivers should confirm a frame's timing and frequency without a
+brute-force search costing a quarter of each decode. The change replaces
+`SyncDetector::try_resolve_one`'s time-domain confirmation (nine CFO
+hypotheses x 601 timing positions x a 2520-sample direct-sum correlation,
+~27 million multiply-adds, recomputing the window energy at every position)
+with an FFT cross-correlation (one complex correlation per hypothesis, whose
+real part and magnitude give both COP-294 scores; prefix-sum window
+energies; an energy floor over near-silence; a transform plan and reference
+spectrum planned once per preamble and shared by every detector; a 5-smooth
+correlation size; and a phasor-recurrence derotation near the start of a
+stream), stops the batch
+scan at the first confirmed candidate (`detect_first`), and lets the
+streaming receiver decode a located frame from its own candidate
+(`CoppaModem::demodulate_frame_with_sync`) instead of a second full search.
+Behaviour is pinned by golden values, a debug dual-run comparator against
+the retained reference implementation, and before/after streaming
+decode-rate tests; the waterfall brackets are unchanged.
+
+Reproduce with `cargo run --release -p coppa-protocol --example
+confirm_perf --features perf-instrument` (medians over 30 frames), on the
+branch merged with main (COP-284's overlap-save band-pass and COP-294's
+dual-score confirmation both in):
+
+```
+HF  level 8 : decode   3.10 ms/frame, confirmation 0.356 ms = 11.5% (target < 5%)
+HF  level 4 : decode   3.55 ms/frame, confirmation 0.458 ms = 12.9%
+VHF level 9 : decode   2.99 ms/frame, confirmation 0.215 ms =  7.2%
+streamed  HF level 4 :   9.05 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 2
+idle streaming, 10 s of noise (VHF level 9): 0.00159x realtime
+```
+
+Host: a remediation container, x86-64, 2026-12-24, shared and loaded, so
+read the ratios, not the milliseconds; a second run read 0.363 ms for level
+8. The confirmation column times the whole confirmation: the window copy,
+the analytic-signal pass, the hypothesis search and candidate selection.
+
+**The 5% bar is measured against the decode the ticket measured, before
+COP-284** (owner decision on COP-296, option B). On this container class
+that decode took about 10.8 ms for a clean HF level 8 frame, so the 0.36 ms
+confirmation is about 3.3% of it: under the bar. The printed share is
+against current main's decode, which COP-284 made about 3.5x faster; there
+the confirmation is 11.5%, and a follow-up ticket owns that share.
+
+What moved the confirmation from the 0.57 ms this section previously
+recorded (5.1%), measured separately in release on this host:
+
+- Merging COP-294 doubled the correlation work: its magnitude score needs
+  each hypothesis's complex correlation, so the two-hypotheses-per-transform
+  packing no longer applies (nine transform pairs instead of five). Before
+  the steps below, the merged confirmation read 0.70 ms.
+- The transform plan and reference spectrum are now planned once per
+  preamble and shared (planning the 3120-point transform alone costs about
+  0.10 ms, previously paid on every batch decode).
+- The correlation runs at 3200 points instead of `hf_standard`'s exact
+  3120 (a factor of 13): about 5 us per transform instead of 12 us. Correlating
+  at a larger size only adds zero padding.
+- Derotation was the largest remaining cost: per-sample `sin`/`cos` took
+  about 39 us per hypothesis. While every phase in the window stays below
+  1024 rad (`FAST_DEROTATE_MAX_PHASE`, about half a second into a stream at
+  the widest hypotheses), the fast path advances an `f64` phasor instead;
+  beyond that it uses the reference's own `derotate_window`. The debug
+  comparator checks every confirmation against the reference either way.
+
+VHF level 9 sits at 7.2%: that profile has no RX band-pass filter and a
+shorter frame (smaller decode denominator), so its share stays higher; the
+ticket's bar is the HF engine's level 8. The streamed row's "streaming confirmations:
+2" is the pre-existing shape (the streaming detector confirms one spurious
+candidate per frame that the header peek discards), not a second search:
+`SyncDetector::detect_all`/`detect_first` calls per streamed frame are 0.
+The streamed payload decode does run one narrow re-confirmation
+(`SyncDetector::refine_anchor`: the search's own confirm step over a ±cp
+window at the candidate's hypothesis and its two neighbours) instead of
+trusting the anchor verbatim — the pre-agreed fallback, shipped on the
+evidence of the `L9_awgn12_rtx_rv0` golden vector, which a fixed anchor
+lost to the search's 1-2 sample noise jitter.
+
+Prior evidence (the research phase's scratch prototype, same tree): the
+confirmation fell from about 10 ms to 0.54-0.74 ms on that host, matching
+the original on 1447 of 1447 real confirmations across the codec, protocol
+and bench suites; the one hazard it found (FFT rounding noise divided by a
+near-zero window energy producing a false candidate in a near-silent tail)
+is what the energy floor fixes, with regression tests
+`confirm_rejects_frame_followed_by_exact_zeros` and
+`confirm_rejects_near_silent_tail`.
+
+Residual: the Pi 4 number itself was not measured here (CI cannot prove an
+aarch64 timing). The owner runs the same command on a Pi 4; the ratio
+argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
+host's, so a 3.3% share here corresponds to a share in the same band there.
+The 601-tap RX band-pass's share of the shortened decode (56-63% on the
+research host) is COP-284's, not this change's.

@@ -13,6 +13,7 @@
 - [Why do multi-codeword frames retransmit whole, not per codeword?](pages/adr-007-multi-codeword-frames.md) — Phase 3 added multi-codeword frames (up to `MAX_CODEWORDS=8` per frame, with
 - [What did Phase 3's system layer ship, and which targets did it miss?](pages/adr-008-phase3-system-layer.md) — Phase 3 shipped the system layer: payload CRC-32, half-duplex ARQ discipline
 - [Why does the streaming receiver's SyncDetector band-pass and decimate its input?](pages/adr-011-decimated-sync-prefilter.md) — Streaming sync searches a 250-2850 Hz copy decimated by 4; timing stays at 48 kHz.
+- [What will bite you changing SyncDetector's confirmation or streaming candidate reuse?](pages/sync-confirmation-fft-and-reuse.md) — FFT-vs-direct tolerance, the energy floor, the 90-vs-120 VHF anchor trap, and the narrow re-confirm.
 - [Why does sync confirmation pick the CFO hypothesis by correlation magnitude?](pages/adr-012-cfo-hypothesis-search.md) — Confirmation keeps the real-part result when its CFO choice agrees with the complex-correlation magnitude's, and takes the magnitude winner otherwise.
 - [Which flags actually turn CP-switch negotiation on, and what does short CP buy?](pages/cp-negotiation-flags.md) — Two traps live one level up from the handshake itself — in the config flags that
 - [What will bite you about the CP-switch negotiation handshake?](pages/cp-negotiation-gotchas.md) — Four things about `coppa_protocol::cp_negotiator` have each already cost real

@@ -71,9 +71,17 @@ pub const SYNC_LEAD_MARGIN: usize = 4 * super::sync_detector::TIMING_BACKOFF as 
 /// error in the unsaturated case fine in practice (confirmed directly: golden
 /// vectors re-tested with 15/50/200/1000 extra leading silence samples prepended
 /// -- spanning both the saturated and unsaturated regimes -- all still decode).
-/// The payload (which can be high-order QAM, and is NOT tolerant of this) never
-/// goes through this path -- it's demodulated by `demodulate_frame_impl`'s own
-/// fresh, fully self-correcting detection instead.
+///
+/// COP-285 update: the payload no longer avoids this reference frame. It
+/// previously went through `demodulate_frame_impl`'s own fresh, fully
+/// self-correcting detection (a second full preamble search per streamed
+/// frame) precisely because high-order QAM would not tolerate a
+/// reference-point error of this size; the streaming receiver now decodes
+/// the payload from its own candidate via
+/// [`CoppaModem::demodulate_frame_with_sync`] with an anchor measured
+/// against what that second search actually returned (1-2 samples and under
+/// 0.2 Hz apart in noise; BENCHMARKS.md, "COP-285"), guarded by
+/// before/after decode-rate tests (`coppa-protocol`'s `streaming.rs`).
 pub const HEADER_PEEK_ANCHOR_MARGIN: usize =
     SYNC_LEAD_MARGIN - super::sync_detector::TIMING_BACKOFF as usize;
 
@@ -790,6 +798,74 @@ impl CoppaModem {
         self.demodulate_frame_impl(samples, true)
     }
 
+    /// Soft-demodulate a received frame whose preamble sync the caller has
+    /// already established, skipping the internal `SyncDetector` search that
+    /// [`Self::demodulate_frame`] runs.
+    ///
+    /// `frame_start` and `cfo_hz` must be near what `demodulate_frame`'s own
+    /// `SyncDetector` search would have found on `samples`: a
+    /// [`SyncCandidate`](super::sync_detector::SyncCandidate)'s
+    /// `frame_start`/`cfo_hz`, expressed in this buffer's coordinate frame —
+    /// AFTER the `SYNC_LEAD_MARGIN` pad this method itself prepends on
+    /// profiles with no TX bandpass (VHF). For a buffer that starts exactly
+    /// at a trusted candidate's `frame_start` (which the detector places
+    /// `TIMING_BACKOFF` before the preamble peak), the anchors are
+    /// `rx_group_delay` (HF, 300 samples: the 601-tap RX band-pass's group
+    /// delay) and [`SYNC_LEAD_MARGIN`] (VHF, 120: the pad re-adds the
+    /// backoff the candidate already took) — both measured directly against
+    /// what a second search returns on the same slice. The method then
+    /// re-confirms that anchor narrowly
+    /// ([`SyncDetector::refine_anchor`]: the same confirmation the search's
+    /// own confirm step would run, over a ±cp window at the candidate's
+    /// hypothesis and its two neighbours) so it tracks the 1-2 sample noise
+    /// jitter a fixed anchor would lose. Returns `None` when the anchor
+    /// leaves no room for the probe, header and payload regions.
+    ///
+    /// COP-285: the streaming receiver already located the frame with its own
+    /// long-lived detector; this entry lets it decode the payload without a
+    /// second full search over the same frame. The measured disagreement
+    /// between the streaming candidate and a second in-frame search is 1-2
+    /// samples of timing and under 0.2 Hz of CFO in noise (BENCHMARKS.md,
+    /// "COP-285"), which the re-confirmation above absorbs — guarded by the
+    /// before/after decode-rate tests in `coppa-protocol`'s `streaming.rs`.
+    pub fn demodulate_frame_with_sync(
+        &self,
+        samples: &[f32],
+        frame_start: usize,
+        cfo_hz: f32,
+    ) -> Option<(CoppaHeader, Vec<Complex32>, Vec<f32>, f32)> {
+        // 0. The same VHF-only `SYNC_LEAD_MARGIN` pad as the search path (see
+        // `demodulate_frame_impl`'s "0." step doc): the trusted `frame_start`
+        // is expressed in the padded coordinate frame, exactly as a
+        // `detect_all` on this padded buffer would report it.
+        let padded_buf;
+        let samples: &[f32] = if self.tx_bpf.is_none() {
+            let mut buf = Vec::with_capacity(SYNC_LEAD_MARGIN + samples.len());
+            buf.resize(SYNC_LEAD_MARGIN, 0.0);
+            buf.extend_from_slice(samples);
+            padded_buf = buf;
+            &padded_buf
+        } else {
+            samples
+        };
+        // COP-285: narrow re-confirmation instead of blind trust (the
+        // pre-agreed fallback, shipped on the evidence of one marginal
+        // golden vector: a fixed anchor loses the search's 1-2 sample noise
+        // jitter, which flipped `L9_awgn12_rtx_rv0`'s 64-QAM decode). This
+        // re-runs the same confirmation the search's own confirm step would
+        // run over a ±cp window around the trusted anchor — a few hundred
+        // thousand multiply-adds, no plateau scan, no second search — and
+        // keeps the trusted anchor when the window does not fit or nothing
+        // confirms.
+        let mut refiner = SyncDetector::new(self.profile.clone(), self.version);
+        let (timing_offset, cfo_estimate) =
+            match refiner.refine_anchor(samples, frame_start as u64, cfo_hz) {
+                Some((refined_start, refined_cfo)) => (refined_start as usize, refined_cfo),
+                None => (frame_start, cfo_hz),
+            };
+        self.demodulate_frame_body(samples, timing_offset, cfo_estimate, true)
+    }
+
     /// Test-only escape hatch: identical to [`Self::demodulate_frame`] but with
     /// Phase 3 Task 6's sampling-clock-offset (SCO) tracking disabled, so a test
     /// can demonstrate the effect SCO tracking fixes (a real decode failure on a
@@ -810,9 +886,6 @@ impl CoppaModem {
         samples: &[f32],
         sco_enabled: bool,
     ) -> Option<(CoppaHeader, Vec<Complex32>, Vec<f32>, f32)> {
-        let symbol_len = self.profile.fft_size + self.profile.cp_samples;
-        let data_per_sym = self.data_carriers_per_symbol();
-
         // 0. Guarantee a fixed minimum leading margin before sync detection, for
         // profiles with no TX bandpass filter (VHF) ONLY — see `SYNC_LEAD_MARGIN`'s
         // doc and `measure_bulk_bias`'s "Leading pad" section for the full incident
@@ -862,22 +935,39 @@ impl CoppaModem {
         // 1. Sync: streaming O(1) detector (see `sync_detector` module docs), which now
         // also produces a two-stage Moose CFO estimate (`cfo_hz`, ±171 Hz standard-HF hypothesis-search range) alongside
         // timing — see `sync::estimate_cfo_two_stage` and `SyncDetector::estimate_cfo_from_ring`.
-        let candidate = SyncDetector::detect_all(&self.profile, self.version, samples)
-            .into_iter()
-            .next()?;
-        let timing_offset = candidate.frame_start as usize;
+        // COP-285: `detect_first` (stops at the first confirmed candidate) instead of
+        // `detect_all(..).next()` — bit-identical first candidate, without the
+        // whole-buffer plateau/Hilbert scan only the first candidate ever used.
+        let candidate = SyncDetector::detect_first(&self.profile, self.version, samples)?;
+        self.demodulate_frame_body(
+            samples,
+            candidate.frame_start as usize,
+            candidate.cfo_hz,
+            sco_enabled,
+        )
+    }
 
+    /// Everything after the sync step, shared by [`Self::demodulate_frame`]'s
+    /// internal search and [`Self::demodulate_frame_with_sync`]'s
+    /// caller-supplied trusted anchor (COP-285). `samples` has already had
+    /// the VHF-only `SYNC_LEAD_MARGIN` pad applied by the caller; the
+    /// anchor/CFO are in that padded buffer's coordinate frame.
+    fn demodulate_frame_body(
+        &self,
+        samples: &[f32],
+        timing_offset: usize,
+        cfo_estimate: f32,
+        sco_enabled: bool,
+    ) -> Option<(CoppaHeader, Vec<Complex32>, Vec<f32>, f32)> {
+        let symbol_len = self.profile.fft_size + self.profile.cp_samples;
+        let data_per_sym = self.data_carriers_per_symbol();
         // 1b. Remove the estimated CFO from the whole buffer once. A residual CFO
         // de-rotates every subcarrier and collapses the link past ~2 Hz; de-rotating the
         // whole buffer here lets all downstream demod use the corrected signal. The 0.5 Hz
         // floor skips a whole-buffer FFT-based de-rotation pass when the estimate is
         // noise-level (matches the task brief's `|f_hat| > 0.5 Hz` gate).
-        let corrected: Vec<f32> = if candidate.cfo_hz.abs() > 0.5 {
-            crate::ofdm::sync::remove_cfo(
-                samples,
-                candidate.cfo_hz,
-                self.profile.sample_rate as f32,
-            )
+        let corrected: Vec<f32> = if cfo_estimate.abs() > 0.5 {
+            crate::ofdm::sync::remove_cfo(samples, cfo_estimate, self.profile.sample_rate as f32)
         } else {
             samples.to_vec()
         };
@@ -1535,9 +1625,8 @@ impl CoppaModem {
         let symbol_len = self.profile.fft_size + self.profile.cp_samples;
         let data_per_sym = self.data_carriers_per_symbol();
 
-        let candidate = SyncDetector::detect_all(&self.profile, self.version, samples)
-            .into_iter()
-            .next()?;
+        // COP-285: first-candidate early stop, same as `demodulate_frame_impl`.
+        let candidate = SyncDetector::detect_first(&self.profile, self.version, samples)?;
         let timing_offset = candidate.frame_start as usize;
         let corrected: Vec<f32> = if candidate.cfo_hz.abs() > 0.5 {
             crate::ofdm::sync::remove_cfo(

@@ -131,6 +131,20 @@ pub(crate) fn analytic_signal(x: &[f32]) -> Vec<Complex32> {
         return Vec::new();
     }
     let fft = FftProcessor::new(n);
+    analytic_signal_with(&fft, x)
+}
+
+/// Same FFT-Hilbert analytic signal as [`analytic_signal`], reusing a caller
+///held transform of exactly `x.len()` points (COP-285: `SyncDetector` passes
+/// its lazily-planned confirmation transform so a full-length confirm window
+/// plans no FFT of its own). Panics if the sizes disagree.
+pub(crate) fn analytic_signal_with(fft: &FftProcessor, x: &[f32]) -> Vec<Complex32> {
+    let n = x.len();
+    assert_eq!(
+        fft.size(),
+        n,
+        "analytic_signal_with: transform size mismatch"
+    );
     let xc: Vec<Complex32> = x.iter().map(|&v| Complex32::new(v, 0.0)).collect();
     let mut xf = fft.forward(&xc);
     let half = n / 2;

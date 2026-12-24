@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-23T14:55:17Z",
-  "head_commit": "4fe106b",
+  "generated_at": "2026-12-24T04:07:25Z",
+  "head_commit": "865296d",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -795,6 +795,28 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:1c8053a961d535b51e6f762746241a3922d4bbaead1dce6862ad5559f5577ee2",
+      "id": "sync-confirmation-fft-and-reuse",
+      "kind": "gotcha",
+      "links": [
+        "adr-004-strongest-path-timing",
+        "adr-011-decimated-sync-prefilter"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/sync-confirmation-fft-and-reuse.md",
+      "sources": [
+        "crates/coppa-codec/src/ofdm/sync_detector.rs",
+        "crates/coppa-protocol/src/modem/streaming.rs",
+        "BENCHMARKS.md"
+      ],
+      "status": "current",
+      "title": "What will bite you changing SyncDetector's confirmation or streaming candidate reuse?",
+      "verified_commit": "865296d",
+      "verified_date": "2026-12-24",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:8e18578e3d6859eb46c4707a69cd6f9a7d75d01f662c3fa5c60bcd6088817125",
       "id": "tnc-direwolf-benchmark",
       "kind": "gotcha",
@@ -819,7 +841,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:c2b42e053c4b494d5eda1bb5c21db27617bd9423f482b1ecc99b13e8514027e6",
+      "hash": "sha256:fbbc4a81bb76e023d82c6b3a949eebaaff3052af06a4e71cd15b56242083f2fa",
       "id": "tnc-g3ruh-9600",
       "kind": "gotcha",
       "links": [
@@ -831,13 +853,14 @@
       "path": "pages/tnc-g3ruh-9600.md",
       "sources": [
         "crates/coppa-codec/src/g3ruh.rs",
+        "crates/coppa-daemon/src/tnc.rs",
         "docs/TNC.md",
         "docs/testing/tnc-direwolf-g3ruh-9600.md"
       ],
       "status": "current",
       "title": "What will bite you about the 9600 baud G3RUH TNC?",
-      "verified_commit": "7b00317",
-      "verified_date": "2026-11-04",
+      "verified_commit": "6c317cb",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {

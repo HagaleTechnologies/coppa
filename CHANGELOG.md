@@ -16,6 +16,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+<<<<<<< HEAD
 - COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends
   a payload raw when the compression envelope would not shrink it. A payload
   whose first byte is `0xFE` still gets the envelope, so a receiver cannot
@@ -31,6 +32,28 @@ Older releases have no entry here. Their on-air breaks are listed in
   the envelope shrank. Stations must still share a profile; COP-300 tracks
   the fix. SPEC §15.5 states the sender rule and §15.6 adds its vectors.
   Crate, air-protocol, host-API and C ABI versions do not change.
+=======
+- COP-276: the packet TNC (`coppa tnc`, `coppad --tnc`) no longer keys over
+  other stations. A KISS or AGWPE frame now waits for the busy detector to
+  read clear and then runs the KISS p-persistence procedure, and the TNC
+  follows KISS commands 1 (TXDELAY), 2 (persistence), 3 (slot time) and 5
+  (full duplex) on port 0. Values are per TNC, and the most recent value from
+  any client wins. Until a host sends one, the KISS defaults apply: TXDELAY 50,
+  persistence 63, slot time 10, half duplex. The default lead-in therefore
+  grows to 500 ms, from 240 ms at 1200 baud and 30 ms at 9600 baud; send
+  TXDELAY 24 (1200 baud) or TXDELAY 3 (9600 baud) for the old timing. A frame
+  that has not keyed 60 s after the TNC took it is dropped with one warning,
+  `TNC dropped a host frame after waiting 60 s for the channel`. Digipeater
+  repeats are unchanged: fixed 36-flag lead-in and the 5 s busy wait. The busy
+  detector now runs whenever the TNC runs, not only when digipeating; its
+  237 ms onset and the short 9600 baud packets it misses are in
+  `docs/LIMITATIONS.md` (COP-299 tracks a faster detector). New public items,
+  all additive: `coppa_host::kiss::KissChannelParams`,
+  `KissServer::channel_params`, `afsk::modulate_with_preamble`,
+  `afsk::modulate_fx25_with_preamble`, `g3ruh::modulate_with_preamble` and
+  `il2p::modulate_with_lead_in`. See `docs/TNC.md`, "Channel access". Crate,
+  air-protocol, host-API and C ABI versions do not change.
+>>>>>>> ad1580c6df4ede2dbff53981928d1651df7b2a97
 - COP-293: a floor-capable library `Link` cuts floor-sized (19-byte)
   segments only while it is on the robust floor or probing, not for the whole
   session, so 2000 bytes at level 4 on a clean channel take 38.0 s instead of
