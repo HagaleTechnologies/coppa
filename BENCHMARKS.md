@@ -684,19 +684,31 @@ Reproduce with `cargo run --release -p coppa-protocol --example
 confirm_perf --features perf-instrument` (medians over 30 frames):
 
 ```
-HF  level 8 : decode  12.31 ms/frame, confirmation 0.520 ms =  4.2% (target < 5%)
-HF  level 4 : decode  19.88 ms/frame, confirmation 0.477 ms =  2.4%
-VHF level 9 : decode   3.30 ms/frame, confirmation 0.286 ms =  8.6%
-streamed  HF level 4 :  31.79 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 2
-idle streaming, 10 s of noise (VHF level 9): 0.00783x realtime
+HF  level 8 : decode  11.11 ms/frame, confirmation 0.571 ms =  5.1% (target < 5%)
+HF  level 4 : decode  19.30 ms/frame, confirmation 0.662 ms =  3.4%
+VHF level 9 : decode   3.13 ms/frame, confirmation 0.343 ms = 11.0%
+streamed  HF level 4 :  30.39 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 2
+idle streaming, 10 s of noise (VHF level 9): 0.00762x realtime
 ```
 
-Host: the implement container, AMD Ryzen 9 5950X (32 threads), 2026-12-23,
-shared and loaded, so read the ratios, not the milliseconds. Level 8's
-confirmation share is 4.2% against the ticket's 5% bar. VHF level 9 sits at
-8.6%: that profile has no RX band-pass filter to hide behind and a shorter
-frame (smaller decode denominator), so its share stays high; the ticket's
-bar is the HF engine's level 8. The streamed row's "streaming confirmations:
+Host: a remediation container, AMD Ryzen 9 5950X (32 threads), 2026-12-24,
+shared and loaded (load average about 31), so read the ratios, not the
+milliseconds. The confirmation column times the whole confirmation: the
+window copy, the transform planning and reference spectrum (paid on every
+batch decode, because the batch path builds a fresh detector per decode),
+the analytic-signal pass, the hypothesis search and candidate selection.
+Three back-to-back runs read 5.1-5.2% for level 8. **That is above the
+ticket's 5% bar on this host, by about 0.1 percentage point.** An earlier
+version of this section reported 4.2%; its timer covered only the
+hypothesis search (PR #344 review). In the same session, while a
+concurrent `cargo` build loaded the host further, the partial timer read
+4.1% and the whole-confirmation timer read 5.5-5.8%. Measured separately
+on this host, the per-decode planning of the 3120-point transform costs
+about 0.10 ms and the reference spectrum about 0.015 ms: about 0.12 ms of
+the 0.57 ms confirmation is that per-decode setup. VHF level 9 sits at 11.0%: that profile has no
+RX band-pass filter to hide behind and a shorter frame (smaller decode
+denominator), so its share stays high; the ticket's bar is the HF engine's
+level 8. The streamed row's "streaming confirmations:
 2" is the pre-existing shape (the streaming detector confirms one spurious
 candidate per frame that the header peek discards), not a second search:
 `SyncDetector::detect_all`/`detect_first` calls per streamed frame are 0.
@@ -719,6 +731,6 @@ is what the energy floor fixes, with regression tests
 Residual: the Pi 4 number itself was not measured here (CI cannot prove an
 aarch64 timing). The owner runs the same command on a Pi 4; the ratio
 argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
-host's, so a 4.1% share here corresponds to a share in the same band there.
+host's, so a 5.1% share here corresponds to a share in the same band there.
 The 601-tap RX band-pass's share of the shortened decode (56-63% on the
 research host) is COP-284's, not this change's.

@@ -640,6 +640,14 @@ impl SyncDetector {
             return true;
         }
 
+        // `perf-instrument`: time the WHOLE confirmation (window copy,
+        // first-use scratch planning, analytic-signal pass, hypothesis
+        // search and candidate selection), not only the hypothesis search.
+        // The batch path builds a fresh detector per decode, so the scratch
+        // planning is a per-decode cost and belongs in the measured share.
+        #[cfg(feature = "perf-instrument")]
+        let confirm_started = std::time::Instant::now();
+
         let window_start = (lo - self.history_base) as usize;
         let window_len = (needed_end - lo) as usize;
         let raw_window: Vec<f32> = self
@@ -668,13 +676,11 @@ impl SyncDetector {
         } else {
             super::sync::analytic_signal(&raw_window)
         };
-        #[cfg(feature = "perf-instrument")]
-        let search_started = std::time::Instant::now();
         let search = self.confirm_hypotheses_fft(&analytic, lo, hi, fine_hz, window_len);
-        #[cfg(feature = "perf-instrument")]
-        crate::perf::note_confirmation(search_started.elapsed());
 
         let candidate = confirm_candidate(search, lo, cp);
+        #[cfg(feature = "perf-instrument")]
+        crate::perf::note_confirmation(confirm_started.elapsed());
 
         #[cfg(debug_assertions)]
         self.debug_compare_with_reference(coarse_peak, fine_hz, candidate.as_ref());

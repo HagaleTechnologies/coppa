@@ -18,7 +18,9 @@ use std::time::Duration;
 static DETECT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Confirmations completed by the FFT fast path so far.
 static CONFIRMATIONS: AtomicU64 = AtomicU64::new(0);
-/// Total time spent in the confirmation fast path so far.
+/// Total time spent confirming so far: each confirmation is timed whole,
+/// from the window copy (including first-use transform planning and the
+/// analytic-signal pass) to candidate selection.
 static CONFIRM_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of preamble searches (`detect_all` + `detect_first`) so far.

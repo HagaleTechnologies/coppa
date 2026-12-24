@@ -34,8 +34,10 @@ fn median_ms(times: &[std::time::Duration]) -> f64 {
 }
 
 /// Decode `FRAMES` clean frames at (profile, level) through the batch
-/// receive path, timing the whole decode and the confirmation fast path
-/// (via the `perf-instrument` counters, snapshotted per frame).
+/// receive path, timing the whole decode and the whole confirmation (window
+/// copy, per-decode transform planning, analytic-signal pass, hypothesis
+/// search and candidate selection) via the `perf-instrument` counters,
+/// snapshotted per frame.
 fn batch_row(name: &str, profile: &CoppaProfile, level: u8) {
     let tx = CoppaTransceiver::new(profile.clone(), 1);
     let payload: Vec<u8> = (0..60u8).map(|i| i.wrapping_mul(151) ^ level).collect();
