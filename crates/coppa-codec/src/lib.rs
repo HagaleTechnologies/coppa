@@ -80,6 +80,9 @@
 pub mod error;
 pub use error::CodecError;
 
+#[cfg(feature = "perf-instrument")]
+pub mod perf;
+
 pub mod afsk;
 pub mod bpsk;
 pub mod floor;

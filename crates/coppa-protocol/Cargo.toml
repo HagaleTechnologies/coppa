@@ -27,3 +27,12 @@ serde = { workspace = true }
 
 [lints]
 workspace = true
+
+[features]
+# COP-285: forwards coppa-codec's release-profile sync-timing counters, read
+# by `examples/confirm_perf.rs`. Non-default and additive.
+perf-instrument = ["coppa-codec/perf-instrument"]
+
+[[example]]
+name = "confirm_perf"
+required-features = ["perf-instrument"]

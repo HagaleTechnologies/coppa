@@ -39,10 +39,12 @@ use std::collections::VecDeque;
 use coppa_codec::ofdm::coppa_modem::SPEED_LEVELS;
 use coppa_codec::ofdm::frame::CoppaHeader;
 use coppa_codec::ofdm::header_fec;
-use coppa_codec::ofdm::sync_detector::{SyncCandidate, SyncDetector};
+use coppa_codec::ofdm::sync_detector::{SyncCandidate, SyncDetector, TIMING_BACKOFF};
 use coppa_codec::ofdm::CoppaProfile;
 
-use crate::modem::transceiver::{CoppaTransceiver, HarqPolicy, ReceiveError, MAX_CODEWORDS};
+use crate::modem::transceiver::{
+    CoppaTransceiver, HarqPolicy, ReceiveError, SyncHint, MAX_CODEWORDS,
+};
 
 /// LDPC coded block length (Z=81, 24 base columns) — constant for all code rates;
 /// mirrors `CoppaModem::demodulate_frame`'s own `CODED_BLOCK_LEN`.
@@ -271,6 +273,12 @@ pub struct StreamingReceiver {
     /// COP-168 header queue above, which keep their post-header-only rules.
     /// Drained by [`StreamingReceiver::take_failed_frames`].
     failed_frames: VecDeque<FailedFrame>,
+    /// COP-285 test switch (debug builds only): force the full-search decode
+    /// by ignoring the pending candidate's trusted anchor, so a test can
+    /// compare the reuse path's decode rate against the search path's on the
+    /// same audio (`streamed_candidate_reuse_matches_full_search`).
+    #[cfg(debug_assertions)]
+    disable_candidate_reuse: bool,
 }
 
 /// Cap on [`StreamingReceiver::take_failed_headers`]' backlog (COP-168):
@@ -412,6 +420,8 @@ impl StreamingReceiver {
             header_only_decodes: 0,
             failed_headers: VecDeque::new(),
             failed_frames: VecDeque::new(),
+            #[cfg(debug_assertions)]
+            disable_candidate_reuse: false,
         }
     }
 
@@ -595,14 +605,65 @@ impl StreamingReceiver {
                     .take(need)
                     .copied()
                     .collect();
-                // `receive_with_metrics` re-derives its own exact timing (and
-                // applies its own one-shot RX-bandpass filter) via a fresh internal
-                // `SyncDetector::detect_all` on whatever slice it's given — unlike
-                // `header_peek` below, it needs no caller-supplied margin/offset
-                // (this is exactly how every existing `CoppaTransceiver::receive`
-                // unit test already calls it: directly on `transmit`'s raw output,
-                // zero leading margin).
-                match self.transceiver.receive_with_metrics_detailed(&slice) {
+                // COP-285: the frame was already synchronised once, by this
+                // receiver's own detector, when the candidate was queued
+                // (`Pending { start, cfo_hz }`). Decode its payload from that
+                // anchor (`SyncHint`) instead of running a second full
+                // preamble search over the same audio — which is what
+                // `receive_with_metrics`'s fresh internal `SyncDetector`
+                // would otherwise do. The trusted anchor is what that search
+                // would itself find on this slice: the RX band-pass's group
+                // delay (300, HF) in `receive_core`'s filtered coordinate
+                // frame, and `SYNC_LEAD_MARGIN` (120, VHF) in the padded
+                // frame `demodulate_frame_with_sync` builds — the slice
+                // starts at the candidate's `frame_start`, which the
+                // detector placed `TIMING_BACKOFF` before the preamble peak,
+                // and the pad re-adds exactly that margin. (VHF measured
+                // directly: the second search on the padded slice returns
+                // 120, not `header_peek`'s 90 — that constant anchors a
+                // whole `TIMING_BACKOFF` early, which plain-BPSK headers
+                // absorb and high-order QAM payloads do not.) Measured on
+                // noisy frames, the search this replaces lands within 1-2
+                // samples and 0.2 Hz of that anchor (BENCHMARKS.md,
+                // "COP-285"), which the equalizer absorbs; the before/after
+                // decode-rate test `streamed_candidate_reuse_matches_full_search`
+                // guards the link budget cost of that substitution.
+                //
+                // Two guards fall back to the full search (hint `None`): a
+                // `frame_start` below `TIMING_BACKOFF` (the detector's
+                // `saturating_sub` may have saturated, and `frame_start`
+                // alone cannot say — see `SYNC_LEAD_MARGIN`'s doc), and a
+                // slice too short for the trusted anchor's probe/header
+                // region (the `data_start >= samples.len()` condition
+                // `demodulate_frame_with_sync` would early-return on).
+                let is_vhf = self.rx_group_delay == 0;
+                let anchor = if is_vhf {
+                    coppa_codec::ofdm::coppa_modem::SYNC_LEAD_MARGIN
+                } else {
+                    self.rx_group_delay
+                };
+                let pad = if is_vhf {
+                    coppa_codec::ofdm::coppa_modem::SYNC_LEAD_MARGIN
+                } else {
+                    0
+                };
+                let anchor_has_room = anchor + 3 * self.symbol_len < slice.len() + pad;
+                let can_reuse = start >= TIMING_BACKOFF && anchor_has_room;
+                #[cfg(debug_assertions)]
+                let can_reuse = can_reuse && !self.disable_candidate_reuse;
+                let hint = can_reuse.then_some(SyncHint {
+                    timing_offset: anchor,
+                    cfo_hz,
+                });
+                // The `None` fallback is exactly the pre-COP-285 path: a
+                // fresh full search inside `receive_with_metrics_detailed`.
+                let decoded = match hint.as_ref() {
+                    Some(hint) => self
+                        .transceiver
+                        .receive_with_metrics_detailed_hinted(&slice, Some(hint)),
+                    None => self.transceiver.receive_with_metrics_detailed(&slice),
+                };
+                match decoded {
                     Ok((header, payload, snr_db, recommended_level, delay_spread_ms)) => {
                         out.push(DecodedFrame {
                             header,
@@ -1572,6 +1633,156 @@ mod tests {
                 decodes_in_full_band_awgn(4, 6.0, 0x00C0_FFEE + seed),
                 "level 4, seed {seed}: no decode at 6 dB full-band AWGN"
             );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // COP-285: a streamed frame is synchronised once (AC5), and trusting
+    // the streaming candidate costs no decodes (AC6). All three use the
+    // debug-only detect-call counter and candidate-reuse switch, so they
+    // are debug-build tests.
+    // ------------------------------------------------------------------
+
+    /// The instrumented detect-call counter (`SyncDetector::debug`).
+    #[cfg(debug_assertions)]
+    fn detect_calls() -> u64 {
+        coppa_codec::ofdm::sync_detector::debug::detect_calls()
+    }
+
+    /// AC5: decoding a frame the streaming receiver already located runs no
+    /// second preamble search. One clean frame, pushed in 512-sample chunks,
+    /// decodes exactly once while the `detect_all`/`detect_first` counter
+    /// stays at zero.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn streamed_frame_decode_runs_no_second_search() {
+        for (name, profile, level) in [
+            ("hf_level_4", CoppaProfile::hf_standard(), 4u8),
+            ("vhf_level_9", CoppaProfile::vhf_wide(), 9),
+        ] {
+            let tx = CoppaTransceiver::new(profile.clone(), 1);
+            let payload: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(37)).collect();
+            let frame = make_frame(&tx, level, &payload);
+            let sym = profile.fft_size + profile.cp_samples;
+            let mut stream = vec![0.0f32; 4 * sym];
+            stream.extend_from_slice(&frame);
+            stream.extend(std::iter::repeat_n(0.0f32, 4 * sym));
+
+            let mut rx = StreamingReceiver::new(profile, 1);
+            // `CoppaTransceiver::new` runs `measure_bulk_bias`'s one
+            // `detect_all`; the measurement starts after it.
+            coppa_codec::ofdm::sync_detector::debug::reset_detect_calls();
+            let decoded = push_in_chunks(&mut rx, &stream, &[512]);
+            assert_eq!(decoded.len(), 1, "{name}: exactly one frame must decode");
+            assert_eq!(
+                decoded[0].payload[..payload.len()],
+                payload[..],
+                "{name}: payload mismatch"
+            );
+            assert_eq!(
+                detect_calls(),
+                0,
+                "{name}: decoding a frame the receiver already located must not run a \
+                 second preamble search (detect calls: {})",
+                detect_calls()
+            );
+        }
+    }
+
+    /// AC6: trusting the streaming candidate does not cost decodes. Each
+    /// noisy stream decodes twice — once normally (candidate reuse) and once
+    /// with reuse disabled (fresh full search) — and the reuse path must
+    /// decode at least full-search minus one frame per operating point, over
+    /// the points the research measured: levels 2 and 4 at 6, 8, 12 dB and
+    /// level 8 at 16, 18, 24 dB, 40 seeds per point.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn streamed_candidate_reuse_matches_full_search() {
+        let profile = CoppaProfile::hf_standard();
+        let points: [(u8, f32); 9] = [
+            (2, 6.0),
+            (2, 8.0),
+            (2, 12.0),
+            (4, 6.0),
+            (4, 8.0),
+            (4, 12.0),
+            (8, 16.0),
+            (8, 18.0),
+            (8, 24.0),
+        ];
+        for (level, snr_db) in points {
+            let tx = CoppaTransceiver::new(profile.clone(), 1);
+            let payload: Vec<u8> = (0..20u8).map(|i| i.wrapping_mul(37) ^ level).collect();
+            let frame = make_frame(&tx, level, &payload);
+            let frame_power = coppa_channel::mean_power(&frame);
+            let sym = profile.fft_size + profile.cp_samples;
+            let mut clean = vec![0.0f32; 4 * sym];
+            clean.extend_from_slice(&frame);
+            clean.extend(std::iter::repeat_n(0.0f32, 4 * sym));
+
+            let mut reuse_decodes = 0usize;
+            let mut search_decodes = 0usize;
+            for seed in 0..40u64 {
+                let noisy = coppa_channel::awgn_ref_seeded(
+                    &clean,
+                    snr_db,
+                    frame_power,
+                    48_000.0,
+                    0x5EED_0000 + u64::from(level) * 100 + seed,
+                );
+                let mut rx_reuse = StreamingReceiver::new(profile.clone(), 1);
+                let mut rx_search = StreamingReceiver::new(profile.clone(), 1);
+                rx_search.disable_candidate_reuse = true;
+                reuse_decodes += push_in_chunks(&mut rx_reuse, &noisy, &[4800]).len();
+                search_decodes += push_in_chunks(&mut rx_search, &noisy, &[4800]).len();
+            }
+            assert!(
+                reuse_decodes + 1 >= search_decodes,
+                "level {level} at {snr_db} dB over 40 seeds: reuse path decoded \
+                 {reuse_decodes}, full-search path decoded {search_decodes}"
+            );
+        }
+    }
+
+    /// AC6: clean frames decode to byte-identical payloads with candidate
+    /// reuse and with the full search, at HF levels 2/4/8 and VHF level 9
+    /// (the VHF row also validates the `HEADER_PEEK_ANCHOR_MARGIN` trusted
+    /// anchor: a systematic offset would break or change the QAM payloads).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn streamed_clean_frames_decode_identically_with_reuse() {
+        for (name, profile, level) in [
+            ("hf_level_2", CoppaProfile::hf_standard(), 2u8),
+            ("hf_level_4", CoppaProfile::hf_standard(), 4),
+            ("hf_level_8", CoppaProfile::hf_standard(), 8),
+            ("vhf_level_9", CoppaProfile::vhf_wide(), 9),
+        ] {
+            let tx = CoppaTransceiver::new(profile.clone(), 1);
+            let payload: Vec<u8> = (0..60u8).map(|i| i.wrapping_mul(151) ^ level).collect();
+            let frame = make_frame(&tx, level, &payload);
+            let sym = profile.fft_size + profile.cp_samples;
+            let mut stream = vec![0.0f32; 4 * sym];
+            stream.extend_from_slice(&frame);
+            stream.extend(std::iter::repeat_n(0.0f32, 4 * sym));
+
+            let mut rx_reuse = StreamingReceiver::new(profile.clone(), 1);
+            let with_reuse = push_in_chunks(&mut rx_reuse, &stream, &[4800]);
+            let mut rx_search = StreamingReceiver::new(profile.clone(), 1);
+            rx_search.disable_candidate_reuse = true;
+            let with_search = push_in_chunks(&mut rx_search, &stream, &[4800]);
+
+            assert_eq!(with_reuse.len(), 1, "{name}: reuse path decodes the frame");
+            assert_eq!(
+                with_search.len(),
+                1,
+                "{name}: search path decodes the frame"
+            );
+            assert_eq!(
+                with_reuse[0].payload, with_search[0].payload,
+                "{name}: payloads must be byte-identical between the reuse and \
+                 full-search paths"
+            );
+            assert_eq!(with_reuse[0].payload[..payload.len()], payload[..]);
         }
     }
 }
