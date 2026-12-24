@@ -95,6 +95,7 @@ pub mod broadcast_file;
 pub mod cp_negotiator;
 pub mod fec;
 pub mod floor_controller;
+pub mod floor_fragments;
 pub mod frame;
 pub mod mac;
 pub mod outer_code;

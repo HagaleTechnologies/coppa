@@ -1,6 +1,11 @@
 {
+<<<<<<< HEAD
   "generated_at": "2026-12-24T04:07:25Z",
   "head_commit": "865296d",
+=======
+  "generated_at": "2026-12-23T14:55:17Z",
+  "head_commit": "4fe106b",
+>>>>>>> 6c317cbf7eabe60f5583a6a1b91e7a0dfbed2917
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -202,6 +207,28 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:af942e7a6de67a0d794639090e281c9b181e7e37caf3bfbc32c46c8af7006af0",
+      "id": "adr-012-cfo-hypothesis-search",
+      "kind": "decision-digest",
+      "links": [
+        "adr-004-strongest-path-timing",
+        "adr-011-decimated-sync-prefilter"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/adr-012-cfo-hypothesis-search.md",
+      "sources": [
+        "docs/adr/012-cop128-cfo-hypothesis-search.md",
+        "crates/coppa-codec/src/ofdm/sync_detector.rs",
+        "docs/LIMITATIONS.md"
+      ],
+      "status": "current",
+      "title": "Why does sync confirmation pick the CFO hypothesis by correlation magnitude?",
+      "verified_commit": "d713756",
+      "verified_date": "2026-12-24",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:13a7fb2e979343d94243578e036c469e63abad53334d10e485f801fcfcf9f102",
       "id": "agent-tooling",
       "kind": "gotcha",
@@ -312,7 +339,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:571fcce6275f5b9c1263d33c8bd5117af489d97c62bec2dd1f63ab8e475e23a6",
+      "hash": "sha256:1ab14372ca0b59b52e248b258b38f718cb649a73e6ed29871a763c99ed16da2e",
       "id": "coppa-dsp",
       "kind": "subsystem",
       "links": [
@@ -327,8 +354,8 @@
       ],
       "status": "current",
       "title": "How does coppa-dsp work and what does it expose?",
-      "verified_commit": "56361d6",
-      "verified_date": "2026-10-28",
+      "verified_commit": "ed44fd6",
+      "verified_date": "2026-12-23",
       "visibility": "public"
     },
     {
@@ -580,7 +607,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:360df077f92acd52ae7ad252652950ba3f1bf03d33c09b16cb3400a179ade756",
+      "hash": "sha256:a3a142e2bbf051ccdb209cb592a3976f3bd3908f0adf5a936d137bacdca28c4a",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
@@ -598,16 +625,19 @@
         "crates/coppa-bench/src/floor_candidate.rs",
         "crates/coppa-bench/src/floor_sweep.rs",
         "crates/coppa-protocol/src/modem/floor.rs",
+        "crates/coppa-codec/src/floor.rs",
+        "docs/adr/014-cop190-low-rate-floor.md",
         "crates/coppa-daemon/src/event_loop.rs",
-        "crates/coppa-daemon/src/session_fragments.rs",
+        "crates/coppa-protocol/src/floor_fragments.rs",
         "crates/coppa-protocol/src/floor_controller.rs",
         "crates/coppa-host/src/websocket.rs",
-        "crates/coppa-daemon/src/web/index.html"
+        "crates/coppa-daemon/src/web/index.html",
+        "crates/coppa-engine/src/link.rs"
       ],
       "status": "current",
       "title": "What has the low-rate floor experiment measured?",
-      "verified_commit": "b69d40a3f71226b7f0eec0eb4e4515f9188dd7cc",
-      "verified_date": "2026-11-29",
+      "verified_commit": "d713756e156d4f580f17f3ed3323935c0fbe35b9",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     },
     {

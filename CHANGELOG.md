@@ -16,6 +16,16 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-293: a floor-capable library `Link` cuts floor-sized (19-byte)
+  segments only while it is on the robust floor or probing, not for the whole
+  session, so 2000 bytes at level 4 on a clean channel take 38.0 s instead of
+  279.8 s. It now advertises CONNECT bit 7 (`floor_fragments`) whenever it
+  advertises `robust_floor`, and when it falls back to the floor with an
+  OFDM-sized segment in flight it sends that segment as floor fragments under
+  its original sequence, as coppad does. Against a peer without bit 7 it
+  keeps the 19-byte cut for the whole session. The fragment codec moved from
+  coppad to a new public module, `coppa_protocol::floor_fragments`. Crate,
+  air-protocol, host-API and C ABI versions do not change.
 - COP-278: coppad can record what its receiver hears. A new `[recording]`
   section (`enabled`, `directory`, `max_total_mb`, `max_file_minutes`) writes
   a 48 kHz mono 16-bit WAV and a JSON-lines decode log with the same name,

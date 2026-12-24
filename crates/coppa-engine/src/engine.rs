@@ -2013,6 +2013,51 @@ mod tests {
         );
     }
 
+    /// COP-294 scenario 1: one long-lived streaming receiver on a VHF
+    /// engine returns every clean frame, pass after pass. Before COP-294 the
+    /// sync detector's real-part CFO hypothesis score depended on the
+    /// receiver's absolute sample count, so about half of the passes confirmed
+    /// the preamble at a +/-94 Hz comb alias and dropped the frame.
+    #[test]
+    fn vhf_stream_returns_every_clean_frame_across_100_passes() {
+        let mut core = CoppaCore::with_config(EngineConfig {
+            speed_level: 9,
+            ofdm_band: OfdmBand::Vhf,
+            ..Default::default()
+        });
+        assert!(core.on_vhf_profile());
+        let len = coppa_protocol::modem::speed_levels::max_multi_payload_for_level(9, 1)
+            .expect("level 9 exists");
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let frame = core
+            .encode_uncompressed_with_codewords(&payload, 1)
+            .expect("encode");
+        let mut clean = vec![0.0f32; 2 * 48_000];
+        clean.extend_from_slice(&frame);
+        clean.extend(std::iter::repeat_n(0.0f32, 2 * 48_000));
+        let audio = coppa_channel::awgn_ref_seeded(
+            &clean,
+            100.0,
+            coppa_channel::mean_power(&frame),
+            48_000.0,
+            0xC0FFEE,
+        );
+        let mut per_pass = String::new();
+        let mut returned = 0usize;
+        for _ in 0..100 {
+            let mut got = 0usize;
+            for chunk in audio.chunks(960) {
+                for f in core.push_samples(chunk) {
+                    assert_eq!(f.payload.as_deref().ok(), Some(&payload[..]));
+                    got += 1;
+                }
+            }
+            returned += got;
+            per_pass.push(if got == 1 { '#' } else { '.' });
+        }
+        assert_eq!(returned, 100, "frames per pass: {per_pass}");
+    }
+
     #[test]
     fn test_compression_roundtrip() {
         let config = EngineConfig {

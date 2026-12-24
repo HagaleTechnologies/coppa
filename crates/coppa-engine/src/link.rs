@@ -67,6 +67,7 @@ pub use coppa_protocol::floor_controller::LinkPhyMode;
 use coppa_protocol::floor_controller::{self as floor_policy, FloorController};
 
 use coppa_protocol::arq::{self, ArqConfig, ArqRx, ArqTx};
+use coppa_protocol::floor_fragments::{self, Identity, Receive};
 use coppa_protocol::mac::{Callsign, MacFrameType, MacPdu};
 use coppa_protocol::session::{self, LinkCapabilities, Session};
 use coppa_protocol::transport::{TransportPdu, TransportType, TRANSPORT_HEADER_SIZE};
@@ -254,6 +255,10 @@ enum FrameKind {
     Ack,
     Data,
     Control,
+    /// A floor fragment of the in-flight segment this link sends (COP-222).
+    Fragment,
+    /// This link's progress reply to a peer's floor fragment.
+    FragmentAck,
 }
 
 #[derive(Debug)]
@@ -308,6 +313,13 @@ pub struct Link {
     data_keyed_at: Option<Instant>,
     /// When the last frame was decoded (any station's).
     last_decode: Option<Instant>,
+    /// The floor fragment exchange carrying the in-flight segment, if any.
+    fragment_tx: Option<floor_fragments::Tx>,
+    /// Reassembly of the peer's floor fragments.
+    fragment_rx: floor_fragments::Rx,
+    /// The last delivered segment's transport PDU, so a fragment of it from
+    /// a peer that missed our ACK gets the ordinary ACK again.
+    last_delivered_fragment: Option<(Identity, Vec<u8>)>,
     frames_tx: u64,
     frames_rx: u64,
 }
@@ -352,6 +364,9 @@ impl Link {
             awaiting_first_ack: false,
             data_keyed_at: None,
             last_decode: None,
+            fragment_tx: None,
+            fragment_rx: floor_fragments::Rx::default(),
+            last_delivered_fragment: None,
             frames_tx: 0,
             frames_rx: 0,
         })
@@ -501,6 +516,15 @@ impl Link {
             .is_some_and(|caps| caps.robust_floor)
     }
 
+    /// Whether the session negotiated both the floor (bit 6) and floor
+    /// fragments (bit 7).
+    fn fragments_negotiated(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.negotiated.as_ref())
+            .is_some_and(|caps| caps.robust_floor && caps.floor_fragments)
+    }
+
     /// The peer's callsign while a session exists.
     pub fn remote(&self) -> Option<&str> {
         self.session.as_ref().map(|s| s.remote.as_str())
@@ -543,6 +567,10 @@ impl Link {
             ssid,
             LinkCapabilities {
                 robust_floor: self.config.robust_floor,
+                // Bit 7 follows bit 6, as coppad's `local_link_caps` does: a
+                // segment cut at the OFDM budget can then fall back to the
+                // floor as fragments (COP-293).
+                floor_fragments: self.config.robust_floor,
                 ..Default::default()
             },
             now,
@@ -561,6 +589,9 @@ impl Link {
         self.req_keyed_at = None;
         self.awaiting_first_ack = false;
         self.data_keyed_at = None;
+        self.fragment_tx = None;
+        self.fragment_rx.reset();
+        self.last_delivered_fragment = None;
     }
 
     fn start_arq(&mut self) {
@@ -651,8 +682,10 @@ impl Link {
         };
         let bytes = session_ack_frame(session, &arq.rx);
         // One ACK covers everything received, so a newer one replaces any
-        // ACK still waiting for the channel.
-        self.queue.retain(|f| f.kind != FrameKind::Ack);
+        // ACK still waiting for the channel, and supersedes a fragment
+        // progress reply.
+        self.queue
+            .retain(|f| !matches!(f.kind, FrameKind::Ack | FrameKind::FragmentAck));
         self.queue.push_back(QueuedFrame {
             kind: FrameKind::Ack,
             mode: None,
@@ -686,7 +719,13 @@ impl Link {
         for (payload, mode) in frames {
             self.frames_rx += 1;
             self.last_decode = Some(now);
-            let Ok(pdu) = MacPdu::from_bytes(&payload) else {
+            // Only the floor waveform carries fragment frame types.
+            let parsed = if mode == LinkPhyMode::Floor {
+                MacPdu::from_floor_bytes(&payload)
+            } else {
+                MacPdu::from_bytes(&payload)
+            };
+            let Ok(pdu) = parsed else {
                 continue;
             };
             if pdu.dest != self.local {
@@ -736,6 +775,12 @@ impl Link {
                         })
                 }
                 MacFrameType::Keepalive | MacFrameType::Disconnect => from_peer,
+                MacFrameType::FloorFragment | MacFrameType::FloorFragmentAck => {
+                    from_peer
+                        && connected
+                        && mode == LinkPhyMode::Floor
+                        && self.fragments_negotiated()
+                }
                 _ => false,
             };
             if !valid {
@@ -823,16 +868,22 @@ impl Link {
                 let segment = TransportPdu::from_bytes(&pdu.payload)
                     .ok()
                     .filter(|t| t.transport_type == TransportType::Reliable);
-                if let (Some(segment), Some(arq)) = (segment, self.arq.as_mut()) {
+                if let Some(segment) = segment.filter(|_| self.arq.is_some()) {
                     if let Some(mode) = self.rx_mode {
                         self.floor.received(mode);
                     }
-                    for (_seq, data) in arq.rx.receive(segment.seq_num, segment.payload) {
-                        self.received.extend(data);
-                    }
-                    // Built after `receive`, so a duplicate is re-ACKed too.
-                    self.queue_ack();
+                    self.deliver_segment(segment, &pdu.payload);
                 }
+            }
+            MacFrameType::FloorFragment
+                if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
+            {
+                self.on_floor_fragment(&pdu);
+            }
+            MacFrameType::FloorFragmentAck
+                if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
+            {
+                self.on_floor_fragment_ack(&pdu, now);
             }
             MacFrameType::Ack
                 if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
@@ -855,6 +906,155 @@ impl Link {
                 s.touch(now);
             }
         }
+    }
+
+    /// Deliver one reliable segment through ARQ and queue the ACK. `transport`
+    /// is the segment's transport PDU as received (or reassembled), kept so a
+    /// floor fragment of it from a peer that missed the ACK is re-ACKed.
+    fn deliver_segment(&mut self, segment: TransportPdu, transport: &[u8]) {
+        let Some(arq) = self.arq.as_mut() else {
+            return;
+        };
+        let seq = segment.seq_num;
+        let mut released = false;
+        for (_seq, data) in arq.rx.receive(seq, segment.payload) {
+            self.received.extend(data);
+            released = true;
+        }
+        if released {
+            self.fragment_rx.reset();
+            self.last_delivered_fragment =
+                Identity::new(transport, seq).map(|id| (id, transport.to_vec()));
+        }
+        // Built after `receive`, so a duplicate is re-ACKed too.
+        self.queue_ack();
+    }
+
+    /// A peer's floor fragment (COP-222), as coppad's `handle_floor_fragment`.
+    fn on_floor_fragment(&mut self, pdu: &MacPdu) {
+        let Some((id, index, bytes)) = Identity::parse(&pdu.payload) else {
+            return;
+        };
+        let Some(expected) = self.arq.as_ref().map(|a| a.rx.recv_base()) else {
+            return;
+        };
+        // A fragment of the segment delivered last: the peer missed our ACK.
+        let delivered = id.seq == expected.wrapping_sub(1)
+            && id.expected(index) == Some(bytes.len())
+            && self
+                .last_delivered_fragment
+                .as_ref()
+                .is_some_and(|(last, data)| {
+                    let start = index as usize * floor_fragments::CHUNK;
+                    *last == id && data.get(start..start + bytes.len()) == Some(bytes)
+                });
+        if delivered {
+            self.floor.received(LinkPhyMode::Floor);
+            self.queue_ack();
+            return;
+        }
+        match self.fragment_rx.push(id, index, bytes, expected) {
+            Receive::Ignore => {}
+            Receive::Progress(next) => {
+                self.floor.received(LinkPhyMode::Floor);
+                let Some(session) = self.session.as_ref() else {
+                    return;
+                };
+                let bytes = MacPdu::new(
+                    MacFrameType::FloorFragmentAck,
+                    session.remote.clone(),
+                    session.local.clone(),
+                    session.ssid,
+                    id.header(next),
+                )
+                .to_bytes();
+                self.queue.retain(|f| f.kind != FrameKind::FragmentAck);
+                self.queue.push_back(QueuedFrame {
+                    kind: FrameKind::FragmentAck,
+                    mode: Some(LinkPhyMode::Floor),
+                    bytes,
+                });
+            }
+            Receive::Complete(segment) => {
+                self.floor.received(LinkPhyMode::Floor);
+                let transport = segment.to_bytes();
+                self.deliver_segment(segment, &transport);
+            }
+        }
+    }
+
+    /// The peer's progress reply to our floor fragment, as coppad's
+    /// `handle_floor_fragment_ack`. It does not retire the slot, so the
+    /// controller's acknowledged count is left alone.
+    fn on_floor_fragment_ack(&mut self, pdu: &MacPdu, now: Instant) {
+        let Some((id, next, rest)) = Identity::parse(&pdu.payload) else {
+            return;
+        };
+        let Some(tx) = self.fragment_tx.as_mut() else {
+            return;
+        };
+        let advances = next == tx.index.saturating_add(1) && (next as usize) < id.count();
+        let restarts = next == 0 && tx.index > 0;
+        if !rest.is_empty() || !tx.keyed || id != tx.id || !(advances || restarts) {
+            return;
+        }
+        tx.index = next;
+        tx.keyed = false;
+        tx.failed_exchanges = 0;
+        if restarts {
+            if let Some(arq) = self.arq.as_mut() {
+                let _ = arq.tx.mark_retransmitted(id.seq, now);
+            }
+        }
+        self.floor.received(LinkPhyMode::Floor);
+        self.queue_fragment();
+    }
+
+    /// The frame carrying the current fragment of the exchange.
+    fn fragment_frame(&self) -> Option<QueuedFrame> {
+        let tx = self.fragment_tx.as_ref()?;
+        let session = self.session.as_ref()?;
+        Some(QueuedFrame {
+            kind: FrameKind::Fragment,
+            mode: Some(LinkPhyMode::Floor),
+            bytes: MacPdu::new(
+                MacFrameType::FloorFragment,
+                session.remote.clone(),
+                session.local.clone(),
+                session.ssid,
+                tx.frame_payload(),
+            )
+            .to_bytes(),
+        })
+    }
+
+    /// Queue the current fragment, replacing any older one still waiting.
+    fn queue_fragment(&mut self) {
+        self.queue.retain(|f| f.kind != FrameKind::Fragment);
+        if let Some(frame) = self.fragment_frame() {
+            self.queue.push_back(frame);
+        }
+    }
+
+    /// Start a fragment exchange for the plain data frame `bytes`, too large
+    /// for one floor frame. `None` when bit 7 was not negotiated or the
+    /// segment is outside the fragmentable range.
+    fn start_fragments(&mut self, bytes: &[u8], now: Instant) -> Option<QueuedFrame> {
+        if !self.fragments_negotiated() {
+            return None;
+        }
+        let transport = MacPdu::from_bytes(bytes).ok()?.payload;
+        let seq = TransportPdu::from_bytes(&transport).ok()?.seq_num;
+        let id = Identity::new(&transport, seq)?;
+        self.fragment_tx = Some(floor_fragments::Tx {
+            id,
+            data: transport,
+            index: 0,
+            deadline: now,
+            keyed: false,
+            failed_exchanges: 0,
+        });
+        self.fragment_frame()
     }
 
     fn on_connect_req(&mut self, pdu: &MacPdu, from_peer: bool, now: Instant) {
@@ -909,9 +1109,11 @@ impl Link {
         }
         if arq.tx.in_flight() == 0 {
             self.data_keyed_at = None;
+            self.fragment_tx = None;
             // Retransmissions queued behind a turnaround hold are now stale;
             // keying them would only waste half-duplex airtime.
-            self.queue.retain(|f| f.kind != FrameKind::Data);
+            self.queue
+                .retain(|f| !matches!(f.kind, FrameKind::Data | FrameKind::Fragment));
         }
         if self.awaiting_first_ack && arq.tx.in_flight() < before {
             self.awaiting_first_ack = false;
@@ -1017,6 +1219,7 @@ impl Link {
         }
         if self.phase == Phase::Connected
             && self.queue.is_empty()
+            && self.fragment_tx.is_none()
             && self
                 .session
                 .as_ref()
@@ -1034,6 +1237,41 @@ impl Link {
     }
 
     fn run_retransmits(&mut self, now: Instant) {
+        if let Some(tx) = self.fragment_tx.as_ref() {
+            if self.floor.mode(self.core.speed_level()) != LinkPhyMode::Floor {
+                // The controller left the floor: the slot's next retry
+                // follows it (coppad stops the exchange the same way).
+                self.fragment_tx = None;
+                self.queue.retain(|f| f.kind != FrameKind::Fragment);
+            } else {
+                // The exchange owns the slot: its RTO neither fires nor backs
+                // off until the exchange ends.
+                let queued = self.queue.iter().any(|f| f.kind == FrameKind::Fragment);
+                if tx.keyed && now >= tx.deadline && !queued {
+                    let seq = tx.id.seq;
+                    if self.arq.as_ref().is_some_and(|a| a.tx.is_failed(seq)) {
+                        self.end_session(DisconnectReason::RetriesExhausted, now, true);
+                    } else {
+                        // As before a Data retry: an answerer that missed the
+                        // CONNECT_CFM is still Accepting and drops fragments.
+                        if self.awaiting_first_ack {
+                            if let Some(cfm) =
+                                self.session.as_ref().and_then(|s| s.last_cfm.as_ref())
+                            {
+                                let bytes = cfm.to_bytes();
+                                self.queue.push_back(QueuedFrame {
+                                    kind: FrameKind::Control,
+                                    mode: None,
+                                    bytes,
+                                });
+                            }
+                        }
+                        self.queue_fragment();
+                    }
+                }
+                return;
+            }
+        }
         let Some(arq) = self.arq.as_mut() else {
             return;
         };
@@ -1150,9 +1388,27 @@ impl Link {
 
     /// Encode and start transmitting `frame`. Returns whether it was keyed.
     fn key(&mut self, frame: QueuedFrame, now: Instant) -> bool {
-        let mode = frame
+        if frame.kind == FrameKind::Fragment && self.fragment_tx.is_none() {
+            // A stale fragment of an exchange that already ended.
+            return false;
+        }
+        let mut mode = frame
             .mode
             .unwrap_or_else(|| self.floor.mode(self.core.speed_level()));
+        if frame.kind == FrameKind::Data
+            && mode == LinkPhyMode::Floor
+            && frame.bytes.len() > coppa_protocol::modem::floor::MAX_PAYLOAD
+        {
+            // A segment cut at the OFDM budget is in flight on the floor:
+            // carry it as fragments under its sequence (COP-222), or, when
+            // the peer cannot reassemble them, retry it on OFDM.
+            if let Some(fragment) = self.start_fragments(&frame.bytes, now) {
+                return self.key(fragment, now);
+            }
+            mode = LinkPhyMode::Ofdm {
+                level: self.core.speed_level(),
+            };
+        }
         let encoded = match mode {
             LinkPhyMode::Floor => {
                 self.core
@@ -1194,7 +1450,30 @@ impl Link {
                             }
                         }
                     }
-                    FrameKind::Ack | FrameKind::Control => {}
+                    FrameKind::Fragment => {
+                        let window = floor_policy::floor_rto_floor(self.config.turnaround);
+                        if let Some(tx) = self.fragment_tx.as_mut() {
+                            // The retransmission the first fragment replaces
+                            // was already counted when it was queued.
+                            let retry = tx.keyed;
+                            tx.failed_exchanges = if tx.keyed {
+                                tx.failed_exchanges.saturating_add(1)
+                            } else {
+                                0
+                            };
+                            tx.keyed = true;
+                            let backoff = window.saturating_mul(1 << tx.failed_exchanges.min(2));
+                            tx.deadline = now + backoff.min(Duration::from_secs(60)).max(window);
+                            let seq = tx.id.seq;
+                            self.data_keyed_at = Some(now);
+                            if retry {
+                                if let Some(arq) = self.arq.as_mut() {
+                                    let _ = arq.tx.mark_retransmitted(seq, now);
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::Ack | FrameKind::Control | FrameKind::FragmentAck => {}
                 }
                 true
             }
@@ -1213,8 +1492,18 @@ impl Link {
     /// speed level, framed with `seq`. A private copy of the single-codeword
     /// algorithm in `coppa_daemon::tx_chunker::next_chunk_len`; unify after
     /// COP-110 (PR #204) lands.
+    ///
+    /// While a floor session is on the floor or probing, the segment is cut
+    /// so its plain MAC PDU fits one floor frame and its encoded payload one
+    /// level-1 codeword. Otherwise it is cut at the speed level's budget, and
+    /// a larger segment in flight at fallback travels as floor fragments
+    /// (COP-293, as coppad does). A session without bit 7 keeps the floor cut
+    /// throughout, because nothing else can carry an oversized segment on
+    /// the floor.
     fn fit_chunk_len(&self, seq: u8) -> usize {
-        let floor_limit = if self.floor_negotiated() {
+        let floor_cut =
+            self.floor_negotiated() && (self.floor.floor_active() || !self.fragments_negotiated());
+        let floor_limit = if floor_cut {
             let negotiated = self
                 .session
                 .as_ref()
@@ -1226,7 +1515,7 @@ impl Link {
         };
         // Floor-capable segments can be retransmitted on a level-1 recovery
         // probe. Bound both the raw floor PDU and its compressed OFDM payload.
-        let level = if self.floor_negotiated() {
+        let level = if floor_cut {
             1
         } else {
             self.core.speed_level()

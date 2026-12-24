@@ -45,7 +45,6 @@ use crate::audio_output::{
 use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
 use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
-use crate::session_fragments::{self, Identity, Receive};
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
 #[cfg(feature = "ardop")]
@@ -53,6 +52,7 @@ use coppa_host::ardop::{
     queue_response as queue_ardop_response, ArdopCommand, ArdopResponse, Queued as ArdopQueued,
     COMMAND_QUEUE_DEPTH as ARDOP_COMMAND_QUEUE_DEPTH,
 };
+use coppa_protocol::floor_fragments::{self as session_fragments, Identity, Receive};
 use coppa_protocol::outer_code::{
     harq_key, max_segment_len, InsertOutcome, OuterBlockRx, OuterPacket,
 };
@@ -31117,6 +31117,49 @@ mod tests {
                 config.engine.callsign = callsign.to_string();
                 config.radio.ptt_pre_delay_ms = 0;
                 config.radio.ptt_tail_delay_ms = 0;
+                Self::from_config(
+                    config,
+                    seed,
+                    direction,
+                    reference_power,
+                    Some(SnrProfile::constant(snr_db)),
+                )
+            }
+
+            /// COP-294: a `VHF_FAST` station whose receive cable adds
+            /// Gaussian noise of RMS `noise_rms` (full scale 1.0). At 0 dB
+            /// the channel's noise standard deviation is
+            /// `sqrt(reference * (fs / 2) / HF_NOISE_BW_HZ)`, so this
+            /// reference power makes it exactly `noise_rms`.
+            fn vhf_fast(callsign: &str, seed: u64, direction: u8, noise_rms: f32) -> Self {
+                let mut config = DaemonConfig::default();
+                config.engine.callsign = callsign.to_string();
+                config.engine.profile = "VHF_FAST".into();
+                // COP-40: a wideband (VHF) profile needs a frequency source.
+                config.radio.band = Some("2m".into());
+                config.radio.ptt_pre_delay_ms = 0;
+                config.radio.ptt_tail_delay_ms = 0;
+                let reference_power =
+                    noise_rms * noise_rms * coppa_channel::HF_NOISE_BW_HZ / (SAMPLE_RATE / 2.0);
+                Self::from_config(
+                    config,
+                    seed,
+                    direction,
+                    reference_power,
+                    Some(SnrProfile::constant(0.0)),
+                )
+            }
+
+            /// The rings and channel shared by every station builder: an
+            /// `EventLoop` on `config`, listening, with its audio rings and
+            /// this station's transmit-direction channel.
+            fn from_config(
+                config: DaemonConfig,
+                seed: u64,
+                direction: u8,
+                reference_power: f32,
+                snr: Option<SnrProfile>,
+            ) -> Self {
                 let mut station = EventLoop::new(config).unwrap();
                 station.listening = true;
                 let (out_producer, air_out) = coppa_audio::audio_ring(8_000_000);
@@ -31126,7 +31169,7 @@ mod tests {
                 let channel = PersistentChannel::new(
                     SAMPLE_RATE,
                     None,
-                    Some(SnrProfile::constant(snr_db)),
+                    snr,
                     reference_power,
                     seed,
                     direction,
@@ -31957,6 +32000,160 @@ mod tests {
                     out.extend_from_slice(&data);
                 }
             }
+        }
+
+        /// What one COP-294 `VHF_FAST` transfer produced.
+        struct VhfTransfer {
+            /// Bytes B's host received.
+            delivered: Vec<u8>,
+            /// Bytes A's host wrote.
+            payload: Vec<u8>,
+            /// Each station's `phy_tx` at every key-up (A, then B).
+            key_ups: [Vec<Option<LinkPhyMode>>; 2],
+            /// Whether each station's floor controller was ever active.
+            floor_ever: [bool; 2],
+        }
+
+        /// COP-294 scenario 2: two `VHF_FAST` daemons on a cable with
+        /// Gaussian noise of RMS 0.003 (-50.5 dBFS). After `lead_in` of idle
+        /// audio, A dials B; once both ends confirm, A's host writes 3000
+        /// incompressible bytes. Runs until B's host has them all and A has
+        /// nothing in flight, or 60 s of virtual time after the dial. The
+        /// paused clock runs ahead of audio time during turnaround awaits, so
+        /// it only bounds the run and never measures stream position.
+        async fn vhf_fast_transfer(lead_in: Duration) -> VhfTransfer {
+            const NOISE_RMS: f32 = 0.003;
+            const WRITE_LEN: usize = 3000;
+            let mut a = FloorStation::vhf_fast("VK3ABC", SEED_BASE, 0, NOISE_RMS);
+            let mut b = FloorStation::vhf_fast("W1AW", SEED_BASE, 1, NOISE_RMS);
+            let (host_tx, mut b_host) = mpsc::unbounded_channel();
+            b.station.set_response_tx(host_tx);
+            let mut x = 0x2545_f491_u32 ^ SEED_BASE as u32;
+            let payload: Vec<u8> = (0..WRITE_LEN)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            let start = tokio::time::Instant::now();
+            let mut clock = PairClock::new(start);
+            let (mut tx_a, mut tx_b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            while start.elapsed() < lead_in {
+                step_pair(&mut a, &mut b, &mut clock, &mut tx_a, &mut tx_b, false).await;
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            let mut generations = [a.station.tx_generation, b.station.tx_generation];
+            let mut key_ups: [Vec<Option<LinkPhyMode>>; 2] = [Vec::new(), Vec::new()];
+            let mut floor_ever = [false, false];
+            let mut record = |a: &FloorStation, b: &FloorStation| {
+                for (k, station) in [&a.station, &b.station].into_iter().enumerate() {
+                    if station.tx_generation != generations[k] {
+                        generations[k] = station.tx_generation;
+                        key_ups[k].push(station.phy_tx);
+                    }
+                    floor_ever[k] |= station.floor.floor_active();
+                }
+            };
+            dial(&mut a.station).await;
+            record(&a, &b);
+            let dialed = tokio::time::Instant::now();
+            let mut connected = false;
+            let mut delivered = Vec::new();
+            while dialed.elapsed() < Duration::from_secs(60) {
+                step_stations(&mut a, &mut b, &mut clock).await;
+                record(&a, &b);
+                move_block(&mut a, &mut b, &mut tx_a, &mut tx_b, false);
+                if !connected && both_confirmed(&a.station, &b.station, "W1AW", "VK3ABC") {
+                    connected = true;
+                    a.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: payload.clone(),
+                        })
+                        .await;
+                    record(&a, &b);
+                }
+                drain_host_data(&mut b_host, &mut delivered);
+                if delivered.len() >= WRITE_LEN
+                    && a.station
+                        .session_link
+                        .as_ref()
+                        .is_some_and(|l| l.tx.in_flight() == 0 && !l.has_backlog())
+                {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            let floor_key_ups = key_ups
+                .iter()
+                .map(|k| k.iter().filter(|m| **m == Some(LinkPhyMode::Floor)).count())
+                .collect::<Vec<_>>();
+            println!(
+                "COP-294 VHF_FAST lead-in {:?}: connected={connected} delivered {} of {} \
+                 at {:.1} s after the dial, floor key-ups {floor_key_ups:?}, \
+                 key-ups A {} B {}, floor ever {floor_ever:?}",
+                lead_in,
+                delivered.len(),
+                WRITE_LEN,
+                dialed.elapsed().as_secs_f32(),
+                key_ups[0].len(),
+                key_ups[1].len(),
+            );
+            VhfTransfer {
+                delivered,
+                payload,
+                key_ups,
+                floor_ever,
+            }
+        }
+
+        /// The COP-294 scenario 2 assertions: every byte arrives, every
+        /// key-up of both stations is OFDM, and neither floor controller was
+        /// ever active.
+        fn assert_vhf_transfer_on_ofdm(t: &VhfTransfer) {
+            assert_eq!(
+                t.delivered.len(),
+                t.payload.len(),
+                "B's host got {} of {} bytes; key-ups {:?}",
+                t.delivered.len(),
+                t.payload.len(),
+                t.key_ups
+            );
+            assert_eq!(t.delivered, t.payload, "B's host got the write in order");
+            for (name, keys) in ["A", "B"].into_iter().zip(&t.key_ups) {
+                assert!(!keys.is_empty(), "{name} keyed at least once");
+                assert!(
+                    keys.iter()
+                        .all(|m| matches!(m, Some(LinkPhyMode::Ofdm { .. }))),
+                    "every key-up of {name} is OFDM: {keys:?}"
+                );
+            }
+            assert_eq!(
+                t.floor_ever,
+                [false, false],
+                "neither station used the floor"
+            );
+        }
+
+        /// COP-294 AC2: after 5 s of idle noise, a strong-signal `VHF_FAST`
+        /// session moves 3000 bytes on OFDM with no floor frame. Before
+        /// COP-294 the long-lived receivers dropped about half the clean
+        /// frames and both stations fell back to the floor.
+        #[tokio::test(start_paused = true)]
+        async fn vhf_fast_pair_moves_3000_bytes_on_ofdm_after_idle_lead_in() {
+            let t = vhf_fast_transfer(Duration::from_secs(5)).await;
+            assert_vhf_transfer_on_ofdm(&t);
+        }
+
+        /// COP-294 AC2: the same transfer with no idle lead-in.
+        #[tokio::test(start_paused = true)]
+        async fn vhf_fast_pair_moves_3000_bytes_on_ofdm_from_a_fresh_start() {
+            let t = vhf_fast_transfer(Duration::ZERO).await;
+            assert_vhf_transfer_on_ofdm(&t);
         }
 
         async fn cop222_probe_then_fade(write_len: usize, horizon: u64) {

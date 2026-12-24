@@ -363,3 +363,48 @@ fn record_production_floor_development_sweeps() {
         fs::write(root.join("metadata.txt"), metadata).unwrap();
     }
 }
+
+/// COP-286: the floor receiver's bank and stream were rewritten for CPU cost.
+/// These 12 locked COP-191 trials (seeds of `FINAL_SWEEP_SEED_BASE`, 200
+/// trials per point) must keep the outcomes the unmodified receiver gave
+/// them, on both receive paths. Poor at -8 dB (grid point 2) mixes delivered
+/// and failed trials; AWGN at -12 dB (grid point 0) is the weakest AWGN point.
+/// The binding parity proof is the full locked sweep diff (BENCHMARKS.md).
+#[test]
+fn locked_floor_trials_keep_their_outcomes() {
+    use coppa_bench::floor_sweep::{
+        attempt_seed, floor_attempt, AttemptOutcome, RxPath, SweepChannel, FINAL_SWEEP_SEED_BASE,
+    };
+    let frame = coppa_protocol::modem::floor::FloorFrame::new();
+    let paths = [RxPath::Batch, RxPath::Streaming];
+    let mut got: Vec<(SweepChannel, usize, [AttemptOutcome; 2])> = Vec::new();
+    for (channel, point, snr, trials) in [
+        (SweepChannel::Poor, 2, -8.0, 0..8),
+        (SweepChannel::Awgn, 0, -12.0, 0..4),
+    ] {
+        for trial in trials {
+            let seed = attempt_seed(FINAL_SWEEP_SEED_BASE, point, 200, trial);
+            let (outcomes, _) = floor_attempt(&frame, channel, &paths, snr, seed).unwrap();
+            got.push((channel, trial, [outcomes[0], outcomes[1]]));
+        }
+    }
+    // Frozen from the unmodified receiver at 1858f88 (COP-286 Phase 1).
+    use coppa_bench::floor_sweep::SyncCause::{HeaderDecode, NoDetection};
+    use AttemptOutcome::{Delivered, SyncFailed};
+    use SweepChannel::{Awgn, Poor};
+    let expected = [
+        (Poor, 0, [SyncFailed(HeaderDecode), SyncFailed(NoDetection)]),
+        (Poor, 1, [Delivered, Delivered]),
+        (Poor, 2, [Delivered, Delivered]),
+        (Poor, 3, [Delivered, Delivered]),
+        (Poor, 4, [Delivered, Delivered]),
+        (Poor, 5, [Delivered, Delivered]),
+        (Poor, 6, [Delivered, Delivered]),
+        (Poor, 7, [Delivered, Delivered]),
+        (Awgn, 0, [Delivered, Delivered]),
+        (Awgn, 1, [Delivered, Delivered]),
+        (Awgn, 2, [Delivered, Delivered]),
+        (Awgn, 3, [Delivered, Delivered]),
+    ];
+    assert_eq!(got, expected);
+}

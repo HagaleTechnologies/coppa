@@ -11,7 +11,10 @@
 //! spanning ±150 Hz in 25 Hz steps, decodes the repeated header jointly over
 //! its legal length/CRC combinations (COP-189's repair), and delivers only
 //! CRC-validated PDUs, never unchecked bits. [`FloorStream`] wraps the same
-//! receiver as a continuous detector with bounded audio retention.
+//! receiver as a continuous detector with bounded audio retention. It keeps
+//! the matched-filter block results and energy rows across calls, so each
+//! sample is correlated once and a once-per-second decode scores the cached
+//! rows instead of re-running the bank over the whole window (COP-286).
 //!
 //! This framing is a separate air format from the OFDM speed ladder: it
 //! changes no version-1 constant, vector or serializer. Both session
@@ -22,7 +25,9 @@
 
 use crate::fec::ldpc::rate_match::{rate_dematch, rate_match};
 use crate::fec::ldpc::NrLdpc;
-use coppa_codec::floor::{FloorFsk, HOP, SAMPLE_RATE, SYMBOL_SAMPLES};
+use coppa_codec::floor::{
+    BlockPartial, FloorFsk, BLOCKS_PER_SYMBOL, HOP, SAMPLE_RATE, SEARCH_BINS, SYMBOL_SAMPLES,
+};
 use coppa_codec::ofdm::coppa_modem::TX_PEAK;
 use crc::{Crc, CRC_16_IBM_SDLC, CRC_32_ISO_HDLC};
 
@@ -162,15 +167,29 @@ impl FloorFrame {
             return Err(FloorError::Acquisition);
         }
         let bank = self.fsk.energies(audio);
+        self.receive_rows(&bank, min_start, &mut Vec::new())
+    }
+
+    /// Everything after the matched-filter bank: try each CFO hypothesis on
+    /// the energy `rows` of one window. `row_sums` is reusable scratch for
+    /// the per-hypothesis 16-tone row sums.
+    fn receive_rows(
+        &self,
+        rows: &[[f32; SEARCH_BINS]],
+        min_start: usize,
+        row_sums: &mut Vec<f32>,
+    ) -> Result<(Vec<u8>, usize), FloorError> {
         let mut deepest = FloorError::Acquisition;
-        // Reuse the same matched-filter bank across hypotheses. Only a single
-        // 16-tone energy view is allocated at a time. Zero CFO is tried first.
+        // Reuse the same matched-filter bank across hypotheses. Each
+        // hypothesis reads its 16 tones out of the 43 bins in place; only
+        // the row sums are materialized. Zero CFO is tried first.
         for offset in CFO_HYPOTHESES {
-            let energy: Vec<[f32; 16]> = bank
-                .iter()
-                .map(|row| std::array::from_fn(|tone| row[offset + 2 * tone]))
-                .collect();
-            match self.receive_energies(&energy, min_start) {
+            row_sums.clear();
+            row_sums.extend(
+                rows.iter()
+                    .map(|row| tone_view(row, offset).iter().sum::<f32>()),
+            );
+            match self.receive_hypothesis(rows, offset, row_sums, min_start) {
                 Ok(frame) => return Ok(frame),
                 Err(FloorError::Payload) => deepest = FloorError::Payload,
                 Err(FloorError::Header) if deepest == FloorError::Acquisition => {
@@ -182,14 +201,16 @@ impl FloorFrame {
         Err(deepest)
     }
 
-    fn receive_energies(
+    fn receive_hypothesis(
         &self,
-        energy: &[[f32; 16]],
+        rows: &[[f32; SEARCH_BINS]],
+        offset: usize,
+        row_sums: &[f32],
         min_start: usize,
     ) -> Result<(Vec<u8>, usize), FloorError> {
         let stride = SYMBOL_SAMPLES / HOP;
         let mut candidates = Vec::new();
-        for start in 0..energy.len().saturating_sub((SYNC.len() - 1) * stride) {
+        for start in 0..rows.len().saturating_sub((SYNC.len() - 1) * stride) {
             if start * HOP < min_start {
                 continue;
             }
@@ -197,8 +218,8 @@ impl FloorFrame {
                 .iter()
                 .enumerate()
                 .map(|(i, &tone)| {
-                    let row = energy[start + i * stride];
-                    row[tone] / row.iter().sum::<f32>().max(1e-20)
+                    let row = start + i * stride;
+                    rows[row][offset + 2 * tone] / row_sums[row].max(1e-20)
                 })
                 .sum::<f32>()
                 / SYNC.len() as f32;
@@ -224,20 +245,22 @@ impl FloorFrame {
                 error = FloorError::Header;
             }
             let base = start + SYNC.len() * stride;
-            if base + (HEADER_SYMBOLS - 1) * stride >= energy.len() {
+            if base + (HEADER_SYMBOLS - 1) * stride >= rows.len() {
                 continue;
             }
-            let Some(header) = decode_header(energy, base, stride) else {
+            let observed: [[f32; 16]; HEADER_SYMBOLS] =
+                std::array::from_fn(|i| tone_view(&rows[base + i * stride], offset));
+            let Some(header) = decode_header(&observed, 0, 1) else {
                 continue;
             };
             error = FloorError::Payload;
             let base = base + HEADER_SYMBOLS * stride;
-            if base + (E / 4 - 1) * stride >= energy.len() {
+            if base + (E / 4 - 1) * stride >= rows.len() {
                 continue;
             }
             let mut soft = vec![0.0; E];
             for symbol in 0..E / 4 {
-                let row = energy[base + symbol * stride];
+                let row = tone_view(&rows[base + symbol * stride], offset);
                 let scale = row.iter().sum::<f32>().max(1e-20) / 16.0;
                 for bit in 0..4 {
                     let mut zero = 0.0f32;
@@ -291,10 +314,22 @@ impl FloorFrame {
 /// independently of caller chunking. Retain at most [`CAPTURE_LIMIT`]
 /// samples of audio and try at most 16 separated sync candidates per CFO
 /// hypothesis, with 13 hypotheses spanning ±150 Hz in 25 Hz steps.
+///
+/// The matched-filter bank is maintained incrementally (COP-286): every
+/// `HOP` samples adds one block result and, once a symbol of blocks exists,
+/// one energy row. A decode scores the cached rows of the retained window,
+/// which are bit-identical to [`FloorFsk::energies`] over the same window,
+/// so the per-second bank work is only the newest second of audio.
 #[derive(Debug, Default)]
 pub struct FloorStream {
     frame: FloorFrame,
     audio: Vec<f32>,
+    /// One block result per complete `HOP` of `audio`, window-aligned.
+    partials: Vec<BlockPartial>,
+    /// One energy row per `BLOCKS_PER_SYMBOL` consecutive `partials`.
+    rows: Vec<[f32; SEARCH_BINS]>,
+    /// Reusable per-hypothesis row-sum scratch for the decode.
+    row_sums: Vec<f32>,
     pending: usize,
     consumed: u64,
     delivered_until: u64,
@@ -312,11 +347,28 @@ impl FloorStream {
             self.consumed += 1;
             if !sample.is_finite() {
                 self.audio.clear();
+                self.partials.clear();
+                self.rows.clear();
                 self.pending = 0;
                 continue;
             }
             self.audio.push(sample);
             self.pending += 1;
+            if self.audio.len() % HOP == 0 {
+                // Window-relative block index: drains remove whole template
+                // periods, so every cached block keeps its template phase.
+                let index = self.audio.len() / HOP - 1;
+                let partial = self
+                    .frame
+                    .fsk
+                    .block_partial(&self.audio[index * HOP..], index);
+                self.partials.push(partial);
+                if self.partials.len() >= BLOCKS_PER_SYMBOL {
+                    let first = self.partials.len() - BLOCKS_PER_SYMBOL;
+                    self.rows
+                        .push(FloorFsk::row_from_partials(&self.partials[first..]));
+                }
+            }
             if self.pending < SAMPLE_RATE {
                 continue;
             }
@@ -329,14 +381,22 @@ impl FloorStream {
                     .delivered_until
                     .saturating_sub(SYMBOL_SAMPLES as u64)
                     .saturating_sub(origin) as usize;
-                if let Ok((payload, end)) = self.frame.receive_after(&self.audio, min_start) {
+                if let Ok((payload, end)) =
+                    self.frame
+                        .receive_rows(&self.rows, min_start, &mut self.row_sums)
+                {
                     self.delivered_until = origin + end as u64;
                     delivered.push(payload);
                 }
             }
             // Leave space for the next one-second block without exceeding the cap.
             let excess = self.audio.len().saturating_sub(CAPTURE_LIMIT - SAMPLE_RATE);
+            // A decode boundary falls every SAMPLE_RATE samples of history, so
+            // the excess is whole seconds: whole hops and template periods.
+            debug_assert_eq!(excess % HOP, 0);
             self.audio.drain(..excess);
+            self.partials.drain(..excess / HOP);
+            self.rows.drain(..excess / HOP);
         }
         delivered
     }
@@ -352,6 +412,11 @@ impl FloorStream {
     pub fn decode_attempts(&self) -> u64 {
         self.attempts
     }
+}
+
+/// The 16 tone energies of `row` under the CFO hypothesis at bin `offset`.
+fn tone_view(row: &[f32; SEARCH_BINS], offset: usize) -> [f32; 16] {
+    std::array::from_fn(|tone| row[offset + 2 * tone])
 }
 
 /// Build the 4-byte header: version, length, CRC16 over the first two bytes.
