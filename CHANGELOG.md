@@ -16,7 +16,6 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
-<<<<<<< HEAD
 - COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends
   a payload raw when the compression envelope would not shrink it. A payload
   whose first byte is `0xFE` still gets the envelope, so a receiver cannot
@@ -32,7 +31,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   the envelope shrank. Stations must still share a profile; COP-300 tracks
   the fix. SPEC §15.5 states the sender rule and §15.6 adds its vectors.
   Crate, air-protocol, host-API and C ABI versions do not change.
-=======
 - COP-276: the packet TNC (`coppa tnc`, `coppad --tnc`) no longer keys over
   other stations. A KISS or AGWPE frame now waits for the busy detector to
   read clear and then runs the KISS p-persistence procedure, and the TNC
@@ -53,7 +51,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   `afsk::modulate_fx25_with_preamble`, `g3ruh::modulate_with_preamble` and
   `il2p::modulate_with_lead_in`. See `docs/TNC.md`, "Channel access". Crate,
   air-protocol, host-API and C ABI versions do not change.
->>>>>>> ad1580c6df4ede2dbff53981928d1651df7b2a97
 - COP-293: a floor-capable library `Link` cuts floor-sized (19-byte)
   segments only while it is on the robust floor or probing, not for the whole
   session, so 2000 bytes at level 4 on a clean channel take 38.0 s instead of

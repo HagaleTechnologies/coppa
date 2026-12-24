@@ -3,3 +3,8 @@
 # core.autocrlf=true checkout does not report the page as stale.
 docs/benchmarks/comparison.md text eol=lf
 results/compare/** text eol=lf
+# COP-274: the daemon's text-compression test reads this passage with
+# `include_bytes!` and compares on-air byte counts measured on its LF bytes.
+# Pin LF so a core.autocrlf=true checkout (the Windows CI runner) does not add
+# a CR to each line and change what the test sends.
+crates/coppa-daemon/tests/fixtures/cop274_english.txt text eol=lf
