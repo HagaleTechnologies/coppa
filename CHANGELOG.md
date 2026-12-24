@@ -14,6 +14,28 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+## Unreleased: 0.19.0
+
+- COP-270: a coppad driven only from its web dashboard can answer inbound
+  calls. The WebSocket API gains a `listen` request,
+  `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
+  for the whole daemon through the same path as VARA `LISTEN ON`/`OFF`; off
+  also ends a pending inbound attempt. Every WebSocket client gets a reliable
+  `{"type":"listening","state":true}` push when any host changes the switch,
+  and `status` gains an optional `listening` field. The new `[host]
+  listen_on_start` key (default `false`, restart-only) starts coppad
+  listening. The dashboard's Session card gains a Listen switch that follows
+  the daemon. A WebSocket `connect` refused because another session holds the
+  link now gets an `error` with the request's `id`, `The link is busy: a
+  session with <CALL> holds it; disconnect first`, in place of the `ack`; if
+  the link is taken between that check and the dial, the client gets the
+  `ack` and then the same `error` without an `id`. The crate minor version
+  advances to 0.19.0 for the `coppa-host` Rust API additions
+  (`WsClientMessage::Listen`, `WsServerMessage::Listening`, the new `Status`
+  and `WsStatus` fields). The air-protocol version does not change, the
+  host-API version stays 1 because every wire change is additive, and the C
+  ABI version does not change.
+
 ## Unreleased: 0.18.0
 
 - COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends

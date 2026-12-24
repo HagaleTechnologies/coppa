@@ -1537,6 +1537,162 @@ async fn shared_event_loop_log_targets() {
     );
 }
 
+/// COP-270: an authenticated WebSocket client on coppad's port, past its
+/// `hello`.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+async fn cop270_client(
+    port: u16,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("WebSocket request");
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {WS_TOKEN}").parse().expect("bearer header"),
+    );
+    let (mut socket, _) = timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+        .await
+        .expect("WebSocket connect deadline")
+        .expect("WebSocket connect");
+    assert_eq!(cop270_next(&mut socket, "hello").await["type"], "hello");
+    socket
+}
+
+/// COP-270: the next message of type `kind` on `socket`, skipping others.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+async fn cop270_next(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    kind: &str,
+) -> serde_json::Value {
+    use futures_util::StreamExt;
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let frame = socket
+                .next()
+                .await
+                .expect("a WebSocket frame")
+                .expect("read a WebSocket frame");
+            let Ok(text) = frame.to_text() else {
+                continue;
+            };
+            let value: serde_json::Value = serde_json::from_str(text).expect("JSON");
+            if value["type"] == kind {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {kind:?} message within {DEADLINE:?}"))
+}
+
+/// COP-270: the `status` reply coppad sends `socket`.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+async fn cop270_status(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    socket
+        .send(Message::text(r#"{"type":"status","id":2}"#))
+        .await
+        .expect("send status");
+    cop270_next(socket, "status").await
+}
+
+/// COP-270 (scenario 2), through the real binary: `[host] listen_on_start =
+/// true` with a callsign starts coppad listening with no host connected, and
+/// a WebSocket `status` says so.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+#[tokio::test]
+async fn listen_on_start_reports_listening_in_status() {
+    let dir = TempDir::new("listen-on-start");
+    dir.write(
+        "station.toml",
+        &format!(
+            "{}\n[engine]\ncallsign = \"N0CALL\"\n",
+            ws_host_toml("listen_on_start = true\n")
+        ),
+    );
+    let (mut daemon, _) = start_until(
+        dir.path(),
+        &["--config", "station.toml"],
+        &[],
+        "Listening for incoming connections ([host] listen_on_start)",
+    );
+    let deadline = Instant::now() + DEADLINE;
+    while !daemon.stdout().contains("WebSocket server listening") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let port = websocket_port(&daemon.stdout());
+    let mut socket = cop270_client(port).await;
+    let status = cop270_status(&mut socket).await;
+    let (stdout, _) = daemon.kill();
+    assert_eq!(status["listening"], true, "{status}");
+    assert!(
+        !stdout.contains("listen_on_start is on but no callsign is set"),
+        "{stdout}"
+    );
+}
+
+/// COP-270 (scenario 3), through the real binary: with the built-in
+/// defaults a WebSocket `status` reports `"listening":false`.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+#[tokio::test]
+async fn websocket_status_reports_listening_off_by_default() {
+    let dir = TempDir::new("listen-default-off");
+    dir.write("station.toml", &ws_host_toml(""));
+    let (mut daemon, _) = start_until_ready(dir.path(), &["--config", "station.toml"], &[]);
+    let port = websocket_port(&daemon.stdout());
+    let mut socket = cop270_client(port).await;
+    let status = cop270_status(&mut socket).await;
+    let (stdout, _) = daemon.kill();
+    assert_eq!(status["listening"], false, "{status}");
+    assert!(
+        !stdout.contains("[host] listen_on_start"),
+        "no listen_on_start log line by default:\n{stdout}"
+    );
+}
+
+/// COP-270 (AC3), through the real binary: VARA `LISTEN ON` on the command
+/// port reaches every WebSocket client as a `listening` push.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+#[tokio::test]
+async fn websocket_clients_hear_a_vara_listen_change() {
+    use std::io::Write;
+
+    let dir = TempDir::new("listen-vara-push");
+    dir.write(
+        "station.toml",
+        &ws_host_toml("vara_enabled = true\nvara_command_port = 0\nvara_data_port = 0\n"),
+    );
+    let (mut daemon, _) = start_until_ready(dir.path(), &["--config", "station.toml"], &[]);
+    let stdout = daemon.stdout();
+    let port = websocket_port(&stdout);
+    let command_addr = stdout
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("command_addr="))
+        .expect("VARA command address")
+        .to_string();
+    let mut first = cop270_client(port).await;
+    let mut second = cop270_client(port).await;
+    assert_eq!(cop270_status(&mut first).await["listening"], false);
+
+    let mut command = std::net::TcpStream::connect(command_addr).expect("VARA command connect");
+    command.write_all(b"LISTEN ON\r").expect("send LISTEN ON");
+    let expected = serde_json::json!({"type":"listening","state":true});
+    assert_eq!(cop270_next(&mut first, "listening").await, expected);
+    assert_eq!(cop270_next(&mut second, "listening").await, expected);
+    assert_eq!(cop270_status(&mut second).await["listening"], true);
+    daemon.kill();
+}
+
 /// Kill `daemon` and assert the WebSocket token never reached its output.
 #[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
 fn kill_without_leaking_the_token(daemon: &mut Daemon) {

@@ -141,6 +141,8 @@
       <h2>Session</h2>
       <div id="session-text">No session</div>
       <div id="link-text" class="muted"></div>
+      <div class="row"><button id="listen-button" type="button" aria-pressed="false">Listen</button><span id="listen-text"></span></div>
+      <div id="listen-result" class="muted"></div>
     </div>
     <div class="sub">
       <h2>Heard</h2>
@@ -251,6 +253,9 @@ const state = {
   chatKey: "",
   // `status.chat`: true, false, or undefined with no session.
   chatAvailable: undefined,
+  // COP-270: the daemon-wide listening switch from `status.listening` and
+  // the `listening` push; null when unknown (older daemon, socket down).
+  listening: null,
 };
 
 function now() { return performance.now(); }
@@ -296,6 +301,8 @@ function connect(auto) {
   const url = scheme + "//" + location.host + "/ws?token=" + encodeURIComponent(state.token);
   state.autoRetry = auto;
   state.phase = "connecting";
+  // COP-270: a change made while the socket was down is unknowable.
+  state.listening = null;
   let opened = false;
   const ws = new WebSocket(url);
   state.socket = ws;
@@ -390,7 +397,12 @@ function handle(msg) {
     case "ack": settle(msg.id, null); break;
     case "error":
       if (msg.id != null && state.pending.has(msg.id)) settle(msg.id, msg.message);
-      else addLog(Date.now(), "ERROR", String(msg.message));
+      else {
+        addLog(Date.now(), "ERROR", String(msg.message));
+        // COP-270: the daemon's only id-less error is a dial it refused
+        // after the ack, so no call is under way.
+        state.session.calling = null;
+      }
       break;
     case "status": applyStatus(msg); break;
     case "ptt": setPtt(msg.state === true, null); break;
@@ -400,6 +412,7 @@ function handle(msg) {
     case "buffer": state.buffer = msg.bytes; break;
     case "speed_level": state.speedLevel = msg.level; state.speedMode = msg.mode; break;
     case "phy_mode": state.phyMode = { tx: msg.tx ?? null, rx: msg.rx ?? null }; break;
+    case "listening": state.listening = msg.state === true; break;
     case "session": applySession(msg.state === "connected", msg.remote_call || null, true); break;
     case "heard": if (Array.isArray(msg.stations)) state.heard = msg.stations; break;
     case "chat": applyChat(msg); break;
@@ -456,6 +469,8 @@ function applyStatus(msg) {
     applySession(msg.connected === true, call, false);
   }
   state.chatAvailable = typeof msg.chat === "boolean" ? msg.chat : undefined;
+  // COP-270: absent from a daemon older than 0.19.0, so unknown, not false.
+  state.listening = typeof msg.listening === "boolean" ? msg.listening : null;
   if (typeof msg.max_tune_s === "number") $("tune-seconds").max = String(msg.max_tune_s);
   const input = $("mycall-input");
   if (state.mycall && input.value === "" && document.activeElement !== input) input.value = state.mycall;
@@ -701,6 +716,16 @@ function renderSession() {
   $("mycall-set").disabled = !isOpen();
   $("call-button").disabled = !isOpen();
   $("disconnect-button").disabled = !isOpen();
+  // COP-270: the switch follows the daemon, never the click.
+  const listening = state.listening;
+  const known = typeof listening === "boolean";
+  const listen = $("listen-button");
+  listen.setAttribute("aria-pressed", listening === true ? "true" : "false");
+  listen.disabled = !isOpen() || !known;
+  $("listen-text").textContent = !known ? ""
+    : !listening ? "Not answering calls"
+    : state.mycall ? "Answering calls to " + state.mycall
+    : "Listening, but no MYCALL is set: calls are not answered";
 }
 
 function renderTune() {
@@ -820,6 +845,10 @@ $("call-button").addEventListener("click", () => {
     if (error == null && !state.session.connected) state.session.calling = destination;
     render();
   });
+});
+
+$("listen-button").addEventListener("click", () => {
+  request("listen", { enabled: state.listening !== true }, outcome($("listen-result"), "Listen"));
 });
 
 $("disconnect-button").addEventListener("click", () => {

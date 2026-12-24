@@ -323,7 +323,7 @@ key until a restart:
 
 Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_address`, every
 `*_enabled` switch, `websocket_token`, `websocket_allowed_origins`,
-`mdns_enabled`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
+`mdns_enabled`, `listen_on_start`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
 `frequency_hz`, `band`; `[engine] profile`, `arq_enabled`,
 `rate_loop_probe_interval`, `rate_loop_probe_offset`, `cp_gate_enabled`,
 `cp_negotiation_enabled`. A key added to the config later is restart-only
@@ -924,6 +924,9 @@ can still be rejected there with a warning log.
 {"type":"disconnect","id":5}
 {"type":"ack","id":5}
 {"type":"session","state":"disconnected"}
+{"type":"listen","enabled":true,"id":6}
+{"type":"ack","id":6}
+{"type":"listening","state":true}
 {"type":"error","message":"Invalid message"}
 ```
 
@@ -937,8 +940,8 @@ beacon carried, rather than a list of all RF activity.
 `buffer` is sent when the count of host bytes not yet sent or acknowledged
 changes, the same moment the VARA `BUFFER` line goes out.
 
-Data, session, PTT, busy, SNR, level, heard, buffer, speed-level, `chat` and
-`chat_receipt` events use a reliable queue for each client. A client either receives them in order or
+Data, session, PTT, busy, SNR, level, heard, buffer, speed-level, `chat`,
+`chat_receipt` and `listening` events use a reliable queue for each client. A client either receives them in order or
 its connection closes. If 256 pending messages fill that queue, the server
 disconnects that client; it never silently skips a state or data event.
 Replies go directly to the requesting socket. Reconnect and query `status`
@@ -952,7 +955,7 @@ daemon behind it still sends `{"type":"status","id":2,"connected":false,"cp_desy
 Idle, a reply looks like this:
 
 ```json
-{"type":"status","id":1,"connected":false,"cp_desync_episodes":0,"ptt":false,"busy":false,"waiting_for_clear_channel":false,"buffer":0,"speed_level":2,"speed_level_mode":"auto","speed_levels":[1,2,3,4,5,6,7,8],"mycall":"N0CALL","max_tx_s":30,"max_tune_s":30,"loop_age_ms":212,"heard":[]}
+{"type":"status","id":1,"connected":false,"cp_desync_episodes":0,"ptt":false,"busy":false,"waiting_for_clear_channel":false,"buffer":0,"speed_level":2,"speed_level_mode":"auto","speed_levels":[1,2,3,4,5,6,7,8],"mycall":"N0CALL","max_tx_s":30,"max_tune_s":30,"loop_age_ms":212,"heard":[],"phy_mode":{"tx":null,"rx":null},"listening":false}
 ```
 
 A client that joins 1.2 s into a transmission learns it at once:
@@ -1301,7 +1304,16 @@ below. The page makes no external requests. Each card:
   `Single tone 1500 Hz`. Disabled while PTT is keyed. A TUNE cannot be stopped
   early; it ends after its seconds.
 - **Session**: the session state, the ARQ link (in flight, retries, RTO, fade
-  hold) and the heard list of recent session peers.
+  hold) and the heard list of recent session peers. The `Listen` switch
+  turns answering inbound calls on or off (COP-270). Pressed, the line beside
+  it reads `Answering calls to <MYCALL>`, or
+  `Listening, but no MYCALL is set: calls are not answered`; released, it
+  reads `Not answering calls`. The switch follows the daemon, not the click:
+  it changes when coppad reports the new state, so two dashboards always
+  agree, and a change made by a VARA or ARDOP host shows too. It is disabled
+  while the socket is closed or the daemon does not report `listening`
+  (coppad older than 0.19.0). The result of a click shows under it as
+  `Listen: accepted` or `Listen: refused: <reason>`.
 - **Log**: INFO, WARN and ERROR lines with their `key=value` fields, and
   received data.
 - **Command box**: `MYCALL` and `Set`, `Call station` with `Call` and
@@ -1322,9 +1334,8 @@ one arrived (COP-121). To chat:
    connects as usual, but the Chat tab says
    `W1AW's coppad does not accept chat: it needs coppad 0.11.0 or later with its WebSocket API enabled.`
 2. Connect a session from the Station tab (`Call station`, then `Call`). The
-   called station must be listening; WebSocket cannot turn listening on, so
-   it needs `LISTEN ON` on its VARA command port (see
-   [LIMITATIONS.md](LIMITATIONS.md)).
+   called station must be listening: its dashboard's `Listen` switch,
+   `[host] listen_on_start = true`, or a host's `LISTEN ON`.
 3. Open `Chat`. The status line reads `Chatting with W1AW`. Type in
    `Message` and press `Send`. The counter under the input shows the size,
    for example `14 of 512 bytes`, and `Send` is disabled past 512 bytes.
@@ -1731,6 +1742,17 @@ sessions and outbound dials alone. ARDOP `LISTEN FALSE` does the same for
 an ARDOP host: after its echo, the host gets `DISCONNECTED` and then
 `NEWSTATE DISC ` (COP-247; see [ARDOP.md](ARDOP.md)). See
 [BPQ.md](BPQ.md) for scanning gateways.
+
+A WebSocket client turns listening on or off with
+`{"type":"listen","enabled":true}` (COP-270); the dashboard's `Listen`
+switch sends it. `false` ends a pending inbound attempt exactly as
+`LISTEN OFF` does. Listening is one switch for the whole daemon: every
+WebSocket client gets `{"type":"listening","state":..}` when any host
+changes it. WebSocket clients see `listening` and `session`, but not
+`PENDING` or `CANCELPENDING`. `[host] listen_on_start = true` starts coppad
+listening, as if a host had sent `LISTEN ON`; it is restart-only, and a
+value a host sets lasts until coppad restarts. Calls are answered only while
+a callsign is set (`[engine] callsign` or a host's `MYCALL`).
 
 A listening coppad (`LISTEN ON`) pushes `PENDING` to every host when it
 answers another station's `CONNECT_REQ`. The attempt then ends in `CONNECTED`

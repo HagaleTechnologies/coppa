@@ -1259,8 +1259,14 @@ pub struct EventLoop {
     /// How often `run()` sends `IAMALIVE` to every command-port client;
     /// `VARA_KEEPALIVE_PERIOD` outside tests.
     vara_keepalive_period: Duration,
-    /// Whether we are listening for incoming connections.
+    /// Whether we are listening for incoming connections. Starts from
+    /// `[host] listen_on_start` (COP-270); hosts change it through
+    /// `set_listening`.
     listening: bool,
+    /// COP-270: the link holder last written to the WebSocket snapshot
+    /// (`publish_link_holder`), so the snapshot is written only on change.
+    #[cfg(feature = "websocket")]
+    published_link_holder: Option<String>,
     /// COP-84: whether a CW ID follows the DISCONNECT frame of each session
     /// this station ends (`with_closing_cw_id`). Daemon-wide: the last host
     /// to send `CWID ON|OFF` wins. Starts on only under
@@ -1453,6 +1459,7 @@ impl EventLoop {
         );
 
         let recording = Self::start_recording(&config, &engine)?;
+        let listen_on_start = config.host.listen_on_start;
         let recorded_receiver = recording
             .as_ref()
             .map(|_| (engine.on_vhf_profile(), engine.cp_mode()));
@@ -1545,7 +1552,9 @@ impl EventLoop {
             pending_dial: None,
             crossed_dial: None,
             vara_keepalive_period: VARA_KEEPALIVE_PERIOD,
-            listening: false,
+            listening: listen_on_start,
+            #[cfg(feature = "websocket")]
+            published_link_holder: None,
             cw_id_on,
             is_transmitting: false,
             tx_frame_count: 0,
@@ -2032,6 +2041,27 @@ impl EventLoop {
         }
     }
 
+    /// COP-270: set the daemon-wide listening switch for every host (VARA
+    /// `LISTEN`, ARDOP `LISTEN`, the WebSocket `listen` request). Writes the
+    /// WebSocket snapshot first, then pushes `listening` to every WebSocket
+    /// client when the value changed (the COP-83 order).
+    async fn set_listening(&mut self, on: bool) {
+        #[cfg(feature = "websocket")]
+        let changed = self.listening != on;
+        self.listening = on;
+        #[cfg(feature = "websocket")]
+        {
+            if let Some(ref status) = self.ws_status {
+                status.lock().await.listening = Some(on);
+            }
+            if changed {
+                self.ws_push_reliable(coppa_host::websocket::WsServerMessage::Listening {
+                    state: on,
+                });
+            }
+        }
+    }
+
     /// COP-83: write the TX speed level and its mode to the WebSocket
     /// snapshot, and push `speed_level` when either changed since the last
     /// push. Re-syncs the pin first if a COP-21 rebind changed the engine's
@@ -2126,7 +2156,9 @@ impl EventLoop {
                 snap.heard = Some(self.ws_heard.clone());
             }
             snap.link = link;
+            snap.listening = Some(self.listening);
         }
+        self.publish_link_holder().await;
         self.publish_speed_level().await;
         self.publish_phy_mode().await;
     }
@@ -2136,6 +2168,25 @@ impl EventLoop {
         self.publish_speed_level().await;
         self.publish_phy_mode().await;
     }
+
+    /// COP-270: write the station whose session would refuse a dial
+    /// (`dial_blocker`) to the WebSocket snapshot, so the WS task can refuse
+    /// a `connect` with the request's id. Writes only on change, and only
+    /// once a snapshot is attached.
+    #[cfg(feature = "websocket")]
+    async fn publish_link_holder(&mut self) {
+        let holder = self.dial_blocker().map(|call| call.to_string());
+        if holder == self.published_link_holder {
+            return;
+        }
+        if let Some(ref status) = self.ws_status {
+            status.lock().await.link_holder = holder.clone();
+            self.published_link_holder = holder;
+        }
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    async fn publish_link_holder(&mut self) {}
 
     /// COP-83: mark a busy-channel wait in the WebSocket snapshot. Each wait
     /// step also refreshes the heartbeat, because the wait blocks the 500 ms
@@ -2261,6 +2312,8 @@ impl EventLoop {
     #[cfg(feature = "websocket")]
     pub fn set_ws_status(&mut self, status: Arc<Mutex<coppa_host::websocket::WsStatus>>) {
         self.ws_status = Some(status);
+        // COP-270: the new snapshot has not seen a link holder yet.
+        self.published_link_holder = None;
     }
 
     /// COP-121: attach the chat history the WebSocket server answers
@@ -2780,6 +2833,9 @@ impl EventLoop {
         #[cfg(feature = "websocket")]
         {
             use coppa_host::websocket::{HeardStation, SessionState, WsServerMessage};
+            // COP-270: every session change passes here (a pending inbound
+            // attempt included), so the dial pre-check sees it at once.
+            self.publish_link_holder().await;
             let msg = match notice {
                 SessionNotice::Connected { remote, .. } => {
                     let call = remote.to_string();
@@ -3997,6 +4053,27 @@ impl EventLoop {
             .map(|s| s.remote.clone())
     }
 
+    /// COP-270: the remote whose session would make the `ConnectRequest` arm
+    /// refuse a dial. `active_session_remote`, less a session that is going
+    /// away: the one draining before a host DISCONNECT (COP-43), which a dial
+    /// ends before the busy check, and any session already `Disconnecting`,
+    /// which `end_session` and `end_local_disconnect` remove once its
+    /// DISCONNECT frame has keyed, before a queued dial is handled. Erring
+    /// this way lets the WebSocket pre-check pass a dial the daemon then
+    /// refuses (the client gets the id-less `error`), never refuse one the
+    /// daemon would accept.
+    #[cfg(feature = "websocket")]
+    fn dial_blocker(&self) -> Option<Callsign> {
+        let draining = self.pending_disconnect.as_ref().map(|p| p.session_id);
+        self.session_mgr
+            .active_sessions()
+            .into_iter()
+            .filter(|&id| Some(id) != draining)
+            .filter_map(|id| self.session_mgr.get(id))
+            .find(|s| !matches!(s.state, SessionState::Idle | SessionState::Disconnecting))
+            .map(|s| s.remote.clone())
+    }
+
     /// COP-271 (ADR-015): the session a CONNECT_REQ from the current peer
     /// could restart, and its link's age. `Some` only when
     /// `session_id_for_frame` names an `Established` session that no host
@@ -4927,6 +5004,10 @@ impl EventLoop {
         if let Some(session) = self.session_mgr.get_mut(session_id) {
             match session.disconnect(clock_now()) {
                 Ok(disc_pdu) => {
+                    // COP-270: the session no longer holds the link for a
+                    // new dial; say so before the DISCONNECT (and any CW ID)
+                    // keys, which can take seconds.
+                    self.publish_link_holder().await;
                     let pdu_bytes = disc_pdu.to_bytes();
                     // COP-202: keyed in the shared controller's waveform.
                     match self.encode_session_frame(&pdu_bytes, None).await {
@@ -5376,6 +5457,15 @@ impl EventLoop {
         self.running = true;
         tracing::info!(profile = %self.config.engine.profile, "Event loop started");
         self.publish_ws_snapshot().await;
+        if self.listening {
+            tracing::info!("Listening for incoming connections ([host] listen_on_start)");
+            if self.local_callsign.is_none() {
+                tracing::warn!(
+                    "[host] listen_on_start is on but no callsign is set; inbound calls are not \
+                     answered until [engine] callsign or a host's MYCALL sets one"
+                );
+            }
+        }
 
         let mut audio_poll = tokio::time::interval(tokio::time::Duration::from_millis(20));
         // E6: ARQ retransmit check interval (500ms)
@@ -5411,6 +5501,9 @@ impl EventLoop {
             .map(|senders| spawn_vara_keepalive(senders, self.vara_keepalive_period));
 
         while self.running {
+            // COP-270: keep the WebSocket dial pre-check in step with every
+            // session change, within one loop turn.
+            self.publish_link_holder().await;
             // COP-42: events a busy-channel wait set aside come first.
             if let Some(event) = self.deferred_events.pop_front() {
                 self.dispatch_event(Some(event)).await;
@@ -5676,7 +5769,7 @@ impl EventLoop {
                 self.reply_vara(client_id, reply).await;
                 match command {
                     VaraCommand::Listen(on) => {
-                        self.listening = on;
+                        self.set_listening(on).await;
                         if on {
                             tracing::info!("Listening for incoming connections");
                         } else {
@@ -5883,6 +5976,21 @@ impl EventLoop {
                             });
                         }
                         self.reply_vara(client_id, VaraResponse::Disconnected).await;
+                        // COP-270: a WebSocket dial the WS task had already
+                        // acked (its snapshot was stale) hears the refusal
+                        // here. `push_to` is a no-op for a VARA client id.
+                        #[cfg(feature = "websocket")]
+                        if let Some(push) = &self.ws_push {
+                            push.push_to(
+                                client_id,
+                                &coppa_host::websocket::WsServerMessage::Error {
+                                    message: coppa_host::websocket::link_busy_message(
+                                        active.as_str(),
+                                    ),
+                                    id: None,
+                                },
+                            );
+                        }
                     }
                     return;
                 }
@@ -5913,6 +6021,10 @@ impl EventLoop {
                                         )
                                         .await;
                                     }
+                                    // COP-270: the new dial holds the link
+                                    // before its CONNECT_REQ is keyed,
+                                    // which may wait for a clear channel.
+                                    self.publish_link_holder().await;
                                     let pdu_bytes = req_pdu.to_bytes();
                                     match self.tx_encode_bytes(&pdu_bytes).await {
                                         Ok(samples) => {
@@ -6217,10 +6329,10 @@ impl EventLoop {
                     .await;
             }
             ArdopCommand::Listen(on) => {
-                self.listening = on;
                 // COP-84: reply first, then the effects it causes.
                 self.reply_ardop(client_id, ArdopResponse::Echo(line.to_string()))
                     .await;
+                self.set_listening(on).await;
                 if on {
                     tracing::info!("Listening for incoming connections");
                 } else {
@@ -9936,6 +10048,8 @@ mod tests {
     /// COP-121: dashboard chat over a session (fixtures and tests).
     #[cfg(feature = "websocket")]
     mod chat;
+    #[cfg(feature = "websocket")]
+    mod listen;
 
     #[cfg(feature = "websocket")]
     type WsClient = tokio_tungstenite::WebSocketStream<
@@ -12639,14 +12753,15 @@ mod tests {
         config.radio.ptt_pre_delay_ms = 0;
         config.radio.ptt_tail_delay_ms = 0;
         config.radio.turnaround_ms = turnaround_ms;
+        // COP-270: both stations listen through the config key, so a test
+        // that wants a station that does not answer sets it back to false.
+        config.host.listen_on_start = true;
         let mut a_config = config.clone();
         configure_a(&mut a_config);
         let mut a = EventLoop::new(a_config).unwrap();
         config.engine.callsign = "W1AW".into();
         configure_b(&mut config);
         let mut b = EventLoop::new(config).unwrap();
-        a.listening = true;
-        b.listening = true;
         let (a_producer, a_consumer) = coppa_audio::audio_ring(4_000_000);
         let (b_producer, b_consumer) = coppa_audio::audio_ring(4_000_000);
         a.set_audio_out(a_producer);
@@ -23575,6 +23690,39 @@ mod tests {
                 1,
                 "{lines:?}"
             );
+        }
+
+        /// COP-270 (AC10): a session draining before a host DISCONNECT
+        /// (COP-43) does not hold the link for a new dial, because the
+        /// `ConnectRequest` arm ends the drain first. The WebSocket pre-check
+        /// must agree, or it would refuse a dashboard Call the daemon accepts.
+        #[cfg(feature = "websocket")]
+        #[tokio::test]
+        async fn cop270_a_draining_session_does_not_block_a_dashboard_dial() {
+            let (mut station, _consumer, _reader, _writer, _id) = draining_station().await;
+            let status = Arc::new(Mutex::new(coppa_host::websocket::WsStatus::default()));
+            station.set_ws_status(status.clone());
+            station.publish_link_holder().await;
+            assert!(
+                status.lock().await.link_holder.is_some(),
+                "an established session holds the link"
+            );
+
+            station
+                .handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+                .await;
+            assert!(station.pending_disconnect.is_some());
+            assert!(station.active_session_remote().is_some());
+            assert!(station.dial_blocker().is_none());
+            station.publish_link_holder().await;
+            assert_eq!(status.lock().await.link_holder, None);
+            assert_eq!(status.lock().await.check_connect(), Ok(()));
+
+            // The drain ending (`end_local_disconnect` takes the record and
+            // then keys the DISCONNECT frame) does not bring the holder back.
+            station.pending_disconnect = None;
+            assert!(station.active_session_remote().is_some());
+            assert!(station.dial_blocker().is_none());
         }
 
         /// COP-43 (PR #158 review): the draining peer's own CONNECT_REQ

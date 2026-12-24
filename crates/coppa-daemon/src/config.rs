@@ -464,6 +464,12 @@ pub struct HostConfig {
     /// session. Off by default; intended for sessionless bench rigs. Enabling it
     /// lets any data-port client key the transmitter.
     pub sessionless_tx_enabled: bool,
+    /// COP-270: answer inbound calls from startup, as if a host had sent
+    /// `LISTEN ON`. Calls are answered only while a callsign is set
+    /// (`[engine] callsign` or a host's `MYCALL`). A host or the dashboard
+    /// can still turn listening on or off; that choice lasts until coppad
+    /// restarts. Restart-only: a reload keeps the running value.
+    pub listen_on_start: bool,
 }
 
 /// Engine configuration section.
@@ -840,6 +846,7 @@ impl Default for HostConfig {
             websocket_allowed_origins: Vec::new(),
             mdns_enabled: false,
             sessionless_tx_enabled: false,
+            listen_on_start: false,
         }
     }
 }
@@ -3678,6 +3685,57 @@ beacon_interval_secs = 600
             ["[recording] enabled", "[recording] max_total_mb"]
         );
         assert_eq!(plan.effective.recording, running.recording);
+    }
+
+    /// COP-270 (AC6): `[host] listen_on_start` is restart-only, so a reload
+    /// never overrides a host's live listening choice.
+    #[test]
+    fn reload_treats_listen_on_start_as_restart_only() {
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.host.listen_on_start = true;
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(plan.restart_required, ["[host] listen_on_start"]);
+        assert!(!plan.effective.host.listen_on_start);
+        assert!(!RELOADABLE_KEYS.contains(&("host", "listen_on_start")));
+    }
+
+    /// COP-270 (AC5): listening stays off by default, and the key parses.
+    #[test]
+    fn listen_on_start_defaults_off() {
+        assert!(!HostConfig::default().listen_on_start);
+        assert!(!DaemonConfig::default().host.listen_on_start);
+        let config: DaemonConfig = toml::from_str("[host]\nlisten_on_start = true").unwrap();
+        assert!(config.host.listen_on_start);
+    }
+
+    /// COP-270 (AC7): the example sets `listen_on_start = false` in `[host]`
+    /// and says it needs a restart.
+    #[test]
+    fn example_config_documents_listen_on_start() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../coppad.toml.example");
+        let text = std::fs::read_to_string(path).unwrap();
+        let config: DaemonConfig = toml::from_str(&text).unwrap();
+        assert!(!config.host.listen_on_start);
+        let host = text
+            .split("\n[host]\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("coppad.toml.example has a [host] table");
+        let at = host
+            .find("\nlisten_on_start = false\n")
+            .expect("[host] sets listen_on_start = false");
+        let comment: String = host[..at]
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            comment.to_lowercase().contains("restart"),
+            "the comment above listen_on_start must say it needs a restart: {comment}"
+        );
     }
 }
 
