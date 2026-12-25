@@ -931,7 +931,17 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                     return;
                 }
             };
-            pump_input(&mut source, &mut mic_prod, &input_shutdown);
+            // COP-304: a lost capture device ends the pump instead of
+            // retrying a dead stream forever. The TNC keeps running deaf
+            // (exiting it is COP-330); coppad exits instead.
+            if let crate::audio_input::WorkerStop::Failed(error) =
+                crate::audio_input::pump_input(&mut source, &mut mic_prod, &input_shutdown)
+            {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "Audio input lost; the TNC no longer receives"
+                );
+            }
         });
         let (input_name, input_hardware_rate) = input_open_rx
             .await
@@ -976,11 +986,13 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 }
             };
             let _ = output_open_tx.send(Ok((sink.device_name().to_string(), sink.hardware_rate())));
+            // `run` already logs an output failure; the TNC keeps running.
             crate::audio_output::OutputWorker::new(1024, engine_rate, feedback).run(
                 audio_out_cons,
                 sink,
                 |sink| sink.playback_progress(),
                 output_shutdown,
+                |_| {},
             );
         });
         let output_opened = output_open_rx
@@ -1170,28 +1182,6 @@ fn run_demod_worker(
         }
     }
     channel_busy.store(false, Ordering::Release);
-}
-
-/// The input worker's loop: move captured audio into the input ring until
-/// shutdown or the demodulator side is gone.
-#[cfg_attr(not(any(feature = "cpal-backend", test)), allow(dead_code))]
-fn pump_input<S: coppa_audio::AudioSource + ?Sized>(
-    source: &mut S,
-    mic_prod: &mut AudioRingProducer,
-    shutdown: &AtomicBool,
-) {
-    let mut buf = vec![0.0f32; 1024];
-    loop {
-        if mic_prod.is_abandoned() || shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        match source.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                mic_prod.write(&buf[..n]);
-            }
-            _ => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    }
 }
 
 /// COP-64 review (Codex P1 on #173): a startup error after audio workers
@@ -1584,7 +1574,8 @@ mod tests {
         let input_shutdown = shutdown.clone();
         let input = tokio::task::spawn_blocking(move || {
             let mut producer = producer;
-            pump_input(&mut QuietSource, &mut producer, &input_shutdown)
+            let _ =
+                crate::audio_input::pump_input(&mut QuietSource, &mut producer, &input_shutdown);
         });
         tokio::time::timeout(
             Duration::from_secs(10),
