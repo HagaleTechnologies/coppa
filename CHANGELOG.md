@@ -16,6 +16,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.19.0
 
+<<<<<<< HEAD
 - COP-270: a coppad driven only from its web dashboard can answer inbound
   calls. The WebSocket API gains a `listen` request,
   `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
@@ -35,9 +36,51 @@ Older releases have no entry here. Their on-air breaks are listed in
   and `WsStatus` fields). The air-protocol version does not change, the
   host-API version stays 1 because every wire change is additive, and the C
   ABI version does not change.
+=======
+- coppad lists every coppa frame it hears or sends (COP-275). A WebSocket
+  client that sends `{"type":"monitor","enabled":true}` gets one lossy
+  `monitor` message for each MAC frame coppad decodes (`"direction":"rx"`),
+  including frames between two other stations, and for each frame it keys
+  (`"direction":"tx"`), so a session reads as a conversation. Each message
+  carries the source and destination callsigns, the SSID, the frame kind
+  (`data`, `ack`, `connect_req`, `beacon`, `outer_data` and the rest), the
+  waveform (`ofdm` or `floor`), the speed level and S/N when they exist, the
+  payload size, and for `data` and `datagram` frames the payload as `text`
+  when it is UTF-8 or `base64` when it is not. Monitoring is opt-in per
+  client and transmits nothing. A fade-protected burst is 12 `outer_data`
+  messages, size only. The dashboard gains a third tab, `Monitor`, that lists
+  the newest 200 frames since the page opened with time, direction,
+  stations, kind, S/N, level and size, and shows text off the air as plain
+  text only. See `docs/HOST-API.md` ("Channel monitor") and
+  `docs/OPERATING.md` ("The Monitor tab").
+- **Rust API, breaking for exhaustive matches:** new `WsClientMessage::Monitor`
+  and `WsServerMessage::Monitor` variants; new `MonitorFrame`,
+  `MonitorDirection`, `MonitorFrameKind` (non-exhaustive) and
+  `MonitorWaveform` (non-exhaustive).
+- **Crate version:** 0.19.0. Minor bump over 0.18.0 for the `coppa-host` enum
+  changes above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged. The `monitor` request and message are
+  additive.
+- **C ABI version:** unchanged.
+>>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
 
 ## Unreleased: 0.18.0
 
+- COP-277: C and C++ programs on Linux can install coppa's C library and
+  find it with pkg-config. `tools/ffi/install.sh --prefix DIR` (with
+  `DESTDIR` for staging) builds `coppa-ffi` with SONAME `libcoppa_ffi.so.1`,
+  taken from `COPPA_ABI_VERSION_MAJOR` in `coppa.h`, and installs the header
+  as `include/coppa/coppa.h`, `libcoppa_ffi.so.1.1` with its
+  `libcoppa_ffi.so.1` and `libcoppa_ffi.so` links, `libcoppa_ffi.a` and
+  `lib/pkgconfig/coppa.pc`. After that,
+  `cc prog.c $(pkg-config --cflags --libs coppa)` builds a program. The
+  in-tree library in `target/` keeps no SONAME, so `-Ltarget/debug
+  -lcoppa_ffi` builds still run. Each release gains three
+  `coppa-dev-<version>-<target>.tar.gz` developer archives for x86-64,
+  aarch64 and armv7 Linux at the glibc 2.31 floor, so a release now has
+  eight archives. See `docs/tutorials/embedding.md`. Crate, air-protocol,
+  host-API and C ABI versions do not change.
 - COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends
   a payload raw when the compression envelope would not shrink it. A payload
   whose first byte is `0xFE` still gets the envelope, so a receiver cannot

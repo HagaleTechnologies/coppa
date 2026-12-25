@@ -317,7 +317,7 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
   or RF performance. At 9600 the `g` reply's baud code is 3, taken from Direwolf's
   `src/server.c` comment, and no AGWPE client has been run against a 9600 TNC (COP-164).
   See [TNC setup](TNC.md#optional-connectionless-agwpe).
-- **C ABI packaging is not done (COP-139, 2026-11-03).** There is no Linux SONAME: with `-Wl,-soname,libcoppa_ffi.so.1` a program linked with `-Ltarget/debug -lcoppa_ffi` fails at start with `libcoppa_ffi.so.1: cannot open shared object file`, because cargo writes only `libcoppa_ffi.so` (measured in the COP-139 plan). There is no `coppa.pc` and there are no per-platform release artifacts. `coppa_config_t` has no `struct_size` until the next ABI major, because adding one is a semver major for the CI gate (`constructible_struct_adds_field`, measured) and a binary break for every C caller of `coppa_engine_new_with`; the new `coppa_link_config_t` starts with one. See `docs/DECISIONS/2026-11-03-c-abi-versioning.md`.
+- **C ABI packaging shipped for Linux only (COP-139, 2026-11-03; COP-277, 2026-12-24).** Since COP-277, `tools/ffi/install.sh` builds the library with SONAME `libcoppa_ffi.so.1` and installs it with `coppa.pc`, and each Linux release carries a `coppa-dev-<version>-<target>.tar.gz` developer archive. The in-tree `target/` library still has no SONAME, so `-Ltarget/debug -lcoppa_ffi` keeps working. The remaining packaging gaps are in the COP-277 bullet at the end of this file. `coppa_config_t` has no `struct_size` until the next ABI major, because adding one is a semver major for the CI gate (`constructible_struct_adds_field`, measured) and a binary break for every C caller of `coppa_engine_new_with`; the new `coppa_link_config_t` starts with one. See `docs/DECISIONS/2026-11-03-c-abi-versioning.md`.
 - **The SAFETY-comment lint does not reach the exported FFI function bodies (COP-265, 2026-12-12).** `coppa-ffi` denies `clippy::undocumented_unsafe_blocks` in its own `[lints]` table, so every explicit `unsafe {}` block in it needs a `// SAFETY:` comment. (`coppa-audio` has no unsafe code since COP-266 and inherits the workspace's `unsafe_code = "forbid"`.) In `coppa-ffi` all 196 explicit blocks are in the test module. The crate is Rust 2021, where the body of an `unsafe fn` is already an unsafe context, so the raw-pointer work inside the 25 `pub unsafe extern "C" fn`s and 3 private `unsafe fn`s needs no block and no comment: `cargo clippy -p coppa-ffi --lib -- -W unsafe_op_in_unsafe_fn` counts 65 such operations in 28 functions. Their contracts are the `# Safety` doc sections only. Enabling `unsafe_op_in_unsafe_fn` there is the separate G#54 item in `docs/reviews/2026-09-05-dim-G-rust-library.md`.
 - **The Python binding (`bindings/python`) is Linux-tested only and unpublished (COP-139, 2026-11-03).** It is a plain directory used through `PYTHONPATH`, with no `pyproject.toml` or PyPI package. CI runs its tests on Ubuntu only; the two-process test uses `subprocess.Popen(pass_fds=...)`, which Windows lacks. It wraps the link API only, not the engine API (`coppa_encode_bytes` and friends), and it is not the WebSocket/VARA Python client H-125 also asks for.
 - **`coppa_engine_new_with` now rejects a `sample_rate` other than 0 and 48000 (behaviour change, COP-139, 2026-11-03).** Before, a caller that passed 44100 got a handle that silently ran at 48 kHz. It now gets `NULL`, and `coppa_last_error()` reads `coppa_engine_new_with: sample_rate 44100 is not supported: coppa runs at 48000 Hz (pass 0 or 48000)`.
@@ -877,3 +877,57 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   time (`streaming_perf` `[1]`, 0.0060x before), under the phase-1 0.005x sync
   CPU target that COP-126's pre-filtered detector measured at 0.00557x. That
   is an x86-64 measurement; the Pi was not measured.
+
+## COP-277 C library packaging
+
+- **C library packaging covers Linux only (COP-277, 2026-12-24).**
+  `tools/ffi/install.sh` and the `coppa-dev-<version>-<target>.tar.gz`
+  archives cover x86-64, aarch64 and armv7 Linux. What is not covered:
+  - There is no macOS or Windows install path and no macOS or Windows
+    developer archive. The script exits 2 on any system other than Linux.
+  - The aarch64 and armv7 libraries run only under qemu-user in the release
+    rehearsal. No ARM hardware has run them.
+  - `cc -static` fails with `cannot find -lgcc_s`, because `Libs.private`
+    is rustc's `native-static-libs` line verbatim and that line names
+    `-lgcc_s` (measured). A fully static program must drop that flag.
+  - With both libraries in one prefix, `-lcoppa_ffi` always takes the shared
+    library, even with `pkg-config --static`. A static link must name the
+    archive with `-l:libcoppa_ffi.a` (measured).
+  - A prefix outside the loader's search path needs `LD_LIBRARY_PATH` or an
+    `ldconfig` run. The script sets no rpath and runs no `ldconfig`.
+  - The library always goes to `<prefix>/lib`. There is no `lib64` or
+    multiarch option.
+  - The Python binding is not tested against an installed library. Its
+    `ctypes.util.find_library` fallback is untested.
+  See `docs/DECISIONS/2026-12-24-c-library-install-and-developer-archives.md`.
+
+## COP-275 channel monitor
+
+coppad's opt-in `monitor` WebSocket stream and the dashboard's Monitor tab list
+every coppa MAC frame the station decodes or keys. The message is described in
+`docs/HOST-API.md` ("Channel monitor") and the tab in `docs/OPERATING.md`
+("The Monitor tab").
+
+- **Floor frames have no S/N or level.** The floor decoder reports neither, so a
+  floor frame's message has no `snr_db` or `speed_level`, and the tab shows
+  `S/N —` and `floor`.
+- **Frames without a MAC header, and failed decodes, are not listed.**
+  Sessionless ARQ data and ACKs, CP-control frames, raw non-ARQ chunks, TUNE
+  and CW-ID tones carry no source or destination. Failed and header-only
+  decodes show only in the `decode_fail` count. A busy channel full of such
+  traffic can look quiet on the Monitor tab.
+- **Lossy delivery has no gap marker.** `monitor` shares the 64-message lossy
+  broadcast channel with `spectrum`, `audio_level` and `log`. A slow client
+  skips messages and is not told how many it missed.
+- **No history.** A client sees only frames decoded or keyed after it opts in,
+  and a dashboard reload starts with an empty list. coppad keeps no monitor log
+  and saves none to disk.
+- **RX time is decode time.** `timestamp_ms` on an `rx` message is when coppad
+  finished decoding the frame, not when it was on the air, and a floor frame can
+  surface one audio chunk later than an OFDM frame heard at the same moment.
+- **Content is shown raw or not at all.** A chat-stream segment shows as its raw
+  bytes, because a third station cannot tell whether the pair negotiated chat.
+  A fade-protected (`outer_data`) frame shows its size only; coppad does not
+  rebuild another pair's block, byte stream or files.
+- **A TX frame is reported when it is keyed.** If the transmission is cut short
+  by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.

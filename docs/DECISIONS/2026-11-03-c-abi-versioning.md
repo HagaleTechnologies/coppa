@@ -44,12 +44,17 @@ ADR-009, ADR-010) that leave the C interface unchanged.
 
 ## Not done yet, with the measured reason
 
-- **No Linux SONAME.** With `cargo:rustc-cdylib-link-arg=-Wl,-soname,libcoppa_ffi.so.1`,
-  a program linked with `-Ltarget/debug -lcoppa_ffi` records `NEEDED libcoppa_ffi.so.1`
-  and fails at start with `error while loading shared libraries: libcoppa_ffi.so.1:
-  cannot open shared object file`, because cargo writes only `libcoppa_ffi.so`. That
-  breaks the getting-started tutorial and the CI C smoke step. A SONAME and its symlink
-  belong with packaging, which COP-139 puts out of scope.
+- **No SONAME on the in-tree Linux library (packaging done by COP-277).** With
+  `cargo:rustc-cdylib-link-arg=-Wl,-soname,libcoppa_ffi.so.1`, a program linked with
+  `-Ltarget/debug -lcoppa_ffi` records `NEEDED libcoppa_ffi.so.1` and fails at start with
+  `error while loading shared libraries: libcoppa_ffi.so.1: cannot open shared object
+  file`, because cargo writes only `libcoppa_ffi.so`. That breaks the getting-started
+  tutorial and the CI C smoke step, so `build.rs` still sets no SONAME and the library in
+  `target/` stays unversioned. COP-277 sets the SONAME at install and packaging time
+  instead: `tools/ffi/install.sh` builds into its own target directory with
+  `-Wl,-soname,libcoppa_ffi.so.<COPPA_ABI_VERSION_MAJOR>`, installs the two links and a
+  `coppa.pc`, and the release job packs the result into the Linux developer archives. See
+  [2026-12-24-c-library-install-and-developer-archives.md](2026-12-24-c-library-install-and-developer-archives.md).
 - **No `struct_size` on `coppa_config_t`.** Adding `pub struct_size: u32` to
   `CoppaConfig` fails the CI semver gate (`constructible_struct_adds_field`, "semver
   requires new major version", `cargo-semver-checks` 0.51.0) and breaks every compiled C

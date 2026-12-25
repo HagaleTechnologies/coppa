@@ -237,6 +237,193 @@
         "fade_protection"
       ]
     },
+    "MonitorDirection": {
+      "description": "COP-275: which way a monitored frame went.",
+      "oneOf": [
+        {
+          "description": "This station decoded the frame.",
+          "type": "string",
+          "const": "rx"
+        },
+        {
+          "description": "This station keyed the frame.",
+          "type": "string",
+          "const": "tx"
+        }
+      ]
+    },
+    "MonitorFrame": {
+      "description": "COP-275: one coppa MAC frame, as the `monitor` message carries it.",
+      "type": "object",
+      "properties": {
+        "base64": {
+          "description": "`data` and `datagram` only: the payload in standard base64, when it\nis not valid UTF-8. Never present together with `text`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "destination": {
+          "description": "The MAC header's destination callsign; empty for a broadcast\ndatagram.",
+          "type": "string"
+        },
+        "direction": {
+          "description": "`rx`: this station decoded the frame. `tx`: this station keyed it.",
+          "$ref": "#/$defs/MonitorDirection"
+        },
+        "kind": {
+          "description": "The MAC frame type.",
+          "$ref": "#/$defs/MonitorFrameKind"
+        },
+        "payload_bytes": {
+          "description": "Bytes after the 14-byte MAC header. For `data`, the 7-byte transport\nheader is excluded too, so the value equals the bytes the sending\nhost wrote.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "snr_db": {
+          "description": "Received OFDM frames only: S/N in whole dB, rounded as the `snr`\nmessage rounds it. Absent for `tx` and for floor frames.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "source": {
+          "description": "The MAC header's source callsign.",
+          "type": "string"
+        },
+        "speed_level": {
+          "description": "OFDM frames only: the speed level the transmitting station encoded\nat. Absent for floor frames.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "ssid": {
+          "description": "The MAC header's SSID, 0 to 15.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "text": {
+          "description": "`data` and `datagram` only: the payload, when it is valid UTF-8 and\nnot empty. Never present together with `base64`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timestamp_ms": {
+          "description": "Wall-clock time (Unix epoch, ms) this station decoded the frame\n(`rx`) or keyed the transmission that carries it (`tx`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "waveform": {
+          "description": "`ofdm` or `floor`.",
+          "$ref": "#/$defs/MonitorWaveform"
+        }
+      },
+      "required": [
+        "direction",
+        "timestamp_ms",
+        "source",
+        "destination",
+        "ssid",
+        "kind",
+        "waveform",
+        "payload_bytes"
+      ]
+    },
+    "MonitorFrameKind": {
+      "description": "COP-275: a monitored frame's MAC frame type, by its wire name. A client\nmust ignore a kind it does not know.",
+      "oneOf": [
+        {
+          "description": "Session data (the payload after the 7-byte transport header).",
+          "type": "string",
+          "const": "data"
+        },
+        {
+          "description": "Session acknowledgement.",
+          "type": "string",
+          "const": "ack"
+        },
+        {
+          "description": "Connect request.",
+          "type": "string",
+          "const": "connect_req"
+        },
+        {
+          "description": "Connect acknowledgement.",
+          "type": "string",
+          "const": "connect_ack"
+        },
+        {
+          "description": "Connect confirmation.",
+          "type": "string",
+          "const": "connect_cfm"
+        },
+        {
+          "description": "Disconnect.",
+          "type": "string",
+          "const": "disconnect"
+        },
+        {
+          "description": "Station identification beacon; source and destination are both the\nsender.",
+          "type": "string",
+          "const": "beacon"
+        },
+        {
+          "description": "Session keepalive.",
+          "type": "string",
+          "const": "keepalive"
+        },
+        {
+          "description": "Relay frame.",
+          "type": "string",
+          "const": "relay"
+        },
+        {
+          "description": "Connectionless datagram; the destination is empty for a broadcast.",
+          "type": "string",
+          "const": "datagram"
+        },
+        {
+          "description": "One RS(12,6) fade-protection frame of a 12-frame burst.",
+          "type": "string",
+          "const": "outer_data"
+        },
+        {
+          "description": "A floor-waveform fragment.",
+          "type": "string",
+          "const": "floor_fragment"
+        },
+        {
+          "description": "A floor-waveform fragment acknowledgement.",
+          "type": "string",
+          "const": "floor_fragment_ack"
+        }
+      ]
+    },
+    "MonitorWaveform": {
+      "description": "COP-275: the waveform a monitored frame was carried on. A client must\nignore a value it does not know.",
+      "oneOf": [
+        {
+          "description": "The OFDM waveform at one of the speed levels.",
+          "type": "string",
+          "const": "ofdm"
+        },
+        {
+          "description": "The robust floor waveform, which has no speed level.",
+          "type": "string",
+          "const": "floor"
+        }
+      ]
+    },
     "PhyMode": {
       "description": "COP-210: the waveform a session frame used: \"floor\" or \"ofdm:<level>\".",
       "type": "string",
@@ -532,7 +719,11 @@
           ]
         },
         {
+<<<<<<< HEAD
           "description": "COP-270: turn answering inbound calls on or off for the whole daemon,\nas VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.\nEvery client then gets a `listening` push when the value changed.",
+=======
+          "description": "COP-275: opt in to (or, with `false`, out of) the lossy\n[`WsServerMessage::Monitor`] stream: one message for every coppa MAC\nframe this station decodes or keys. Off by default for every client.",
+>>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
           "type": "object",
           "properties": {
             "enabled": {
@@ -540,7 +731,11 @@
             },
             "type": {
               "type": "string",
+<<<<<<< HEAD
               "const": "listen"
+=======
+              "const": "monitor"
+>>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
             }
           },
           "required": [
@@ -1315,6 +1510,20 @@
           "required": [
             "type",
             "messages"
+          ]
+        },
+        {
+          "description": "COP-275: one coppa MAC frame this station decoded (`\"direction\":\"rx\"`)\nor keyed (`\"direction\":\"tx\"`), including frames between other\nstations. Sent only to a client that sent `monitor` with `enabled:\ntrue`. Lossy, like `spectrum`: a slow client skips messages.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "monitor"
+            }
+          },
+          "$ref": "#/$defs/MonitorFrame",
+          "required": [
+            "type"
           ]
         }
       ]
