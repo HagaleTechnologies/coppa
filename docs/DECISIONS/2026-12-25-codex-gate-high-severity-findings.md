@@ -60,6 +60,12 @@ Fix the finding, or decide it is wrong, then resolve the thread by hand in the G
 push a commit or comment `@codex review` to start a new round. The next verdict no longer sees
 the thread. Leaving a reply without resolving does not unblock.
 
+A blocked round stops before the auto-resolve loop, so P2 and P3 threads on files the push
+touched stay open too. A bare `@codex review` is a rerun, and a rerun still fails on any open
+baseline thread ("This is a rerun with N still-unresolved baseline concern(s)"), as it did
+before COP-326. If such threads are open, resolve them as well, or push a commit: a genuine push
+auto-resolves them as usual.
+
 ## Argument size
 
 The step hands the whole thread list to `jq` as one `--argjson` argument, and Linux caps a single
