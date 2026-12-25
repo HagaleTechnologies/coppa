@@ -18,7 +18,7 @@ mod channel_access;
 use channel_access::{Access, AccessParams, ChannelAccess};
 
 use crate::audio_output::{
-    discard_settled, OutputFeedback, PendingOutput, PlayoutState, PlayoutWatch,
+    discard_settled, OutputFeedback, PendingOutput, PlayoutFailure, PlayoutState, PlayoutWatch,
     DISCARD_SETTLE_TIMEOUT, PROGRESS_TICK,
 };
 
@@ -33,13 +33,29 @@ const TNC_TAIL: Duration = Duration::from_millis(50);
 /// channel allows is backpressured by the KISS server's bounded channel.
 const MAX_QUEUED_FRAMES: usize = 1;
 
+/// Longest host frame (a KISS or AGWPE payload, i.e. AX.25 without FCS) the
+/// TNC will modulate: the AGWPE body limit and one byte more than IL2P's
+/// 1023-byte limit. Longer frames are dropped before PTT with one warning,
+/// so one bad frame cannot key the rig for minutes (COP-317). The KISS
+/// server's own 64 KiB disconnect threshold stays as it is: the OFDM
+/// datagram port shares that decoder and has its own per-level limit.
+const MAX_HOST_FRAME_LEN: usize = 1024;
+
+/// Longest key-down. A frame still playing this long after PTT keyed is cut
+/// mid-frame, PTT released and the rest dropped, with or without an output
+/// device (COP-317). A legal 1024-byte frame at 1200 baud keys for about
+/// 7.2 s at TXDELAY 30, so the limit only cuts frames the 1024-byte check
+/// never saw.
+const MAX_KEY_DOWN: Duration = Duration::from_secs(30);
+
 /// Where the active TNC transmission is.
 #[derive(Debug)]
 enum TncPhase {
     /// Waiting for the frame's last sample to play.
     Playing(PlayoutWatch),
-    /// No playback feedback (no output device): nominal duration.
-    Nominal(Instant),
+    /// No playback feedback (no output device): nominal duration, capped at
+    /// [`MAX_KEY_DOWN`]. `cut` marks a nominal duration beyond the cap.
+    Nominal { until: Instant, cut: bool },
     /// Last sample played; holding PTT for the tail.
     Tail(Instant),
     /// Cancelled with PTT released: holding the next frame until every
@@ -134,13 +150,17 @@ impl TncTx {
                             feedback.finish_through(target);
                         }
                         self.pending.flush(out);
-                        TncPhase::Playing(PlayoutWatch::new(target, now, None))
+                        TncPhase::Playing(PlayoutWatch::new(target, now, Some(MAX_KEY_DOWN)))
                     }
                     None => {
                         // Nothing drains the ring without an output device,
                         // so don't queue samples that could never play.
                         let ms = frame.len() as u64 * 1000 / self.sample_rate as u64;
-                        TncPhase::Nominal(now + Duration::from_millis(ms))
+                        let nominal = Duration::from_millis(ms);
+                        TncPhase::Nominal {
+                            until: now + nominal.min(MAX_KEY_DOWN),
+                            cut: nominal > MAX_KEY_DOWN,
+                        }
                     }
                 });
             }
@@ -158,11 +178,19 @@ impl TncTx {
                         if let Some(fb) = self.feedback.as_ref() {
                             fb.discard_through(through);
                         }
-                        tracing::warn!(
-                            reason = %why,
-                            discarded,
-                            "TNC transmission cancelled; samples discarded"
-                        );
+                        if why == PlayoutFailure::Watchdog {
+                            tracing::error!(
+                                limit_s = MAX_KEY_DOWN.as_secs(),
+                                discarded,
+                                "TNC key-down reached the 30 s limit; rest of frame dropped, PTT released"
+                            );
+                        } else {
+                            tracing::warn!(
+                                reason = %why,
+                                discarded,
+                                "TNC transmission cancelled; samples discarded"
+                            );
+                        }
                         let _ = ptt.set_ptt(PttState::Rx);
                         let settled = self
                             .feedback
@@ -175,9 +203,18 @@ impl TncTx {
                     }
                 }
             }
-            Some(TncPhase::Nominal(until)) => {
+            Some(TncPhase::Nominal { until, cut }) => {
                 if now >= *until {
-                    self.active = Some(TncPhase::Tail(now + TNC_TAIL));
+                    if *cut {
+                        tracing::error!(
+                            limit_s = MAX_KEY_DOWN.as_secs(),
+                            "TNC key-down reached the 30 s limit; rest of frame dropped, PTT released"
+                        );
+                        let _ = ptt.set_ptt(PttState::Rx);
+                        self.active = None;
+                    } else {
+                        self.active = Some(TncPhase::Tail(now + TNC_TAIL));
+                    }
                 }
             }
             Some(TncPhase::Tail(until)) => {
@@ -534,7 +571,18 @@ impl HostTx {
     /// Modulate a host frame with the current TXDELAY and hold it for
     /// channel access. AX.25, FX.25 or IL2P at the configured baud; a frame
     /// that cannot be encoded is dropped with a warning (see TxMode::encode).
+    /// A frame longer than [`MAX_HOST_FRAME_LEN`] is dropped before PTT with
+    /// one warning that names its length and the limit, and the stage stays
+    /// free for the next frame (COP-317).
     fn accept(&mut self, ax25: &[u8], now: Instant) {
+        if ax25.len() > MAX_HOST_FRAME_LEN {
+            tracing::warn!(
+                bytes = ax25.len(),
+                max_bytes = MAX_HOST_FRAME_LEN,
+                "TNC host frame is longer than 1024 bytes; dropped before PTT"
+            );
+            return;
+        }
         let lead_in = LeadIn::Bytes(lead_in_bytes(self.params.tx_delay(), self.baud));
         if let Some(audio) = self.mode.encode(ax25, self.baud, lead_in) {
             self.access.accept(audio, now);
@@ -2366,6 +2414,165 @@ mod tests {
         let warnings: Vec<_> = contents.lines().filter(|l| l.contains("WARN")).collect();
         assert_eq!(warnings.len(), 1, "{contents}");
         assert!(warnings[0].contains("TNC dropped a host frame after waiting 60 s for the channel"));
+    }
+
+    // -----------------------------------------------------------------
+    // COP-317: oversize host frames and the 30 s key-down cap
+    // -----------------------------------------------------------------
+
+    /// Ticket scenario 1: a 60,000-byte host frame is dropped before PTT
+    /// with one warning that names the length and the limit, and the stage
+    /// is free for the next frame.
+    #[test]
+    fn oversize_host_frame_is_dropped_before_ptt_with_one_warning() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut h = Harness::new();
+        let payload = vec![0x7eu8; 60_000];
+        h.submit(&payload);
+        assert!(h.ptt.0.lock().unwrap().is_empty(), "PTT never keyed");
+        assert!(h.host.has_room(), "the stage is free for the next frame");
+        assert!(!h.host.is_waiting());
+        assert_eq!(h.host.pending_frames(), 0);
+        assert_eq!(h.outer.available(), 0, "nothing was modulated");
+        let contents = capture.contents();
+        let warnings: Vec<_> = contents.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "{contents}");
+        assert!(warnings[0].contains("bytes=60000"), "{contents}");
+        assert!(warnings[0].contains("max_bytes=1024"), "{contents}");
+    }
+
+    /// The limit is exactly 1024 bytes: 1025 never keys PTT, 1024 keys and
+    /// completes.
+    #[test]
+    fn host_frame_limit_is_1024_bytes() {
+        let mut h = Harness::new();
+        let over = vec![0x7du8; 1025];
+        h.submit(&over);
+        assert!(h.ptt.0.lock().unwrap().is_empty());
+        assert!(h.host.has_room());
+        let at_limit = vec![0x7cu8; 1024];
+        h.submit(&at_limit);
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        h.run_until_idle(1024);
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+    }
+
+    /// A standard 330-byte AX.25 UI frame (8 digipeaters, 256-byte info
+    /// field, FCS included) is keyed and played whole, with no warning.
+    #[test]
+    fn largest_standard_ui_frame_is_keyed_and_played_whole() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        use coppa_protocol::ax25::{Ax25Address, Ax25Frame, MAX_INFO_LEN};
+        let address = |callsign: &str| Ax25Address {
+            callsign: callsign.to_string(),
+            ssid: 0,
+        };
+        let frame = Ax25Frame {
+            dest: address("APRS"),
+            src: address("N0CALL"),
+            digipeaters: (1..=8).map(|i| address(&format!("W{i}AW"))).collect(),
+            info: (0..MAX_INFO_LEN).map(|i| b'0' + (i % 10) as u8).collect(),
+        }
+        .to_bytes();
+        assert_eq!(frame.len(), 330);
+        let payload = &frame[..frame.len() - 2];
+        let mut h = Harness::new();
+        h.submit(payload);
+        h.run_until_idle(1024);
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        assert_eq!(demodulate(&h.sink.captured), vec![payload.to_vec()]);
+        let contents = capture.contents();
+        assert!(
+            contents
+                .lines()
+                .all(|l| !(l.contains("WARN") || l.contains("ERROR"))),
+            "{contents}"
+        );
+    }
+
+    /// Ticket scenario 3, with feedback: a frame still playing 30 s after
+    /// PTT keyed is cut; PTT releases, the retained samples are cleared and
+    /// one ERROR names the limit. A following frame keys and plays.
+    #[test]
+    fn key_down_is_cut_at_30_s_with_one_error() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut h = Harness::new();
+        let t0 = h.now;
+        h.tx.submit(vec![0.5f32; 40 * 48_000]);
+        h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        // The output plays 240 samples per 5 ms tick: real time.
+        while h.now < t0 + Duration::from_secs(30) - PROGRESS_TICK {
+            h.tick(240);
+        }
+        assert_eq!(h.now, t0 + Duration::from_millis(29_995));
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        h.tick(240);
+        assert_eq!(h.now, t0 + Duration::from_secs(30));
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        assert!(h.tx.pending.is_empty(), "retained samples were cleared");
+        let contents = capture.contents();
+        let errors: Vec<_> = contents.lines().filter(|l| l.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "{contents}");
+        assert!(errors[0].contains("30 s limit"), "{contents}");
+        assert!(contents.lines().all(|l| !l.contains("WARN")), "{contents}");
+        // The next frame keys and plays.
+        h.tx.submit(coppa_codec::afsk::modulate(b"COP-317 next"));
+        h.run_until_idle(240);
+        assert_eq!(
+            *h.ptt.0.lock().unwrap(),
+            vec![PttState::Tx, PttState::Rx, PttState::Tx, PttState::Rx]
+        );
+    }
+
+    /// Ticket scenario 3, without an output device: a nominal key-down
+    /// longer than 30 s is cut at 30 s with the same ERROR; a 1 s frame
+    /// still keys for its nominal time plus the 50 ms tail.
+    #[test]
+    fn nominal_key_down_is_cut_at_30_s() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let (mut out, _outer) = coppa_audio::audio_ring(65536);
+        let mut tx = TncTx::new(None, 48_000);
+        let mut ptt = RecordingPtt::default();
+        let mut now = Instant::now();
+        tx.submit(vec![0.5f32; 40 * 48_000]);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(*ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        now += Duration::from_secs(30) - Duration::from_millis(1);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(*ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        now += Duration::from_millis(1);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(*ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        assert!(!tx.is_busy());
+        let contents = capture.contents();
+        let errors: Vec<_> = contents.lines().filter(|l| l.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "{contents}");
+        assert!(errors[0].contains("30 s limit"), "{contents}");
+        // A 1 s frame keys for its nominal 1 s plus the 50 ms tail.
+        tx.submit(vec![0.25f32; 48_000]);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(
+            *ptt.0.lock().unwrap(),
+            vec![PttState::Tx, PttState::Rx, PttState::Tx]
+        );
+        now += Duration::from_secs(1);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(
+            *ptt.0.lock().unwrap(),
+            vec![PttState::Tx, PttState::Rx, PttState::Tx]
+        );
+        now += TNC_TAIL;
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(
+            *ptt.0.lock().unwrap(),
+            vec![PttState::Tx, PttState::Rx, PttState::Tx, PttState::Rx]
+        );
+        assert!(!tx.is_busy());
     }
 
     #[test]
