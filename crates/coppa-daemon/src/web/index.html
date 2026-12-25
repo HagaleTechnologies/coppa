@@ -276,15 +276,12 @@ const state = {
   chatKey: "",
   // `status.chat`: true, false, or undefined with no session.
   chatAvailable: undefined,
-<<<<<<< HEAD
   // COP-270: the daemon-wide listening switch from `status.listening` and
   // the `listening` push; null when unknown (older daemon, socket down).
   listening: null,
-=======
   // COP-275: `monitor` messages since the page opened. Kept across a socket
   // loss, like the rows.
   monitorTotal: 0,
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
 };
 
 function now() { return performance.now(); }
@@ -500,7 +497,7 @@ function applyStatus(msg) {
     applySession(msg.connected === true, call, false);
   }
   state.chatAvailable = typeof msg.chat === "boolean" ? msg.chat : undefined;
-  // COP-270: absent from a daemon older than 0.19.0, so unknown, not false.
+  // COP-270: absent from a daemon older than 0.20.0, so unknown, not false.
   state.listening = typeof msg.listening === "boolean" ? msg.listening : null;
   if (typeof msg.max_tune_s === "number") $("tune-seconds").max = String(msg.max_tune_s);
   const input = $("mycall-input");

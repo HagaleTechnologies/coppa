@@ -66,36 +66,28 @@ struct Expected {
 }
 
 /// The states `MEASURE` returns, in order. Before the first `status` the
-<<<<<<< HEAD
-/// page shows the token form (input and Connect), the Station and Chat tabs
-/// (COP-121), `Auto`, the Session card's `Listen` switch (COP-270), TUNE
-/// (Seconds, Two-tone, Single tone) and the command box (MYCALL, Set, Call
-/// station, Call, Disconnect, Send input, Send). The
-/// Chat tab's panel is hidden, so its controls render no box. `hello` hides
-=======
 /// page shows the token form (input and Connect), the Station, Chat
-/// (COP-121) and Monitor (COP-275) tabs, `Auto`, TUNE (Seconds, Two-tone,
-/// Single tone) and the command box (MYCALL, Set, Call station, Call,
-/// Disconnect, Send input, Send). The Chat and Monitor tabs' panels are
-/// hidden, so their contents render no box; the Monitor panel has no
-/// controls of its own. `hello` hides
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
+/// (COP-121) and Monitor (COP-275) tabs, `Auto`, the Session card's
+/// `Listen` switch (COP-270), TUNE (Seconds, Two-tone, Single tone) and the
+/// command box (MYCALL, Set, Call station, Call, Disconnect, Send input,
+/// Send). The Chat and Monitor tabs' panels are hidden, so their contents
+/// render no box; the Monitor panel has no controls of its own. `hello` hides
 /// the token form and each `status` adds one button per speed level: 8 on
 /// HF, 9 on VHF (`coppa-engine`'s `engine.rs`).
 const STATES: [Expected; 3] = [
     Expected {
         label: "before the first status",
-        controls: 16,
+        controls: 17,
         token_form_hidden: false,
     },
     Expected {
         label: "after hello and an HF status (levels 1 to 8)",
-        controls: 22,
+        controls: 23,
         token_form_hidden: true,
     },
     Expected {
         label: "after a VHF status (levels 1 to 9)",
-        controls: 23,
+        controls: 24,
         token_form_hidden: true,
     },
 ];
@@ -329,7 +321,6 @@ async fn speed_card_shows_the_active_waveform() {
     );
 }
 
-<<<<<<< HEAD
 /// COP-270: plays `hello` and `status` messages with and without
 /// `listening`, a `listening` push, and a click on the Session card's
 /// `Listen` button over a fake socket, then an `error` for that click.
@@ -459,7 +450,29 @@ const REFUSED_CALL_STEPS: &str = r##"((busy) => {
 /// `Calling ...` line.
 #[tokio::test]
 async fn a_refused_call_is_shown_and_clears_calling() {
-=======
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_dashboard(&binary).await;
+    let script = REFUSED_CALL_STEPS.replace("BUSY_TEXT", &json!(BUSY).to_string());
+    let result = cdp.evaluate(Some(session.as_str()), &script).await;
+    drop(browser);
+    let refused = format!("connect: refused: {BUSY}");
+    assert_eq!(
+        result["steps"],
+        json!([
+            [refused, "No session"],
+            ["connect: accepted", "Calling N0XYZ…"],
+            ["connect: accepted", "No session"],
+        ]),
+        "the command box and Session card after each answer: {result}"
+    );
+    assert_eq!(
+        result["first"]["destination"], "N0XYZ",
+        "the Call button dials the typed station: {result}"
+    );
+}
+
 /// The text of every part of every Monitor row, in order, with the panel
 /// and tab state and the page width. Evaluated after the frames are played.
 const MONITOR_READ: &str = r##"(() => {
@@ -500,32 +513,10 @@ const MONITOR_250: &str = r##"(() => {
 /// text, and the page does not scroll sideways at 390 px.
 #[tokio::test]
 async fn monitor_tab_shows_the_newest_200_frames() {
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
     let Some(binary) = browser_or_skip() else {
         return;
     };
     let (browser, mut cdp, session) = open_dashboard(&binary).await;
-<<<<<<< HEAD
-    let script = REFUSED_CALL_STEPS.replace("BUSY_TEXT", &json!(BUSY).to_string());
-    let result = cdp.evaluate(Some(session.as_str()), &script).await;
-    drop(browser);
-    let refused = format!("connect: refused: {BUSY}");
-    assert_eq!(
-        result["steps"],
-        json!([
-            [refused, "No session"],
-            ["connect: accepted", "Calling N0XYZ…"],
-            ["connect: accepted", "No session"],
-        ]),
-        "the command box and Session card after each answer: {result}"
-    );
-    assert_eq!(
-        result["first"]["destination"], "N0XYZ",
-        "the Call button dials the typed station: {result}"
-    );
-}
-
-=======
     let session = Some(session.as_str());
     assert_eq!(cdp.evaluate(session, MONITOR_250).await, json!(true));
     let page = cdp.evaluate(session, MONITOR_READ).await;
@@ -636,7 +627,6 @@ async fn monitor_rows_show_untrusted_text_as_text() {
     assert_eq!(rows[1][7], json!("binary"));
 }
 
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
 /// Adds one line to `problems` for every way `state` misses the bar.
 fn check_state(expected: &Expected, state: &Value, problems: &mut Vec<String>) {
     let label = expected.label;

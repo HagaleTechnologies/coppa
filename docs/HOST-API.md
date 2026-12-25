@@ -397,20 +397,17 @@ silently.
 | Request | Reply | Notes |
 |---|---|---|
 | `{"type":"mycall","callsign":"N1CALL","id":1}` | `{"type":"ack","id":1}` | becomes the line `MYCALL N1CALL`; the ack does not mean the callsign is valid (coppad checks it later and only logs a warning) |
-| `{"type":"connect","source":"N1CALL","destination":"N0CALL","id":2}` | `ack` | `source` is ignored; the outcome arrives as a `session` message. From 0.19.0, a dial refused because another session holds the link gets an `error` with this `id` in place of the `ack`, naming the station that holds it: `{"type":"error","message":"The link is busy: a session with W1AW holds it; disconnect first","id":2}`. If the link was taken between that check and the dial, the `ack` arrives and then the same `error` without an `id` |
+| `{"type":"connect","source":"N1CALL","destination":"N0CALL","id":2}` | `ack` | `source` is ignored; the outcome arrives as a `session` message. From 0.20.0, a dial refused because another session holds the link gets an `error` with this `id` in place of the `ack`, naming the station that holds it: `{"type":"error","message":"The link is busy: a session with W1AW holds it; disconnect first","id":2}`. If the link was taken between that check and the dial, the `ack` arrives and then the same `error` without an `id` |
 | `{"type":"disconnect","id":3}` | `ack` | then `session` with `"state":"disconnected"` if a session existed; with none, only the `ack` |
 | `{"type":"send","data":"hello","id":4}` | `ack` | `encoding` is `utf8` (the default) or `base64`; bad base64 gets `error`; with no session the bytes are dropped after the ack |
-| `{"type":"status","id":5}` | `{"type":"status","id":5,"connected":false,"cp_desync_episodes":0}` | `remote_call` appears while a session exists; `snr`, `level` and `cfo` describe the last decoded frame and stay after a session ends; `short_cp_ok` appears when `[engine] cp_gate_enabled` is on; from 0.17.0, `phy_mode` is `{"tx":..,"rx":..}`, each `null`, `"floor"` or `"ofdm:<level>"`: the waveform of the last session frame keyed and of the last session frame a session handler accepted, both `null` with no session; from 0.19.0, `listening` is `true` while coppad answers inbound calls (absent means unknown, not `false`) |
+| `{"type":"status","id":5}` | `{"type":"status","id":5,"connected":false,"cp_desync_episodes":0}` | `remote_call` appears while a session exists; `snr`, `level` and `cfo` describe the last decoded frame and stay after a session ends; `short_cp_ok` appears when `[engine] cp_gate_enabled` is on; from 0.17.0, `phy_mode` is `{"tx":..,"rx":..}`, each `null`, `"floor"` or `"ofdm:<level>"`: the waveform of the last session frame keyed and of the last session frame a session handler accepted, both `null` with no session; from 0.20.0, `listening` is `true` while coppad answers inbound calls (absent means unknown, not `false`) |
 | `{"type":"spectrum","enabled":true,"id":6}` | `ack` | opt in to (or, with `false`, out of) `spectrum` messages |
 | `{"type":"audio_level","enabled":true,"id":7}` | `ack` | the same for `audio_level` |
 | `{"type":"log","enabled":true,"id":8}` | `ack` | the same for `log` |
 | `{"type":"chat","text":"hello","id":9}` | `ack` | 1 to 512 UTF-8 bytes with at least one non-space character; needs a session whose peer accepts chat; the message itself arrives as a `chat` push with `"state":"sending"` |
 | `{"type":"chat_history","id":10}` | `{"type":"chat_history","id":10,"messages":[...]}` | the last 100 chat messages since coppad started, oldest first |
-<<<<<<< HEAD
-| `{"type":"listen","enabled":true,"id":11}` | `ack` | from 0.19.0; turns answering inbound calls on or off for the whole daemon, as VARA `LISTEN ON`/`OFF` does. `false` also ends a pending inbound attempt (VARA hosts get `CANCELPENDING`, ARDOP hosts `DISCONNECTED` and `NEWSTATE DISC `). Every client, the requester included, then gets a `listening` message; repeating the current value gets only the `ack` |
-=======
 | `{"type":"monitor","enabled":true,"id":11}` | `ack` | opt in to (or, with `false`, out of) `monitor` messages; from 0.19.0, see [Channel monitor](#channel-monitor) |
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
+| `{"type":"listen","enabled":true,"id":12}` | `ack` | from 0.20.0; turns answering inbound calls on or off for the whole daemon, as VARA `LISTEN ON`/`OFF` does. `false` also ends a pending inbound attempt (VARA hosts get `CANCELPENDING`, ARDOP hosts `DISCONNECTED` and `NEWSTATE DISC `). Every client, the requester included, then gets a `listening` message; repeating the current value gets only the `ack` |
 
 Anything else gets an `error`, with the request's `id` if it had one, for example
 `{"type":"error","message":"Invalid message: unknown variant ...","id":9}`. Binary frames are
@@ -429,19 +426,15 @@ ignored.
 | `heard` | a full snapshot of up to 32 recent stations: session peers plus stations whose station-ID beacons were received (with the beacon's grid, when it carried one) | reliable |
 | `chat` | a message this station queued (`"direction":"out"`) or received (`"direction":"in"`) | reliable |
 | `chat_receipt` | an outgoing message's `"state"` became `delivered` or `failed` (`reason` with `failed`) | reliable |
-<<<<<<< HEAD
-| `listening` | from 0.19.0, the daemon-wide listening switch changed, by any host (VARA, ARDOP or WebSocket), e.g. `{"type":"listening","state":true}` | reliable |
-| `error` without `id` | from 0.19.0, a `connect` this client sent was acked and then refused because the link was taken in between; only that client gets it | reliable |
-| `spectrum`, `audio_level`, `log` | only after the client opts in | lossy |
-=======
+| `listening` | from 0.20.0, the daemon-wide listening switch changed, by any host (VARA, ARDOP or WebSocket), e.g. `{"type":"listening","state":true}` | reliable |
+| `error` without `id` | from 0.20.0, a `connect` this client sent was acked and then refused because the link was taken in between; only that client gets it | reliable |
 | `spectrum`, `audio_level`, `log`, `monitor` | only after the client opts in | lossy |
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
 | `decode_fail` | a cumulative count, at most every 500 ms | lossy |
 
 Part of a two-station session driven only over WebSocket: two release coppads on the repo's
 audio loop at `b9fdb8d`, with `ptt`, `busy`, `snr`, `level` and `heard` messages left out. B had
 sent `LISTEN ON` on its VARA command port first. This run predates the WebSocket `listen`
-request (0.19.0); a dashboard-only station now sends `{"type":"listen","enabled":true}` instead.
+request (0.20.0); a dashboard-only station now sends `{"type":"listen","enabled":true}` instead.
 
 ```text
 A -> {"type":"connect","source":"N1CALL","destination":"N0CALL","id":3}

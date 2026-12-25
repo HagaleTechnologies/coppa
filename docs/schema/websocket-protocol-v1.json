@@ -719,11 +719,7 @@
           ]
         },
         {
-<<<<<<< HEAD
-          "description": "COP-270: turn answering inbound calls on or off for the whole daemon,\nas VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.\nEvery client then gets a `listening` push when the value changed.",
-=======
           "description": "COP-275: opt in to (or, with `false`, out of) the lossy\n[`WsServerMessage::Monitor`] stream: one message for every coppa MAC\nframe this station decodes or keys. Off by default for every client.",
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
           "type": "object",
           "properties": {
             "enabled": {
@@ -731,11 +727,24 @@
             },
             "type": {
               "type": "string",
-<<<<<<< HEAD
-              "const": "listen"
-=======
               "const": "monitor"
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
+            }
+          },
+          "required": [
+            "type",
+            "enabled"
+          ]
+        },
+        {
+          "description": "COP-270: turn answering inbound calls on or off for the whole daemon,\nas VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.\nEvery client then gets a `listening` push when the value changed.",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "listen"
             }
           },
           "required": [

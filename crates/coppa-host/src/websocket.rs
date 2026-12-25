@@ -74,19 +74,16 @@ pub enum WsClientMessage {
     /// started, oldest first, each with its current state.
     #[serde(rename = "chat_history")]
     ChatHistory,
-<<<<<<< HEAD
-    /// COP-270: turn answering inbound calls on or off for the whole daemon,
-    /// as VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.
-    /// Every client then gets a `listening` push when the value changed.
-    #[serde(rename = "listen")]
-    Listen { enabled: bool },
-=======
     /// COP-275: opt in to (or, with `false`, out of) the lossy
     /// [`WsServerMessage::Monitor`] stream: one message for every coppa MAC
     /// frame this station decodes or keys. Off by default for every client.
     #[serde(rename = "monitor")]
     Monitor { enabled: bool },
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
+    /// COP-270: turn answering inbound calls on or off for the whole daemon,
+    /// as VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.
+    /// Every client then gets a `listening` push when the value changed.
+    #[serde(rename = "listen")]
+    Listen { enabled: bool },
 }
 
 /// COP-83: the `level` of a `set_speed_level` request: a speed level, or the
@@ -2374,18 +2371,15 @@ mod tests {
             r#"{"type":"phy_mode","tx":"floor","rx":"ofdm:2"}"#,
             r#"{"type":"phy_mode","tx":null,"rx":null}"#,
             r#"{"type":"status","id":4,"connected":true,"remote_call":"W1AW","cp_desync_episodes":0,"speed_level":2,"speed_level_mode":"auto","phy_mode":{"tx":"floor","rx":null}}"#,
-<<<<<<< HEAD
             r#"{"type":"listening","state":true}"#,
             r#"{"type":"listening","state":false}"#,
             r#"{"type":"status","id":5,"connected":false,"cp_desync_episodes":0,"listening":true}"#,
-=======
             r#"{"type":"monitor","direction":"rx","timestamp_ms":11,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":26,"payload_bytes":5,"text":"hello"}"#,
             r#"{"type":"monitor","direction":"rx","timestamp_ms":12,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":24,"payload_bytes":20,"base64":"gIGCg4SFhoeIiYqLjI2Oj5CRkpM="}"#,
             r#"{"type":"monitor","direction":"tx","timestamp_ms":13,"source":"N0CCC","destination":"N0CCC","ssid":0,"kind":"beacon","waveform":"ofdm","speed_level":1,"payload_bytes":8}"#,
             r#"{"type":"monitor","direction":"rx","timestamp_ms":14,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"keepalive","waveform":"floor","payload_bytes":0}"#,
             r#"{"type":"monitor","direction":"rx","timestamp_ms":15,"source":"KD9XYZ","destination":"","ssid":0,"kind":"datagram","waveform":"ofdm","speed_level":3,"snr_db":18,"payload_bytes":2,"base64":"gsA="}"#,
             r#"{"type":"monitor","direction":"tx","timestamp_ms":16,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"outer_data","waveform":"ofdm","speed_level":2,"payload_bytes":103}"#,
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
         ]
     }
 
@@ -2531,12 +2525,9 @@ mod tests {
             serde_json::json!({"type":"set_speed_level","level":"auto"}),
             serde_json::json!({"type":"chat","text":"hi"}),
             serde_json::json!({"type":"chat_history"}),
-<<<<<<< HEAD
             serde_json::json!({"type":"listen","enabled":true}),
             serde_json::json!({"type":"listen","enabled":false}),
-=======
             serde_json::json!({"type":"monitor","enabled":true}),
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
         ] {
             let parsed: WsRequest = serde_json::from_value(request.clone()).unwrap();
             assert_eq!(parsed.id, None);
@@ -2799,11 +2790,8 @@ mod tests {
             r#"{"type":"tune","seconds":5,"single_hz":1500,"id":4}"#,
             r#"{"type":"set_speed_level","level":3,"id":5}"#,
             r#"{"type":"set_speed_level","level":"auto","id":6}"#,
-<<<<<<< HEAD
             r#"{"type":"listen","enabled":false,"id":7}"#,
-=======
             r#"{"type":"monitor","enabled":true,"id":7}"#,
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
         ] {
             assert!(
                 validator.is_valid(&serde_json::from_str(request).unwrap()),

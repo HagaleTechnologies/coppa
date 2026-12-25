@@ -14,9 +14,8 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
-## Unreleased: 0.19.0
+## Unreleased: 0.20.0
 
-<<<<<<< HEAD
 - COP-270: a coppad driven only from its web dashboard can answer inbound
   calls. The WebSocket API gains a `listen` request,
   `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
@@ -30,13 +29,20 @@ Older releases have no entry here. Their on-air breaks are listed in
   link now gets an `error` with the request's `id`, `The link is busy: a
   session with <CALL> holds it; disconnect first`, in place of the `ack`; if
   the link is taken between that check and the dial, the client gets the
-  `ack` and then the same `error` without an `id`. The crate minor version
-  advances to 0.19.0 for the `coppa-host` Rust API additions
-  (`WsClientMessage::Listen`, `WsServerMessage::Listening`, the new `Status`
-  and `WsStatus` fields). The air-protocol version does not change, the
-  host-API version stays 1 because every wire change is additive, and the C
-  ABI version does not change.
-=======
+  `ack` and then the same `error` without an `id`.
+- **Rust API, breaking for exhaustive matches and struct literals:** new
+  `WsClientMessage::Listen` and `WsServerMessage::Listening` variants, and a
+  new `listening` field on the `WsServerMessage::Status` variant and on
+  `WsStatus`.
+- **Crate version:** 0.20.0. Minor bump over 0.19.0 for the `coppa-host`
+  changes above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged. The `listen` request, the `listening`
+  message and the `status.listening` field are additive.
+- **C ABI version:** unchanged.
+
+## Unreleased: 0.19.0
+
 - coppad lists every coppa frame it hears or sends (COP-275). A WebSocket
   client that sends `{"type":"monitor","enabled":true}` gets one lossy
   `monitor` message for each MAC frame coppad decodes (`"direction":"rx"`),
@@ -63,7 +69,6 @@ Older releases have no entry here. Their on-air breaks are listed in
 - **Host-API version:** 1, unchanged. The `monitor` request and message are
   additive.
 - **C ABI version:** unchanged.
->>>>>>> f5acf4c4c180ad71f3f441591c318571b0742462
 
 ## Unreleased: 0.18.0
 

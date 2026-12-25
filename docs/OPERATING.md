@@ -1322,7 +1322,7 @@ every card below. The page makes no external requests. Each card:
   it changes when coppad reports the new state, so two dashboards always
   agree, and a change made by a VARA or ARDOP host shows too. It is disabled
   while the socket is closed or the daemon does not report `listening`
-  (coppad older than 0.19.0). The result of a click shows under it as
+  (coppad older than 0.20.0). The result of a click shows under it as
   `Listen: accepted` or `Listen: refused: <reason>`.
 - **Log**: INFO, WARN and ERROR lines with their `key=value` fields, and
   received data.
