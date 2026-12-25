@@ -3715,7 +3715,9 @@ beacon_interval_secs = 600
     #[test]
     fn example_config_documents_listen_on_start() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../coppad.toml.example");
-        let text = std::fs::read_to_string(path).unwrap();
+        // A core.autocrlf=true checkout (the Windows CI runner) has CRLF line
+        // endings; the `\n` patterns below expect LF.
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let config: DaemonConfig = toml::from_str(&text).unwrap();
         assert!(!config.host.listen_on_start);
         let host = text

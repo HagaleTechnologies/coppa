@@ -5312,6 +5312,11 @@ impl EventLoop {
     async fn end_local_disconnect(&mut self, pending: PendingDisconnect) {
         self.discard_session_tx(pending.session_id).await; // Drops the drained link.
 
+        // COP-270: as in `end_session`, the session no longer holds the link
+        // for a new dial; say so before the DISCONNECT (and any CW ID) keys,
+        // which can wait for a clear channel.
+        self.publish_link_holder().await;
+
         // COP-202: keyed in the shared controller's waveform.
         match self.encode_session_frame(&pending.pdu_bytes, None).await {
             // Boxed: `handle_ptt_change` -> `finish_drained_disconnect` ->
@@ -23723,6 +23728,56 @@ mod tests {
             station.pending_disconnect = None;
             assert!(station.active_session_remote().is_some());
             assert!(station.dial_blocker().is_none());
+        }
+
+        /// COP-270 (PR #351 review): a host DISCONNECT of a session with
+        /// nothing queued goes straight to `end_local_disconnect`, whose
+        /// DISCONNECT frame can wait for a clear channel. The published link
+        /// holder is cleared before that wait, so the WebSocket pre-check
+        /// does not refuse a dashboard Call the daemon would accept once the
+        /// frame keys.
+        #[cfg(feature = "websocket")]
+        #[tokio::test]
+        async fn cop270_a_local_disconnect_waiting_for_a_clear_channel_frees_the_link() {
+            let mut config = session_config();
+            config.audio.sample_rate = 48_000;
+            config.station_id.busy_hold_ms = 10;
+            let mut station = EventLoop::new(config).unwrap();
+            let (producer, _consumer) = coppa_audio::audio_ring(4_000_000);
+            station.set_audio_out(producer);
+            let (_audio_in_tx, audio_in_rx) = coppa_audio::audio_ring(32_768);
+            station.set_audio_in(audio_in_rx);
+            let (_reader, _writer) = connect_mock_vara_client_ephemeral(&mut station).await;
+            seed_established(&mut station);
+            let status = Arc::new(Mutex::new(coppa_host::websocket::WsStatus::default()));
+            station.set_ws_status(status.clone());
+            station.publish_link_holder().await;
+            assert!(
+                status.lock().await.link_holder.is_some(),
+                "an established session holds the link"
+            );
+
+            let mut counter = 1u32;
+            for _ in 0..10 {
+                station.busy_gate.observe(&cop172_noise(0.01, &mut counter));
+            }
+            for _ in 0..busy_burst_blocks(&station.busy_gate) {
+                station.busy_gate.observe(&cop172_noise(0.5, &mut counter));
+            }
+            assert!(station.busy_gate.current());
+
+            let disconnect =
+                station.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 });
+            tokio::pin!(disconnect);
+            tokio::select! {
+                biased;
+                _ = &mut disconnect => panic!("the DISCONNECT frame must wait while the channel is busy"),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            let snapshot = status.lock().await.clone();
+            assert_eq!(snapshot.waiting_for_clear_channel, Some(true));
+            assert_eq!(snapshot.link_holder, None);
+            assert_eq!(snapshot.check_connect(), Ok(()));
         }
 
         /// COP-43 (PR #158 review): the draining peer's own CONNECT_REQ
