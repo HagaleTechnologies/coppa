@@ -36,8 +36,10 @@
 - [What will bite you about the 9600 baud G3RUH TNC?](pages/tnc-g3ruh-9600.md) — Discriminator wiring, duplicate window and fixed phases.
 - [What will bite you about session fade protection?](pages/session-fade-protection.md) — HARQ keys, delayed ACKs and the burst-duration guard.
 - [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; chat bytes stay out of BUFFER.
+- [What will bite you adding a WebSocket request the daemon can refuse?](pages/websocket-request-replies.md) — The ack leaves first; refuse from the snapshot, push_to for the race.
 - [What will bite you when building or installing coppa release binaries?](pages/release-binaries.md) — glibc 2.39 trap, no libudev, binstall needs @version.
 - [What will bite you when LinBPQ drives coppa as a VARA-style TNC?](pages/linbpq-gateway.md) — Callsign lists, retries, scanner holds and the i386 runtime.
 - [What has the low-rate floor experiment measured?](pages/low-rate-floor.md) — Production floor sweeps, negotiated floor sessions in Link and coppad, and the host `phy_mode` report.
 - [What keeps full CI coverage intact when splitting optimized tests?](pages/full-ci-tests.md) — Profile checks, no-audio coverage and virtual-time measurement traps.
 - [What will bite you about coppad's channel monitor?](pages/channel-monitor.md) — Receive taps in the dispatch loops, transmit_frames for every MAC site, and the four dashboard tab tests.
+- [What will bite you when testing the library Link against coppad?](pages/library-link-against-coppad.md) — Floor watch, one direction at a time, matching compression and the 180 s idle end.

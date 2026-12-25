@@ -1762,10 +1762,11 @@ fn parse_callsign(text: &str) -> Result<Callsign, LinkError> {
     })
 }
 
-/// One session data frame, as coppad's `session_data_frame`
-/// (`crates/coppa-daemon/src/event_loop.rs:240`): the transport ACK fields
-/// stay zero so a retransmission is byte-identical, and the transport
-/// `session_id` is 0.
+/// One session data frame, as coppad's `session_stream_frame` with stream 0
+/// (`crates/coppa-daemon/src/event_loop.rs`): the transport ACK fields stay
+/// zero so a retransmission is byte-identical, and the transport
+/// `session_id` is 0. `builders_emit_spec_21_vectors` pins it to SPEC §21,
+/// and `crates/coppa-daemon/tests/link_interop.rs` runs it against coppad.
 fn session_data_frame(session: &Session, seq: u8, data: &[u8]) -> Vec<u8> {
     let segment = TransportPdu::new_reliable(0, seq, 0, data.to_vec());
     MacPdu::new_data(
@@ -1778,7 +1779,9 @@ fn session_data_frame(session: &Session, seq: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// The session ACK frame for everything `rx` holds, as coppad's
-/// `session_ack_frame` (`crates/coppa-daemon/src/event_loop.rs:253`).
+/// `session_ack_frame` (`crates/coppa-daemon/src/event_loop.rs`).
+/// `builders_emit_spec_21_vectors` pins it to SPEC §21, and
+/// `crates/coppa-daemon/tests/link_interop.rs` runs it against coppad.
 fn session_ack_frame(session: &Session, rx: &ArqRx) -> Vec<u8> {
     let (ack_num, bitmap) = rx.ack_info();
     let ack = TransportPdu::new_ack(0, ack_num, bitmap);

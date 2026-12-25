@@ -16,6 +16,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
+<<<<<<< HEAD
 - COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
   silent peer, following coppad's rules (ADR-015). A listening link answers
@@ -33,6 +34,32 @@ Older releases have no entry here. Their on-air breaks are listed in
   disconnecting and dials again; with no argument it prints what it printed
   before. No wire-format change; the crate, host-API and C ABI versions do
   not change. See ADR-011 and ADR-015.
+=======
+- COP-270: a coppad driven only from its web dashboard can answer inbound
+  calls. The WebSocket API gains a `listen` request,
+  `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
+  for the whole daemon through the same path as VARA `LISTEN ON`/`OFF`; off
+  also ends a pending inbound attempt. Every WebSocket client gets a reliable
+  `{"type":"listening","state":true}` push when any host changes the switch,
+  and `status` gains an optional `listening` field. The new `[host]
+  listen_on_start` key (default `false`, restart-only) starts coppad
+  listening. The dashboard's Session card gains a Listen switch that follows
+  the daemon. A WebSocket `connect` refused because another session holds the
+  link now gets an `error` with the request's `id`, `The link is busy: a
+  session with <CALL> holds it; disconnect first`, in place of the `ack`; if
+  the link is taken between that check and the dial, the client gets the
+  `ack` and then the same `error` without an `id`.
+- **Rust API, breaking for exhaustive matches and struct literals:** new
+  `WsClientMessage::Listen` and `WsServerMessage::Listening` variants, and a
+  new `listening` field on the `WsServerMessage::Status` variant and on
+  `WsStatus`.
+- **Crate version:** 0.20.0. Minor bump over 0.19.0 for the `coppa-host`
+  changes above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged. The `listen` request, the `listening`
+  message and the `status.listening` field are additive.
+- **C ABI version:** unchanged.
+>>>>>>> 10ed02379c3c2b884f4780727f653c2e684e2b36
 
 ## Unreleased: 0.19.0
 

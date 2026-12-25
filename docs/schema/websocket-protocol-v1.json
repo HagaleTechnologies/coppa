@@ -734,6 +734,23 @@
             "type",
             "enabled"
           ]
+        },
+        {
+          "description": "COP-270: turn answering inbound calls on or off for the whole daemon,\nas VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.\nEvery client then gets a `listening` push when the value changed.",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "listen"
+            }
+          },
+          "required": [
+            "type",
+            "enabled"
+          ]
         }
       ]
     },
@@ -822,6 +839,13 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "listening": {
+              "description": "COP-270: `true` while the daemon answers inbound calls. Present\nonce the daemon has published; absent means unknown.",
+              "type": [
+                "boolean",
+                "null"
               ]
             },
             "loop_age_ms": {
@@ -1253,6 +1277,23 @@
           },
           "required": [
             "type"
+          ]
+        },
+        {
+          "description": "COP-270: the daemon-wide listening switch changed, by any host.\nReliable.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "listening"
+            }
+          },
+          "required": [
+            "type",
+            "state"
           ]
         },
         {

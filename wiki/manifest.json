@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-24T04:07:25Z",
-  "head_commit": "865296d",
+  "generated_at": "2026-12-25T03:00:00Z",
+  "head_commit": "f5acf4c",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -606,6 +606,30 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:a574e39a6b3fd7cc66d985dc7f610c3c4b97248995dcc7ce7ce3bc2c041e14e1",
+      "id": "library-link-against-coppad",
+      "kind": "gotcha",
+      "links": [
+        "paused-clock-timers",
+        "low-rate-floor",
+        "c-ffi-and-python-link",
+        "full-ci-tests"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/library-link-against-coppad.md",
+      "sources": [
+        "crates/coppa-daemon/tests/link_interop.rs",
+        "crates/coppa-daemon/src/event_loop/tests/link_interop.rs",
+        "docs/testing/link-interop.md"
+      ],
+      "status": "current",
+      "title": "What will bite you when testing the library Link against coppad?",
+      "verified_commit": "f5acf4c",
+      "verified_date": "2026-12-25",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:88ea203b70d7ac0a35b7561d61ceebbfdfcc632899700d5a30f9d495c4c7b06d",
       "id": "linbpq-gateway",
       "kind": "gotcha",
@@ -932,6 +956,28 @@
       "title": "What will bite you about waveform compatibility with pre-Phase-1 code?",
       "verified_commit": "c1d2676",
       "verified_date": "2026-07-07",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:477e70a6ce9cb932df947f75643ccb5054f5743a97057374d692458977550abb",
+      "id": "websocket-request-replies",
+      "kind": "gotcha",
+      "links": [
+        "session-chat-streams",
+        "overview"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/websocket-request-replies.md",
+      "sources": [
+        "docs/HOST-API.md",
+        "crates/coppa-host/src/websocket.rs",
+        "crates/coppa-daemon/src/event_loop.rs"
+      ],
+      "status": "current",
+      "title": "What will bite you adding a WebSocket request the daemon can refuse?",
+      "verified_commit": "f3db7cb",
+      "verified_date": "2026-12-24",
       "visibility": "public"
     }
   ],
