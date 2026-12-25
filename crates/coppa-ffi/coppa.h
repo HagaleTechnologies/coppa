@@ -49,6 +49,8 @@
  * coppa_air_protocol_version and coppa_host_api_version need ABI 1.1: before
  * resolving them dynamically, check that coppa_abi_version() >> 16 == 1 and
  * (coppa_abi_version() & 0xFFFF) >= 1.
+ * coppa_link_stats needs ABI 1.2: check that (coppa_abi_version() & 0xFFFF)
+ * >= 2 before resolving it dynamically (COP-308).
  *
  * Thread safety
  *
@@ -133,8 +135,9 @@
 /**
  * ABI minor version: changes when something is added (COP-139). 1 adds
  * `coppa_air_protocol_version` and `coppa_host_api_version` (COP-178).
+ * 2 adds `coppa_link_stats` and `coppa_link_stats_t` (COP-308).
  */
-#define COPPA_ABI_VERSION_MINOR 1
+#define COPPA_ABI_VERSION_MINOR 2
 
 /**
  * Link state: idle (`coppa_link_state`).
@@ -392,6 +395,46 @@ typedef struct coppa_link_event_t {
    */
   char remote[16];
 } coppa_link_event_t;
+
+/**
+ * A link's signal report (`coppa_link_stats_t`), filled by
+ * [`coppa_link_stats`] (COP-308). 32 bytes on 32- and 64-bit targets.
+ */
+typedef struct coppa_link_stats_t {
+  /**
+   * Set to `sizeof(coppa_link_stats_t)` before the call.
+   */
+  uint32_t struct_size;
+  /**
+   * 1 when `speed_level`, `snr_db` and `cfo_hz` describe the last decoded
+   * frame; 0 when the link has decoded no frame since it was created (the
+   * three are then 0).
+   */
+  uint8_t heard;
+  /**
+   * Speed level (1-9) the last decoded frame was sent at.
+   */
+  uint8_t speed_level;
+  /**
+   * Per-carrier SNR estimate of the last decoded frame, in dB.
+   */
+  float snr_db;
+  /**
+   * Carrier frequency offset measured for the last decoded frame, in Hz.
+   */
+  float cfo_hz;
+  /**
+   * Frames keyed again because their data was not acknowledged, since the
+   * current or last session started.
+   */
+  uint64_t frames_retransmitted;
+  /**
+   * Frames whose header decoded but whose payload did not, plus frames
+   * whose payload failed to decompress, heard while the current or last
+   * session was open.
+   */
+  uint64_t frames_failed;
+} coppa_link_stats_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -904,6 +947,24 @@ COPPA_API int32_t coppa_link_state(const struct coppa_link_t *link);
  * `out_bytes` must be writable.
  */
 COPPA_API int32_t coppa_link_pending(const struct coppa_link_t *link, uintptr_t *out_bytes);
+
+/**
+ * Fill `*out` with the link's signal report: the last decoded OFDM frame's
+ * SNR, carrier offset and speed level (`heard` is 0 until the link decodes
+ * a frame), and the frames retransmitted and frames that failed to decode
+ * since the current or last session started. Needs ABI 1.2 (COP-308).
+ *
+ * Returns `COPPA_OK`, `COPPA_ERR_NULL_ARG` for a null `link` or `out`, or
+ * `COPPA_ERR_INVALID_PARAM` when `out->struct_size` is smaller than this
+ * library's `coppa_link_stats_t`. On an error `*out` is left unchanged.
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`]; `out` must
+ * be null or point to a writable `coppa_link_stats_t` whose `struct_size`
+ * is set.
+ */
+COPPA_API int32_t coppa_link_stats(const struct coppa_link_t *link, struct coppa_link_stats_t *out);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -14,7 +14,8 @@ from pathlib import Path
 
 # ABI this binding was written against: major must match, minor must be >= this.
 # 1.1 (COP-178) adds coppa_air_protocol_version and coppa_host_api_version.
-REQUIRED_ABI = (1, 1)
+# 1.2 (COP-308) adds coppa_link_stats.
+REQUIRED_ABI = (1, 2)
 
 # Error codes (coppa.h COPPA_ERR_*).
 OK = 0
@@ -29,7 +30,7 @@ NONE_PENDING = 1
 
 # ABI version (coppa.h COPPA_ABI_VERSION_*).
 ABI_VERSION_MAJOR = 1
-ABI_VERSION_MINOR = 1
+ABI_VERSION_MINOR = 2
 
 # Link states, events and disconnect reasons (coppa.h COPPA_LINK_*).
 LINK_STATE_IDLE = 0
@@ -94,6 +95,20 @@ class LinkEventStruct(ctypes.Structure):
     ]
 
 
+class LinkStatsStruct(ctypes.Structure):
+    """Mirror of ``coppa_link_stats_t`` (32 bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("heard", ctypes.c_uint8),
+        ("speed_level", ctypes.c_uint8),
+        ("snr_db", ctypes.c_float),
+        ("cfo_hz", ctypes.c_float),
+        ("frames_retransmitted", ctypes.c_uint64),
+        ("frames_failed", ctypes.c_uint64),
+    ]
+
+
 _c_float_p = ctypes.POINTER(ctypes.c_float)
 _size_p = ctypes.POINTER(ctypes.c_size_t)
 _u8_p = ctypes.POINTER(ctypes.c_uint8)
@@ -124,6 +139,7 @@ _DECLS = {
     "coppa_link_next_event": (_i32, [_vp, ctypes.POINTER(LinkEventStruct)]),
     "coppa_link_state": (_i32, [_vp]),
     "coppa_link_pending": (_i32, [_vp, _size_p]),
+    "coppa_link_stats": (_i32, [_vp, ctypes.POINTER(LinkStatsStruct)]),
 }
 
 

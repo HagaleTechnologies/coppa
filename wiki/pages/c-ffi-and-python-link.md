@@ -12,8 +12,8 @@ sources:
   - bindings/python/coppa/_ffi.py
   - tools/ffi/install.sh
 verified:
-  commit: f3db7cb
-  date: 2026-12-24
+  commit: 10ed023
+  date: 2026-12-25
 links:
   - overview
   - coppa-engine
@@ -51,6 +51,31 @@ Adding a field to the public `CoppaConfig` fails `cargo-semver-checks`
 (`constructible_struct_adds_field`) and breaks compiled callers. New extensible
 structs start with `uint32_t struct_size` instead; `coppa_config_t` waits for
 the next ABI major.
+
+## An ABI minor bump touches more than the constant
+
+COP-308 took the C ABI from 1.1 to 1.2. Each of these changed with it:
+
+- `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs`, and its four
+  pins in that file's tests: two in `test_abi_version_matches_constants`, and
+  the `#define` line in `test_checked_in_header_declares_version_accessors`
+  and in `test_checked_in_header_documents_abi_and_threads`.
+- `crates/coppa-ffi/cbindgen.toml`: a rename entry for each new struct, or
+  the header keeps the Rust name, and the preamble line that says which calls
+  need the new minor. Then regenerate and commit `coppa.h`.
+- `REQUIRED_ABI` and `ABI_VERSION_MINOR` in `bindings/python/coppa/_ffi.py`,
+  and their two pins in `bindings/python/tests/test_link.py`. Bump
+  `REQUIRED_ABI` in the same commit as the new `_DECLS` entry. `_open`
+  resolves every `_DECLS` name after `check_abi`, so without the bump an
+  older library fails with an `AttributeError` instead of the readable ABI
+  error.
+- The ABI rule in `bindings/python/README.md`.
+- The `for src in` list in `.github/workflows/ci.yml`. CI builds no C file
+  that is not listed there.
+
+`tools/ffi/install.sh` and `tools/ffi/test_install.py` read the minor from
+`coppa.h`, so they need no edit. `bindings/python/tests/test_header_constants.py`
+fails until `_ffi.py` and `coppa.h` agree.
 
 ## `build.rs` can leave a stale header
 

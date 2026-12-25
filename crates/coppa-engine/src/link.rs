@@ -199,6 +199,46 @@ pub enum LinkEvent {
     },
 }
 
+/// The signal of one decoded OFDM frame, from [`LinkStats::last_frame`]
+/// (COP-308).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct FrameSignal {
+    /// Per-carrier SNR estimate of the frame, in dB.
+    pub snr_db: f32,
+    /// Carrier frequency offset the receiver measured for the frame, in Hz.
+    pub cfo_hz: f32,
+    /// Speed level (1-9) the sending station encoded the frame at.
+    pub speed_level: u8,
+}
+
+/// A link's signal report, from [`Link::stats`] (COP-308).
+///
+/// Unrelated to coppad's WebSocket `status.link` object
+/// (`coppa_host::websocket::LinkStats`), which describes a daemon session.
+///
+/// `last_frame` comes from OFDM frames only: a frame on the robust floor
+/// waveform carries no SNR or offset, so it leaves `last_frame` at the last
+/// OFDM frame. `frames_failed` misses frames whose header never decoded,
+/// every floor-waveform decode failure, and failures heard while no session
+/// is open. Handshake re-sends (CONNECT_REQ
+/// retries, a repeated CONNECT_CFM) are not counted in
+/// `frames_retransmitted`, because they carry no session data.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct LinkStats {
+    /// The last OFDM frame this link decoded, from any station. `None` until
+    /// the link decodes its first frame. Never cleared.
+    pub last_frame: Option<FrameSignal>,
+    /// Frames keyed again because their data was not acknowledged, since the
+    /// current or last session started.
+    pub frames_retransmitted: u64,
+    /// Frames whose header decoded but whose payload did not, plus frames
+    /// whose payload failed to decompress, heard while the current or last
+    /// session was open.
+    pub frames_failed: u64,
+}
+
 /// Errors from [`Link`]'s methods.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -266,6 +306,9 @@ struct QueuedFrame {
     kind: FrameKind,
     bytes: Vec<u8>,
     mode: Option<LinkPhyMode>,
+    /// Carries session data this link already keyed once; `key` counts it in
+    /// [`LinkStats::frames_retransmitted`].
+    retransmit: bool,
 }
 
 /// Reliable-delivery state of an established session.
@@ -322,6 +365,8 @@ pub struct Link {
     last_delivered_fragment: Option<(Identity, Vec<u8>)>,
     frames_tx: u64,
     frames_rx: u64,
+    /// The signal report [`Self::stats`] returns.
+    stats: LinkStats,
 }
 
 impl Link {
@@ -369,6 +414,7 @@ impl Link {
             last_delivered_fragment: None,
             frames_tx: 0,
             frames_rx: 0,
+            stats: LinkStats::default(),
         })
     }
 
@@ -393,6 +439,7 @@ impl Link {
         let remote = parse_callsign(remote)?;
         let mut session = self.new_session(remote, 0, now);
         let req = session.initiate(now)?.to_bytes();
+        self.restart_session_counters();
         self.reset_session_state();
         self.session = Some(session);
         self.phase = Phase::Calling;
@@ -401,6 +448,7 @@ impl Link {
             kind: FrameKind::Req,
             mode: None,
             bytes: req,
+            retransmit: false,
         });
         Ok(())
     }
@@ -552,6 +600,18 @@ impl Link {
         self.frames_rx
     }
 
+    /// This link's signal report: the last decoded OFDM frame's SNR, carrier
+    /// offset and speed level (`None` until the link decodes a frame), and
+    /// counts of frames retransmitted and frames that failed to decode.
+    ///
+    /// The report is not cleared at disconnect, so it stays readable after
+    /// [`LinkEvent::Disconnected`]. The two counters start over with each
+    /// session: at [`Self::connect`], or when an idle link accepts a
+    /// CONNECT_REQ.
+    pub fn stats(&self) -> LinkStats {
+        self.stats
+    }
+
     /// The config the link was built with.
     pub fn config(&self) -> &LinkConfig {
         &self.config
@@ -578,6 +638,14 @@ impl Link {
         s.keepalive_interval = self.config.keepalive_interval;
         s.session_timeout = self.config.session_timeout;
         s
+    }
+
+    /// Zero the per-session counters of [`LinkStats`]. Called when a new
+    /// session starts, not at its end, so a host can read the final counts
+    /// after [`LinkEvent::Disconnected`].
+    fn restart_session_counters(&mut self) {
+        self.stats.frames_retransmitted = 0;
+        self.stats.frames_failed = 0;
     }
 
     fn reset_session_state(&mut self) {
@@ -652,6 +720,7 @@ impl Link {
                 kind: FrameKind::Control,
                 mode: Some(closing_mode),
                 bytes,
+                retransmit: false,
             });
             self.phase = Phase::Closing;
             self.closing = Some(event);
@@ -690,6 +759,7 @@ impl Link {
             kind: FrameKind::Ack,
             mode: None,
             bytes,
+            retransmit: false,
         });
     }
 
@@ -698,15 +768,35 @@ impl Link {
             return;
         }
         let mut frames = Vec::new();
+        // Failures count only while a session is open, so the counts a host
+        // reads after `Disconnected` stay final while the link sits idle.
+        let in_session = self.phase != Phase::Idle;
+        let mut failed = 0u64;
         for frame in self.core.push_samples(rx) {
-            if let Ok(payload) = frame.payload {
-                frames.push((
-                    payload,
-                    LinkPhyMode::Ofdm {
-                        level: frame.speed_level,
-                    },
-                ));
+            match frame.payload {
+                Ok(payload) => {
+                    self.stats.last_frame = Some(FrameSignal {
+                        snr_db: frame.snr_db,
+                        cfo_hz: frame.cfo_hz,
+                        speed_level: frame.speed_level,
+                    });
+                    frames.push((
+                        payload,
+                        LinkPhyMode::Ofdm {
+                            level: frame.speed_level,
+                        },
+                    ));
+                }
+                // The PHY decoded the frame but its payload did not decompress.
+                Err(_) => failed += 1,
             }
+        }
+        // Frames whose header decoded and whose payload did not. Drain them
+        // on every call, in session or not: `key` rebuilds the receiver,
+        // which drops the queue.
+        failed += self.core.take_failed_frames().len() as u64;
+        if in_session {
+            self.stats.frames_failed += failed;
         }
         if self.config.robust_floor {
             frames.extend(
@@ -835,6 +925,7 @@ impl Link {
                         kind: FrameKind::Control,
                         mode: None,
                         bytes: cfm.to_bytes(),
+                        retransmit: false,
                     });
                     if let Some(mode) = self.rx_mode {
                         self.floor.received(mode);
@@ -973,6 +1064,7 @@ impl Link {
                     kind: FrameKind::FragmentAck,
                     mode: Some(LinkPhyMode::Floor),
                     bytes,
+                    retransmit: false,
                 });
             }
             Receive::Complete(segment) => {
@@ -1007,7 +1099,7 @@ impl Link {
             }
         }
         self.floor.received(LinkPhyMode::Floor);
-        self.queue_fragment();
+        self.queue_fragment(restarts);
     }
 
     /// The frame carrying the current fragment of the exchange.
@@ -1025,13 +1117,17 @@ impl Link {
                 tx.frame_payload(),
             )
             .to_bytes(),
+            retransmit: false,
         })
     }
 
     /// Queue the current fragment, replacing any older one still waiting.
-    fn queue_fragment(&mut self) {
+    /// `retransmit` marks a fragment that re-sends session data (see
+    /// [`QueuedFrame::retransmit`]).
+    fn queue_fragment(&mut self, retransmit: bool) {
         self.queue.retain(|f| f.kind != FrameKind::Fragment);
-        if let Some(frame) = self.fragment_frame() {
+        if let Some(mut frame) = self.fragment_frame() {
+            frame.retransmit = retransmit;
             self.queue.push_back(frame);
         }
     }
@@ -1071,6 +1167,10 @@ impl Link {
         let Ok(ack) = session.handle_connect_req(&pdu.payload, now) else {
             return;
         };
+        // A repeated or simultaneous REQ belongs to a session already started.
+        if self.phase == Phase::Idle {
+            self.restart_session_counters();
+        }
         self.reset_session_state();
         self.session = Some(session);
         if let Some(mode) = self.rx_mode {
@@ -1081,6 +1181,7 @@ impl Link {
             kind: FrameKind::Control,
             mode: None,
             bytes: ack.to_bytes(),
+            retransmit: false,
         });
     }
 
@@ -1193,6 +1294,7 @@ impl Link {
                                 kind: FrameKind::Req,
                                 mode: None,
                                 bytes: req,
+                                retransmit: false,
                             });
                         }
                     } else {
@@ -1230,6 +1332,7 @@ impl Link {
                     kind: FrameKind::Control,
                     mode: None,
                     bytes: pdu.to_bytes(),
+                    retransmit: false,
                 });
             }
         }
@@ -1263,10 +1366,11 @@ impl Link {
                                     kind: FrameKind::Control,
                                     mode: None,
                                     bytes,
+                                    retransmit: false,
                                 });
                             }
                         }
-                        self.queue_fragment();
+                        self.queue_fragment(true);
                     }
                 }
                 return;
@@ -1317,6 +1421,7 @@ impl Link {
                         kind: FrameKind::Control,
                         mode: None,
                         bytes: cfm.to_bytes(),
+                        retransmit: false,
                     });
                 }
             }
@@ -1325,6 +1430,7 @@ impl Link {
                 kind: FrameKind::Data,
                 mode: None,
                 bytes,
+                retransmit: true,
             });
         }
     }
@@ -1374,6 +1480,7 @@ impl Link {
                 kind: FrameKind::Data,
                 mode: None,
                 bytes,
+                retransmit: false,
             },
             now,
         ) {
@@ -1402,7 +1509,8 @@ impl Link {
             // A segment cut at the OFDM budget is in flight on the floor:
             // carry it as fragments under its sequence (COP-222), or, when
             // the peer cannot reassemble them, retry it on OFDM.
-            if let Some(fragment) = self.start_fragments(&frame.bytes, now) {
+            if let Some(mut fragment) = self.start_fragments(&frame.bytes, now) {
+                fragment.retransmit = frame.retransmit;
                 return self.key(fragment, now);
             }
             mode = LinkPhyMode::Ofdm {
@@ -1436,6 +1544,7 @@ impl Link {
                 if let Some(s) = self.session.as_mut() {
                     s.touch(now);
                 }
+                let mut resent = frame.retransmit;
                 match frame.kind {
                     FrameKind::Req => {
                         self.req_attempts = self.req_attempts.saturating_add(1);
@@ -1467,6 +1576,7 @@ impl Link {
                             let seq = tx.id.seq;
                             self.data_keyed_at = Some(now);
                             if retry {
+                                resent = true;
                                 if let Some(arq) = self.arq.as_mut() {
                                     let _ = arq.tx.mark_retransmitted(seq, now);
                                 }
@@ -1474,6 +1584,9 @@ impl Link {
                         }
                     }
                     FrameKind::Ack | FrameKind::Control | FrameKind::FragmentAck => {}
+                }
+                if resent {
+                    self.stats.frames_retransmitted += 1;
                 }
                 true
             }

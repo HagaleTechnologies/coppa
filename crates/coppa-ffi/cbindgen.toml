@@ -51,6 +51,8 @@ after_includes = """
  * coppa_air_protocol_version and coppa_host_api_version need ABI 1.1: before
  * resolving them dynamically, check that coppa_abi_version() >> 16 == 1 and
  * (coppa_abi_version() & 0xFFFF) >= 1.
+ * coppa_link_stats needs ABI 1.2: check that (coppa_abi_version() & 0xFFFF)
+ * >= 2 before resolving it dynamically (COP-308).
  *
  * Thread safety
  *
@@ -104,6 +106,7 @@ exclude = []
 "CoppaLink" = "coppa_link_t"
 "CoppaLinkConfig" = "coppa_link_config_t"
 "CoppaLinkEvent" = "coppa_link_event_t"
+"CoppaLinkStats" = "coppa_link_stats_t"
 
 [fn]
 # COP-139: every prototype starts with COPPA_API (empty unless the caller

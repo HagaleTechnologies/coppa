@@ -46,7 +46,7 @@ class _FakeLib:
 class LinkTests(unittest.TestCase):
     def test_version_and_abi(self):
         self.assertEqual(coppa.version(), workspace_version())
-        self.assertEqual(coppa.abi_version(), (1, 1))
+        self.assertEqual(coppa.abi_version(), (1, 2))
 
     def test_air_protocol_and_host_api_versions(self):
         # COP-178: separate fields, the same values TCP and WebSocket report.
@@ -54,14 +54,19 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(coppa.host_api_version(), 1, "host API v1")
         self.assertIsInstance(coppa.version(), str)
 
-    def test_abi_check_rejects_abi_1_0_before_resolving_new_symbols(self):
-        # An ABI 1.0 library lacks coppa_air_protocol_version: the check must
-        # refuse it by its ABI number, before any symbol is resolved.
-        self.assertEqual(_ffi.REQUIRED_ABI, (1, 1))
+    def test_abi_check_rejects_older_minor_before_resolving_new_symbols(self):
+        # An ABI 1.1 library lacks coppa_link_stats (COP-308) and an ABI 1.0
+        # library also lacks coppa_air_protocol_version: the check must refuse
+        # both by their ABI number, before any symbol is resolved.
+        self.assertEqual(_ffi.REQUIRED_ABI, (1, 2))
+        with self.assertRaises(coppa.CoppaError) as cm:
+            _ffi.check_abi(_FakeLib((1 << 16) | 1), "/old/libcoppa_ffi.so")
+        self.assertIn("has ABI 1.1", str(cm.exception))
+        self.assertIn("x >= 2", str(cm.exception))
         with self.assertRaises(coppa.CoppaError) as cm:
             _ffi.check_abi(_FakeLib(1 << 16), "/old/libcoppa_ffi.so")
         self.assertIn("has ABI 1.0", str(cm.exception))
-        self.assertIn("x >= 1", str(cm.exception))
+        self.assertIn("x >= 2", str(cm.exception))
 
     def test_abi_check_rejects_old_library(self):
         with self.assertRaises(coppa.CoppaError) as cm:
@@ -71,6 +76,14 @@ class LinkTests(unittest.TestCase):
             _ffi.check_abi(_FakeLib(2 << 16), "/new/libcoppa_ffi.so")
         self.assertIn("has ABI 2.0", str(cm.exception))
         self.assertEqual(_ffi.check_abi(_FakeLib((1 << 16) | 3), "x"), (1, 3))
+
+    def test_stats_idle_link_has_heard_nothing(self):
+        # COP-308: a new link has decoded no frame and counted nothing.
+        link = coppa.Link("N0AAA")
+        try:
+            self.assertEqual(link.stats, coppa.LinkStats(None, 0, 0))
+        finally:
+            link.close()
 
     def test_in_process_pair_connects_and_delivers(self):
         a = coppa.Link("N0AAA")
@@ -98,6 +111,9 @@ class LinkTests(unittest.TestCase):
                 a.disconnect(now)
             if len(events["a"]) >= 2 and len(events["b"]) >= 2:
                 break
+        # COP-308: read after DISCONNECTED, so this also shows the report
+        # survives the end of the session.
+        stats = {"a": a.stats, "b": b.stats}
         a.close()
         b.close()
         self.assertEqual(bytes(got), PAYLOAD)
@@ -107,6 +123,14 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(events["b"][0].remote, "N0AAA")
         self.assertEqual(events["a"][1].reason, coppa.DisconnectReason.LOCAL)
         self.assertEqual(events["b"][1].reason, coppa.DisconnectReason.REMOTE)
+        for name, s in stats.items():
+            with self.subTest(link=name):
+                self.assertIsInstance(s.last_frame, coppa.FrameSignal)
+                self.assertEqual(s.last_frame.speed_level, 1)
+                self.assertGreater(s.last_frame.snr_db, 15)
+                self.assertLess(abs(s.last_frame.cfo_hz), 1)
+                self.assertEqual(s.frames_retransmitted, 0)
+                self.assertEqual(s.frames_failed, 0)
 
     def test_two_threads_recv_get_each_byte_once(self):
         """The thread rule: two threads calling recv() on one Link get every
