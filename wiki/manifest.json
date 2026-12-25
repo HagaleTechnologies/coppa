@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-25T03:00:00Z",
-  "head_commit": "f5acf4c",
+  "generated_at": "2026-12-25T09:00:00Z",
+  "head_commit": "10ed023",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -240,6 +240,29 @@
       "title": "What will bite you about this repo's agent tooling (Serena and humanlayer thoughts)?",
       "verified_commit": "7d1590d",
       "verified_date": "2026-09-06",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:361179f4b19ba14748cdb2170820bffa1ddfef9450187b27dd9751a0fcc78e61",
+      "id": "audio-device-loss",
+      "kind": "gotcha",
+      "links": [
+        "cpal-feature-gate",
+        "paused-clock-timers"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/audio-device-loss.md",
+      "sources": [
+        "crates/coppa-audio/src/cpal_backend.rs",
+        "crates/coppa-daemon/src/audio_input.rs",
+        "crates/coppa-daemon/src/audio_output.rs",
+        "docs/OPERATING.md"
+      ],
+      "status": "current",
+      "title": "What will bite you when changing how coppad handles a lost sound card?",
+      "verified_commit": "10ed023",
+      "verified_date": "2026-12-25",
       "visibility": "public"
     },
     {

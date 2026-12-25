@@ -1,5 +1,6 @@
 //! Coppa daemon library: the `coppad` event loop and the components it runs
-//! (config, logging, audio output, level metering, PTT guardian, TX chunking,
+//! (config, logging, the audio input loop and its failure report
+//! (`audio_input`, COP-304), audio output, level metering, PTT guardian, TX chunking,
 //! VARA wiring, ARDOP wiring, startup report, received-audio recording
 //! (`recording`, COP-278)), shared with the `coppad` binary and `coppa-cli`.
 //! The KISS TNC (`tnc`) needs the `kiss-tnc` feature,
@@ -13,6 +14,7 @@
 
 #[cfg(feature = "ardop")]
 pub mod ardop_wiring;
+pub mod audio_input;
 pub mod audio_output;
 pub mod build_info;
 pub mod config;

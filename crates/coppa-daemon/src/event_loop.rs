@@ -895,6 +895,15 @@ pub enum DaemonEvent {
     /// COP-85: a SIGHUP reload, carrying the re-read configuration file
     /// after `DaemonConfig::check_for_reload` accepted it.
     Reload(Box<DaemonConfig>),
+    /// COP-304: an audio stream failed after startup (the device was
+    /// unplugged or re-enumerated). The loop stops like on `Shutdown`,
+    /// releasing PTT first, and `run` returns an error naming the
+    /// direction, so `coppad` exits with status 1 and its service manager
+    /// restarts it.
+    AudioFailed {
+        direction: coppa_audio::Direction,
+        reason: String,
+    },
 }
 
 /// Lock the shared TX output, recovering from poisoning (its state is
@@ -990,6 +999,9 @@ pub struct EventLoop {
     /// before it reads `event_rx` again.
     deferred_events: VecDeque<DaemonEvent>,
     running: bool,
+    /// COP-304: the first fatal error (a lost audio device) that stopped
+    /// the loop; `run` returns it.
+    fatal: Option<anyhow::Error>,
     /// The audio-out ring and the TX samples retained ahead of it until it
     /// has room, shared with the feeder task `run` spawns so a frame larger
     /// than the ring is delivered whole instead of truncated.
@@ -1472,6 +1484,7 @@ impl EventLoop {
             event_tx,
             deferred_events: VecDeque::new(),
             running: false,
+            fatal: None,
             tx_output: Arc::new(std::sync::Mutex::new(TxOutput::default())),
             audio_in: None,
             ptt,
@@ -5522,19 +5535,40 @@ impl EventLoop {
         self.shutdown_flag.clone()
     }
 
+    /// The orderly stop shared by `Shutdown` and COP-304's `AudioFailed`:
+    /// release PTT if keyed (COP-31), tell the audio threads to stop, and
+    /// end the loop.
+    async fn stop_running(&mut self) {
+        if self.is_transmitting {
+            tracing::info!("Releasing PTT before shutdown");
+            self.force_release_ptt().await;
+        }
+        // E5: Signal audio threads to stop
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.running = false;
+    }
+
     /// One `event_rx` event (`None`: every sender is gone, which ends the
     /// loop like `Shutdown`).
     async fn dispatch_event(&mut self, event: Option<DaemonEvent>) {
         match event {
             Some(DaemonEvent::Shutdown) | None => {
                 tracing::info!("Shutdown signal received");
-                if self.is_transmitting {
-                    tracing::info!("Releasing PTT before shutdown");
-                    self.force_release_ptt().await;
+                self.stop_running().await;
+            }
+            Some(DaemonEvent::AudioFailed { direction, reason }) => {
+                tracing::error!(
+                    direction = %direction.label(),
+                    error = %reason,
+                    "Audio device lost; stopping coppad so its service manager can restart it"
+                );
+                if self.fatal.is_none() {
+                    self.fatal = Some(
+                        anyhow::anyhow!(reason)
+                            .context(format!("audio {} device lost", direction.label())),
+                    );
                 }
-                // E5: Signal audio threads to stop
-                self.shutdown_flag.store(true, Ordering::Release);
-                self.running = false;
+                self.stop_running().await;
             }
             Some(DaemonEvent::Reload(file)) => {
                 self.apply_reload(*file);
@@ -5573,6 +5607,10 @@ impl EventLoop {
     /// Every 500 ms tick also runs the PTT backstop, which forces PTT off if
     /// a keyed interval has outlived `max_tx_duration_s` plus
     /// `PTT_BACKSTOP_GRACE` without the normal release path ending it.
+    ///
+    /// COP-304: an `AudioFailed` event stops the loop the same way as
+    /// `Shutdown` (PTT released first), and `run` then returns its error,
+    /// `audio <direction> device lost: <reason>`.
     pub async fn run(&mut self) -> Result<()> {
         self.running = true;
         tracing::info!(profile = %self.config.engine.profile, "Event loop started");
@@ -5667,7 +5705,7 @@ impl EventLoop {
         if let Some(keepalive) = keepalive {
             keepalive.abort();
         }
-        Ok(())
+        self.fatal.take().map_or(Ok(()), Err)
     }
 
     /// Drain whatever samples are currently available on the audio input
@@ -8171,7 +8209,8 @@ impl EventLoop {
     /// `ABORT` is among them while a session is live. With no live session
     /// `ABORT` does nothing, so it does not cut the wait either. COP-85: a
     /// `Shutdown` cuts it whether or not a session is live, and wins over an
-    /// `ABORT` set aside with it.
+    /// `ABORT` set aside with it. COP-304: an `AudioFailed` cuts it like a
+    /// stop request; with the input dead, nothing else would end the wait.
     fn abort_waiting(&mut self) -> Option<WaitCut> {
         while self.deferred_events.len() < EVENT_CHANNEL_CAPACITY {
             match self.event_rx.try_recv() {
@@ -8179,11 +8218,12 @@ impl EventLoop {
                 Err(_) => break,
             }
         }
-        if self
-            .deferred_events
-            .iter()
-            .any(|event| matches!(event, DaemonEvent::Shutdown))
-        {
+        if self.deferred_events.iter().any(|event| {
+            matches!(
+                event,
+                DaemonEvent::Shutdown | DaemonEvent::AudioFailed { .. }
+            )
+        }) {
             return Some(WaitCut::Shutdown);
         }
         let abort = self.live_session_id().is_some()
@@ -24689,6 +24729,76 @@ mod tests {
             assert!(event_loop.shutdown_flag.load(Ordering::Acquire));
         }
 
+        /// COP-304 AC9: an audio loss sent while a frame waits for a clear
+        /// channel cuts the wait like a stop request (with the input dead,
+        /// nothing else would end it). The frame never keys, and
+        /// dispatching the set-aside event stops the loop with its error.
+        #[tokio::test(start_paused = true)]
+        async fn audio_loss_cuts_a_busy_channel_wait_and_the_waiting_frame_never_keys() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let mut config = config_with_callsign();
+            config.station_id.busy_hold_ms = 10;
+            let mut event_loop = EventLoop::new(config).unwrap();
+            mark_identified(&mut event_loop);
+            let (audio_out_tx, audio_out_rx) = coppa_audio::audio_ring(1_000_000);
+            event_loop.set_audio_out(audio_out_tx);
+            let (_audio_in_tx, audio_in_rx) = coppa_audio::audio_ring(1_000_000);
+            event_loop.set_audio_in(audio_in_rx);
+            let mut counter = 13u32;
+            for _ in 0..10 {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.01, &mut counter));
+            }
+            for _ in 0..busy_burst_blocks(&event_loop.busy_gate) {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.5, &mut counter));
+            }
+            assert!(event_loop.busy_gate.current());
+            assert!(event_loop.live_session_id().is_none());
+
+            event_loop
+                .event_tx
+                .send(DaemonEvent::AudioFailed {
+                    direction: coppa_audio::Direction::Input,
+                    reason: "input stream failed: device gone".into(),
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                event_loop.transmit_samples(&[0.25f32; 500]),
+            )
+            .await
+            .expect("an audio loss must cut the busy-channel wait");
+            assert_eq!(
+                audio_out_rx.available(),
+                0,
+                "the waiting frame must not key"
+            );
+            assert!(!event_loop.is_transmitting);
+            let contents = logs.contents();
+            assert!(
+                contents
+                    .contains("Shutdown during the busy-channel wait: dropping the waiting frame"),
+                "{contents}"
+            );
+
+            assert!(!event_loop.shutdown_flag.load(Ordering::Acquire));
+            event_loop.running = true;
+            while let Some(event) = event_loop.deferred_events.pop_front() {
+                event_loop.dispatch_event(Some(event)).await;
+            }
+            assert!(
+                !event_loop.running,
+                "the deferred AudioFailed stops the loop"
+            );
+            assert!(event_loop.shutdown_flag.load(Ordering::Acquire));
+            assert!(event_loop.fatal.is_some());
+        }
+
         /// COP-42: with no live session `ABORT` does nothing, so it does not
         /// cut a busy-channel wait either; the frame still goes out once the
         /// channel clears.
@@ -27402,6 +27512,167 @@ mod tests {
                 .unwrap();
             event_loop.run().await.unwrap();
             assert!(rec.states().is_empty(), "{:?}", rec.states());
+        }
+
+        // ── COP-304: a lost audio device ──
+
+        /// AC6: an input loss while keyed releases PTT (reporting `PTT
+        /// OFF`), stops the audio threads, logs at ERROR, and fails the run
+        /// so coppad exits 1.
+        #[tokio::test]
+        async fn audio_input_loss_mid_transmission_releases_ptt_and_fails_the_run() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let mut rig = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let mut vara = capture_vara(&mut rig.event_loop);
+            // Nothing pumps the output, so this stays keyed until the loss.
+            rig.event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(rig.event_loop.is_transmitting);
+
+            rig.event_loop
+                .event_sender()
+                .send(DaemonEvent::AudioFailed {
+                    direction: coppa_audio::Direction::Input,
+                    reason: "input stream failed: device gone".into(),
+                })
+                .await
+                .unwrap();
+            let err = rig.event_loop.run().await.unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                "audio input device lost: input stream failed: device gone"
+            );
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            assert_eq!(ptt_lines(&mut vara), [true, false]);
+            assert!(!rig.event_loop.is_transmitting);
+            assert_eq!(rig.event_loop.tx_output().pending_len(), 0);
+            assert!(rig.event_loop.shutdown_flag.load(Ordering::Acquire));
+            let contents = logs.contents();
+            assert!(
+                contents.lines().any(|line| line.contains("ERROR")
+                    && line.contains(
+                        "Audio device lost; stopping coppad so its service manager can restart it"
+                    )
+                    && line.contains("direction=input")),
+                "{contents}"
+            );
+        }
+
+        /// AC7: an output loss while idle fails the run and touches no PTT.
+        #[tokio::test]
+        async fn audio_output_loss_while_idle_fails_the_run_without_touching_ptt() {
+            let mut event_loop = EventLoop::new(tx_config()).unwrap();
+            let rec = RecordingPtt::default();
+            event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            event_loop
+                .event_sender()
+                .send(DaemonEvent::AudioFailed {
+                    direction: coppa_audio::Direction::Output,
+                    reason: "output stream failed".into(),
+                })
+                .await
+                .unwrap();
+            let err = event_loop.run().await.unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.starts_with("audio output device lost: "), "{text}");
+            assert!(rec.states().is_empty(), "{:?}", rec.states());
+            assert!(event_loop.shutdown_flag.load(Ordering::Acquire));
+        }
+
+        /// AC8a: end to end in process, the real input worker over a source
+        /// that fails after three reads ends a keyed run within 10 s, with
+        /// PTT released.
+        #[tokio::test]
+        async fn a_failing_input_source_ends_the_run_and_releases_ptt() {
+            let mut rig = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let (mut producer, consumer) = coppa_audio::audio_ring(1 << 16);
+            rig.event_loop.set_audio_in(consumer);
+            rig.event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(rig.event_loop.is_transmitting);
+
+            let event_tx = rig.event_loop.event_sender();
+            let shutdown = rig.event_loop.shutdown_flag();
+            let worker = tokio::task::spawn_blocking(move || {
+                let mut source = crate::audio_input::test_support::FailingSource::new(3);
+                crate::audio_input::run_input_worker(
+                    &mut source,
+                    &mut producer,
+                    &shutdown,
+                    &event_tx,
+                )
+            });
+            let err = tokio::time::timeout(Duration::from_secs(10), rig.event_loop.run())
+                .await
+                .expect("a lost input device must stop the loop within 10 s")
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.starts_with("audio input device lost: "), "{text}");
+            assert!(text.contains("simulated input failure"), "{text}");
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            assert!(matches!(
+                worker.await.unwrap(),
+                crate::audio_input::WorkerStop::Failed(_)
+            ));
+        }
+
+        /// AC8b: end to end in process, the real output worker over a sink
+        /// that fails after two writes, wired to the failure report as in
+        /// `main.rs`, ends a keyed run within 10 s with exactly one release.
+        #[tokio::test]
+        async fn a_failing_output_sink_ends_the_run_and_releases_ptt() {
+            let TxRig {
+                mut event_loop,
+                outer,
+                feedback,
+                ..
+            } = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let event_tx = event_loop.event_sender();
+            let flag = event_loop.shutdown_flag();
+            let report_flag = event_loop.shutdown_flag();
+            let mut sink = crate::audio_output::test_support::SimSink::new(8192);
+            sink.fail_after_writes = Some(2);
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::audio_output::OutputWorker::new(1024, 48_000, feedback).run(
+                    outer,
+                    sink,
+                    crate::audio_output::test_support::sim_progress,
+                    flag,
+                    move |error| {
+                        crate::audio_input::report_audio_failure(
+                            &event_tx,
+                            &report_flag,
+                            coppa_audio::Direction::Output,
+                            error,
+                        );
+                    },
+                );
+            });
+            event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(event_loop.is_transmitting);
+
+            let err = tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                .await
+                .expect("a lost output device must stop the loop within 10 s")
+                .unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "audio output device lost: simulated output failure"
+            );
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            worker.await.unwrap();
         }
 
         #[test]

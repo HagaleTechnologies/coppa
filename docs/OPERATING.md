@@ -86,6 +86,54 @@ but not the `_device_id` keys or the channel keys: pass `--device-id` and the
 channel flag on the command line. A `--device-id` flag replaces any device
 name from the file or `COPPA_DEVICE`.
 
+## When the sound card disappears
+
+If the audio input or output device is lost after `Daemon ready` (a USB card
+unplugged, losing power or re-enumerating), coppad stops and exits with
+status 1 (COP-304). It does not reopen the device in place: a re-enumerated
+card can come back under a different id, and a restart finds it the same
+way the first start did. The journal shows, for a lost input device:
+
+```text
+ERROR coppa_audio::cpal_backend: CPAL input error error=The requested audio device is not available. It may have been disconnected.
+ERROR coppa_daemon::event_loop: Audio device lost; stopping coppad so its service manager can restart it direction=input error=input stream failed: The requested audio device is not available. It may have been disconnected.
+ INFO coppa_daemon::event_loop: Releasing PTT before shutdown
+ERROR coppad: audio input device lost: input stream failed: The requested audio device is not available. It may have been disconnected.
+```
+
+A lost output device logs `CPAL output error` and `Audio output failed; TX
+output stopped`, then the same `Audio device lost; ...` line with
+`direction=output` and `audio output device lost: output stream failed`.
+
+- PTT is released first, as on SIGTERM: `Releasing PTT before shutdown`
+  appears only when PTT was keyed, and VARA-style hosts then see `PTT OFF`.
+- Every cpal stream error is fatal except an xrun (an underrun or overrun,
+  which cpal recovers itself) and a refused real-time promotion (cpal: "Audio
+  will still play"). An xrun logs a WARN and coppad keeps running:
+  `CPAL output underrun (stream recovered)` or
+  `CPAL input overrun (stream recovered)`. cpal's `DeviceChanged` (macOS and
+  Windows: the default device changed and the stream was rerouted) is fatal
+  too; the ALSA host the Linux units use never reports it.
+- coppad exits within 10 s of the stream error. If its teardown hangs on the
+  vanished device, it logs
+  `coppad did not exit within 5 s of stopping on an error; exiting now` and
+  exits with status 1 anyway.
+- The packaged supervisors restart it: `contrib/coppad.service` and
+  `contrib/coppad@.service` (`Restart=on-failure`, `RestartSec=10`,
+  `StartLimitIntervalSec=0`) and the launchd plist (restart on a non-zero
+  exit). While the card is still missing, each start fails with
+  `failed to open ... input device ...` and systemd tries again every 10 s,
+  so coppad comes back by itself once the card is plugged in. A coppad run by
+  hand stays stopped.
+- `/health` is not changed in place: the process is gone, so a probe fails
+  to connect, which a monitor sees as unhealthy. See
+  [Health check](#health-check).
+- `coppa rx` and `coppa listen` on a live device now end with
+  `Error: input stream failed: ...` and status 1 instead of reading silence.
+- The KISS TNC (`coppad --tnc`, `coppa tnc`) only logs
+  `Audio input lost; the TNC no longer receives` and keeps running; making it
+  exit is COP-330.
+
 ## TX level calibration (TUNE)
 
 Before transmitting real traffic, calibrate your radio's audio drive level so it
@@ -184,6 +232,7 @@ transmission. What does the release depends on how it stops:
 | `systemctl stop`, SIGTERM or Ctrl-C (SIGINT) | coppad, before it exits. The log shows `Releasing PTT before shutdown`, and VARA hosts see `PTT OFF`. A frame waiting for a busy channel (`[station_id] busy_hold_ms`) is dropped: `Shutdown during the busy-channel wait: dropping the waiting frame`. |
 | A second Ctrl-C, SIGINT or SIGTERM while stopping | coppad, at once: it logs `Received SIGINT again; forcing exit` and `Releasing PTT for a forced exit`, drives PTT to RX on its own backend, tells the guardian, and exits with status 130 (COP-85). It skips the mDNS goodbye, so peers drop `coppad.local` when its records expire. If this cannot finish within 2 s, coppad logs `Shutdown did not finish within 2 s of the second stop signal; exiting now` and exits 130 without it; the guardian then releases rigctld or GPIO PTT. |
 | SIGHUP (`systemctl reload coppad`) | Not a stop. coppad re-reads its configuration and keeps running; see [Reloading the configuration](#reloading-the-configuration). |
+| The audio input or output device is lost after `Daemon ready` (COP-304) | coppad, before it exits with status 1. The log shows `Audio device lost; stopping coppad so its service manager can restart it`, then `Releasing PTT before shutdown` if it was keyed. See [When the sound card disappears](#when-the-sound-card-disappears). |
 | An error or a panic | The PTT backend, as coppad unwinds. |
 | coppad keeps running, but the task that ends a transmission has died | A check that runs every 500 ms. Once PTT has been keyed for `max_tx_duration_s` plus 2 s, it forces PTT off and logs `PTT backstop: keyed past max_tx_duration_s plus grace with no release; forcing PTT off`. |
 | `kill -9`, an out-of-memory kill or a crash, with rigctld, GPIO or CM108 PTT | The PTT guardian (below). |
@@ -770,7 +819,9 @@ with rigctld unreachable), the status line is the same and the body is:
   the body never repeats them.
 - The value is the startup verdict. A fault that starts later does not change
   it, and a build without `cpal-backend` reports `ok`. `docs/LIMITATIONS.md`
-  has the details.
+  has the details. A lost audio device is the exception: coppad exits (see
+  [When the sound card disappears](#when-the-sound-card-disappears)), so the
+  probe fails to connect.
 - The body carries only the status: no version, callsign, frequency, PTT state
   or session data. The query string is ignored, and the response has no
   `Access-Control-Allow-Origin` header, so a page on another site cannot read
