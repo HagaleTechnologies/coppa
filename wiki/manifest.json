@@ -291,6 +291,30 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:59cb15dc5894922c488c725b916e8276bdab08116609504d03ae1adea8d44ac5",
+      "id": "channel-monitor",
+      "kind": "gotcha",
+      "links": [
+        "overview",
+        "session-fade-protection"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/channel-monitor.md",
+      "sources": [
+        "crates/coppa-daemon/src/monitor.rs",
+        "crates/coppa-daemon/src/event_loop.rs",
+        "crates/coppa-host/src/websocket.rs",
+        "crates/coppa-daemon/src/web/index.html",
+        "docs/HOST-API.md"
+      ],
+      "status": "current",
+      "title": "What will bite you about coppad's channel monitor?",
+      "verified_commit": "f3db7cb",
+      "verified_date": "2026-12-24",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:904fee87bf54c08c38d8604aacea4ac0c0d721e1af546335b4b54e00dd780aba",
       "id": "cli-output",
       "kind": "gotcha",

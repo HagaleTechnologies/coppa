@@ -103,12 +103,11 @@ fn operating_guide_and_field_report_explain_recordings() {
     let limitations = read("docs/LIMITATIONS.md");
     assert!(limitations.contains("\n## COP-278 received-audio recording\n"));
     let changelog = read("CHANGELOG.md");
-    let unreleased = changelog
-        .split("\n## ")
-        .find(|release| release.starts_with("Unreleased"))
-        .expect("CHANGELOG.md has an Unreleased section");
     assert!(
-        unreleased.contains("COP-278"),
-        "the Unreleased section lacks COP-278"
+        changelog
+            .split("\n## ")
+            .filter(|release| release.starts_with("Unreleased"))
+            .any(|release| release.contains("COP-278")),
+        "no Unreleased section of CHANGELOG.md names COP-278"
     );
 }

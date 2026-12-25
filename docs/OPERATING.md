@@ -933,7 +933,8 @@ specifies its encoding and preserves every byte. Raw WebSocket binary frames
 are not payload messages. `heard` is a full snapshot of up to 32 recent
 stations -- session peers and stations whose station-ID beacons were received
 -- including the last-heard timestamp and, for beacon entries, the grid the
-beacon carried, rather than a list of all RF activity.
+beacon carried, rather than a list of all RF activity. The list of all
+decoded coppa frames is the opt-in `monitor` stream (from 0.19.0, below).
 `buffer` is sent when the count of host bytes not yet sent or acknowledged
 changes, the same moment the VARA `BUFFER` line goes out.
 
@@ -1041,14 +1042,22 @@ changes, including the rate loop's own changes.
 
 Spectrum, audio levels, logs and decode-failure aggregates are disposable
 telemetry on a separate lossy channel. Lag can skip these messages without
-affecting reliable events. Spectrum, audio levels and logs each require an
-independent opt-in:
+affecting reliable events. Spectrum, audio levels, logs and the channel
+monitor each require an independent opt-in:
 
 ```json
 {"type":"spectrum","enabled":true}
 {"type":"audio_level","enabled":true}
 {"type":"log","enabled":true}
+{"type":"monitor","enabled":true}
 ```
+
+The `monitor` stream (from 0.19.0) carries one message for every coppa frame
+this station decodes or keys, including frames between two other stations,
+with the source and destination callsigns, the frame kind, the S/N and speed
+level when they exist, and the payload size. Text payloads come as `text` and
+other payloads as `base64`. The fields and examples are in
+[HOST-API.md](HOST-API.md#channel-monitor).
 
 Set `enabled` to false to stop a stream. Spectrum frames contain 128 dB bins,
 `timestamp_ms`, `freq_low_hz` and `freq_high_hz`. The bins span the engine's
@@ -1272,11 +1281,12 @@ TUNE and tells transmitting from a hang without a terminal.
 wide the page is one column, and every button and input is at least 44 px
 in both directions. This is tested at 390 px in headless Chrome on the
 Station tab (`crates/coppa-daemon/tests/dashboard_touch.rs`), not on the
-Chat tab and not on a physical phone.
+Chat tab and not on a physical phone. The Monitor tab has no controls; its
+rows are checked for no sideways scroll at 390 px in the same test file.
 
-The page has two tabs under the header, `Station` (the default) and
-`Chat`. The header stays visible on both. The Station tab holds every card
-below. The page makes no external requests. Each card:
+The page has three tabs under the header, `Station` (the default), `Chat`
+and `Monitor`. The header stays visible on all three. The Station tab holds
+every card below. The page makes no external requests. Each card:
 
 - **Header**: `Connection:`, `Daemon:`, `MYCALL`, the PTT lamp and the
   Channel (BUSY) lamp. See the table below.
@@ -1346,6 +1356,47 @@ after it reconnects or reloads, replaces it from coppad's history (the last
 100 messages since coppad started), with every state it missed. A message
 can stay `Sending…` while coppad holds a fading link (see below); it turns
 `Not delivered` when that session ends.
+
+### The Monitor tab
+
+The Monitor tab lists every coppa frame this station decodes or sends
+(COP-275), including frames sent between two other stations. Use it to
+follow a net, to tell a busy frequency from a dead one, and as the first
+check in a two-radio test. Watching sends nothing on the air.
+
+The page asks coppad for the `monitor` stream on every connect, whichever
+tab is open, so frames heard while you look at `Station` are already listed
+when you open `Monitor`. Rows run oldest first, newest last, and the list
+stays at the bottom unless you scroll up. Each row shows:
+
+- the local time the frame was decoded or keyed, as `HH:MM:SS`;
+- `RX` for a frame this station decoded, or `TX` for one it keyed, drawn in
+  the accent colour;
+- the stations, `VK3ABC → W1AW`, or `KD9XYZ → all` for a broadcast datagram.
+  A beacon names its sender on both sides;
+- the frame kind as coppa names it on the wire, for example `data`, `ack`,
+  `connect_req` or `beacon`;
+- `S/N 26 dB`, or `S/N —` for this station's own frames and for floor
+  frames, which carry no S/N;
+- `level 2`, or `floor` for a frame sent on the low-rate floor waveform;
+- the payload size, `5 bytes`;
+- for a `data` or `datagram` frame, the first 80 characters of its text, or
+  `binary` when the payload is not UTF-8.
+
+The page keeps the newest 200 rows while it is open, and the count line
+says how many frames it has seen, for example
+`Showing the newest 200 of 250 frames since this page opened.` A lost
+connection keeps the rows. A reload starts empty, because coppad keeps no
+monitor history. A fade-protected burst shows as 12 `outer_data` rows, one
+per frame on the air, with the size only; coppad does not rebuild another
+pair's block. Text off the air is shown as plain text: control and
+direction-changing characters show as `�`.
+
+The stream is lossy, like the waterfall: on a busy channel a slow page can
+skip rows. Frames without a coppa MAC header (sessionless ARQ, TUNE and
+CW-ID tones) and failed decodes are not listed. See
+[HOST-API.md](HOST-API.md#channel-monitor) for the message fields and
+[LIMITATIONS.md](LIMITATIONS.md) for the gaps.
 
 ### Reading the header: transmitting or hung?
 

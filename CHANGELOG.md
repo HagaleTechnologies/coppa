@@ -14,6 +14,35 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+## Unreleased: 0.19.0
+
+- coppad lists every coppa frame it hears or sends (COP-275). A WebSocket
+  client that sends `{"type":"monitor","enabled":true}` gets one lossy
+  `monitor` message for each MAC frame coppad decodes (`"direction":"rx"`),
+  including frames between two other stations, and for each frame it keys
+  (`"direction":"tx"`), so a session reads as a conversation. Each message
+  carries the source and destination callsigns, the SSID, the frame kind
+  (`data`, `ack`, `connect_req`, `beacon`, `outer_data` and the rest), the
+  waveform (`ofdm` or `floor`), the speed level and S/N when they exist, the
+  payload size, and for `data` and `datagram` frames the payload as `text`
+  when it is UTF-8 or `base64` when it is not. Monitoring is opt-in per
+  client and transmits nothing. A fade-protected burst is 12 `outer_data`
+  messages, size only. The dashboard gains a third tab, `Monitor`, that lists
+  the newest 200 frames since the page opened with time, direction,
+  stations, kind, S/N, level and size, and shows text off the air as plain
+  text only. See `docs/HOST-API.md` ("Channel monitor") and
+  `docs/OPERATING.md` ("The Monitor tab").
+- **Rust API, breaking for exhaustive matches:** new `WsClientMessage::Monitor`
+  and `WsServerMessage::Monitor` variants; new `MonitorFrame`,
+  `MonitorDirection`, `MonitorFrameKind` (non-exhaustive) and
+  `MonitorWaveform` (non-exhaustive).
+- **Crate version:** 0.19.0. Minor bump over 0.18.0 for the `coppa-host` enum
+  changes above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged. The `monitor` request and message are
+  additive.
+- **C ABI version:** unchanged.
+
 ## Unreleased: 0.18.0
 
 - COP-277: C and C++ programs on Linux can install coppa's C library and

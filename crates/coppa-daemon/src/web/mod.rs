@@ -26,6 +26,7 @@ mod tests {
         "set_speed_level",
         "chat",
         "chat_history",
+        "monitor",
     ];
 
     const WORDING: &[&str] = &[
@@ -107,6 +108,18 @@ mod tests {
         "Delivered means the other station's coppad received the message. It does not mean someone read it.",
         // COP-210: the Speed level card names the low-rate floor.
         "floor",
+        // COP-275: the Monitor tab.
+        "Monitor",
+        "Every coppa frame this station decodes or sends, oldest first. The page keeps the newest 200 while it is open; a reload starts empty.",
+        "Listening. No frames heard yet.",
+        "The frames below were heard before the connection dropped.",
+        " since this page opened.",
+        "Showing the newest 200 of ",
+        "binary",
+        "S/N ",
+        " → ",
+        "all",
+        "level ",
     ];
 
     #[test]
@@ -337,7 +350,7 @@ mod tests {
                 &INDEX_HTML[open..=close]
             })
             .collect();
-        assert_eq!(tabs.len(), 2, "page must have exactly two tabs");
+        assert_eq!(tabs.len(), 3, "page must have exactly three tabs");
         for tag in tabs {
             assert!(tag.starts_with("<button"), "tab is not a button: {tag}");
             assert!(
@@ -346,7 +359,7 @@ mod tests {
             );
         }
         let body = &INDEX_HTML[INDEX_HTML.find("</style>").expect("stylesheet ends")..];
-        assert_eq!(body.matches("role=\"tabpanel\"").count(), 2);
+        assert_eq!(body.matches("role=\"tabpanel\"").count(), 3);
     }
 
     /// A socket loss keeps the messages on screen and waits for the next
@@ -378,6 +391,70 @@ mod tests {
             INDEX_HTML.contains("case \"phy_mode\":"),
             "handle ignores the phy_mode push"
         );
+    }
+
+    /// COP-275: every `hello` (first connect and every reconnect) opts in to
+    /// the `monitor` stream, whichever tab is open, so the Monitor tab holds
+    /// the frames heard while the operator looked at another tab.
+    #[test]
+    fn page_subscribes_to_the_monitor_on_every_hello() {
+        assert!(
+            page_function("onHello").contains("request(\"monitor\", { enabled: true })"),
+            "onHello never opts in to the monitor stream"
+        );
+        assert!(
+            INDEX_HTML.contains("case \"monitor\": addMonitor(msg); break;"),
+            "handle ignores the monitor message"
+        );
+    }
+
+    /// COP-275: a `monitor` row carries text off the air from any station.
+    /// `addMonitor` builds every part as its own element set with
+    /// `textContent`, and `monitorText` replaces tab, CR and LF with a space
+    /// and every other control, bidirectional-override and line-separator
+    /// character with U+FFFD before the text is shown.
+    #[test]
+    fn page_writes_monitor_rows_as_text_only() {
+        let add = page_function("addMonitor");
+        assert!(
+            add.contains("element.textContent = text;"),
+            "addMonitor sets its parts some other way than textContent"
+        );
+        assert_eq!(
+            add.matches("part(\"monitor-").count(),
+            8,
+            "addMonitor builds the eight row parts through its textContent helper"
+        );
+        assert_eq!(
+            add.matches(".textContent").count(),
+            1,
+            "addMonitor writes text only through its part helper"
+        );
+        for call in [
+            "monitorText(msg.text)",
+            "monitorText(msg.source)",
+            "monitorText(msg.destination)",
+        ] {
+            assert!(add.contains(call), "addMonitor lacks {call}");
+        }
+        assert!(add.contains("list.childElementCount > MONITOR_CAP"));
+        assert!(INDEX_HTML.contains("const MONITOR_CAP = 200;"));
+
+        let text = page_function("monitorText");
+        for pattern in [
+            r#".replace(/[\t\r\n]/g, " ")"#,
+            r"\u0000-\u001f\u007f-\u009f",
+            r"\u061c",
+            r"\u200e\u200f",
+            r"\u202a-\u202e",
+            r"\u2066-\u2069",
+            r"\u2028\u2029",
+            r#""\ufffd""#,
+            "MONITOR_TEXT_CHARS",
+        ] {
+            assert!(text.contains(pattern), "monitorText lacks {pattern:?}");
+        }
+        assert!(INDEX_HTML.contains("const MONITOR_TEXT_CHARS = 80;"));
     }
 
     #[test]

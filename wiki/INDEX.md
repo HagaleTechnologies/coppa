@@ -40,3 +40,4 @@
 - [What will bite you when LinBPQ drives coppa as a VARA-style TNC?](pages/linbpq-gateway.md) — Callsign lists, retries, scanner holds and the i386 runtime.
 - [What has the low-rate floor experiment measured?](pages/low-rate-floor.md) — Production floor sweeps, negotiated floor sessions in Link and coppad, and the host `phy_mode` report.
 - [What keeps full CI coverage intact when splitting optimized tests?](pages/full-ci-tests.md) — Profile checks, no-audio coverage and virtual-time measurement traps.
+- [What will bite you about coppad's channel monitor?](pages/channel-monitor.md) — Receive taps in the dispatch loops, transmit_frames for every MAC site, and the four dashboard tab tests.

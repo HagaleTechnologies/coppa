@@ -74,6 +74,11 @@ pub enum WsClientMessage {
     /// started, oldest first, each with its current state.
     #[serde(rename = "chat_history")]
     ChatHistory,
+    /// COP-275: opt in to (or, with `false`, out of) the lossy
+    /// [`WsServerMessage::Monitor`] stream: one message for every coppa MAC
+    /// frame this station decodes or keys. Off by default for every client.
+    #[serde(rename = "monitor")]
+    Monitor { enabled: bool },
 }
 
 /// COP-83: the `level` of a `set_speed_level` request: a speed level, or the
@@ -458,6 +463,128 @@ pub enum WsServerMessage {
         id: Option<u64>,
         messages: Vec<ChatEntry>,
     },
+    /// COP-275: one coppa MAC frame this station decoded (`"direction":"rx"`)
+    /// or keyed (`"direction":"tx"`), including frames between other
+    /// stations. Sent only to a client that sent `monitor` with `enabled:
+    /// true`. Lossy, like `spectrum`: a slow client skips messages.
+    #[serde(rename = "monitor")]
+    Monitor(MonitorFrame),
+}
+
+/// COP-275: which way a monitored frame went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitorDirection {
+    /// This station decoded the frame.
+    Rx,
+    /// This station keyed the frame.
+    Tx,
+}
+
+/// COP-275: a monitored frame's MAC frame type, by its wire name. A client
+/// must ignore a kind it does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MonitorFrameKind {
+    /// Session data (the payload after the 7-byte transport header).
+    Data,
+    /// Session acknowledgement.
+    Ack,
+    /// Connect request.
+    ConnectReq,
+    /// Connect acknowledgement.
+    ConnectAck,
+    /// Connect confirmation.
+    ConnectCfm,
+    /// Disconnect.
+    Disconnect,
+    /// Station identification beacon; source and destination are both the
+    /// sender.
+    Beacon,
+    /// Session keepalive.
+    Keepalive,
+    /// Relay frame.
+    Relay,
+    /// Connectionless datagram; the destination is empty for a broadcast.
+    Datagram,
+    /// One RS(12,6) fade-protection frame of a 12-frame burst.
+    OuterData,
+    /// A floor-waveform fragment.
+    FloorFragment,
+    /// A floor-waveform fragment acknowledgement.
+    FloorFragmentAck,
+}
+
+/// COP-275: the waveform a monitored frame was carried on. A client must
+/// ignore a value it does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum MonitorWaveform {
+    /// The OFDM waveform at one of the speed levels.
+    Ofdm,
+    /// The robust floor waveform, which has no speed level.
+    Floor,
+}
+
+/// COP-275: one coppa MAC frame, as the `monitor` message carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MonitorFrame {
+    /// `rx`: this station decoded the frame. `tx`: this station keyed it.
+    pub direction: MonitorDirection,
+    /// Wall-clock time (Unix epoch, ms) this station decoded the frame
+    /// (`rx`) or keyed the transmission that carries it (`tx`).
+    pub timestamp_ms: u64,
+    /// The MAC header's source callsign.
+    pub source: String,
+    /// The MAC header's destination callsign; empty for a broadcast
+    /// datagram.
+    pub destination: String,
+    /// The MAC header's SSID, 0 to 15.
+    pub ssid: u8,
+    /// The MAC frame type.
+    pub kind: MonitorFrameKind,
+    /// `ofdm` or `floor`.
+    pub waveform: MonitorWaveform,
+    /// OFDM frames only: the speed level the transmitting station encoded
+    /// at. Absent for floor frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_level: Option<u8>,
+    /// Received OFDM frames only: S/N in whole dB, rounded as the `snr`
+    /// message rounds it. Absent for `tx` and for floor frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr_db: Option<i32>,
+    /// Bytes after the 14-byte MAC header. For `data`, the 7-byte transport
+    /// header is excluded too, so the value equals the bytes the sending
+    /// host wrote.
+    pub payload_bytes: u32,
+    /// `data` and `datagram` only: the payload, when it is valid UTF-8 and
+    /// not empty. Never present together with `base64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `data` and `datagram` only: the payload in standard base64, when it
+    /// is not valid UTF-8. Never present together with `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+}
+
+impl MonitorFrame {
+    /// Sets `text` when `bytes` is valid UTF-8, otherwise `base64`; neither
+    /// when `bytes` is empty. Clears whichever of the two it does not set.
+    pub fn set_content(&mut self, bytes: &[u8]) {
+        self.text = None;
+        self.base64 = None;
+        if bytes.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => self.text = Some(text.to_owned()),
+            Err(_) => {
+                self.base64 = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+            }
+        }
+    }
 }
 
 /// COP-121: which way a chat message went.
@@ -633,6 +760,7 @@ fn is_lossy_telemetry(message: &WsServerMessage) -> bool {
             | WsServerMessage::AudioLevel { .. }
             | WsServerMessage::Log { .. }
             | WsServerMessage::DecodeFail { .. }
+            | WsServerMessage::Monitor(_)
     )
 }
 
@@ -880,6 +1008,8 @@ enum OptInStream {
     /// `WsServerMessage::AudioLevel`.
     AudioLevel,
     Log,
+    /// COP-275: `WsServerMessage::Monitor`.
+    Monitor,
 }
 
 /// Read a serialized telemetry message's type to apply each client's opt-ins.
@@ -891,6 +1021,7 @@ fn opt_in_stream(json: &str) -> Option<OptInStream> {
         "spectrum" => Some(OptInStream::Spectrum),
         "audio_level" => Some(OptInStream::AudioLevel),
         "log" => Some(OptInStream::Log),
+        "monitor" => Some(OptInStream::Monitor),
         _ => None,
     }
 }
@@ -1408,6 +1539,8 @@ impl WebSocketServer {
                 // Same, for the `audio_level` stream (COP-65). Independent of
                 // `spectrum_enabled`: a client can want one without the other.
                 let mut audio_level_enabled = false;
+                // Same, for the COP-275 `monitor` stream.
+                let mut monitor_enabled = false;
 
                 // Handle client messages and engine broadcasts.
                 loop {
@@ -1428,6 +1561,7 @@ impl WebSocketServer {
                                         Some(OptInStream::Spectrum) if !spectrum_enabled => continue,
                                         Some(OptInStream::AudioLevel) if !audio_level_enabled => continue,
                                         Some(OptInStream::Log) if !log_enabled => continue,
+                                        Some(OptInStream::Monitor) if !monitor_enabled => continue,
                                         _ => {}
                                     }
                                     if sink.send(tokio_tungstenite::tungstenite::Message::Text(json.into())).await.is_err() {
@@ -1479,6 +1613,7 @@ impl WebSocketServer {
                                             WsClientMessage::Spectrum {enabled} => spectrum_enabled = enabled,
                                             WsClientMessage::AudioLevel {enabled} => audio_level_enabled = enabled,
                                             WsClientMessage::Log {enabled} => log_enabled = enabled,
+                                            WsClientMessage::Monitor {enabled} => monitor_enabled = enabled,
                                             WsClientMessage::Tune {seconds, single_hz} => match status.lock().await.check_tune(seconds, single_hz) {
                                                 Ok(()) => host_event = Some(HostEvent::Tune {client_id, seconds, single_hz}),
                                                 Err(message) => error = Some(message),
@@ -2165,7 +2300,74 @@ mod tests {
             r#"{"type":"phy_mode","tx":"floor","rx":"ofdm:2"}"#,
             r#"{"type":"phy_mode","tx":null,"rx":null}"#,
             r#"{"type":"status","id":4,"connected":true,"remote_call":"W1AW","cp_desync_episodes":0,"speed_level":2,"speed_level_mode":"auto","phy_mode":{"tx":"floor","rx":null}}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":11,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":26,"payload_bytes":5,"text":"hello"}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":12,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":24,"payload_bytes":20,"base64":"gIGCg4SFhoeIiYqLjI2Oj5CRkpM="}"#,
+            r#"{"type":"monitor","direction":"tx","timestamp_ms":13,"source":"N0CCC","destination":"N0CCC","ssid":0,"kind":"beacon","waveform":"ofdm","speed_level":1,"payload_bytes":8}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":14,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"keepalive","waveform":"floor","payload_bytes":0}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":15,"source":"KD9XYZ","destination":"","ssid":0,"kind":"datagram","waveform":"ofdm","speed_level":3,"snr_db":18,"payload_bytes":2,"base64":"gsA="}"#,
+            r#"{"type":"monitor","direction":"tx","timestamp_ms":16,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"outer_data","waveform":"ofdm","speed_level":2,"payload_bytes":103}"#,
         ]
+    }
+
+    fn monitor_frame() -> MonitorFrame {
+        MonitorFrame {
+            direction: MonitorDirection::Rx,
+            timestamp_ms: 1,
+            source: "VK3ABC".into(),
+            destination: "W1AW".into(),
+            ssid: 0,
+            kind: MonitorFrameKind::Data,
+            waveform: MonitorWaveform::Ofdm,
+            speed_level: Some(2),
+            snr_db: Some(20),
+            payload_bytes: 0,
+            text: None,
+            base64: None,
+        }
+    }
+
+    /// COP-275: valid UTF-8 sets only `text`, anything else only `base64`,
+    /// and an empty payload neither.
+    #[test]
+    fn monitor_content_is_text_or_base64_never_both() {
+        let mut frame = monitor_frame();
+        frame.set_content(b"hello");
+        assert_eq!(frame.text.as_deref(), Some("hello"));
+        assert_eq!(frame.base64, None);
+
+        let binary: Vec<u8> = (0x80..=0x93).collect();
+        assert_eq!(binary.len(), 20);
+        frame.set_content(&binary);
+        assert_eq!(frame.text, None);
+        assert_eq!(
+            frame.base64.as_deref(),
+            Some("gIGCg4SFhoeIiYqLjI2Oj5CRkpM=")
+        );
+        let json = serde_json::to_value(WsServerMessage::Monitor(frame.clone())).unwrap();
+        assert!(json.get("text").is_none(), "{json}");
+
+        frame.set_content(&[]);
+        assert_eq!(frame.text, None);
+        assert_eq!(frame.base64, None);
+        let json = serde_json::to_value(WsServerMessage::Monitor(frame)).unwrap();
+        assert!(json.get("text").is_none() && json.get("base64").is_none());
+    }
+
+    /// COP-275: the forwarding loop gates `monitor` on its own opt-in.
+    #[test]
+    fn opt_in_stream_classifies_monitor() {
+        let json = serde_json::to_string(&WsServerMessage::Monitor(monitor_frame())).unwrap();
+        assert_eq!(opt_in_stream(&json), Some(OptInStream::Monitor));
+    }
+
+    /// COP-275: `monitor` is lossy telemetry; the reliable path refuses it.
+    #[test]
+    #[should_panic(expected = "telemetry belongs on the broadcast path")]
+    fn monitor_is_lossy_telemetry() {
+        let push = WsPush {
+            clients: Arc::new(Mutex::new(HashMap::new())),
+        };
+        push.push(&WsServerMessage::Monitor(monitor_frame()));
     }
 
     /// COP-178: the hello carries the crate semver, the air-protocol
@@ -2249,6 +2451,7 @@ mod tests {
             serde_json::json!({"type":"set_speed_level","level":"auto"}),
             serde_json::json!({"type":"chat","text":"hi"}),
             serde_json::json!({"type":"chat_history"}),
+            serde_json::json!({"type":"monitor","enabled":true}),
         ] {
             let parsed: WsRequest = serde_json::from_value(request.clone()).unwrap();
             assert_eq!(parsed.id, None);
@@ -2435,6 +2638,7 @@ mod tests {
             r#"{"type":"tune","seconds":5,"single_hz":1500,"id":4}"#,
             r#"{"type":"set_speed_level","level":3,"id":5}"#,
             r#"{"type":"set_speed_level","level":"auto","id":6}"#,
+            r#"{"type":"monitor","enabled":true,"id":7}"#,
         ] {
             assert!(
                 validator.is_valid(&serde_json::from_str(request).unwrap()),
@@ -3798,6 +4002,109 @@ mod integration_tests {
             events.try_recv().is_err(),
             "telemetry lag must not disconnect"
         );
+    }
+
+    fn monitor_json(source: &str, timestamp_ms: u64) -> String {
+        serde_json::to_string(&WsServerMessage::Monitor(MonitorFrame {
+            direction: MonitorDirection::Rx,
+            timestamp_ms,
+            source: source.into(),
+            destination: "W1AW".into(),
+            ssid: 0,
+            kind: MonitorFrameKind::Data,
+            waveform: MonitorWaveform::Ofdm,
+            speed_level: Some(2),
+            snr_db: Some(20),
+            payload_bytes: 5,
+            text: Some("hello".into()),
+            base64: None,
+        }))
+        .unwrap()
+    }
+
+    async fn opt_in<S>(ws: &mut S, request: &str, id: u64)
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+            + Unpin,
+    {
+        ws.send(Message::Text(request.into())).await.unwrap();
+        assert!(matches!(
+            next_server_message(ws, "client").await,
+            WsServerMessage::Ack { id: got } if got == id
+        ));
+    }
+
+    async fn status_barrier<S>(ws: &mut S, id: u64)
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+            + Unpin,
+    {
+        ws.send(Message::Text(
+            format!(r#"{{"type":"status","id":{id}}}"#).into(),
+        ))
+        .await
+        .unwrap();
+        match next_server_message(ws, "client").await {
+            WsServerMessage::Status { id: Some(got), .. } if got == id => {}
+            other => panic!("expected status {id} with no monitor before it, got {other:?}"),
+        }
+    }
+
+    /// COP-275: only a client that opted in gets `monitor` messages; a
+    /// client that opted in to `log` alone does not.
+    #[tokio::test]
+    async fn monitor_is_opt_in_per_client() {
+        let (addr, mut events, _push, broadcast) = start_push_server().await;
+        let url = format!("ws://{addr}");
+        let (mut x, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        let (mut y, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        opt_in(&mut x, r#"{"type":"monitor","enabled":true,"id":1}"#, 1).await;
+        opt_in(&mut y, r#"{"type":"log","enabled":true,"id":2}"#, 2).await;
+        broadcast.send(monitor_json("VK3ABC", 1)).unwrap();
+        match next_server_message(&mut x, "client").await {
+            WsServerMessage::Monitor(frame) => assert_eq!(frame.source, "VK3ABC"),
+            other => panic!("expected monitor, got {other:?}"),
+        }
+        // Y never opted in: the status reply is the next thing it reads.
+        status_barrier(&mut y, 7).await;
+        opt_in(&mut y, r#"{"type":"monitor","enabled":true,"id":3}"#, 3).await;
+        broadcast.send(monitor_json("W1AW", 2)).unwrap();
+        match next_server_message(&mut y, "client").await {
+            WsServerMessage::Monitor(frame) => assert_eq!(frame.source, "W1AW"),
+            other => panic!("expected monitor, got {other:?}"),
+        }
+    }
+
+    /// COP-275: `enabled: false` stops the stream for that client only.
+    #[tokio::test]
+    async fn monitor_false_stops_the_stream() {
+        let (addr, mut events, _push, broadcast) = start_push_server().await;
+        let url = format!("ws://{addr}");
+        let (mut a, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        let (mut b, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        opt_in(&mut a, r#"{"type":"monitor","enabled":true,"id":1}"#, 1).await;
+        opt_in(&mut b, r#"{"type":"monitor","enabled":true,"id":2}"#, 2).await;
+        opt_in(&mut b, r#"{"type":"monitor","enabled":false,"id":3}"#, 3).await;
+        broadcast.send(monitor_json("VK3ABC", 1)).unwrap();
+        match next_server_message(&mut a, "client").await {
+            WsServerMessage::Monitor(frame) => assert_eq!(frame.timestamp_ms, 1),
+            other => panic!("expected monitor, got {other:?}"),
+        }
+        status_barrier(&mut b, 4).await;
     }
 
     #[tokio::test]
