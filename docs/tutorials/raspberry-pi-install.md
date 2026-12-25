@@ -475,9 +475,10 @@ on VHF), use the template unit `contrib/coppad@.service`; see
   USB sound card is missing when it starts), systemd starts it again every
   10 s and never gives up, so it comes up by itself once the card appears.
   The cost is that a config error logs one failure every 10 s until you fix
-  it. Unplugging the card while coppad is running does **not** make it exit:
-  it keeps running without audio (and may log `RX audio input is silent`), so
-  run `sudo systemctl restart coppad` after plugging the card back in.
+  it. Unplugging the card while coppad is running makes it release PTT, log
+  `audio input device lost: ...` and exit with status 1; systemd starts it
+  again every 10 s until the card is back (COP-304, see
+  [OPERATING.md](../OPERATING.md#when-the-sound-card-disappears)).
 - **Stop:** `systemctl stop` sends SIGTERM to coppad, which releases PTT, logs
   `Releasing PTT before shutdown`, and exits.
 - **A stop that hangs:** after `TimeoutStopSec=20`, systemd SIGKILLs coppad.
@@ -529,9 +530,11 @@ on VHF), use the template unit `contrib/coppad@.service`; see
 | `Failed to connect to rigctld; PTT is disabled ...`, then `Daemon running degraded` | rigctld was not listening when coppad started | Start rigctld, add the drop-in from step 7, restart coppad |
 | `status=216/GROUP` in `systemctl status` | A group in `SupplementaryGroups` does not exist | Remove it from the unit (step 10) |
 | `RX audio input is silent: ...` | No audio is reaching the card | Check the cable, the ALSA mixer (`alsamixer`) and any mute switch |
+| `audio input device lost: input stream failed: ...` | The USB card was unplugged, lost power or re-enumerated while coppad ran | Check the cable and the hub's power; systemd restarts coppad every 10 s and it starts once the card is back |
 
-The GPIO, serial, CM108, `216/GROUP` and silent-input rows describe what the
-code and systemd print, but have not been reproduced on a Pi.
+The GPIO, serial, CM108, `216/GROUP`, silent-input and device-lost rows
+describe what the code and systemd print, but have not been reproduced on a
+Pi.
 
 Whatever the PTT method, turn on your rig's TX time-out timer, set a little
 longer than `max_tx_duration_s`, as [OPERATING.md](../OPERATING.md) explains.

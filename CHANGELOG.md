@@ -16,6 +16,22 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
+- COP-304: coppad no longer keeps running deaf when its sound card
+  disappears. When the audio input or output stream fails after `Daemon
+  ready`, coppad logs `Audio device lost; stopping coppad so its service
+  manager can restart it` at ERROR, releases PTT if keyed, logs `audio input
+  device lost: ...` (or `audio output device lost: ...`) and exits with
+  status 1, so the packaged systemd units and launchd plist restart it. If
+  teardown hangs, it exits 1 after 5 s. An xrun is still not fatal; an input
+  xrun now logs WARN `CPAL input overrun (stream recovered)` instead of ERROR
+  `CPAL input error`. `CpalSource::read` and `LiveSource::read` on a running
+  stream now return an error after a terminal stream error or once the
+  capture callback is gone, instead of `Ok(0)` forever, so `coppa rx` and
+  `coppa listen` on a live device end with an error. A playback stream no
+  longer fails on cpal's `RealtimeDenied`. The KISS TNC only logs an input
+  loss (COP-330). No public Rust API is added or removed; the `coppa-daemon`
+  `DaemonEvent` enum gains an `AudioFailed` variant and `OutputWorker::run`
+  an `on_failure` argument (`coppa-daemon` is not semver-checked).
 - COP-270: a coppad driven only from its web dashboard can answer inbound
   calls. The WebSocket API gains a `listen` request,
   `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off

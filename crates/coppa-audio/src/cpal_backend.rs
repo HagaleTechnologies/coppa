@@ -299,6 +299,9 @@ pub struct CpalSource {
     consumer: AudioRingConsumer,
     sample_rate: u32,
     stream: Option<SendStream>,
+    /// COP-304: the first terminal error the current stream's error
+    /// callback reported; replaced on every `start()`.
+    failure: Arc<StreamFailure>,
     device: cpal::Device,
     config: StreamConfig,
     channel: u16,
@@ -336,7 +339,11 @@ impl CpalSource {
 
     /// Create a new CPAL source using the default input device.
     ///
-    /// You must call `start()` before `read()` will return any data.
+    /// You must call `start()` before `read()` will return any data. On a
+    /// running stream, `read()` fails once the stream reported a terminal
+    /// error (anything but an xrun or a refused real-time promotion, see
+    /// `is_terminal_stream_error`) or its capture callback is gone, so a lost
+    /// device is an error rather than endless silence (COP-304).
     pub fn new(sample_rate: u32, _buffer_size: usize) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
@@ -354,6 +361,7 @@ impl CpalSource {
             consumer,
             sample_rate,
             stream: None,
+            failure: Arc::default(),
             device,
             config,
             channel: 0,
@@ -375,6 +383,7 @@ impl CpalSource {
             consumer,
             sample_rate,
             stream: None,
+            failure: Arc::default(),
             device,
             config,
             channel: 0,
@@ -407,6 +416,7 @@ impl CpalSource {
             consumer,
             sample_rate: config.sample_rate,
             stream: None,
+            failure: Arc::default(),
             device,
             config,
             channel,
@@ -416,7 +426,12 @@ impl CpalSource {
 
 impl AudioSource for CpalSource {
     fn read(&mut self, buf: &mut [f32]) -> Result<usize> {
-        Ok(self.consumer.read(buf))
+        read_capture(
+            &mut self.consumer,
+            self.stream.is_some(),
+            &self.failure,
+            buf,
+        )
     }
 
     fn sample_rate(&self) -> u32 {
@@ -426,6 +441,8 @@ impl AudioSource for CpalSource {
     fn start(&mut self) -> Result<()> {
         let (mut producer, consumer) = audio_ring(8192);
         self.consumer = consumer;
+        let failure = Arc::new(StreamFailure::default());
+        self.failure = failure.clone();
 
         let channels = self.config.channels as usize;
         let channel = self.channel as usize;
@@ -440,9 +457,7 @@ impl AudioSource for CpalSource {
                         producer.write(&mono[..n]);
                     }
                 },
-                |err| {
-                    tracing::error!(error = %err, "CPAL input error");
-                },
+                input_error_callback(failure),
                 None,
             )
             .map_err(|e| anyhow!("Failed to build input stream: {}", e))?;
@@ -572,11 +587,91 @@ impl CpalSink {
     }
 }
 
-/// Whether an output error callback ends the stream. CPAL reports an xrun
-/// through the error callback and then recovers the stream itself, so an
-/// underrun is not terminal; every other error fails the stream.
-fn is_terminal_output_error(kind: cpal::ErrorKind) -> bool {
-    kind != cpal::ErrorKind::Xrun
+/// Whether a stream error callback, input or output, ends the stream.
+/// CPAL reports an xrun through the error callback and then recovers the
+/// stream itself, so an underrun or overrun is not terminal; nor is a
+/// refused real-time promotion, of which cpal says "Audio will still play".
+/// Every other kind fails the stream, including `DeviceChanged` (a stream
+/// rerouted away from the radio interface is lost audio for a modem) and
+/// any kind a later cpal adds (`ErrorKind` is `#[non_exhaustive]`).
+fn is_terminal_stream_error(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
+/// COP-304: the first terminal error a capture stream's error callback
+/// reported, as its display text. Set once; later errors keep the first.
+#[derive(Debug, Default)]
+struct StreamFailure(std::sync::OnceLock<String>);
+
+impl StreamFailure {
+    fn fail(&self, err: &cpal::Error) {
+        let _ = self.0.set(err.to_string());
+    }
+
+    fn reason(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+}
+
+/// The capture stream's error callback: a terminal error is recorded in
+/// `failure` (so the next `read` fails) and logged at ERROR; an xrun or a
+/// refused real-time promotion is logged at WARN and changes nothing.
+fn input_error_callback(failure: Arc<StreamFailure>) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |err: cpal::Error| {
+        if is_terminal_stream_error(err.kind()) {
+            failure.fail(&err);
+            tracing::error!(error = %err, "CPAL input error");
+        } else {
+            tracing::warn!(error = %err, "CPAL input overrun (stream recovered)");
+        }
+    }
+}
+
+/// The playback stream's error callback: a terminal error fails the
+/// stream's progress state (so writes and progress reads fail) and is
+/// logged at ERROR; an xrun is logged at WARN and changes nothing.
+fn output_error_callback(
+    progress: Arc<ProgressShared>,
+) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |err: cpal::Error| {
+        if is_terminal_stream_error(err.kind()) {
+            progress.fail();
+            tracing::error!(error = %err, "CPAL output error");
+        } else {
+            tracing::warn!(error = %err, "CPAL output underrun (stream recovered)");
+        }
+    }
+}
+
+/// One capture read. On a running stream it fails once the error callback
+/// recorded a terminal error (the device is gone, buffered samples are
+/// moot), and once the capture callback is gone (the ring's producer was
+/// dropped) after returning what the ring still holds. Before `start` and
+/// after `stop` (`stream_running` false) it only reads the ring, so the
+/// placeholder ring's dropped producer never reads as a failure.
+///
+/// COP-292 rule: a read that blocks until audio arrives must also wake on
+/// the failure flag and on the producer's abandonment, or a lost device
+/// leaves the reader blocked forever.
+fn read_capture(
+    consumer: &mut AudioRingConsumer,
+    stream_running: bool,
+    failure: &StreamFailure,
+    buf: &mut [f32],
+) -> Result<usize> {
+    if stream_running {
+        if let Some(reason) = failure.reason() {
+            return Err(anyhow!("input stream failed: {reason}"));
+        }
+    }
+    let n = consumer.read(buf);
+    if stream_running && n == 0 && consumer.is_abandoned() {
+        return Err(anyhow!("input stream callback is gone"));
+    }
+    Ok(n)
 }
 
 /// The current stream's progress state, or an error when no stream is
@@ -665,14 +760,7 @@ impl AudioSink for CpalSink {
                         route_lane(&mono[..count], frames, channels, channel);
                     }
                 },
-                move |err: cpal::Error| {
-                    if is_terminal_output_error(err.kind()) {
-                        error_progress.fail();
-                        tracing::error!(error = %err, "CPAL output error");
-                    } else {
-                        tracing::warn!(error = %err, "CPAL output underrun (stream recovered)");
-                    }
-                },
+                output_error_callback(error_progress),
                 None,
             )
             .map_err(|e| anyhow!("Failed to build output stream: {}", e))?;
@@ -1009,7 +1097,9 @@ pub struct LiveSource {
     hardware_rate: u32,
 }
 enum LiveSourceInner {
-    Direct(CpalSource),
+    // Boxed like `LiveSinkInner::Direct`: COP-304's failure flag took
+    // `CpalSource` past clippy's `large_enum_variant` limit.
+    Direct(Box<CpalSource>),
     Resampled(Box<crate::resampler::ResamplingSource<CpalSource>>),
 }
 impl LiveSource {
@@ -1025,7 +1115,7 @@ impl LiveSource {
         let device_name = source.device_name();
         let hardware_rate = source.sample_rate();
         let inner = if hardware_rate == engine_rate {
-            LiveSourceInner::Direct(source)
+            LiveSourceInner::Direct(Box::new(source))
         } else {
             LiveSourceInner::Resampled(Box::new(crate::resampler::ResamplingSource::new(
                 source,
@@ -1440,13 +1530,111 @@ mod tests {
         assert!(write_capped(&mut producer, true, Some(&fresh), &[0.1; 1]).is_err());
     }
 
+    /// COP-304 AC2: one classifier for both directions. Only an xrun and a
+    /// refused real-time promotion leave a stream running.
     #[test]
-    fn underruns_are_recoverable_other_errors_terminal() {
-        assert!(!is_terminal_output_error(cpal::ErrorKind::Xrun));
-        assert!(is_terminal_output_error(
-            cpal::ErrorKind::DeviceNotAvailable
+    fn terminal_stream_errors_are_all_but_xrun_and_realtime_denied() {
+        use cpal::ErrorKind;
+        for kind in [ErrorKind::Xrun, ErrorKind::RealtimeDenied] {
+            assert!(!is_terminal_stream_error(kind), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::DeviceChanged,
+            ErrorKind::DeviceBusy,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::BackendError,
+            ErrorKind::Other,
+        ] {
+            assert!(is_terminal_stream_error(kind), "{kind:?}");
+        }
+    }
+
+    const DEVICE_GONE: &str =
+        "The requested audio device is not available. It may have been disconnected.";
+
+    /// COP-304 AC2: the capture error callback records the first terminal
+    /// error and ignores an xrun.
+    #[test]
+    fn input_error_callback_records_a_terminal_error_and_ignores_an_xrun() {
+        let failure = Arc::new(StreamFailure::default());
+        let mut callback = input_error_callback(failure.clone());
+        callback(cpal::Error::new(cpal::ErrorKind::Xrun));
+        assert_eq!(failure.reason(), None);
+        callback(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert_eq!(failure.reason(), Some(DEVICE_GONE));
+        callback(cpal::Error::with_message(
+            cpal::ErrorKind::BackendError,
+            "second",
         ));
-        assert!(is_terminal_output_error(cpal::ErrorKind::DeviceChanged));
+        assert_eq!(failure.reason(), Some(DEVICE_GONE), "the first error wins");
+    }
+
+    /// COP-304 AC2: the playback error callback fails progress only for a
+    /// terminal kind.
+    #[test]
+    fn output_error_callback_fails_progress_only_on_a_terminal_error() {
+        let progress = Arc::new(ProgressShared::new(Instant::now()));
+        let mut callback = output_error_callback(progress.clone());
+        callback(cpal::Error::new(cpal::ErrorKind::Xrun));
+        assert!(!progress.is_failed());
+        callback(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(progress.is_failed());
+    }
+
+    /// COP-304 AC1: once the error callback recorded a terminal error, a
+    /// running stream's read fails even with samples still buffered.
+    #[test]
+    fn capture_reads_fail_after_a_terminal_error() {
+        let (mut producer, mut consumer) = audio_ring(64);
+        assert_eq!(producer.write(&[0.1; 4]), 4);
+        let failure = StreamFailure::default();
+        failure.fail(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        let mut buf = [0.0; 8];
+        let err = read_capture(&mut consumer, true, &failure, &mut buf).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("input stream failed: {DEVICE_GONE}")
+        );
+    }
+
+    /// COP-304 AC1: a gone capture callback (dropped producer) drains what
+    /// the ring holds, then fails.
+    #[test]
+    fn capture_reads_drain_then_fail_once_the_callback_is_gone() {
+        let (mut producer, mut consumer) = audio_ring(64);
+        assert_eq!(producer.write(&[0.1, 0.2, 0.3]), 3);
+        drop(producer);
+        let failure = StreamFailure::default();
+        let mut buf = [0.0; 8];
+        assert_eq!(
+            read_capture(&mut consumer, true, &failure, &mut buf).unwrap(),
+            3
+        );
+        assert_eq!(&buf[..3], &[0.1, 0.2, 0.3]);
+        let err = read_capture(&mut consumer, true, &failure, &mut buf).unwrap_err();
+        assert_eq!(err.to_string(), "input stream callback is gone");
+    }
+
+    /// COP-304 AC1: before `start` / after `stop`, and on a live but quiet
+    /// stream, a read is an empty `Ok`, as before.
+    #[test]
+    fn capture_reads_before_start_or_on_a_quiet_stream_are_empty() {
+        let mut buf = [0.0; 8];
+        // The constructors' placeholder ring: its producer is already gone.
+        let (_, mut placeholder) = audio_ring(64);
+        let failure = StreamFailure::default();
+        failure.fail(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert_eq!(
+            read_capture(&mut placeholder, false, &failure, &mut buf).unwrap(),
+            0
+        );
+        let (_producer, mut consumer) = audio_ring(64);
+        let healthy = StreamFailure::default();
+        assert_eq!(
+            read_capture(&mut consumer, true, &healthy, &mut buf).unwrap(),
+            0
+        );
     }
 
     #[test]

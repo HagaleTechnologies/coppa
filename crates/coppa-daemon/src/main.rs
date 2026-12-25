@@ -15,7 +15,7 @@ mod cli;
 #[cfg(feature = "ardop")]
 use coppa_daemon::ardop_wiring;
 #[cfg(feature = "cpal-backend")]
-use coppa_daemon::audio_output;
+use coppa_daemon::{audio_input, audio_output};
 use coppa_daemon::{
     build_info, config, event_loop, logging, ptt_guardian, signals, startup_report, vara_wiring,
 };
@@ -552,8 +552,6 @@ async fn run_daemon(
     // Connect CPAL audio streams to ring buffers
     #[cfg(feature = "cpal-backend")]
     let audio_devices = {
-        use coppa_audio::AudioSource;
-
         let engine_rate = coppa_engine::profiles::get_profile(&config.engine.profile)
             .expect("profile checked before audio startup")
             .sample_rate;
@@ -572,6 +570,7 @@ async fn run_daemon(
         // result before the daemon may call itself ready.
         let mut audio_in_prod = audio_in_producer;
         let input_shutdown = shutdown_flag.clone();
+        let input_event_tx = event_tx.clone();
         let input_device_name = config.audio.input_device.clone();
         let input_device_id = config.audio.input_device_id.clone();
         let input_channel = config.audio.input_channel;
@@ -597,23 +596,15 @@ async fn run_daemon(
                     return;
                 }
             };
-            let mut buf = vec![0.0f32; 1024];
-            loop {
-                // E5: Check shutdown flag in addition to is_abandoned
-                if audio_in_prod.is_abandoned()
-                    || input_shutdown.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    break;
-                }
-                match source.read(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        audio_in_prod.write(&buf[..n]);
-                    }
-                    _ => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            }
+            // E5 / COP-304: runs until the shutdown flag, an abandoned ring,
+            // or a read error (a lost device), which it reports to the
+            // event loop so coppad stops and exits with status 1.
+            audio_input::run_input_worker(
+                &mut source,
+                &mut audio_in_prod,
+                &input_shutdown,
+                &input_event_tx,
+            );
         });
         let (input_name, input_hw_rate) = input_opened_rx
             .await
@@ -626,6 +617,8 @@ async fn run_daemon(
         // retains each chunk until the sink has accepted all of it, feeding
         // playback progress back so PTT is released from samples played.
         let output_shutdown = shutdown_flag.clone();
+        let report_shutdown = shutdown_flag.clone();
+        let output_event_tx = event_tx.clone();
         let output_device_name = config.audio.output_device.clone();
         let output_device_id = config.audio.output_device_id.clone();
         let output_channel = config.audio.output_channel;
@@ -656,11 +649,21 @@ async fn run_daemon(
                     return;
                 }
             };
+            // COP-304: a failed output stream is reported to the event loop,
+            // which stops coppad so it exits with status 1.
             audio_output::OutputWorker::new(1024, engine_rate, output_feedback).run(
                 audio_out_consumer,
                 sink,
                 |sink| sink.playback_progress(),
                 output_shutdown,
+                move |error| {
+                    audio_input::report_audio_failure(
+                        &output_event_tx,
+                        &report_shutdown,
+                        coppa_audio::Direction::Output,
+                        error,
+                    );
+                },
             );
         });
         let (output_name, output_hw_rate) = output_opened_rx
@@ -924,6 +927,16 @@ async fn run_daemon(
         tracing::warn!("Daemon stopped before its shutdown finished");
         std::process::exit(signals::FORCED_EXIT_STATUS);
     };
+    // COP-304: the loop stopped on an error (a lost audio device) with PTT
+    // already released. `run?` below returns it and `main` exits 1, but
+    // dropping the runtime waits for the blocking audio workers, which may
+    // hang on a vanished device: bound the exit.
+    if run.is_err() {
+        signals::arm_exit_backstop(signals::ERROR_EXIT_GRACE, || {
+            tracing::error!("coppad did not exit within 5 s of stopping on an error; exiting now");
+            std::process::exit(1);
+        });
+    }
 
     // COP-140: goodbye packets, on an event-loop error too, so peers drop
     // coppad.local now rather than when its records expire.
