@@ -76,6 +76,11 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   codeword per frame (COP-69), no busy-channel wait, PTT, beacon or CW ID.
   `docs/LIMITATIONS.md` lists these, and that it has not run against a live
   coppad.
+- **COP-273 update (2026-12-25):** the link now runs against coppad's event
+  loop in CI (`crates/coppa-daemon/tests/link_interop.rs`,
+  `event_loop::tests::link_interop`), and its frame builders are pinned to
+  the SPEC §21 vectors. `docs/testing/link-interop.md` lists what those tests
+  leave out.
 - Both ends must use the same profile, because a receiver with compression
   off cannot parse a compressed frame.
 - Link tests are about 11 times slower in debug than in release, so they keep

@@ -10228,6 +10228,9 @@ mod tests {
     #[cfg(feature = "websocket")]
     mod monitor;
 
+    /// COP-273: a library `Link` against this event loop (fast tier).
+    mod link_interop;
+
     #[cfg(feature = "websocket")]
     type WsClient = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,

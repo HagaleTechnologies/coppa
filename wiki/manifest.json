@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-24T04:07:25Z",
-  "head_commit": "865296d",
+  "generated_at": "2026-12-25T03:00:00Z",
+  "head_commit": "f5acf4c",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -603,6 +603,30 @@
       "title": "What will bite you about LDPC at speed levels 9 and 10?",
       "verified_commit": "3cbfd1e",
       "verified_date": "2026-10-28",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:a574e39a6b3fd7cc66d985dc7f610c3c4b97248995dcc7ce7ce3bc2c041e14e1",
+      "id": "library-link-against-coppad",
+      "kind": "gotcha",
+      "links": [
+        "paused-clock-timers",
+        "low-rate-floor",
+        "c-ffi-and-python-link",
+        "full-ci-tests"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/library-link-against-coppad.md",
+      "sources": [
+        "crates/coppa-daemon/tests/link_interop.rs",
+        "crates/coppa-daemon/src/event_loop/tests/link_interop.rs",
+        "docs/testing/link-interop.md"
+      ],
+      "status": "current",
+      "title": "What will bite you when testing the library Link against coppad?",
+      "verified_commit": "f5acf4c",
+      "verified_date": "2026-12-25",
       "visibility": "public"
     },
     {
