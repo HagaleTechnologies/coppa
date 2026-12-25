@@ -1241,12 +1241,27 @@ over `ws://`. Anyone who can watch that traffic can reuse it.
 
 ### What this does not cover
 
-The VARA-style command and data ports and both KISS TCP ports have no
-authentication, so that Pat and other VARA clients keep working. A web page
-can still deliver a VARA command line to the command port inside an HTTP
-`POST` body, and the daemon executes it. Until that is fixed, if you enable
-`vara_enabled`, do not browse untrusted sites on the same machine, or run
-`coppad` on a host you do not browse from.
+The VARA-style command and data ports, the ARDOP ports, both KISS TCP ports
+and the AGWPE port have no authentication, so that Pat and other host
+programs keep working. Any program on this machine can still connect to them
+and key the transmitter.
+
+Since COP-269, each of these ports closes a connection whose first bytes are
+an HTTP request line (`GET `, `HEAD `, `POST ` or `OPTIONS `) or a TLS
+handshake. A web page in your browser therefore cannot use them. coppad
+logs one line for each refused connection:
+
+```text
+WARN coppa_host::web_guard: Refused a web request; closing the connection port="VARA command" kind="HTTP" peer=127.0.0.1:39540
+```
+
+It means a page you had open, or another program, tried to reach the modem
+through that port. coppad acted on none of its bytes, and nothing went to the
+radio. The line names the port and the client's address. It never holds the
+request's bytes.
+
+A host whose first bytes on a data port start the same way is refused too.
+[HOST-API.md](HOST-API.md#security) gives the exact rule and these cases.
 
 ## Operator dashboard
 
@@ -1646,9 +1661,9 @@ host_rig_control = true
 ```
 
 `host_rig_control` is `false` by default. The command port has no
-authentication, and any web page you visit can send it a VARA line with a
-no-CORS POST (see `docs/LIMITATIONS.md`). With sets allowed, such a page
-could retune the rig.
+authentication, so any program on this machine can send it a line. Web pages
+are refused (see [What this does not cover](#what-this-does-not-cover)). With
+sets allowed, such a program could retune the rig.
 
 coppad refuses a set with `WRONG` and logs one `INFO` line with the reason.
 It checks in this order and reports the first reason that applies:

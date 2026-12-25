@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::protocol::{ArdopCommand, ArdopResponse};
+use crate::web_guard::WebGuard;
 use crate::HostEvent;
 
 /// Maximum length of a single command line, in bytes. Lines longer than this
@@ -82,8 +83,10 @@ pub async fn handle_client(
     event_tx: mpsc::Sender<HostEvent>,
     mut response_rx: mpsc::Receiver<ArdopResponse>,
 ) -> Result<(), HostError> {
+    let peer = stream.peer_addr().ok();
     let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    // COP-269: a connection that starts like a web request is refused.
+    let mut reader = BufReader::new(WebGuard::new(reader, "ARDOP command", peer));
 
     let _ = event_tx.send(HostEvent::Connected { client_id }).await;
 
@@ -426,6 +429,39 @@ mod tests {
             Queued::Closed,
             "a closed channel reports Closed"
         );
+    }
+
+    #[tokio::test]
+    async fn web_post_is_refused_before_any_command() {
+        let mut c = connect().await;
+        let body = b"SENDID\r";
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        c.stream.write_all(&request).await.unwrap();
+        let mut buf = [0u8; 64];
+        match tokio::time::timeout(Duration::from_secs(2), c.stream.read(&mut buf))
+            .await
+            .expect("the refused command connection must close")
+        {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected the connection to close, got {other:?}"),
+        }
+        let event = next_event(&mut c.rx).await;
+        assert!(
+            matches!(event, HostEvent::Disconnected { client_id: 1 }),
+            "expected only Disconnected, got {event:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), c.handler)
+            .await
+            .expect("the handler must return")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

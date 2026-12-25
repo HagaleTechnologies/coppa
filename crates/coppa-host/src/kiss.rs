@@ -20,6 +20,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, Semaphore};
 
+use crate::web_guard::WebGuard;
+
 // ---------------------------------------------------------------------------
 // KISS framing constants
 // ---------------------------------------------------------------------------
@@ -456,12 +458,18 @@ impl KissServer {
 // ---------------------------------------------------------------------------
 
 async fn handle_kiss_client(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     peer: String,
     tx_sender: mpsc::Sender<Vec<u8>>,
     rx_broadcast: broadcast::Sender<Vec<u8>>,
     params: Arc<KissChannelParams>,
 ) {
+    let peer_addr = stream.peer_addr().ok();
+    let (reader, mut writer) = stream.into_split();
+    // COP-269: a connection that starts like a web request is refused. The
+    // guard keeps undecided bytes in itself, so reading it inside `select!`
+    // loses nothing when the air-frame arm wins.
+    let mut reader = WebGuard::new(reader, "KISS", peer_addr);
     let mut rx_receiver = rx_broadcast.subscribe();
     let mut buf = [0u8; 4096];
     let mut decoder = KissDecoder::new();
@@ -473,7 +481,7 @@ async fn handle_kiss_client(
                 match result {
                     Ok(payload) => {
                         let encoded = kiss_encode_data(&payload);
-                        if stream.write_all(&encoded).await.is_err() {
+                        if writer.write_all(&encoded).await.is_err() {
                             break;
                         }
                     }
@@ -482,7 +490,7 @@ async fn handle_kiss_client(
                 }
             }
             // Client → TX pipeline: read raw bytes → decode KISS → forward Data payloads
-            result = stream.read(&mut buf) => {
+            result = reader.read(&mut buf) => {
                 match result {
                     Ok(0) => break, // EOF
                     Ok(n) => {
@@ -1011,6 +1019,56 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, Ok(0)) || result.is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn web_post_is_refused_and_queues_nothing() {
+        let (mut client, mut receiver, _, task) = prebound_server().await;
+        let body = b"\xC0\x00web-page-datagram\xC0";
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        client.write_all(&request).await.unwrap();
+        let mut buf = [0];
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("the refused KISS connection must close");
+        assert!(
+            matches!(result, Ok(0))
+                || matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "expected the connection to close, got {result:?}"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), receiver.recv())
+                .await
+                .is_err(),
+            "a refused request queued a frame for transmission"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn undecided_client_still_receives_air_frames() {
+        // `PO` may still become `POST `, so the web check has not ruled yet;
+        // frames heard on the air must reach the client meanwhile.
+        let (mut client, _receiver, sender, task) = prebound_server().await;
+        client.write_all(b"PO").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sender.send(b"air".to_vec()).unwrap();
+        let mut wire = [0u8; 6];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read_exact(&mut wire),
+        )
+        .await
+        .expect("the air frame must arrive while the check is undecided")
+        .unwrap();
+        assert_eq!(wire, [FEND, CMD_DATA, b'a', b'i', b'r', FEND]);
         task.abort();
     }
 

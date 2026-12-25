@@ -37,6 +37,11 @@ required-features = ["ardop"]
 name = "kiss_datagram"
 required-features = ["kiss-tnc"]
 
+# COP-269: one coppad with VARA, ARDOP, KISS and the WebSocket on.
+[[test]]
+name = "web_request_refusal"
+required-features = ["kiss-tnc", "ardop", "websocket"]
+
 [dependencies]
 coppa-engine = { path = "../coppa-engine" }
 # default-features = false: coppa-audio's defaults turn on cpal-backend (ALSA on

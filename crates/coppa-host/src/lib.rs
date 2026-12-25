@@ -43,6 +43,9 @@ pub mod agw;
 #[cfg(feature = "ardop")]
 pub mod ardop;
 
+#[cfg(any(feature = "vara-tcp", feature = "kiss-tnc", feature = "ardop"))]
+mod web_guard;
+
 pub mod error;
 pub use error::HostError;
 

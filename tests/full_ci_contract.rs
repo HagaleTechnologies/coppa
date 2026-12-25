@@ -304,7 +304,7 @@ fn groups_preserve_test_coverage() {
         ("workspace", &["--workspace --exclude coppa-daemon", "--lib --bins --tests", "--doc"]),
         ("daemon-unit", &["-p coppa-daemon", "--lib --bins"]),
         ("daemon-integration", &["-p coppa-daemon", "--test *", "--doc", "--examples --no-run"]),
-        ("no-audio", &["-p coppa-cli --features kiss-tnc --test tnc_agw", "-p coppa-daemon --features websocket,mdns,kiss-tnc --test cli --test ptt_release --test reload --test runtime_smoke"]),
+        ("no-audio", &["-p coppa-cli --features kiss-tnc --test tnc_agw", "-p coppa-daemon --features websocket,mdns,kiss-tnc,ardop --test cli --test ptt_release --test reload --test runtime_smoke --test web_request_refusal"]),
     ];
     for (group, selections) in expected {
         let s = Scratch::new();
