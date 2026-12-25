@@ -38,6 +38,7 @@ When you add a file under `docs/`, add a line here.
 - [DECISIONS/2026-11-02-public-rust-api-semver-gate.md](DECISIONS/2026-11-02-public-rust-api-semver-gate.md): a public Rust API break bumps the minor version.
 - [DECISIONS/2026-11-03-c-abi-versioning.md](DECISIONS/2026-11-03-c-abi-versioning.md): how the C ABI version is numbered, apart from the crate version.
 - [DECISIONS/2026-11-03-codex-gate-auto-resolve-head-check.md](DECISIONS/2026-11-03-codex-gate-auto-resolve-head-check.md): the Codex review gate stops auto-resolving once the PR head moves.
+- [DECISIONS/2026-12-25-codex-gate-high-severity-findings.md](DECISIONS/2026-12-25-codex-gate-high-severity-findings.md): an open P0, P1 or unreadable-severity Codex finding fails the Codex review gate and is never auto-resolved.
 - [DECISIONS/2026-11-09-clean-room-and-licensing-policy.md](DECISIONS/2026-11-09-clean-room-and-licensing-policy.md): work from public documentation only, and get the owner's approval before copying any code.
 - [DECISIONS/2026-11-09-release-binaries-and-versioning.md](DECISIONS/2026-11-09-release-binaries-and-versioning.md): tagged pre-1.0 releases with prebuilt binaries.
 - [DECISIONS/2026-11-14-github-repository-metadata.md](DECISIONS/2026-11-14-github-repository-metadata.md): the GitHub description, topics, homepage, Discussions and social preview, and the command an admin runs to apply them.
