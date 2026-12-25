@@ -13,12 +13,17 @@ on one link. Known gaps are listed in docs/LIMITATIONS.md.
 | Linux armv7, e.g. Raspberry Pi 2/3/4 on a 32-bit OS | `coppa-{version}-armv7-unknown-linux-gnueabihf.tar.gz` |
 | Windows 10 or later, x86-64 | `coppa-{version}-x86_64-pc-windows-msvc.zip` |
 | macOS 11 or later, Apple silicon and Intel | `coppa-{version}-universal-apple-darwin.tar.gz` |
+| C library for Linux x86-64 (header, shared and static library, pkg-config file) | `coppa-dev-{version}-x86_64-unknown-linux-gnu.tar.gz` |
+| C library for Linux arm64 | `coppa-dev-{version}-aarch64-unknown-linux-gnu.tar.gz` |
+| C library for Linux armv7 | `coppa-dev-{version}-armv7-unknown-linux-gnueabihf.tar.gz` |
 
-Each archive holds `coppa` (the CLI) and `coppad` (the daemon). `coppad` is built with
+The first five archives hold `coppa` (the CLI) and `coppad` (the daemon). `coppad` is built with
 cpal-backend, websocket, serial-ptt, gpio-ptt, kiss-tnc, ardop and mdns; `coppa`
 with cpal-backend and kiss-tnc. GPIO PTT works on Linux only. The Linux binaries
 need `libasound.so.2` (package `libasound2`, or `libasound2t64` on newer
 distributions). They do not run on ARMv6 boards (Raspberry Pi 1, Zero, Zero W).
+
+Each `coppa-dev-` archive holds `coppa.h`, `libcoppa_ffi` (shared, SONAME `libcoppa_ffi.so.1`, and static) and `lib/pkgconfig/coppa.pc`; point `PKG_CONFIG_PATH` at that directory. See docs/tutorials/embedding.md.
 
 Check a download:
 
