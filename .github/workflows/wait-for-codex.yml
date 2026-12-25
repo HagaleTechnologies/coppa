@@ -1037,23 +1037,37 @@ jobs:
                         id
                         isResolved
                         path
+                        firstComment: comments(first: 1) { nodes { body } }
                         comments(first: 50) { nodes { author { login } createdAt originalCommit { oid } } }
                       }
                     }
                   }
                 }
               }' -f owner="$OWNER" -f name="$NAME" -F pr="$PR" -F after="$cursor")
-            all_nodes=$(jq -n --argjson acc "$all_nodes" --argjson new "$(echo "$page" | jq '.data.repository.pullRequest.reviewThreads.nodes')" '$acc + $new')
+            # COP-326: the first comment's body carries the "P<n> Badge" that sets severity.
+            # The thread list reaches jq as one --argjson argument, and Linux caps a single
+            # argument at 128 KiB. Full bodies pushed 200 threads past it (exit 126) where the
+            # body-less list passed, so each body is cut to 200 characters (every Codex badge
+            # sits in the first ~20) and the JSON is kept compact. A badge lost to the cut
+            # reads as unreadable, which blocks: the safe direction.
+            all_nodes=$(jq -cn --argjson acc "$all_nodes" --argjson new "$(echo "$page" | jq -c '.data.repository.pullRequest.reviewThreads.nodes | map(if .firstComment.nodes[0].body then .firstComment.nodes[0].body |= .[0:200] else . end)')" '$acc + $new')
             has_next=$(echo "$page" | jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage')
             cursor=$(echo "$page" | jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor')
             [ "$has_next" = "true" ] || break
           done
+          # COP-326: severity is the first "P<n> Badge" in a thread's first comment (null when
+          # none is readable). high_severity_safe is true for a thread that is NOT safe to
+          # auto-resolve: P0, P1 or unreadable. Such a thread, when Codex started it and it is
+          # unresolved, lands in high_severity_open and fails the round, and resolvable never
+          # selects it. Comments stay out of the single-quoted jq program below.
           result=$(jq -n --argjson nodes "$all_nodes" '{data:{repository:{pullRequest:{reviewThreads:{nodes:$nodes}}}}}' \
             | jq --argjson baseline "$baseline" --argjson baselineInitiated "$baseline_initiated" --arg since "$RUN_STARTED" '
               def ignorable_author: . == "chatgpt-codex-connector" or . == "github-actions";
               def codex_initiated: (.comments.nodes[0].author.login == "chatgpt-codex-connector");
               def restated_by_codex:
                 [.comments.nodes[] | select(.author.login == "chatgpt-codex-connector" and .createdAt >= $since)] | length > 0;
+              def severity: ((.firstComment.nodes[0].body // "") | capture("P(?<n>[0-9]+) Badge") | .n | tonumber) // null;
+              def high_severity_safe: severity as $s | ($s == null or $s <= 1);
               .data.repository.pullRequest.reviewThreads.nodes as $nodes
               | ($nodes
                   | map(select(.isResolved == false)
@@ -1068,10 +1082,12 @@ jobs:
                     | select(restated_by_codex)
                   ] | length),
                   unresolved_baseline_count: ([$codex_unresolved[] | select(. as $id | $baselineInitiated | index($id))] | length),
+                  high_severity_open: [$nodes[] | select(.isResolved == false) | select(codex_initiated) | select(high_severity_safe) | {id, path}],
                   resolvable: [
                     $nodes[]
                     | select(.isResolved == false)
                     | select(.id as $id | $baseline | index($id))
+                    | select(high_severity_safe | not)
                     | select([.comments.nodes[].author.login] | all(ignorable_author))
                     | select([.comments.nodes[] | select(.createdAt >= $since)] | length == 0)
                     | {id, path, findingSha: (.comments.nodes[0].originalCommit.oid // "")}
@@ -1089,6 +1105,15 @@ jobs:
           fi
           if [ "$restated_count" -gt 0 ]; then
             echo "::error::Codex restated $restated_count still-live concern(s) in an existing thread on this revision — resolve or ticket them, then push a remediation commit to trigger a fresh re-review."
+            echo "outcome=failure" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # COP-326: an unresolved Codex thread badged P0 or P1, or with no readable badge,
+          # fails every round, genuine push or rerun, until a person resolves it on purpose.
+          # It is never auto-resolved (resolvable above skips it).
+          high_severity_open_count=$(echo "$result" | jq '.high_severity_open | length')
+          if [ "$high_severity_open_count" -gt 0 ]; then
+            echo "$result" | jq -r '.high_severity_open[] | "::error::Open P0/P1 (or unreadable-severity) Codex finding in \((.path // "an unknown file") | gsub("[\r\n]"; " ")) (thread \(.id)) -- resolve the thread on purpose, then push a commit or re-request Codex review."'
             echo "outcome=failure" >> "$GITHUB_OUTPUT"
             exit 0
           fi
