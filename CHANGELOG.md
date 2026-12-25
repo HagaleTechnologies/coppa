@@ -50,7 +50,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   `WsClientMessage::Listen` and `WsServerMessage::Listening` variants, and a
   new `listening` field on the `WsServerMessage::Status` variant and on
   `WsStatus`.
-<<<<<<< HEAD
 - COP-308: host apps using the library link can read the session's signal
   quality. `Link::stats()` returns a `LinkStats`. Its `last_frame` is a
   `FrameSignal` with the last decoded frame's SNR, carrier offset and speed
@@ -65,7 +64,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   additive: `coppa_engine::FrameSignal` and `coppa_engine::LinkStats` (both
   non-exhaustive) and `Link::stats`. What the counters miss is in
   `docs/LIMITATIONS.md`.
-=======
 - COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
   silent peer, following coppad's rules (ADR-015). A listening link answers
@@ -83,7 +81,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   disconnecting and dials again; with no argument it prints what it printed
   before. No wire-format change, and COP-272 changes none of the version
   numbers. See ADR-011 and ADR-015.
->>>>>>> 002e44cf469c6af391540b43e50c65f507109317
 - **Crate version:** 0.20.0. Minor bump over 0.19.0 for the `coppa-host`
   changes above.
 - **Air-protocol version:** unchanged.

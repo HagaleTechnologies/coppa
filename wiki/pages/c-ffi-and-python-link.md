@@ -12,11 +12,7 @@ sources:
   - bindings/python/coppa/_ffi.py
   - tools/ffi/install.sh
 verified:
-<<<<<<< HEAD
-  commit: 10ed023
-=======
-  commit: 4fa0d320f6dc9c9c8db454437fcb698407a7bdc7
->>>>>>> 002e44cf469c6af391540b43e50c65f507109317
+  commit: 1c34b24
   date: 2026-12-25
 links:
   - overview
