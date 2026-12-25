@@ -340,9 +340,11 @@ fn keepalive_is_sent_when_idle() {
     c.b.set_listening(true);
     c.connect();
     let (a0, b0) = (c.a.frames_transmitted(), c.b.frames_received());
+    let b_tx0 = c.b.frames_transmitted();
     // Run well past the session timeout with no data: the keepalives keep
-    // both ends connected (a received keepalive refreshes the peer's
-    // session, a sent one refreshes the sender's, as in coppad).
+    // both ends connected. Each end keys its own keepalive: a sent one
+    // refreshes the sender's session, and a received one does not reset the
+    // receiver's timer (coppad since COP-271, ADR-015 decision 6).
     assert!(!c.run_until(Duration::from_secs(20), |a, b| a.state()
         != LinkState::Connected
         || b.state() != LinkState::Connected));
@@ -351,6 +353,12 @@ fn keepalive_is_sent_when_idle() {
         "A sent no keepalives: {} -> {}",
         a0,
         c.a.frames_transmitted()
+    );
+    assert!(
+        c.b.frames_transmitted() >= b_tx0 + 2,
+        "B sent no keepalives: {} -> {}",
+        b_tx0,
+        c.b.frames_transmitted()
     );
     assert!(c.b.frames_received() > b0, "B heard none of them");
     assert_eq!(c.a.state(), LinkState::Connected);
@@ -1399,6 +1407,281 @@ fn cop274_incompressible_backlog_fills_the_optimistic_chunk() {
             budget - MacPdu::HEADER_SIZE - TRANSPORT_HEADER_SIZE - 1
         );
         assert_eq!(link.fit_chunk_len(seq), expected, "level {level}");
+    }
+}
+
+// ── COP-272: restarted peer, lost CONNECT_CFM, silent peer ──
+
+/// The two pairs COP-272 checks: the v1 pair, and the floor-enabled pair
+/// with the default config that C and Python use (level 1, compression off).
+fn cop272_pairs() -> Vec<(&'static str, Cable)> {
+    vec![("v1", Cable::pair()), ("floor", floor_pair(1, true))]
+}
+
+/// Destroy the caller without disconnecting and build it again with the
+/// same config, as an app that was killed and restarted.
+fn restart_caller(c: &mut Cable) {
+    c.a = Link::new(c.a.config().clone()).expect("caller config");
+    c.a_out.fill(0.0);
+    c.a_dropping = false;
+}
+
+/// Run until the caller emits an event, recording the virtual time of each
+/// frame it decodes into `last_decode`. Returns the time of the event and
+/// the events, or `None` after `limit` past the last decode.
+fn run_until_caller_event(
+    c: &mut Cable,
+    last_decode: &mut Duration,
+    limit: Duration,
+) -> Option<(Duration, Vec<LinkEvent>)> {
+    loop {
+        let at = c.t;
+        let decoded = c.a.frames_received();
+        c.tick();
+        if c.a.frames_received() > decoded {
+            *last_decode = at;
+        }
+        let got = events(&mut c.a);
+        if !got.is_empty() {
+            return Some((at, got));
+        }
+        if at.saturating_sub(*last_decode) > limit {
+            return None;
+        }
+    }
+}
+
+/// Call B from A by hand, recording when A last decoded a frame, until both
+/// connect. Returns that time.
+fn connect_recording_decodes(c: &mut Cable) -> Duration {
+    let now = c.now();
+    c.a.connect("N0BBB", now).expect("connect");
+    let mut last_decode = Duration::ZERO;
+    let end = c.t + Duration::from_secs(60);
+    while c.t < end {
+        let at = c.t;
+        let decoded = c.a.frames_received();
+        c.tick();
+        if c.a.frames_received() > decoded {
+            last_decode = at;
+        }
+        if c.a.state() == LinkState::Connected && c.b.state() == LinkState::Connected {
+            return last_decode;
+        }
+    }
+    panic!("handshake did not complete");
+}
+
+#[test]
+fn cop272_a_restarted_caller_reconnects_after_the_guard() {
+    for (name, mut c) in cop272_pairs() {
+        c.connect();
+        events(&mut c.a);
+        events(&mut c.b);
+        c.run_until(Duration::from_secs(25), |_, _| false);
+        restart_caller(&mut c);
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        // The new caller is connecting until the ACK, and the listener from
+        // the restart until the CFM, so this cannot hold early.
+        assert!(
+            c.run_until(Duration::from_secs(60), |a, b| {
+                a.state() == LinkState::Connected && b.state() == LinkState::Connected
+            }),
+            "{name}: the restarted caller did not reconnect: A {}, B {}",
+            c.a.state(),
+            c.b.state()
+        );
+        assert_eq!(
+            events(&mut c.b),
+            vec![
+                disconnected("N0AAA", DisconnectReason::Remote),
+                connected("N0AAA")
+            ],
+            "{name}"
+        );
+        assert_eq!(events(&mut c.a), vec![connected("N0BBB")], "{name}");
+        assert_eq!(c.b.remote(), Some("N0AAA"), "{name}");
+        let data = payload(200);
+        assert_eq!(
+            deliver(&mut c, &data, Duration::from_secs(60)),
+            data,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn cop272_a_restart_inside_the_guard_or_while_not_listening_is_ignored() {
+    for (name, listening, wait) in [
+        ("inside the guard", true, Duration::ZERO),
+        ("not listening", false, Duration::from_secs(25)),
+    ] {
+        let mut c = Cable::pair();
+        c.connect();
+        events(&mut c.a);
+        events(&mut c.b);
+        c.b.set_listening(listening);
+        c.run_until(wait, |_, _| false);
+        restart_caller(&mut c);
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        assert!(
+            c.run_until(Duration::from_secs(60), |a, _| a.state() == LinkState::Idle),
+            "{name}: the new caller is still {}",
+            c.a.state()
+        );
+        assert_eq!(
+            events(&mut c.a),
+            vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)],
+            "{name}"
+        );
+        assert_eq!(events(&mut c.b), vec![], "{name}");
+        assert_eq!(c.b.state(), LinkState::Connected, "{name}");
+    }
+}
+
+#[test]
+fn cop272_a_lost_cfm_with_nothing_to_send_still_connects() {
+    for (name, mut c) in cop272_pairs() {
+        c.drop_a = vec![1];
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        c.run_until(Duration::from_secs(60), |_, _| false);
+        assert_eq!(c.a.state(), LinkState::Connected, "{name}");
+        assert_eq!(c.b.state(), LinkState::Connected, "{name}");
+        assert_eq!(events(&mut c.a), vec![connected("N0BBB")], "{name}");
+        assert_eq!(events(&mut c.b), vec![connected("N0AAA")], "{name}");
+        // REQ, CFM (dropped), up to three CFM replays, one keepalive.
+        assert!(
+            c.a.frames_transmitted() <= 6,
+            "{name}: the caller keyed {} frames",
+            c.a.frames_transmitted()
+        );
+    }
+}
+
+#[test]
+fn cop272_timed_cfm_replays_are_bounded_and_stop_when_the_answerer_is_heard() {
+    // Nobody sends: REQ, CFM and three timed replays, then no more.
+    let mut c = Cable::pair();
+    c.connect();
+    c.run_until(Duration::from_secs(20), |_, _| false);
+    assert_eq!(c.a.frames_transmitted(), 5);
+
+    // The answerer sends at once: its data proves it took the CFM, so the
+    // caller keys only REQ, CFM and its ACK.
+    let mut c = Cable::pair();
+    c.connect();
+    let data = payload(24);
+    c.b.send(&data).expect("send");
+    c.run_until(Duration::from_secs(20), |_, _| false);
+    assert_eq!(c.a.frames_transmitted(), 3);
+    assert_eq!(c.a.received_len(), 24);
+    assert_eq!(Cable::recv_all(&mut c.a), data);
+}
+
+#[test]
+fn cop272_a_silent_peer_ends_the_link_with_timeout() {
+    for (name, mut c) in cop272_pairs() {
+        let mut last_decode = connect_recording_decodes(&mut c);
+        events(&mut c.a);
+        events(&mut c.b);
+        let k = c.b.frames_transmitted();
+        c.drop_b = (k..k + 1_000).collect();
+        let (at, got) = run_until_caller_event(&mut c, &mut last_decode, Duration::from_secs(190))
+            .unwrap_or_else(|| panic!("{name}: the caller never noticed the silent peer"));
+        assert_eq!(
+            got,
+            vec![disconnected("N0BBB", DisconnectReason::Timeout)],
+            "{name}"
+        );
+        let silent = at - last_decode;
+        assert!(
+            silent >= Duration::from_secs(180) && silent <= Duration::from_secs(185),
+            "{name}: ended {silent:?} after the last decode"
+        );
+    }
+}
+
+#[test]
+fn cop272_a_restarted_listener_is_noticed_and_redialled() {
+    let mut c = Cable::pair();
+    let mut last_decode = connect_recording_decodes(&mut c);
+    events(&mut c.a);
+    events(&mut c.b);
+    let mut b = Link::new(c.b.config().clone()).expect("listener config");
+    b.set_listening(true);
+    c.b = b;
+    c.b_out.fill(0.0);
+    let (at, got) = run_until_caller_event(&mut c, &mut last_decode, Duration::from_secs(190))
+        .expect("the caller never noticed the restarted listener");
+    assert_eq!(got, vec![disconnected("N0BBB", DisconnectReason::Timeout)]);
+    let silent = at - last_decode;
+    assert!(
+        silent >= Duration::from_secs(180) && silent <= Duration::from_secs(185),
+        "ended {silent:?} after the last decode"
+    );
+    let now = c.now();
+    c.a.connect("N0BBB", now).expect("redial");
+    assert!(c.run_until(Duration::from_secs(30), |a, b| {
+        a.state() == LinkState::Connected && b.state() == LinkState::Connected
+    }));
+}
+
+#[test]
+fn cop272_the_idle_rule_waits_180_s_and_375_s_after_peer_data() {
+    for (peer_data, hold) in [(false, 180.0), (true, 375.0)] {
+        let mut link = established_link(1, LinkCapabilities::default());
+        let t0 = Instant::now();
+        link.last_peer_frame = Some(t0);
+        if peer_data {
+            link.last_peer_data = Some(t0);
+        }
+        let mut tx = vec![0.0; 8 * 48_000];
+        let mut at = |link: &mut Link, secs: f64| {
+            link.process(t0 + Duration::from_secs_f64(secs), &[], &mut tx);
+            link.state()
+        };
+        if peer_data {
+            assert_eq!(at(&mut link, 179.9), LinkState::Connected);
+            assert_eq!(at(&mut link, 180.0), LinkState::Connected);
+        }
+        assert_eq!(at(&mut link, hold - 0.1), LinkState::Connected, "{hold}");
+        assert_ne!(at(&mut link, hold), LinkState::Connected, "{hold}");
+        assert_eq!(
+            events(&mut link),
+            vec![
+                connected("N0BBB"),
+                disconnected("N0BBB", DisconnectReason::Timeout)
+            ],
+            "{hold}"
+        );
+    }
+}
+
+#[test]
+fn cop272_an_idle_pair_keys_keepalives_both_ways_and_stays_connected() {
+    for ((name, mut c), least) in cop272_pairs().into_iter().zip([8, 6]) {
+        c.connect();
+        events(&mut c.a);
+        events(&mut c.b);
+        let (a0, b0) = (c.a.frames_transmitted(), c.b.frames_transmitted());
+        assert!(
+            !c.run_until(Duration::from_secs(300), |a, b| {
+                a.state() != LinkState::Connected || b.state() != LinkState::Connected
+            }),
+            "{name}: the idle pair ended: A {}, B {}",
+            c.a.state(),
+            c.b.state()
+        );
+        assert_eq!(events(&mut c.a), vec![], "{name}");
+        assert_eq!(events(&mut c.b), vec![], "{name}");
+        let (a_keyed, b_keyed) = (c.a.frames_transmitted() - a0, c.b.frames_transmitted() - b0);
+        assert!(
+            a_keyed >= least && b_keyed >= least,
+            "{name}: A keyed {a_keyed}, B keyed {b_keyed}, want at least {least} each"
+        );
     }
 }
 

@@ -184,7 +184,13 @@ class Link:
         return self._h
 
     def listen(self, on=True):
-        """Answer incoming CONNECT requests addressed to this callsign."""
+        """Answer incoming CONNECT requests addressed to this callsign.
+
+        A listening link also answers its connected peer when that peer calls
+        again 30 s or more after the session was established (a restarted
+        app): the old session ends with ``DisconnectReason.REMOTE``, then the
+        link connects again.
+        """
         _check(_ffi.lib.coppa_link_listen(self._handle(), bool(on)))
 
     def connect(self, remote, now_ms):
@@ -269,7 +275,12 @@ class Link:
         return out.value
 
     def close(self):
-        """Destroy the link. Call only after other threads are done with it."""
+        """Destroy the link. Call only after other threads are done with it.
+
+        Destroying a connected link keys nothing. The peer notices when this
+        station calls it again 30 s or more after the session was established,
+        or 180 s after it last heard this station.
+        """
         if self._h:
             _ffi.lib.coppa_link_destroy(ctypes.byref(self._h))
             self._h = ctypes.c_void_p()

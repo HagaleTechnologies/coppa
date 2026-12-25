@@ -2263,9 +2263,14 @@ like every session frame (§20.2).
 
 **Timing (informative).** The reference initiator and responder remove a
 session still in `Connecting` or `Accepting` after 30 s
-(`HANDSHAKE_TIMEOUT_SECS`, `session.rs:197`). A lost `ConnectCfm` is not retried: the initiator is
-already `Established` and the responder stays in `Accepting` until that
-timeout (ADR-010, "Limits"; `docs/LIMITATIONS.md`).
+(`HANDSHAKE_TIMEOUT_SECS`, `session.rs:197`). coppad as initiator does not
+retry a lost `ConnectCfm`: it is already `Established`, and the responder
+stays in `Accepting` until that timeout (ADR-010, "Limits";
+`docs/LIMITATIONS.md`). The library `Link` as initiator re-sends its cached
+`ConnectCfm` up to three times at its `ConnectReq` retry interval while
+nothing is in flight, and before each data retransmission, until it hears
+the responder. A responder that is already `Established` ignores it
+(COP-272).
 
 ### 20.2 Established session
 

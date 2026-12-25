@@ -490,6 +490,24 @@ N0AAA disconnected (local)
 N0BBB disconnected (remote)
 ```
 
+`./link_loopback restart` shows a peer that restarts. It destroys the caller
+without disconnecting, as a killed app would, creates it again and dials. A
+listening link answers its connected peer's new call only 30 s or more after
+the session was established, so the example lets 35 s pass on the clock it
+passes in before the restart. The listener reports the old session's end
+before the new one:
+
+```text
+$ ./link_loopback restart
+N0AAA connected to N0BBB
+N0BBB connected to N0AAA
+N0AAA restarted without disconnecting
+N0BBB disconnected (remote)
+N0AAA connected to N0BBB
+N0BBB connected to N0AAA
+N0BBB received 200 bytes after the restart
+```
+
 ## Driving a link from Python
 
 `bindings/python` is a standard-library-only (`ctypes`) binding over the link
