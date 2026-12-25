@@ -878,7 +878,29 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   CPU target that COP-126's pre-filtered detector measured at 0.00557x. That
   is an x86-64 measurement; the Pi was not measured.
 
-<<<<<<< HEAD
+## COP-277 C library packaging
+
+- **C library packaging covers Linux only (COP-277, 2026-12-24).**
+  `tools/ffi/install.sh` and the `coppa-dev-<version>-<target>.tar.gz`
+  archives cover x86-64, aarch64 and armv7 Linux. What is not covered:
+  - There is no macOS or Windows install path and no macOS or Windows
+    developer archive. The script exits 2 on any system other than Linux.
+  - The aarch64 and armv7 libraries run only under qemu-user in the release
+    rehearsal. No ARM hardware has run them.
+  - `cc -static` fails with `cannot find -lgcc_s`, because `Libs.private`
+    is rustc's `native-static-libs` line verbatim and that line names
+    `-lgcc_s` (measured). A fully static program must drop that flag.
+  - With both libraries in one prefix, `-lcoppa_ffi` always takes the shared
+    library, even with `pkg-config --static`. A static link must name the
+    archive with `-l:libcoppa_ffi.a` (measured).
+  - A prefix outside the loader's search path needs `LD_LIBRARY_PATH` or an
+    `ldconfig` run. The script sets no rpath and runs no `ldconfig`.
+  - The library always goes to `<prefix>/lib`. There is no `lib64` or
+    multiarch option.
+  - The Python binding is not tested against an installed library. Its
+    `ctypes.util.find_library` fallback is untested.
+  See `docs/DECISIONS/2026-12-24-c-library-install-and-developer-archives.md`.
+
 ## COP-275 channel monitor
 
 coppad's opt-in `monitor` WebSocket stream and the dashboard's Monitor tab list
@@ -909,27 +931,3 @@ every coppa MAC frame the station decodes or keys. The message is described in
   rebuild another pair's block, byte stream or files.
 - **A TX frame is reported when it is keyed.** If the transmission is cut short
   by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.
-=======
-## COP-277 C library packaging
-
-- **C library packaging covers Linux only (COP-277, 2026-12-24).**
-  `tools/ffi/install.sh` and the `coppa-dev-<version>-<target>.tar.gz`
-  archives cover x86-64, aarch64 and armv7 Linux. What is not covered:
-  - There is no macOS or Windows install path and no macOS or Windows
-    developer archive. The script exits 2 on any system other than Linux.
-  - The aarch64 and armv7 libraries run only under qemu-user in the release
-    rehearsal. No ARM hardware has run them.
-  - `cc -static` fails with `cannot find -lgcc_s`, because `Libs.private`
-    is rustc's `native-static-libs` line verbatim and that line names
-    `-lgcc_s` (measured). A fully static program must drop that flag.
-  - With both libraries in one prefix, `-lcoppa_ffi` always takes the shared
-    library, even with `pkg-config --static`. A static link must name the
-    archive with `-l:libcoppa_ffi.a` (measured).
-  - A prefix outside the loader's search path needs `LD_LIBRARY_PATH` or an
-    `ldconfig` run. The script sets no rpath and runs no `ldconfig`.
-  - The library always goes to `<prefix>/lib`. There is no `lib64` or
-    multiarch option.
-  - The Python binding is not tested against an installed library. Its
-    `ctypes.util.find_library` fallback is untested.
-  See `docs/DECISIONS/2026-12-24-c-library-install-and-developer-archives.md`.
->>>>>>> 55e6061d53842325fa2eaef78c9d47c2e3e6b42b
