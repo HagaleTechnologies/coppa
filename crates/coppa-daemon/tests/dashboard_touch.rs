@@ -67,27 +67,27 @@ struct Expected {
 
 /// The states `MEASURE` returns, in order. Before the first `status` the
 /// page shows the token form (input and Connect), the Station, Chat
-/// (COP-121) and Monitor (COP-275) tabs, `Auto`, TUNE (Seconds, Two-tone,
-/// Single tone) and the command box (MYCALL, Set, Call station, Call,
-/// Disconnect, Send input, Send). The Chat and Monitor tabs' panels are
-/// hidden, so their contents render no box; the Monitor panel has no
-/// controls of its own. `hello` hides
+/// (COP-121) and Monitor (COP-275) tabs, `Auto`, the Session card's
+/// `Listen` switch (COP-270), TUNE (Seconds, Two-tone, Single tone) and the
+/// command box (MYCALL, Set, Call station, Call, Disconnect, Send input,
+/// Send). The Chat and Monitor tabs' panels are hidden, so their contents
+/// render no box; the Monitor panel has no controls of its own. `hello` hides
 /// the token form and each `status` adds one button per speed level: 8 on
 /// HF, 9 on VHF (`coppa-engine`'s `engine.rs`).
 const STATES: [Expected; 3] = [
     Expected {
         label: "before the first status",
-        controls: 16,
+        controls: 17,
         token_form_hidden: false,
     },
     Expected {
         label: "after hello and an HF status (levels 1 to 8)",
-        controls: 22,
+        controls: 23,
         token_form_hidden: true,
     },
     Expected {
         label: "after a VHF status (levels 1 to 9)",
-        controls: 23,
+        controls: 24,
         token_form_hidden: true,
     },
 ];
@@ -318,6 +318,158 @@ async fn speed_card_shows_the_active_waveform() {
             ["TX 3 · auto", "RX 3 (last decoded frame)"],
         ]),
         "the Speed level card's TX and RX lines after each step"
+    );
+}
+
+/// COP-270: plays `hello` and `status` messages with and without
+/// `listening`, a `listening` push, and a click on the Session card's
+/// `Listen` button over a fake socket, then an `error` for that click.
+/// Returns `[disabled, aria-pressed, #listen-text, #listen-result]` after
+/// each step, plus the frame the click sent.
+const LISTEN_STEPS: &str = r##"(() => {
+  const button = document.getElementById("listen-button");
+  const look = () => [
+    button.disabled,
+    button.getAttribute("aria-pressed"),
+    document.getElementById("listen-text").textContent,
+    document.getElementById("listen-result").textContent,
+  ];
+  const levels = [1, 2, 3, 4, 5, 6, 7, 8];
+  const steps = [look()];
+  handle({ type: "hello", version: 1 });
+  handle({ type: "status", speed_levels: levels, max_tx_s: 30, mycall: "W1AW", listening: false });
+  steps.push(look());
+  handle({ type: "listening", state: true });
+  steps.push(look());
+  handle({ type: "status", speed_levels: levels, max_tx_s: 30, listening: true });
+  steps.push(look());
+  handle({ type: "status", speed_levels: levels, max_tx_s: 30 });
+  steps.push(look());
+  const sent = [];
+  state.socket = { readyState: WebSocket.OPEN, send: (s) => sent.push(JSON.parse(s)) };
+  handle({ type: "status", speed_levels: levels, max_tx_s: 30, mycall: "W1AW", listening: true });
+  button.click();
+  const frame = sent.filter((f) => f.type === "listen").pop();
+  steps.push(look());
+  handle({ type: "error", id: frame.id, message: "boom" });
+  steps.push(look());
+  state.socket = null;
+  return { steps: steps, frame: frame, last: sent[sent.length - 1] };
+})()"##;
+
+/// COP-270 AC12: the Session card's `Listen` switch is disabled until the
+/// daemon reports `listening`, shows the daemon's value and the station it
+/// answers for, sends the opposite of the shown state on a click without
+/// flipping, and shows a refusal in `#listen-result`.
+#[tokio::test]
+async fn session_card_listen_switch_follows_the_daemon() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_dashboard(&binary).await;
+    let result = cdp.evaluate(Some(session.as_str()), LISTEN_STEPS).await;
+    drop(browser);
+    assert_eq!(
+        result["steps"],
+        json!([
+            [true, "false", "", ""],
+            [false, "false", "Not answering calls", ""],
+            [false, "true", "Answering calls to W1AW", ""],
+            [
+                false,
+                "true",
+                "Listening, but no MYCALL is set: calls are not answered",
+                ""
+            ],
+            [true, "false", "", ""],
+            [false, "true", "Answering calls to W1AW", ""],
+            [
+                false,
+                "true",
+                "Answering calls to W1AW",
+                "Listen: refused: boom"
+            ],
+        ]),
+        "the Listen switch after each step: {result}"
+    );
+    let frame = &result["frame"];
+    assert_eq!(
+        frame["type"], "listen",
+        "a click sends a listen request: {result}"
+    );
+    assert_eq!(
+        frame["enabled"], false,
+        "a click asks for the opposite of the shown state: {result}"
+    );
+    assert!(
+        frame["id"].is_u64(),
+        "the listen request carries an id: {result}"
+    );
+    assert_eq!(
+        result["last"], *frame,
+        "the click's frame is the last one sent: {result}"
+    );
+}
+
+/// The refusal text a dial gets while another session holds the link.
+const BUSY: &str = "The link is busy: a session with W1AW holds it; disconnect first";
+
+/// COP-270: clicks Call over a fake socket and answers it with an `error`
+/// carrying its id, then with an `ack`, then plays an id-less `error`.
+/// Returns `[#command-result, #session-text]` after each answer.
+const REFUSED_CALL_STEPS: &str = r##"((busy) => {
+  const look = () => [
+    document.getElementById("command-result").textContent,
+    document.getElementById("session-text").textContent,
+  ];
+  const sent = [];
+  const call = () => {
+    document.getElementById("call-button").click();
+    return sent.filter((f) => f.type === "connect").pop();
+  };
+  handle({ type: "hello", version: 1 });
+  handle({ type: "status", speed_levels: [1, 2, 3, 4, 5, 6, 7, 8], max_tx_s: 30, mycall: "VK3ABC",
+           connected: false, listening: false });
+  state.socket = { readyState: WebSocket.OPEN, send: (s) => sent.push(JSON.parse(s)) };
+  document.getElementById("call-input").value = "N0XYZ";
+  const steps = [];
+  const first = call();
+  handle({ type: "error", id: first.id, message: busy });
+  steps.push(look());
+  const second = call();
+  handle({ type: "ack", id: second.id });
+  steps.push(look());
+  handle({ type: "error", message: busy });
+  steps.push(look());
+  state.socket = null;
+  return { steps: steps, first: first, second: second };
+})(BUSY_TEXT)"##;
+
+/// COP-270 AC13: a dial refused with its id shows `connect: refused: ...`
+/// and never `Calling ...`; an id-less refusal after an `ack` clears the
+/// `Calling ...` line.
+#[tokio::test]
+async fn a_refused_call_is_shown_and_clears_calling() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_dashboard(&binary).await;
+    let script = REFUSED_CALL_STEPS.replace("BUSY_TEXT", &json!(BUSY).to_string());
+    let result = cdp.evaluate(Some(session.as_str()), &script).await;
+    drop(browser);
+    let refused = format!("connect: refused: {BUSY}");
+    assert_eq!(
+        result["steps"],
+        json!([
+            [refused, "No session"],
+            ["connect: accepted", "Calling N0XYZ…"],
+            ["connect: accepted", "No session"],
+        ]),
+        "the command box and Session card after each answer: {result}"
+    );
+    assert_eq!(
+        result["first"]["destination"], "N0XYZ",
+        "the Call button dials the typed station: {result}"
     );
 }
 

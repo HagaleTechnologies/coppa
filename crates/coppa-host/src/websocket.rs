@@ -79,6 +79,11 @@ pub enum WsClientMessage {
     /// frame this station decodes or keys. Off by default for every client.
     #[serde(rename = "monitor")]
     Monitor { enabled: bool },
+    /// COP-270: turn answering inbound calls on or off for the whole daemon,
+    /// as VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.
+    /// Every client then gets a `listening` push when the value changed.
+    #[serde(rename = "listen")]
+    Listen { enabled: bool },
 }
 
 /// COP-83: the `level` of a `set_speed_level` request: a speed level, or the
@@ -312,6 +317,10 @@ pub enum WsServerMessage {
         /// members are `null` with no session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phy_mode: Option<PhyModeReport>,
+        /// COP-270: `true` while the daemon answers inbound calls. Present
+        /// once the daemon has published; absent means unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listening: Option<bool>,
     },
     /// Data received from remote station.
     #[serde(rename = "data")]
@@ -384,6 +393,10 @@ pub enum WsServerMessage {
         tx: Option<PhyMode>,
         rx: Option<PhyMode>,
     },
+    /// COP-270: the daemon-wide listening switch changed, by any host.
+    /// Reliable.
+    #[serde(rename = "listening")]
+    Listening { state: bool },
     #[serde(rename = "log")]
     Log {
         level: String,
@@ -797,6 +810,37 @@ impl WsPush {
             }
         });
     }
+
+    /// COP-270: send `message` to the one client `client_id` names. Returns
+    /// `false` when no such WebSocket client is connected (for example, a
+    /// VARA command-port id). Overflow disconnects the client, as in
+    /// [`WsPush::push`].
+    pub fn push_to(&self, client_id: u32, message: &WsServerMessage) -> bool {
+        assert!(
+            !is_lossy_telemetry(message),
+            "telemetry belongs on the broadcast path"
+        );
+        let mut clients = self.clients.lock().unwrap();
+        let Some(client) = clients.get(&client_id) else {
+            return false;
+        };
+        match client.tx.try_send(message.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    client_id,
+                    "WebSocket reliable queue full, disconnecting client"
+                );
+                let _ = client.close.send(true);
+                clients.remove(&client_id);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                clients.remove(&client_id);
+                false
+            }
+        }
+    }
 }
 
 /// Which audio stream an [`WsServerMessage::AudioLevel`] reading measures.
@@ -887,6 +931,13 @@ pub struct WsStatus {
     /// COP-210: the session waveform pair; `Some` once the daemon has
     /// published.
     pub phy_mode: Option<PhyModeReport>,
+    /// COP-270: whether the daemon answers inbound calls; `Some` once the
+    /// daemon has published.
+    pub listening: Option<bool>,
+    /// COP-270: the callsign of the station whose session holds the link,
+    /// as the daemon's own dial check sees it. Internal: read by
+    /// [`WsStatus::check_connect`] and never serialised.
+    pub link_holder: Option<String>,
 }
 
 impl WsStatus {
@@ -924,6 +975,16 @@ impl WsStatus {
             link: self.link.map(Box::new),
             chat: self.chat,
             phy_mode: self.phy_mode,
+            listening: self.listening,
+        }
+    }
+
+    /// COP-270: refuse a `connect` while this snapshot shows a session
+    /// holding the link. The daemon re-checks.
+    pub fn check_connect(&self) -> Result<(), String> {
+        match &self.link_holder {
+            Some(holder) => Err(link_busy_message(holder)),
+            None => Ok(()),
         }
     }
 
@@ -997,6 +1058,12 @@ pub fn speed_level_unavailable(level: u8, ladder: &[u8]) -> String {
         }
         _ => format!("Speed level {level} is not available on this profile"),
     }
+}
+
+/// COP-270: the refusal text for a dial while a session with `holder` holds
+/// the link, shared by the WS task and the daemon's backstop.
+pub fn link_busy_message(holder: &str) -> String {
+    format!("The link is busy: a session with {holder} holds it; disconnect first")
 }
 
 /// Periodic broadcast streams a connection must opt into before
@@ -1592,7 +1659,11 @@ impl WebSocketServer {
                                         let mut error = None;
                                         match message {
                                             WsClientMessage::MyCall {callsign} => host_event = Some(HostEvent::VaraCommand {client_id, command: format!("MYCALL {callsign}")}),
-                                            WsClientMessage::Connect {source, destination} => host_event = Some(HostEvent::ConnectRequest {client_id, source, destination}),
+                                            WsClientMessage::Connect {source, destination} => match status.lock().await.check_connect() {
+                                                Ok(()) => host_event = Some(HostEvent::ConnectRequest {client_id, source, destination}),
+                                                Err(message) => error = Some(message),
+                                            },
+                                            WsClientMessage::Listen {enabled} => host_event = Some(HostEvent::VaraCommand {client_id, command: if enabled {"LISTEN ON"} else {"LISTEN OFF"}.to_owned()}),
                                             WsClientMessage::Disconnect => host_event = Some(HostEvent::DisconnectRequest {client_id}),
                                             WsClientMessage::Send {data, encoding} => {
                                                 let bytes = match encoding {
@@ -2300,6 +2371,9 @@ mod tests {
             r#"{"type":"phy_mode","tx":"floor","rx":"ofdm:2"}"#,
             r#"{"type":"phy_mode","tx":null,"rx":null}"#,
             r#"{"type":"status","id":4,"connected":true,"remote_call":"W1AW","cp_desync_episodes":0,"speed_level":2,"speed_level_mode":"auto","phy_mode":{"tx":"floor","rx":null}}"#,
+            r#"{"type":"listening","state":true}"#,
+            r#"{"type":"listening","state":false}"#,
+            r#"{"type":"status","id":5,"connected":false,"cp_desync_episodes":0,"listening":true}"#,
             r#"{"type":"monitor","direction":"rx","timestamp_ms":11,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":26,"payload_bytes":5,"text":"hello"}"#,
             r#"{"type":"monitor","direction":"rx","timestamp_ms":12,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":24,"payload_bytes":20,"base64":"gIGCg4SFhoeIiYqLjI2Oj5CRkpM="}"#,
             r#"{"type":"monitor","direction":"tx","timestamp_ms":13,"source":"N0CCC","destination":"N0CCC","ssid":0,"kind":"beacon","waveform":"ofdm","speed_level":1,"payload_bytes":8}"#,
@@ -2451,6 +2525,8 @@ mod tests {
             serde_json::json!({"type":"set_speed_level","level":"auto"}),
             serde_json::json!({"type":"chat","text":"hi"}),
             serde_json::json!({"type":"chat_history"}),
+            serde_json::json!({"type":"listen","enabled":true}),
+            serde_json::json!({"type":"listen","enabled":false}),
             serde_json::json!({"type":"monitor","enabled":true}),
         ] {
             let parsed: WsRequest = serde_json::from_value(request.clone()).unwrap();
@@ -2461,6 +2537,82 @@ mod tests {
             assert_eq!(parsed.id, Some(17));
         }
         assert!(serde_json::from_str::<WsRequest>(r#"{"type":"unknown","id":1}"#).is_err());
+    }
+
+    /// COP-270: `status` carries `listening`; the internal `link_holder`
+    /// never reaches the wire.
+    #[test]
+    fn status_reply_carries_listening_but_not_the_link_holder() {
+        let snapshot = WsStatus {
+            listening: Some(false),
+            link_holder: Some("W1AW".to_owned()),
+            ..WsStatus::default()
+        };
+        let json = serde_json::to_string(&snapshot.reply(Some(1))).unwrap();
+        assert!(json.contains(r#""listening":false"#), "{json}");
+        assert!(!json.contains("link_holder"), "{json}");
+        assert!(!json.contains("W1AW"), "{json}");
+        let unknown = serde_json::to_string(&WsStatus::default().reply(None)).unwrap();
+        assert!(!unknown.contains("listening"), "{unknown}");
+    }
+
+    /// COP-270: the `connect` pre-check refuses only while the daemon has
+    /// published a session holding the link.
+    #[test]
+    fn check_connect_refuses_only_while_a_holder_is_published() {
+        assert_eq!(WsStatus::default().check_connect(), Ok(()));
+        let held = WsStatus {
+            link_holder: Some("W1AW".to_owned()),
+            ..WsStatus::default()
+        };
+        let message = held.check_connect().unwrap_err();
+        assert_eq!(message, link_busy_message("W1AW"));
+        assert!(message.contains("busy"), "{message}");
+        assert!(message.contains("W1AW"), "{message}");
+    }
+
+    /// COP-270: `push_to` reaches only the named client, reports a missing
+    /// one, and drops a client whose queue is full, as `push` does.
+    #[test]
+    fn push_to_reaches_only_the_named_client() {
+        let (tx1, mut rx1) = mpsc::channel(1);
+        let (tx2, mut rx2) = mpsc::channel(1);
+        let (close1, close1_rx) = tokio::sync::watch::channel(false);
+        let (close2, _close2_rx) = tokio::sync::watch::channel(false);
+        let clients: ClientRegistry = Arc::new(Mutex::new(HashMap::new()));
+        clients.lock().unwrap().insert(
+            1,
+            ReliableClient {
+                tx: tx1,
+                close: close1,
+            },
+        );
+        clients.lock().unwrap().insert(
+            2,
+            ReliableClient {
+                tx: tx2,
+                close: close2,
+            },
+        );
+        let push = WsPush {
+            clients: clients.clone(),
+        };
+        let message = WsServerMessage::Error {
+            message: link_busy_message("W1AW"),
+            id: None,
+        };
+        assert!(push.push_to(1, &message));
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(WsServerMessage::Error { id: None, .. })
+        ));
+        assert!(rx2.try_recv().is_err(), "client 2 must get nothing");
+        assert!(!push.push_to(99, &message));
+        assert!(push.push_to(1, &message));
+        assert!(!push.push_to(1, &message), "a full queue drops the client");
+        assert!(*close1_rx.borrow(), "the full client is told to close");
+        assert!(!clients.lock().unwrap().contains_key(&1));
+        assert!(clients.lock().unwrap().contains_key(&2));
     }
 
     pub(super) fn chat_entry(message_id: u64, state: ChatState) -> ChatEntry {
@@ -2638,6 +2790,7 @@ mod tests {
             r#"{"type":"tune","seconds":5,"single_hz":1500,"id":4}"#,
             r#"{"type":"set_speed_level","level":3,"id":5}"#,
             r#"{"type":"set_speed_level","level":"auto","id":6}"#,
+            r#"{"type":"listen","enabled":false,"id":7}"#,
             r#"{"type":"monitor","enabled":true,"id":7}"#,
         ] {
             assert!(
@@ -4424,6 +4577,46 @@ mod cop83_tests {
         assert_eq!(
             next_json(&mut ws).await,
             serde_json::json!({"type":"buffer","bytes":15})
+        );
+    }
+
+    /// COP-270: `listen` becomes the VARA `LISTEN` command, and a `connect`
+    /// while the snapshot names a link holder is refused with its id and
+    /// never reaches the daemon.
+    #[tokio::test]
+    async fn listen_becomes_a_listen_command_and_a_held_link_refuses_connect() {
+        let (mut ws, mut events, _push) = serve(WsStatus::default()).await;
+        for (enabled, command) in [(true, "LISTEN ON"), (false, "LISTEN OFF")] {
+            let reply = ask(
+                &mut ws,
+                serde_json::json!({"type":"listen","enabled":enabled,"id":1}),
+            )
+            .await;
+            assert_eq!(reply, serde_json::json!({"type":"ack","id":1}));
+            match next_event(&mut events).await {
+                HostEvent::VaraCommand { command: got, .. } => assert_eq!(got, command),
+                other => panic!("expected VaraCommand, got {other:?}"),
+            }
+        }
+
+        let held = WsStatus {
+            link_holder: Some("W1AW".to_owned()),
+            ..WsStatus::default()
+        };
+        let (mut ws, mut events, _push) = serve(held).await;
+        let reply = ask(
+            &mut ws,
+            serde_json::json!({"type":"connect","source":"N0CALL","destination":"W1AW","id":7}),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            serde_json::json!({"type":"error","message":link_busy_message("W1AW"),"id":7})
+        );
+        let got = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
+        assert!(
+            !matches!(got, Ok(Some(HostEvent::ConnectRequest { .. }))),
+            "a refused connect must not reach the daemon: {got:?}"
         );
     }
 
