@@ -1410,7 +1410,6 @@ fn cop274_incompressible_backlog_fills_the_optimistic_chunk() {
     }
 }
 
-<<<<<<< HEAD
 // ── COP-272: restarted peer, lost CONNECT_CFM, silent peer ──
 
 /// The two pairs COP-272 checks: the v1 pair, and the floor-enabled pair
@@ -1684,7 +1683,8 @@ fn cop272_an_idle_pair_keys_keepalives_both_ways_and_stays_connected() {
             "{name}: A keyed {a_keyed}, B keyed {b_keyed}, want at least {least} each"
         );
     }
-=======
+}
+
 /// COP-273: the Link's data and ACK builders against SPEC §21 rows P04 to
 /// P07, the literals coppad's `session_builders_emit_spec_21_vectors` pins.
 /// VK3ABC sends the data; W1AW (callsigns swapped) ACKs it.
@@ -1722,5 +1722,4 @@ fn builders_emit_spec_21_vectors() {
         hex(&session_ack_frame(&callee, &rx)),
         "1158b7810830005dc0570000000002000200000000"
     );
->>>>>>> 10ed02379c3c2b884f4780727f653c2e684e2b36
 }

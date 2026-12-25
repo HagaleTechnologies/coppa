@@ -16,25 +16,6 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
-<<<<<<< HEAD
-- COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
-  `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
-  silent peer, following coppad's rules (ADR-015). A listening link answers
-  a restarted peer's call that arrives 30 s or more after the session was
-  established: it ends the old session with `Disconnected { Remote }` (C
-  `COPPA_LINK_REASON_REMOTE`), then connects again. A lost CONNECT_CFM no
-  longer leaves the two ends disagreeing: the initiator re-sends its cached
-  CFM up to three times at its CONNECT_REQ retry interval while nothing is
-  in flight, until it hears the responder. An idle link keys one DISCONNECT
-  and ends with `Disconnected { Timeout }` 180 s after it last heard its
-  peer (375 s after the peer's last data). A received keepalive no longer
-  resets the link's keepalive timer, so both ends of an idle link key their
-  own; keep `keepalive_interval` at 60 s or less. The C example gains a
-  `link_loopback restart` run, in which the caller restarts without
-  disconnecting and dials again; with no argument it prints what it printed
-  before. No wire-format change; the crate, host-API and C ABI versions do
-  not change. See ADR-011 and ADR-015.
-=======
 - COP-270: a coppad driven only from its web dashboard can answer inbound
   calls. The WebSocket API gains a `listen` request,
   `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
@@ -53,13 +34,29 @@ Older releases have no entry here. Their on-air breaks are listed in
   `WsClientMessage::Listen` and `WsServerMessage::Listening` variants, and a
   new `listening` field on the `WsServerMessage::Status` variant and on
   `WsStatus`.
+- COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
+  silent peer, following coppad's rules (ADR-015). A listening link answers
+  a restarted peer's call that arrives 30 s or more after the session was
+  established: it ends the old session with `Disconnected { Remote }` (C
+  `COPPA_LINK_REASON_REMOTE`), then connects again. A lost CONNECT_CFM no
+  longer leaves the two ends disagreeing: the initiator re-sends its cached
+  CFM up to three times at its CONNECT_REQ retry interval while nothing is
+  in flight, until it hears the responder. An idle link keys one DISCONNECT
+  and ends with `Disconnected { Timeout }` 180 s after it last heard its
+  peer (375 s after the peer's last data). A received keepalive no longer
+  resets the link's keepalive timer, so both ends of an idle link key their
+  own; keep `keepalive_interval` at 60 s or less. The C example gains a
+  `link_loopback restart` run, in which the caller restarts without
+  disconnecting and dials again; with no argument it prints what it printed
+  before. No wire-format change, and COP-272 changes none of the version
+  numbers. See ADR-011 and ADR-015.
 - **Crate version:** 0.20.0. Minor bump over 0.19.0 for the `coppa-host`
   changes above.
 - **Air-protocol version:** unchanged.
 - **Host-API version:** 1, unchanged. The `listen` request, the `listening`
   message and the `status.listening` field are additive.
 - **C ABI version:** unchanged.
->>>>>>> 10ed02379c3c2b884f4780727f653c2e684e2b36
 
 ## Unreleased: 0.19.0
 
