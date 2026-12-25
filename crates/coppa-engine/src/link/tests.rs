@@ -1401,3 +1401,42 @@ fn cop274_incompressible_backlog_fills_the_optimistic_chunk() {
         assert_eq!(link.fit_chunk_len(seq), expected, "level {level}");
     }
 }
+
+/// COP-273: the Link's data and ACK builders against SPEC §21 rows P04 to
+/// P07, the literals coppad's `session_builders_emit_spec_21_vectors` pins.
+/// VK3ABC sends the data; W1AW (callsigns swapped) ACKs it.
+#[test]
+fn builders_emit_spec_21_vectors() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let now = Instant::now();
+    let vk = Callsign::new("VK3ABC").unwrap();
+    let w1 = Callsign::new("W1AW").unwrap();
+    let caller = Session::new(
+        0,
+        vk.clone(),
+        w1.clone(),
+        0,
+        LinkCapabilities::default(),
+        now,
+    );
+    let callee = Session::new(0, w1, vk, 0, LinkCapabilities::default(), now);
+    let mut rx = ArqRx::new(SESSION_ARQ_WINDOW);
+    assert_eq!(
+        hex(&session_data_frame(&caller, 0, b"HELLO")),
+        "105dc05700000058b781083000000100000000000048454c4c4f"
+    );
+    rx.receive(0, b"HELLO".to_vec());
+    assert_eq!(
+        hex(&session_ack_frame(&callee, &rx)),
+        "1158b7810830005dc0570000000002000100000000"
+    );
+    assert_eq!(
+        hex(&session_data_frame(&caller, 1, b"73")),
+        "105dc05700000058b78108300000010100000000003733"
+    );
+    rx.receive(1, b"73".to_vec());
+    assert_eq!(
+        hex(&session_ack_frame(&callee, &rx)),
+        "1158b7810830005dc0570000000002000200000000"
+    );
+}
