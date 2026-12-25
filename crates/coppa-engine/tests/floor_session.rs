@@ -547,6 +547,43 @@ fn pump(a: &mut Link, b: &mut Link, base: Instant, tick: &mut u64, seconds: u64,
     }
 }
 
+/// Like [`pump`], but checks `done(a, b)` after every 200 ms block and stops
+/// there. Returns the tick at which it first held, or `None` after `seconds`.
+fn pump_until(
+    a: &mut Link,
+    b: &mut Link,
+    base: Instant,
+    tick: &mut u64,
+    seconds: u64,
+    erase_ofdm: bool,
+    done: impl Fn(&Link, &Link) -> bool,
+) -> Option<u64> {
+    let (mut a_out, mut b_out) = (vec![0.0; 9600], vec![0.0; 9600]);
+    for _ in 0..seconds * 5 {
+        let now = base + Duration::from_millis(*tick * 200);
+        *tick += 1;
+        let (a_in, b_in) = (b_out.clone(), a_out.clone());
+        a.process(now, &a_in, &mut a_out);
+        b.process(now, &b_in, &mut b_out);
+        if erase_ofdm {
+            if a.phy_mode().0 != Some(LinkPhyMode::Floor) {
+                a_out.fill(0.0);
+            }
+            if b.phy_mode().0 != Some(LinkPhyMode::Floor) {
+                b_out.fill(0.0);
+            }
+        }
+        if done(a, b) {
+            return Some(*tick);
+        }
+    }
+    None
+}
+
+fn both_connected(a: &Link, b: &Link) -> bool {
+    a.state() == LinkState::Connected && b.state() == LinkState::Connected
+}
+
 #[test]
 fn floor_pair_connects_and_delivers() {
     let base = test_epoch();
@@ -712,7 +749,12 @@ fn floor_duplicate_handshake() {
     b.set_listening(true);
     a.connect("N0BBB", base).unwrap();
     let mut tick = 0;
-    pump(&mut a, &mut b, base, &mut tick, 60, true);
+    // Stop as soon as both connect, so each replay lands inside the 30 s
+    // restart guard (COP-272): a CONNECT_REQ from the peer later than that
+    // is a restarted caller, and a listening link answers it.
+    let established = pump_until(&mut a, &mut b, base, &mut tick, 60, true, both_connected)
+        .expect("the floor pair did not connect");
+    let guard = Duration::from_secs(coppa_protocol::session::HANDSHAKE_TIMEOUT_SECS);
     let caps = LinkCapabilities {
         robust_floor: true,
         ..Default::default()
@@ -740,6 +782,8 @@ fn floor_duplicate_handshake() {
             );
             tick += 1;
         }
+        let age = Duration::from_millis((tick - established) * 200);
+        assert!(age < guard, "{kind:?} replayed {age:?} after establishment");
         assert_eq!(receiver.state(), LinkState::Connected);
         assert_eq!(
             std::iter::from_fn(|| receiver.poll_event())
@@ -749,4 +793,48 @@ fn floor_duplicate_handshake() {
         );
         assert_eq!(receiver.received_len(), 0);
     }
+}
+
+#[test]
+fn floor_restart_is_answered_on_the_floor() {
+    use coppa_engine::{DisconnectReason, LinkEvent};
+    let base = test_epoch();
+    let mut a = Link::new(LinkConfig::new("N0AAA")).unwrap();
+    let mut b = Link::new(LinkConfig::new("N0BBB")).unwrap();
+    b.set_listening(true);
+    a.connect("N0BBB", base).unwrap();
+    let mut tick = 0;
+    pump_until(&mut a, &mut b, base, &mut tick, 90, true, both_connected)
+        .expect("the floor pair did not connect");
+    while b.poll_event().is_some() {}
+    pump(&mut a, &mut b, base, &mut tick, 35, true);
+    // The caller's app restarts: a fresh link, no DISCONNECT, a new call.
+    a = Link::new(LinkConfig::new("N0AAA")).unwrap();
+    a.connect("N0BBB", base + Duration::from_millis(tick * 200))
+        .unwrap();
+    pump_until(&mut a, &mut b, base, &mut tick, 150, true, both_connected)
+        .expect("the restarted caller did not reconnect");
+    assert_eq!(
+        std::iter::from_fn(|| b.poll_event()).collect::<Vec<_>>(),
+        vec![
+            LinkEvent::Disconnected {
+                remote: "N0AAA".into(),
+                reason: DisconnectReason::Remote,
+            },
+            LinkEvent::Connected {
+                remote: "N0AAA".into(),
+            },
+        ]
+    );
+    assert_eq!(b.phy_mode().0, Some(LinkPhyMode::Floor));
+    let payload = b"after restart, on floor!";
+    assert_eq!(payload.len(), 24);
+    a.send(payload).unwrap();
+    pump_until(&mut a, &mut b, base, &mut tick, 60, true, |a, b| {
+        b.received_len() == 24 && a.pending_tx_bytes() == 0
+    })
+    .expect("the 24 bytes did not arrive");
+    let mut received = [0; 32];
+    let n = b.recv(&mut received);
+    assert_eq!(&received[..n], payload);
 }

@@ -878,4 +878,45 @@ mod tests {
             max_amplitude
         );
     }
+
+    /// COP-304 AC1: `LiveSource` wraps a `CpalSource` in this resampler
+    /// when the hardware rate differs, so an inner read error (a lost
+    /// device) must come through instead of reading as endless silence.
+    #[test]
+    fn resampling_source_passes_an_inner_read_error_through() {
+        struct FailsAfterTwo {
+            reads: usize,
+        }
+        impl AudioSource for FailsAfterTwo {
+            fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+                self.reads += 1;
+                if self.reads > 2 {
+                    return Err(anyhow!("input stream failed: gone"));
+                }
+                let n = out.len().min(1024);
+                out[..n].fill(0.25);
+                Ok(n)
+            }
+            fn sample_rate(&self) -> u32 {
+                44_100
+            }
+            fn start(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut source = ResamplingSource::new(FailsAfterTwo { reads: 0 }, 48_000).unwrap();
+        let mut buf = [0.0f32; 512];
+        let mut error = None;
+        for _ in 0..20 {
+            if let Err(e) = source.read(&mut buf) {
+                error = Some(e);
+                break;
+            }
+        }
+        let error = error.expect("an inner read error must surface within 20 reads");
+        assert_eq!(error.to_string(), "input stream failed: gone");
+    }
 }
