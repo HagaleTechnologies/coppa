@@ -108,6 +108,67 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(events["a"][1].reason, coppa.DisconnectReason.LOCAL)
         self.assertEqual(events["b"][1].reason, coppa.DisconnectReason.REMOTE)
 
+    def test_in_process_pair_recovers_from_a_restarted_caller(self):
+        """COP-272: the caller's app restarts 35 s after the listener connected
+        and dials again without disconnecting. The listener reports the old
+        session's end (REMOTE), then the new connection, and the new caller's
+        bytes arrive intact."""
+        payload = bytes((i * 37 + 11) % 256 for i in range(200))
+        a = coppa.Link("N0AAA")
+        b = coppa.Link("N0BBB")
+        a_events = []
+        b_events = []
+        got = bytearray()
+        try:
+            b.listen(True)
+            a.connect("N0BBB", 0)
+            a_rx = array("f", bytes(4 * BLOCK))
+            b_rx = array("f", bytes(4 * BLOCK))
+            b_connected_at = None
+            restarted = sent = False
+            for tick in range(1, 6001):
+                now = tick * 20
+                a_tx, _ = a.process(now, a_rx, BLOCK)
+                b_tx, _ = b.process(now, b_rx, BLOCK)
+                a_rx, b_rx = b_tx, a_tx
+                while (ev := a.poll_event()) is not None:
+                    a_events.append(ev)
+                while (ev := b.poll_event()) is not None:
+                    b_events.append(ev)
+                    if b_connected_at is None and ev.kind == coppa.EventKind.CONNECTED:
+                        b_connected_at = now
+                if not restarted and b_connected_at is not None and now - b_connected_at >= 35_000:
+                    # The app is killed: no disconnect(), so nothing is keyed.
+                    a.close()
+                    a = coppa.Link("N0AAA")
+                    a.connect("N0BBB", now)
+                    # The old caller's last block must not reach the listener.
+                    b_rx = array("f", bytes(4 * BLOCK))
+                    self.assertEqual([e.kind for e in a_events], [coppa.EventKind.CONNECTED])
+                    a_events = []
+                    restarted = True
+                if restarted and not sent and a.state == coppa.LinkState.CONNECTED:
+                    a.send(payload)
+                    sent = True
+                got.extend(b.recv())
+                if len(got) >= len(payload):
+                    break
+        finally:
+            a.close()
+            b.close()
+        self.assertTrue(restarted, "the listener never connected")
+        self.assertEqual(bytes(got), payload)
+        self.assertEqual(
+            [e.kind for e in b_events],
+            [coppa.EventKind.CONNECTED, coppa.EventKind.DISCONNECTED, coppa.EventKind.CONNECTED],
+        )
+        self.assertEqual(
+            [e.reason for e in b_events],
+            [coppa.DisconnectReason.NONE, coppa.DisconnectReason.REMOTE, coppa.DisconnectReason.NONE],
+        )
+        self.assertEqual([e.remote for e in b_events], ["N0AAA"] * 3)
+        self.assertEqual([(e.kind, e.remote) for e in a_events], [(coppa.EventKind.CONNECTED, "N0BBB")])
+
     def test_two_threads_recv_get_each_byte_once(self):
         """The thread rule: two threads calling recv() on one Link get every
         delivered byte exactly once between them."""

@@ -48,12 +48,41 @@ frames, over a 960-sample-per-20-ms lockstep cable.
    ends with `HandshakeFailed`. Until the first ACK the initiator sends its
    cached CONNECT_CFM before each data retransmission. coppad as responder
    re-ACKs a repeat REQ while `Accepting` and ignores a repeat CFM.
+
+   **COP-272 update (2026-12-25):** the initiator also replays its cached
+   CONNECT_CFM on a timer. While it has heard nothing from the answerer since
+   the CONNECT_ACK, has nothing in flight and has nothing queued, it re-sends
+   the CFM at its CONNECT_REQ retry interval, up to
+   `session::MAX_CFM_RETRIES` (3) copies. A data, ACK, keepalive or floor
+   fragment frame from the answerer stops it. A lost CFM with nothing to send
+   therefore no longer leaves the answerer to time out its handshake after
+   30 s. `Session::maybe_retry_cfm` was not used: it waits 2 x RTO, which is
+   40 s on a floor-negotiated session (RTO floor 20 s), after the listener's
+   30 s handshake timeout. An answerer that re-sends its ACK while
+   `Accepting` was rejected too: it only helps two `Link`s. The initiator's
+   replay also helps a `Link` calling coppad, and coppad ignores a repeat CFM
+   once it is established.
 6. **Retry exhaustion ends the link (D10)** with `RetriesExhausted` and one
    best-effort DISCONNECT frame, as coppad's `fail_session_link` does. There is
    no fade hold.
 7. **Defaults match coppad (D11)**: turnaround 500 ms, `max_retransmit` 5,
    `initial_rto` 5 s, `connect_retries` 3, keepalive 30 s and session timeout
    120 s, all in `LinkConfig`. The C config exposes `turnaround_ms`.
+
+   **COP-272 update (2026-12-25):** no default changed and `LinkConfig`
+   gained no field. Its fields are public and it is not `#[non_exhaustive]`,
+   so a new field is a semver break and the C config could not carry it
+   without an ABI addition. `session_timeout` keeps its role: the link's own
+   keepalives refresh it, so it ends an established link only when they are
+   slower than it, and it caps a floor session's keepalive interval at a
+   third of its value. The idle rule uses fixed bounds instead: 180 s with no
+   frame from the peer, and 375 s after the peer's last data frame. They
+   mirror coppad's `SESSION_FALLBACK_NO_EVIDENCE` and
+   `SESSION_PEER_HOLD_BOUND` (ADR-015). Raising `session_timeout` to 180 s
+   was rejected, because it would move a floor session's keepalive from 40 s
+   to 60 s. A bound of `max(180 s, 3 x keepalive_interval)` was rejected as a
+   rule coppad does not have; the `keepalive_interval` doc says to keep it at
+   60 s or less instead.
 8. **Python uses `ctypes` and the standard library only**, through the C API,
    with an ABI check at load (`docs/DECISIONS/2026-11-03-c-abi-versioning.md`).
 
@@ -78,10 +107,23 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   coppad.
 - Both ends must use the same profile, because a receiver with compression
   off cannot parse a compressed frame.
-- Link tests are about 11 times slower in debug than in release, so they keep
-  payloads at 24 to 100 bytes and shorten timers through `LinkConfig`. Two of
-  them (handshake failure and retry exhaustion) use `initial_rto = 4 s`,
-  because B's ACK lands about 3.3 s after the REQ starts and a 3 s REQ retry
-  would key over it. In the lost-data test the initiator sends 5 frames, not 4:
-  no ACK has arrived yet, so the cached CFM goes out before the data
-  retransmission.
+- Link tests are slower under `cargo test` than in release (before COP-272,
+  the 39 link unit tests took 3.97 s in release and 26.49 s under
+  `cargo test`), so they keep payloads at 24 to 100 bytes and shorten timers
+  through `LinkConfig`. Two of them (handshake failure and retry exhaustion)
+  use `initial_rto = 4 s`, because B's ACK lands about 3.3 s after the REQ
+  starts and a 3 s REQ retry would key over it. In the lost-data test the
+  initiator sends 5 frames, not 4: no ACK has arrived yet, so the cached CFM
+  goes out before the data retransmission.
+- **COP-272 update (2026-12-25):** the link follows ADR-015 decisions 1 to 6.
+  A listening link answers its connected peer's CONNECT_REQ 30 s or more after
+  establishment and ends the old session with `Disconnected { Remote }`, each
+  end keys its own keepalives, and an idle link ends with
+  `Disconnected { Timeout }` after 180 s with no frame from the peer (375 s
+  after the peer's last data). The timed CFM replay has a cost on a clean
+  connection: when neither side sends in the first 15 s, the caller keys up
+  to three extra CFM frames of 1.365 s each at level 1, once per connection.
+  When the listener sends first, it keys none. The restart guard and the idle
+  bounds are constants, not `LinkConfig` fields, so their tests run the real
+  30 s and 180 s in virtual time. Timed on a prototype, the new link tests
+  add about 35 s of CPU under `cargo test`, the longest about 9 s.

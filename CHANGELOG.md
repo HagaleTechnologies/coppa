@@ -14,6 +14,26 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+## Unreleased: 0.20.0
+
+- COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
+  silent peer, following coppad's rules (ADR-015). A listening link answers
+  a restarted peer's call that arrives 30 s or more after the session was
+  established: it ends the old session with `Disconnected { Remote }` (C
+  `COPPA_LINK_REASON_REMOTE`), then connects again. A lost CONNECT_CFM no
+  longer leaves the two ends disagreeing: the initiator re-sends its cached
+  CFM up to three times at its CONNECT_REQ retry interval while nothing is
+  in flight, until it hears the responder. An idle link keys one DISCONNECT
+  and ends with `Disconnected { Timeout }` 180 s after it last heard its
+  peer (375 s after the peer's last data). A received keepalive no longer
+  resets the link's keepalive timer, so both ends of an idle link key their
+  own; keep `keepalive_interval` at 60 s or less. The C example gains a
+  `link_loopback restart` run, in which the caller restarts without
+  disconnecting and dials again; with no argument it prints what it printed
+  before. No wire-format change; the crate, host-API and C ABI versions do
+  not change. See ADR-011 and ADR-015.
+
 ## Unreleased: 0.19.0
 
 - coppad lists every coppa frame it hears or sends (COP-275). A WebSocket

@@ -148,8 +148,9 @@ after the link was built).
   with it after about 180 s. That covers coppad built before this change, and
   the library `Link`, which touches its session on every peer frame and keys
   a keepalive only when its own timer runs out. No wire change can fix it: no
-  frame solicits a reply to a keepalive. The library link ticket covers
-  `Link`.
+  frame solicits a reply to a keepalive. **COP-272 update (2026-12-25):** the
+  library `Link` follows decisions 1 to 6 (ADR-011), so it keys its own
+  keepalives and a current coppad keeps an idle session with it.
 - A one-way fade longer than 180 s now ends an idle session from the side
   that cannot hear, where COP-68 alone would have held it on the sending
   side. That is the same bound COP-68 applies to a sender with data in

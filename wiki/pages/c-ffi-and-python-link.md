@@ -12,8 +12,8 @@ sources:
   - bindings/python/coppa/_ffi.py
   - tools/ffi/install.sh
 verified:
-  commit: f3db7cb
-  date: 2026-12-24
+  commit: 4fa0d320f6dc9c9c8db454437fcb698407a7bdc7
+  date: 2026-12-25
 links:
   - overview
   - coppa-engine
@@ -59,11 +59,31 @@ the old `coppa.h` when cbindgen cannot parse `lib.rs`. After an FFI change,
 check that `coppa.h` actually changed; CI's `git diff --exit-code` step catches
 a stale header only if the build regenerated it.
 
-## Link tests are about 11 times slower in debug
+## Link tests are slower under `cargo test`
 
-The streaming receiver runs on every block, silence included. A 5-frame
-exchange took 0.52 s in release and 5.81 s in debug. Keep link payloads small,
-one exchange per test, and shorten timers through `LinkConfig`.
+The streaming receiver runs on every block, silence included. Before COP-272,
+the 39 link unit tests took 3.97 s in release and 26.49 s under `cargo test`,
+where `coppa-engine` builds at opt-level 2. Keep link payloads small, one
+exchange per test, and shorten timers through `LinkConfig`. The 30 s restart
+guard and the 180 s and 375 s idle bounds are constants, not `LinkConfig`
+fields, so tests of them run the real times in virtual time.
+
+## A restarted caller gets back in only after 30 s, and only to a listener
+
+Since COP-272 a link answers its connected peer's new CONNECT_REQ only when it
+is listening and the request arrives 30 s or more after the old session was
+established. It then reports `Disconnected { Remote }` before the new
+`Connected`. An earlier request is ignored as a late copy, so a caller that
+restarts at once can end with `HandshakeFailed` and must dial again. A link
+with listening off (`set_listening(false)`, `coppa_link_listen(link, false)`,
+`Link.listen(False)`) ignores every restart. Destroying a link
+(`coppa_link_destroy`, `Link.close`) keys nothing, so the peer learns of it
+only from the redial or from the idle rule, 180 s after it last heard this
+station. `link_loopback restart` and
+`test_in_process_pair_recovers_from_a_restarted_caller` wait 35 s for that
+reason. The rule is
+[ADR-015](../../docs/adr/015-cop271-session-restart-and-idle-liveness.md)'s,
+and the residuals are in [LIMITATIONS](../../docs/LIMITATIONS.md).
 
 ## Both ends must share a profile
 
