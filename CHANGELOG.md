@@ -45,6 +45,20 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-277: C and C++ programs on Linux can install coppa's C library and
+  find it with pkg-config. `tools/ffi/install.sh --prefix DIR` (with
+  `DESTDIR` for staging) builds `coppa-ffi` with SONAME `libcoppa_ffi.so.1`,
+  taken from `COPPA_ABI_VERSION_MAJOR` in `coppa.h`, and installs the header
+  as `include/coppa/coppa.h`, `libcoppa_ffi.so.1.1` with its
+  `libcoppa_ffi.so.1` and `libcoppa_ffi.so` links, `libcoppa_ffi.a` and
+  `lib/pkgconfig/coppa.pc`. After that,
+  `cc prog.c $(pkg-config --cflags --libs coppa)` builds a program. The
+  in-tree library in `target/` keeps no SONAME, so `-Ltarget/debug
+  -lcoppa_ffi` builds still run. Each release gains three
+  `coppa-dev-<version>-<target>.tar.gz` developer archives for x86-64,
+  aarch64 and armv7 Linux at the glibc 2.31 floor, so a release now has
+  eight archives. See `docs/tutorials/embedding.md`. Crate, air-protocol,
+  host-API and C ABI versions do not change.
 - COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends
   a payload raw when the compression envelope would not shrink it. A payload
   whose first byte is `0xFE` still gets the envelope, so a receiver cannot

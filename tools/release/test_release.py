@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -26,6 +27,14 @@ import release  # noqa: E402
 SCRIPT = HERE / "release.py"
 REPO_ROOT = release.REPO_ROOT
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+INSTALL_SH = REPO_ROOT / "tools" / "ffi" / "install.sh"
+HEADER = REPO_ROOT / "crates" / "coppa-ffi" / "coppa.h"
+
+# The developer-archive tests (COP-277) build a fake libcoppa_ffi with the
+# host toolchain and stage it with tools/ffi/install.sh --lib-dir.
+HAVE_ELF_TOOLS = sys.platform.startswith("linux") and all(
+    shutil.which(tool) for tool in ("cc", "ar", "readelf")
+)
 
 # Daemon features the release deliberately leaves out. Empty today: every
 # feature coppad declares ships (decision D4 in
@@ -189,6 +198,50 @@ class AssetNames(unittest.TestCase):
         bad = run("asset-name", "--version", "0.11.0", "--target", "x86_64-unknown-linux-musl")
         self.assertEqual(bad.returncode, 1)
 
+    def test_dev_asset_names_linux_only(self) -> None:
+        expected = {
+            "x86_64-unknown-linux-gnu": "coppa-dev-0.11.0-x86_64-unknown-linux-gnu.tar.gz",
+            "aarch64-unknown-linux-gnu": "coppa-dev-0.11.0-aarch64-unknown-linux-gnu.tar.gz",
+            "armv7-unknown-linux-gnueabihf": "coppa-dev-0.11.0-armv7-unknown-linux-gnueabihf.tar.gz",
+        }
+        self.assertEqual(set(release.LINUX_TARGETS), set(expected))
+        self.assertEqual(set(release.DEB_ARCH), set(release.LINUX_TARGETS))
+        for target, name in expected.items():
+            with self.subTest(target=target):
+                self.assertEqual(release.dev_asset_name("0.11.0", target), name)
+                r = run("asset-name", "--version", "0.11.0", "--target", target, "--dev")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), name)
+        for target in ("x86_64-pc-windows-msvc", "universal-apple-darwin"):
+            with self.subTest(target=target):
+                r = run("asset-name", "--version", "0.11.0", "--target", target, "--dev")
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertIn(
+                    "developer archives are built for Linux targets only: x86_64-unknown-linux-gnu, "
+                    "aarch64-unknown-linux-gnu, armv7-unknown-linux-gnueabihf",
+                    r.stderr,
+                )
+
+    def test_assets_lists_all_eight(self) -> None:
+        r = run("assets", "--version", "0.18.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout.splitlines(),
+            [
+                "coppa-0.18.0-aarch64-unknown-linux-gnu.tar.gz",
+                "coppa-0.18.0-armv7-unknown-linux-gnueabihf.tar.gz",
+                "coppa-0.18.0-universal-apple-darwin.tar.gz",
+                "coppa-0.18.0-x86_64-pc-windows-msvc.zip",
+                "coppa-0.18.0-x86_64-unknown-linux-gnu.tar.gz",
+                "coppa-dev-0.18.0-aarch64-unknown-linux-gnu.tar.gz",
+                "coppa-dev-0.18.0-armv7-unknown-linux-gnueabihf.tar.gz",
+                "coppa-dev-0.18.0-x86_64-unknown-linux-gnu.tar.gz",
+            ],
+        )
+        bad = run("assets", "--version", "0.18")
+        self.assertEqual(bad.returncode, 1)
+
 
 # The Design section 2 listing in the COP-47 plan, below the top directory.
 UNIX_LAYOUT = [
@@ -294,6 +347,185 @@ class Packaging(unittest.TestCase):
         self.assertFalse((self.tmp / "dist" / "coppa-0.11.0-x86_64-unknown-linux-gnu.tar.gz").exists())
 
 
+FAKE_LIB_C = """#include <string.h>
+#include <stddef.h>
+const char *coppa_version(void) { return "0.0.0-fake"; }
+size_t coppa_old_length(const char *s) { return strlen(s); }
+"""
+
+
+def build_fake_lib(directory: Path, soname: str, source: str = FAKE_LIB_C) -> Path:
+    """A libcoppa_ffi.so with `soname` and a libcoppa_ffi.a, both from `source`."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "fake.c").write_text(source, encoding="utf-8")
+    obj = directory / "fake.o"
+    for cmd in (
+        ["cc", "-O0", "-fPIC", "-c", str(directory / "fake.c"), "-o", str(obj)],
+        ["cc", "-shared", f"-Wl,-soname,{soname}", "-o", str(directory / "libcoppa_ffi.so"), str(obj)],
+        ["ar", "rcs", str(directory / "libcoppa_ffi.a"), str(obj)],
+    ):
+        subprocess.run(cmd, check=True, capture_output=True)
+    return directory
+
+
+def run_install(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k != "DESTDIR"}
+    return subprocess.run(["bash", str(script), *args], capture_output=True, text=True,
+                          env=env, check=False)
+
+
+@unittest.skipUnless(HAVE_ELF_TOOLS, "needs Linux with cc, ar and readelf")
+class DevPackaging(unittest.TestCase):
+    TARGET = "x86_64-unknown-linux-gnu"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.version = release.read_version(REPO_ROOT / "Cargo.toml")
+        self.major, self.minor = release.read_abi(HEADER)
+        self.fake = build_fake_lib(self.tmp / "fake", f"libcoppa_ffi.so.{self.major}")
+        self.stage = self.tmp / "stage"
+        self._stage(self.stage, "--relocatable")
+        self.notices = self.tmp / "notices.txt"
+        self.notices.write_text("third-party notices\n", encoding="utf-8")
+
+    def _stage(self, prefix: Path, *extra: str) -> None:
+        r = run_install(INSTALL_SH, *extra, "--lib-dir", str(self.fake), "--static-libs", "-lm",
+                        "--prefix", str(prefix))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _package(self, out: Path, *, version: str | None = None, target: str | None = None,
+                 stage: Path | None = None, env: dict[str, str] | None = None):
+        return run("package-dev", "--version", version or self.version,
+                   "--target", target or self.TARGET, "--stage", str(stage or self.stage),
+                   "--notices", str(self.notices), "--out", str(out), env=env)
+
+    def _assert_no_archive(self, out: Path) -> None:
+        if out.exists():
+            self.assertEqual(list(out.iterdir()), [], f"{out} should hold no archive")
+
+    def test_package_dev_layout_links_and_modes(self) -> None:
+        out = self.tmp / "dist"
+        r = self._package(out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        root = f"coppa-dev-{self.version}-{self.TARGET}"
+        path = out / f"{root}.tar.gz"
+        self.assertEqual(r.stdout.strip(), str(path))
+        major, minor = self.major, self.minor
+        real = f"libcoppa_ffi.so.{major}.{minor}"
+        expected = {
+            "LICENSE-APACHE": ("file", 0o644),
+            "LICENSE-MIT": ("file", 0o644),
+            "THIRD-PARTY-LICENSES.txt": ("file", 0o644),
+            "include/coppa/coppa.h": ("file", 0o644),
+            "lib/libcoppa_ffi.a": ("file", 0o644),
+            "lib/libcoppa_ffi.so": ("link", f"libcoppa_ffi.so.{major}"),
+            f"lib/libcoppa_ffi.so.{major}": ("link", real),
+            f"lib/{real}": ("file", 0o755),
+            "lib/pkgconfig/coppa.pc": ("file", 0o644),
+        }
+        self.assertEqual(release.dev_archive_members(major, minor), sorted(expected))
+        with tarfile.open(path) as tar:
+            members = tar.getmembers()
+            self.assertEqual(members[0].name.rstrip("/"), root)
+            self.assertTrue(members[0].isdir())
+            below = [m.name[len(root) + 1:] for m in members[1:]]
+            self.assertTrue(all(m.name.startswith(f"{root}/") for m in members[1:]))
+            # No nested directory entries, and every member in name order.
+            self.assertEqual(below, sorted(expected))
+            for m in members[1:]:
+                name = m.name[len(root) + 1:]
+                kind, value = expected[name]
+                with self.subTest(name=name):
+                    self.assertEqual((m.uid, m.gid, m.uname, m.gname), (0, 0, "", ""))
+                    if kind == "link":
+                        self.assertTrue(m.issym())
+                        self.assertEqual(m.linkname, value)
+                        self.assertEqual(m.mode, 0o777)
+                    else:
+                        self.assertTrue(m.isfile())
+                        self.assertEqual(m.mode, value)
+
+            def read(name: str) -> bytes:
+                return tar.extractfile(f"{root}/{name}").read()
+
+            for licence in ("LICENSE-APACHE", "LICENSE-MIT"):
+                self.assertEqual(read(licence), (REPO_ROOT / licence).read_bytes())
+            self.assertEqual(read("THIRD-PARTY-LICENSES.txt"), b"third-party notices\n")
+            self.assertEqual(read("include/coppa/coppa.h"), HEADER.read_bytes())
+            self.assertEqual(read(f"lib/{real}"), (self.fake / "libcoppa_ffi.so").read_bytes())
+            self.assertEqual(read("lib/libcoppa_ffi.a"), (self.fake / "libcoppa_ffi.a").read_bytes())
+            pc = read("lib/pkgconfig/coppa.pc").decode().splitlines()
+            self.assertEqual(pc[0], "prefix=${pcfiledir}/../..")
+            self.assertIn(f"Version: {self.version}", pc)
+            # The links resolve once the archive is extracted.
+            extracted = self.tmp / "extracted"
+            tar.extractall(extracted, filter="data")
+        lib = extracted / root / "lib"
+        for link in ("libcoppa_ffi.so", f"libcoppa_ffi.so.{major}"):
+            self.assertEqual(os.path.realpath(lib / link), str((lib / real).resolve()))
+
+    def test_package_dev_is_reproducible(self) -> None:
+        env = {**os.environ, "SOURCE_DATE_EPOCH": "1762732800"}
+        a = self._package(self.tmp / "a", env=env)
+        b = self._package(self.tmp / "b", env=env)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        name = release.dev_asset_name(self.version, self.TARGET)
+        self.assertEqual((self.tmp / "a" / name).read_bytes(), (self.tmp / "b" / name).read_bytes())
+
+    def test_package_dev_rejects_bad_stage(self) -> None:
+        major = self.major
+
+        def missing_link(stage: Path) -> None:
+            (stage / "lib" / f"libcoppa_ffi.so.{major}").unlink()
+
+        def extra_file(stage: Path) -> None:
+            (stage / "lib" / "extra.txt").write_text("extra\n", encoding="utf-8")
+
+        cases = (
+            ("missing link", missing_link, f"missing lib/libcoppa_ffi.so.{major}"),
+            ("extra file", extra_file, "unexpected lib/extra.txt"),
+        )
+        for label, damage, message in cases:
+            with self.subTest(case=label):
+                stage = self.tmp / f"stage-{label.replace(' ', '-')}"
+                shutil.copytree(self.stage, stage, symlinks=True)
+                damage(stage)
+                out = self.tmp / f"out-{label.replace(' ', '-')}"
+                r = self._package(out, stage=stage)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(message, r.stderr)
+                self._assert_no_archive(out)
+        with self.subTest(case="absolute pc prefix"):
+            stage = self.tmp / "stage-absolute"
+            self._stage(stage)
+            out = self.tmp / "out-absolute"
+            r = self._package(out, stage=stage)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(f"prefix={stage}", r.stderr)
+            self.assertIn("--relocatable", r.stderr)
+            self._assert_no_archive(out)
+
+    def test_package_dev_refuses_non_linux_target(self) -> None:
+        for target in ("x86_64-pc-windows-msvc", "universal-apple-darwin"):
+            with self.subTest(target=target):
+                out = self.tmp / f"out-{target}"
+                r = self._package(out, target=target)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("developer archives are built for Linux targets only", r.stderr)
+                self._assert_no_archive(out)
+
+    def test_package_dev_version_must_match_pc(self) -> None:
+        out = self.tmp / "dist"
+        r = self._package(out, version="0.0.1")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("Version", r.stderr)
+        self.assertIn(self.version, r.stderr)
+        self.assertIn("expected 0.0.1", r.stderr)
+        self._assert_no_archive(out)
+
+
 class Checksums(unittest.TestCase):
     def test_sums_lists_archives_sorted_in_sha256sum_format(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -343,6 +575,15 @@ class Notes(unittest.TestCase):
                 r.stdout,
             )
         self.assertIsNone(re.search(r"\{[A-Za-z_][A-Za-z0-9_-]*\}", r.stdout))
+
+    def test_notes_list_developer_archives(self) -> None:
+        r = run("notes", "--version", "0.11.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for target in release.LINUX_TARGETS:
+            with self.subTest(target=target):
+                self.assertIn(f"`{release.dev_asset_name('0.11.0', target)}`", r.stdout)
+        self.assertIn("lib/pkgconfig/coppa.pc", r.stdout)
+        self.assertIn("libcoppa_ffi.so.1", r.stdout)
 
     def test_notes_refuse_leftover_placeholders(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -462,6 +703,49 @@ class Workflow(unittest.TestCase):
             with self.subTest(run_line=start + 1):
                 self.assertNotIn("${{", body)
 
+    def _job(self, name: str, next_job: str | None) -> list[str]:
+        text = self._text()
+        start = text.index(f"\n  {name}:\n")
+        end = text.index(f"\n  {next_job}:\n", start) if next_job else len(text)
+        return text[start:end].splitlines()
+
+    def test_release_workflow_builds_developer_archives(self) -> None:
+        text = self._text()
+        paths = text.split("  pull_request:", 1)[1].split("  workflow_dispatch:", 1)[0]
+        for path in ("tools/ffi/**", "crates/coppa-ffi/**"):
+            self.assertIn(f"- '{path}'", paths)
+        lines = self._job("linux", "windows")
+        blocks = run_blocks(lines)
+
+        def step(*needles: str) -> int:
+            found = [i for i, body in blocks if all(n in body for n in needles)]
+            self.assertEqual(len(found), 1, f"expected one linux step with {needles}, found {found}")
+            return found[0]
+
+        install = step("tools/ffi/install.sh", "--relocatable", "--cargo cargo-zigbuild",
+                       '--target "$TARGET.2.31"', '--prefix "$RUNNER_TEMP/coppa-dev"')
+        inspect = step('smoke-linux.sh inspect-lib "$TARGET" "$RUNNER_TEMP/coppa-dev"')
+        run_lib = step('smoke-linux.sh run-lib "$TARGET" "$RUNNER_TEMP/coppa-dev" "$RUNNER_TEMP/runtime"')
+        package = step("release.py package-dev", '--stage "$RUNNER_TEMP/coppa-dev"', "--out dist",
+                       "SOURCE_DATE_EPOCH", "tar -tzvf", "asset-name --dev")
+        binaries = step("smoke-linux.sh run ")
+        upload = next(i for i, line in enumerate(lines) if "name: dist-${{ matrix.target }}" in line)
+        self.assertLess(binaries, install)
+        self.assertLess(install, inspect)
+        self.assertLess(inspect, run_lib)
+        self.assertLess(run_lib, package)
+        self.assertLess(package, upload)
+
+    def test_publish_expects_every_asset(self) -> None:
+        text = self._text()
+        self.assertNotIn("Exactly the five archives", text)
+        lines = self._job("publish", None)
+        start = next(i for i, line in enumerate(lines) if "name: Exactly the eight archives" in line)
+        body = next(b for i, b in run_blocks(lines) if i > start)
+        self.assertIn('expected=$(python3 tools/release/release.py assets --version "$VERSION"', body)
+        self.assertIn("find dist -maxdepth 1 -type f", body)
+        self.assertIn("exit 1", body)
+
 
 SMOKE = HERE / "smoke-linux.sh"
 
@@ -519,6 +803,88 @@ class SmokeRun(unittest.TestCase):
                 result = self._smoke_run(status)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"coppad exited with status {status}", result.stderr)
+
+    def test_smoke_script_masks_no_failure(self) -> None:
+        # Under set -e a failed check fails the release step; `|| true` would
+        # let a failing command through instead.
+        for n, line in enumerate(SMOKE.read_text(encoding="utf-8").splitlines(), 1):
+            with self.subTest(line=n):
+                self.assertNotRegex(line, r"\|\|\s*true\b")
+
+
+# A two-function coppa.h in cbindgen's layout: each declaration starts on a
+# COPPA_API line, and a deprecated one carries its name two lines down.
+FAKE_SMOKE_HEADER = """#ifndef COPPA_H
+#define COPPA_H
+#include <stddef.h>
+#ifndef COPPA_API
+#define COPPA_API
+#endif
+#define COPPA_DEPRECATED(msg)
+#define COPPA_ABI_VERSION_MAJOR 1
+#define COPPA_ABI_VERSION_MINOR 1
+COPPA_API const char *coppa_version(void);
+COPPA_API
+COPPA_DEPRECATED("use coppa_version")
+size_t coppa_old_length(const char *s);
+#endif
+"""
+
+
+@unittest.skipUnless(
+    HAVE_ELF_TOOLS and shutil.which("nm") and platform.machine() == "x86_64",
+    "needs x86-64 Linux with cc, ar, readelf and nm",
+)
+class SmokeLib(unittest.TestCase):
+    TARGET = "x86_64-unknown-linux-gnu"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        # A repository tree whose coppa.h is the fake one, for install.sh.
+        repo = self.tmp / "repo"
+        (repo / "tools" / "ffi").mkdir(parents=True)
+        (repo / "crates" / "coppa-ffi").mkdir(parents=True)
+        for name in ("install.sh", "coppa.pc.in"):
+            shutil.copy2(INSTALL_SH.parent / name, repo / "tools" / "ffi" / name)
+        (repo / "crates" / "coppa-ffi" / "coppa.h").write_text(FAKE_SMOKE_HEADER, encoding="utf-8")
+        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.18.0"\n', encoding="utf-8")
+        self.install = repo / "tools" / "ffi" / "install.sh"
+        self.prefix = self.tmp / "prefix"
+
+    def _stage(self, source: str = FAKE_LIB_C) -> None:
+        fake = build_fake_lib(self.tmp / "fake", "libcoppa_ffi.so.1", source)
+        r = run_install(self.install, "--lib-dir", str(fake), "--static-libs", "-lc",
+                        "--prefix", str(self.prefix))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _inspect(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(SMOKE), "inspect-lib", self.TARGET, str(self.prefix)],
+                              capture_output=True, text=True, check=False)
+
+    def test_inspect_lib_accepts_a_matching_library(self) -> None:
+        self._stage()
+        r = self._inspect()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("highest GLIBC_2.2.5", r.stdout)
+        self.assertIn("SONAME libcoppa_ffi.so.1, 2 exported functions match coppa.h", r.stdout)
+
+    def test_inspect_lib_rejects_wrong_soname(self) -> None:
+        self._stage()
+        wrong = build_fake_lib(self.tmp / "wrong", "libcoppa_ffi.so.2")
+        real = self.prefix / "lib" / "libcoppa_ffi.so.1.1"
+        shutil.copyfile(wrong / "libcoppa_ffi.so", real)
+        r = self._inspect()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("SONAME 'libcoppa_ffi.so.2', expected 'libcoppa_ffi.so.1'", r.stderr)
+
+    def test_inspect_lib_rejects_export_mismatch(self) -> None:
+        self._stage(FAKE_LIB_C + "int coppa_extra(void) { return 1; }\n")
+        r = self._inspect()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("functions coppa.h declares (<) against functions", r.stderr)
+        self.assertIn("> coppa_extra", r.stderr)
+        self.assertIn("exports differ from the functions", r.stderr)
 
 
 def run_blocks(lines: list[str]) -> list[tuple[int, str]]:
@@ -779,7 +1145,7 @@ exit 0
         workflow = WORKFLOW.read_text()
         self.assertIn("debs-${{ matrix.deb_arch }}", workflow)
         self.assertIn("name: dist-${{ matrix.target }}", workflow)
-        self.assertIn("Exactly the five archives", workflow)
+        self.assertIn("Exactly the eight archives", workflow)
 
     def test_deb_preserves_preexisting_token_on_purge(self) -> None:
         root = self.tmp / "sandbox"

@@ -1,9 +1,11 @@
 name: Release
 
-# COP-47: prebuilt coppa and coppad for five targets.
+# COP-47: prebuilt coppa and coppad for five targets. COP-277: the C library
+# (header, shared and static libcoppa_ffi, coppa.pc) for the three Linux
+# targets, as coppa-dev-<version>-<target>.tar.gz.
 #
 # - A v0.MINOR.PATCH tag on main builds, smoke-tests and publishes a GitHub
-#   Release (five archives, SHA256SUMS, build-provenance attestations).
+#   Release (eight archives, SHA256SUMS, build-provenance attestations).
 # - A pull request that touches the release machinery, and a manual
 #   workflow_dispatch run, build and smoke-test the same bytes and publish
 #   nothing.
@@ -25,6 +27,8 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'tools/release/**'
+      - 'tools/ffi/**'
+      - 'crates/coppa-ffi/**'
       - 'about.toml'
   workflow_dispatch: {}
 
@@ -205,6 +209,17 @@ jobs:
         run: tools/release/debian-sysroot.sh "$DEB_ARCH" "$RUNNER_TEMP/runtime" --runtime
       - name: Run the binaries on Debian 11's glibc and ALSA
         run: tools/release/smoke-linux.sh run "$TARGET" "target/$TARGET/release" "$RUNNER_TEMP/runtime" "$VERSION"
+      # COP-277: the same install script a developer runs, at the same floor.
+      # Its own target directory keeps the SONAME'd library apart from the
+      # binaries' build.
+      - name: Build and stage the C library (glibc 2.31 floor)
+        run: |
+          tools/ffi/install.sh --prefix "$RUNNER_TEMP/coppa-dev" --relocatable \
+            --cargo cargo-zigbuild --target "$TARGET.2.31"
+      - name: Inspect the C library (architecture, glibc floor, SONAME, exports)
+        run: tools/release/smoke-linux.sh inspect-lib "$TARGET" "$RUNNER_TEMP/coppa-dev"
+      - name: Link and run the C example on Debian 11's glibc
+        run: tools/release/smoke-linux.sh run-lib "$TARGET" "$RUNNER_TEMP/coppa-dev" "$RUNNER_TEMP/runtime"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
@@ -217,6 +232,14 @@ jobs:
           python3 tools/release/release.py package --version "$VERSION" --target "$TARGET" \
             --bin-dir "target/$TARGET/release" --notices notices/THIRD-PARTY-LICENSES.txt --out dist
           tar -tzvf "dist/$(python3 tools/release/release.py asset-name --version "$VERSION" --target "$TARGET")"
+      - name: Package the developer archive
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          python3 tools/release/release.py package-dev --version "$VERSION" --target "$TARGET" \
+            --stage "$RUNNER_TEMP/coppa-dev" --notices notices/THIRD-PARTY-LICENSES.txt --out dist
+          tar -tzvf "dist/$(python3 tools/release/release.py asset-name --dev --version "$VERSION" --target "$TARGET")"
       - name: Build Debian candidate
         run: |
           set -euo pipefail
@@ -445,15 +468,14 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
-      - name: Exactly the five archives
+      - name: Exactly the eight archives
         run: |
           set -euo pipefail
-          expected=$(for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf x86_64-pc-windows-msvc universal-apple-darwin; do
-            python3 tools/release/release.py asset-name --version "$VERSION" --target "$t"
-          done | sort)
+          # Five program archives and three Linux developer archives (COP-277).
+          expected=$(python3 tools/release/release.py assets --version "$VERSION" | sort)
           actual=$(find dist -maxdepth 1 -type f -printf '%f\n' | sort)
           if [ "$expected" != "$actual" ]; then
-            echo "::error::dist/ does not hold exactly the five release archives"
+            echo "::error::dist/ does not hold exactly the eight release archives (release.py assets)"
             diff <(echo "$expected") <(echo "$actual") || true
             exit 1
           fi

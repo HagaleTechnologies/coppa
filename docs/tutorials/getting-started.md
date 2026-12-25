@@ -427,6 +427,8 @@ LD_LIBRARY_PATH=target/release ./hello
 
 It prints `Encoded 65520 samples`.
 
+These commands link the library in the checkout's `target/` directory. To install the library with a SONAME and a `coppa.pc`, and build with `pkg-config`, see [Use the C library from C or C++](embedding.md#use-the-c-library-from-c-or-c) in the embedding guide.
+
 `coppa_engine_destroy` takes the address of your handle (`coppa_engine_t **`), not the handle. It frees the engine and sets your variable to `NULL`, so a second call on the same variable does nothing. It is the only function in the API shaped this way: `coppa_free_samples` and the other `coppa_free_*` functions take the pointer itself. Include `coppa.h` rather than writing your own prototypes; with the header, a compiler flags `coppa_engine_destroy(engine)` as an incompatible pointer type.
 
 `coppa.h` wraps its declarations in `extern "C"`, so the same program builds as C++:
