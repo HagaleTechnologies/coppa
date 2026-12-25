@@ -34,7 +34,7 @@ case "$group" in
     ;;
   no-audio)
     selection -p coppa-cli --features kiss-tnc --test tnc_agw
-    selection -p coppa-daemon --features websocket,mdns,kiss-tnc --test cli --test ptt_release --test reload --test runtime_smoke
+    selection -p coppa-daemon --features websocket,mdns,kiss-tnc,ardop --test cli --test ptt_release --test reload --test runtime_smoke --test web_request_refusal
     ;;
   *) echo "Usage: $0 {workspace|daemon-unit|daemon-integration|no-audio}" >&2; exit 2 ;;
 esac

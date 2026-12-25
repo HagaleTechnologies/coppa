@@ -76,8 +76,9 @@ max_tx_duration_s = 30
 ptt_guardian = true
 # COP-84: let a VARA command-port client retune the rig (FREQ <hz>) or change
 # its mode (MODE USB|LSB|PKTUSB|PKTLSB) through rigctld. Off by default: the
-# command port has no authentication, and any web page you visit can send it
-# a line. Reading the frequency and mode (FREQ, MODE) works without this.
+# command port has no authentication, so any program on this machine can send
+# it a line (web pages are refused, COP-269). Reading the frequency and mode
+# (FREQ, MODE) works without this.
 # Sets are refused while transmitting or while a session is live.
 host_rig_control = false
 # Half-duplex RX->TX turnaround: after decoding a frame, wait this many ms

@@ -45,6 +45,22 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.18.0
 
+- COP-269: a web page in the operator's browser can no longer key the
+  transmitter or change settings through coppad's host ports. The VARA-style
+  command and data ports, the ARDOP command and data ports, both KISS ports
+  (OFDM datagrams and the AFSK TNC) and the AGWPE port now close a connection
+  whose first bytes are `GET `, `HEAD `, `POST ` or `OPTIONS ` followed by a
+  space, or a TLS handshake (`0x16 0x03`). coppad acts on none of its bytes
+  and sends no reply. It logs one warning per refused connection,
+  `Refused a web request; closing the connection`, with the port's name, the
+  kind (`HTTP` or `TLS`) and the client's address, and never the request's
+  bytes. Only the first bytes of a connection are checked, and no timer is
+  added. The ports still have no password, so any program on the machine can
+  still connect, and Pat and other hosts work unchanged. A VARA data-port
+  host whose first bytes start the same way is refused too, and so is an
+  ARDOP host whose first data frame is exactly 5,635 bytes long; see
+  `docs/HOST-API.md#security` for every case. The WebSocket port is
+  unchanged. Crate, air-protocol, host-API and C ABI versions do not change.
 - COP-277: C and C++ programs on Linux can install coppa's C library and
   find it with pkg-config. `tools/ffi/install.sh --prefix DIR` (with
   `DESTDIR` for staging) builds `coppa-ffi` with SONAME `libcoppa_ffi.so.1`,

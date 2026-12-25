@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::protocol::{VaraCommand, VaraResponse};
+use crate::web_guard::WebGuard;
 use crate::HostEvent;
 
 /// Maximum length of a single command line, in bytes. Lines longer than this
@@ -83,8 +84,10 @@ impl VaraCommandPort {
         // Command replies are latency-sensitive, including pipelined startup
         // bursts. Do not hold a reply behind a delayed TCP acknowledgement.
         stream.set_nodelay(true)?;
+        let peer = stream.peer_addr().ok();
         let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
+        // COP-269: a connection that starts like a web request is refused.
+        let mut reader = BufReader::new(WebGuard::new(reader, "VARA command", peer));
 
         // Send initial version
         let version_resp = VaraResponse::coppa_version();
@@ -222,6 +225,171 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    /// The bytes a browser's no-CORS `fetch(…, {method: "POST"})` sends.
+    fn browser_post(target: &str, body: &[u8]) -> Vec<u8> {
+        let mut request = format!(
+            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
+
+    /// A command-port session on a loopback socket: the client, the
+    /// handler, its event channel and the response sender keeping it open.
+    async fn session() -> (
+        TcpStream,
+        tokio::task::JoinHandle<Result<(), HostError>>,
+        mpsc::Receiver<HostEvent>,
+        mpsc::Sender<VaraResponse>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (event_tx, event_rx) = mpsc::channel(64);
+        let (response_tx, response_rx) = mpsc::channel(4);
+        let handler = tokio::spawn(VaraCommandPort::handle_client(
+            server,
+            1,
+            event_tx,
+            response_rx,
+        ));
+        (client, handler, event_rx, response_tx)
+    }
+
+    /// Read until the server closes the connection, within 2 s. A reset
+    /// counts as closed: the server may drop the socket with the request
+    /// unread.
+    async fn read_until_closed(client: &mut TcpStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+                .await
+                .expect("the server must close the connection")
+            {
+                Ok(0) => return got,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return got,
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+    }
+
+    /// Wait for the handler to return, then every event it sent.
+    async fn events_after(
+        handler: tokio::task::JoinHandle<Result<(), HostError>>,
+        mut event_rx: mpsc::Receiver<HostEvent>,
+    ) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("the handler must return")
+            .unwrap()
+            .unwrap();
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(format!("{event:?}"));
+        }
+        events
+    }
+
+    fn greeting() -> Vec<u8> {
+        format!("VERSION Coppa {}\r", env!("CARGO_PKG_VERSION")).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn web_post_is_refused_before_any_command() {
+        let (mut client, handler, event_rx, _response_tx) = session().await;
+        client
+            .write_all(&browser_post("/", b"TUNE 1\r"))
+            .await
+            .unwrap();
+        assert_eq!(read_until_closed(&mut client).await, greeting());
+        assert_eq!(
+            events_after(handler, event_rx).await,
+            [
+                "Connected { client_id: 1 }",
+                "Disconnected { client_id: 1 }"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn long_path_post_is_refused_by_the_web_check() {
+        // 16,000 characters is past the 4,096-byte line limit; 3,000 fits
+        // under it, so only the web check stops that one.
+        for len in [16_000, 3_000] {
+            let (mut client, handler, event_rx, _response_tx) = session().await;
+            let target = format!("/{}", "a".repeat(len - 1));
+            let _ = client
+                .write_all(&browser_post(&target, b"MYCALL N0CALL\r"))
+                .await;
+            assert_eq!(read_until_closed(&mut client).await, greeting(), "{len}");
+            let events = events_after(handler, event_rx).await;
+            assert!(
+                !events.iter().any(|e| e.starts_with("VaraCommand")),
+                "{len}: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn method_split_across_reads_is_refused() {
+        let (mut client, handler, event_rx, _response_tx) = session().await;
+        client.write_all(b"PO").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let request = browser_post("/", b"TUNE 1\r");
+        client.write_all(&request[2..]).await.unwrap();
+        assert_eq!(read_until_closed(&mut client).await, greeting());
+        assert_eq!(
+            events_after(handler, event_rx).await,
+            [
+                "Connected { client_id: 1 }",
+                "Disconnected { client_id: 1 }"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_commands_split_across_reads_pass_unchanged() {
+        async fn next_command(event_rx: &mut mpsc::Receiver<HostEvent>) -> HostEvent {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                    .await
+                    .expect("an event must arrive")
+                    .expect("the channel must stay open");
+                if !matches!(event, HostEvent::Connected { .. }) {
+                    return event;
+                }
+            }
+        }
+
+        let (mut client, _handler, mut event_rx, _response_tx) = session().await;
+        client.write_all(b"VE").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.write_all(b"RSION\r").await.unwrap();
+        match next_command(&mut event_rx).await {
+            HostEvent::VaraCommand { command, .. } => assert_eq!(command, "VERSION"),
+            other => panic!("expected VERSION, got {other:?}"),
+        }
+
+        // `CONNECT` is a VARA command that is also an HTTP method.
+        let (mut client, _handler, mut event_rx, _response_tx) = session().await;
+        client.write_all(b"CONNECT W5AU K7XYZ\r").await.unwrap();
+        match next_command(&mut event_rx).await {
+            HostEvent::ConnectRequest {
+                source,
+                destination,
+                ..
+            } => assert_eq!((source.as_str(), destination.as_str()), ("W5AU", "K7XYZ")),
+            other => panic!("expected ConnectRequest, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn greeting_reports_package_version() {

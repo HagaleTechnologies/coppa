@@ -19,8 +19,8 @@ For the protocol itself (every command and reply, the data port, the WebSocket a
 interfaces, and an `nc` walkthrough), see [HOST-API.md](HOST-API.md).
 
 **Security.** The VARA-style ports have no authentication: anything that can reach them can key
-your transmitter. Keep `bind_address = "127.0.0.1"`, and see
-[HOST-API.md](HOST-API.md#security) for the browser risk that applies even on loopback.
+your transmitter. Keep `bind_address = "127.0.0.1"`. coppad refuses web pages on these ports;
+see [HOST-API.md](HOST-API.md#security).
 
 ## Build
 

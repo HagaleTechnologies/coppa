@@ -50,11 +50,10 @@ Every table below was checked against coppad 0.3.0 at commit `b9fdb8d` (see
 
 ## Try it with nc
 
-**Security first.** The VARA-style ports have no authentication. Any program on this machine,
-and a web page in your own browser (with an HTTP `POST` whose body is a command line), can key
-your transmitter through them. Keep `bind_address = "127.0.0.1"`, and do not browse untrusted
-sites on a machine whose coppad has `vara_enabled = true`
-([OPERATING.md](OPERATING.md#what-this-does-not-cover)).
+**Security first.** The VARA-style ports have no authentication. Any program on this machine
+can key your transmitter through them. Keep `bind_address = "127.0.0.1"`. A web page in your
+browser cannot use them, because coppad closes a connection that starts like a web request
+([Security](#security)).
 
 To try it with no radio or sound card, build coppad without `cpal-backend`
 (`cargo build -p coppa-daemon --bin coppad`). It moves no audio but still answers commands and
@@ -579,7 +578,8 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
 - Every client gets each decoded frame, unless it falls more than 64 frames behind: then it
   silently skips the oldest. Up to 16 clients.
 - A frame whose pending bytes exceed 64 KiB is disconnected.
-- No authentication. Keep it on loopback.
+- No authentication. Keep it on loopback. A connection that starts like a web request is
+  closed ([Security](#security)).
 
 TCP read boundaries do not delimit KISS frames. The streaming server decoder holds a partial
 frame, including an escape sequence split across reads, and forwards it only after its closing
@@ -607,12 +607,53 @@ frame, including an escape sequence split across reads, and forwards it only aft
 - The VARA-style, ARDOP, AGWPE and both KISS ports have **no authentication**. Anything that can open a TCP
   connection to them can key your transmitter. `bind_address` defaults to `127.0.0.1`; change it
   only on a trusted, firewalled network.
-- A web page in your own browser can still send a command line to the VARA-style command port
-  in the body of a no-CORS `POST`, and coppad runs it. Until that is fixed, do not browse
-  untrusted sites on a machine whose coppad has `vara_enabled = true`
-  ([LIMITATIONS.md](LIMITATIONS.md), [OPERATING.md](OPERATING.md#what-this-does-not-cover)).
+- A web page cannot use these ports (COP-269). Each one closes a connection whose first bytes
+  are `GET `, `HEAD `, `POST ` or `OPTIONS ` followed by a space, or `0x16 0x03` (a TLS
+  handshake), before coppad acts on any byte of it, and logs
+  `Refused a web request; closing the connection` with the port's name. These are the only
+  requests a browser sends to a server that has not answered it.
 - The WebSocket port needs the token on every `bind_address`. Over `ws://` on a non-loopback
   address the token crosses the network in clear text.
+
+A browser sends `GET`, `HEAD` or `POST` without the server's permission. For any other method
+it first sends an `OPTIONS` preflight. These ports refuse `OPTIONS`, so no preflight succeeds
+and `PUT`, `DELETE` or `PATCH` never arrives. A page's WebSocket opens with `GET`. An `https://`
+URL pointed at a port sends a TLS handshake, which starts `0x16 0x03`.
+
+The check reads only the first bytes of a connection, at most 8. It never sets a timer, so a
+host can stay silent as long as it likes. A method must be uppercase and followed by a space.
+`CONNECT W5AU K7XYZ`, `post 1`, `POSTX` and `GET` at the end of a line all pass. A KISS frame
+(`0xC0`) or an AGWPE header (`0x00`) passes at its first byte. A refused connection gets no
+reply. The VARA command port has already sent its `VERSION` greeting by then, because it sends
+it on connect.
+
+coppad logs one line for each refused connection. The line never holds the request's bytes:
+
+```text
+WARN coppa_host::web_guard: Refused a web request; closing the connection port="VARA command" kind="HTTP" peer=127.0.0.1:39540
+```
+
+- `port` is `VARA command`, `VARA data`, `ARDOP command`, `ARDOP data`, `KISS` or `AGWPE`. The
+  OFDM datagram port and the AFSK TNC port both log `KISS`.
+- `kind` is `HTTP` or `TLS`.
+- `peer` is the client's address, or `unknown` when the socket cannot report it.
+
+What the check does not cover:
+
+- The VARA data port is a raw byte stream. A host whose first bytes on a new data connection
+  are `GET`, `HEAD`, `POST` or `OPTIONS` followed by a space, or `0x16 0x03`, is refused. Send
+  something else first. Later bytes are never checked.
+- The ARDOP data port reads a 2-byte length first. A first frame of exactly 5,635 bytes (length
+  `0x1603`) is refused. So is a first frame of 18,245, 18,501, 20,304 or 20,559 bytes whose
+  payload begins `"T "`, `"AD "`, `"TIONS "` or `"ST "`.
+- Until the first bytes rule a connection in or out, coppad holds up to 7 of them. A data-port
+  host whose first write is exactly `P`, `GE`, `OPTION` or `0x16` has those bytes forwarded
+  when its next byte arrives. No command port is affected, because a command runs only after
+  its line ends.
+- Any program on this machine can still connect and send commands. The ports still have no
+  password.
+
+No real browser was run against these ports. The tests send requests shaped like a browser's.
 
 ## How this was verified
 
@@ -664,6 +705,7 @@ Configure the mode with `[session] fade_protection`; no host command changes it.
 It is disabled by default. `--bind-address` selects both listeners' address,
 defaulting to loopback. See [TNC setup and verification](TNC.md#optional-connectionless-agwpe).
 There is no authentication. Reachable clients can key the transmitter.
+A connection that starts like a web request is closed ([Security](#security)).
 
 Packets have a 36-byte header followed by exactly DataLen body bytes. Offsets:
 port at 0, ASCII command at 4, PID at 6, NUL-padded source callsign at 8..18,

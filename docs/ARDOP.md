@@ -36,10 +36,11 @@ ports 8515/8516 (ardopcf's defaults).
 
 **No token.** Like the VARA ports (COP-53), the ARDOP ports have no
 authentication. Any local process, or anyone who can reach a non-loopback
-listener, can key the transmitter through them. A browser page can also
-submit command lines using a no-CORS request, the cross-protocol risk
-recorded in COP-53. This interface adds another unauthenticated command
-port to that existing risk. Keep
+listener, can key the transmitter through them. A web page cannot use these
+ports, because both close a connection that starts like an HTTP request or a
+TLS handshake (COP-269, [HOST-API.md](HOST-API.md#security)). A host's first
+data frame is refused too if it is exactly 5,635 bytes long, and in a few
+other cases that HOST-API lists. Keep
 `bind_address = "127.0.0.1"` unless the network is trusted and firewalled.
 
 ## Pat configuration

@@ -37,12 +37,16 @@ The workspace group omits only `mdns`: Cargo rejects that feature when
 the daemon, its sole defining package, is excluded. Both daemon groups
 retain it.
 
-The no-audio commands retain their original selections:
+The no-audio commands keep their original selections, plus the COP-269 additions below:
 
 ```sh
 cargo test --locked --profile ci -p coppa-cli --features kiss-tnc --test tnc_agw
-cargo test --locked --profile ci -p coppa-daemon --features websocket,mdns,kiss-tnc --test cli --test ptt_release --test reload --test runtime_smoke
+cargo test --locked --profile ci -p coppa-daemon --features websocket,mdns,kiss-tnc,ardop --test cli --test ptt_release --test reload --test runtime_smoke --test web_request_refusal
 ```
+
+COP-269 added the `ardop` feature and `--test web_request_refusal` to the
+daemon command, so its web-request tests run against one coppad that serves
+every host port.
 
 These cover process tests compiled out with CPAL. They run in separate
 Cargo invocations so full-feature selection cannot unify audio into them.
