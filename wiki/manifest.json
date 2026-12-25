@@ -289,11 +289,7 @@
       "visibility": "public"
     },
     {
-<<<<<<< HEAD
-      "hash": "sha256:ea1669db8a5d381c75a88455e02904370692bd1118571822fd7741bfbb746f38",
-=======
-      "hash": "sha256:1d0e2bfd079f98f00bb7858508413658320a42553308d93eec078fc662b77c43",
->>>>>>> 002e44cf469c6af391540b43e50c65f507109317
+      "hash": "sha256:a00469e5f4ba6dc45e4be5deddceeb85d87c9bff82f1703be4b3a40a69ca85eb",
       "id": "c-ffi-and-python-link",
       "kind": "gotcha",
       "links": [
@@ -313,11 +309,7 @@
       ],
       "status": "current",
       "title": "What will bite you when calling coppa from C or Python?",
-<<<<<<< HEAD
-      "verified_commit": "10ed023",
-=======
-      "verified_commit": "4fa0d320f6dc9c9c8db454437fcb698407a7bdc7",
->>>>>>> 002e44cf469c6af391540b43e50c65f507109317
+      "verified_commit": "1801557",
       "verified_date": "2026-12-25",
       "visibility": "public"
     },
