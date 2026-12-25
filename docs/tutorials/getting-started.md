@@ -490,15 +490,6 @@ N0AAA disconnected (local)
 N0BBB disconnected (remote)
 ```
 
-<<<<<<< HEAD
-Since COP-308, `coppa_link_stats` reports a link's signal. Set the
-`struct_size` of a `coppa_link_stats_t` to `sizeof(coppa_link_stats_t)` and
-pass it with the link. `heard` is 0 until the link decodes a frame. After
-that, `snr_db`, `cfo_hz` and `speed_level` describe the last decoded frame.
-`frames_retransmitted` and `frames_failed` count since the session started.
-The call needs ABI 1.2. `crates/coppa-ffi/tests/c/link_stats.c` checks it,
-built as C11 and as C++17.
-=======
 `./link_loopback restart` shows a peer that restarts. It destroys the caller
 without disconnecting, as a killed app would, creates it again and dials. A
 listening link answers its connected peer's new call only 30 s or more after
@@ -516,7 +507,14 @@ N0AAA connected to N0BBB
 N0BBB connected to N0AAA
 N0BBB received 200 bytes after the restart
 ```
->>>>>>> 002e44cf469c6af391540b43e50c65f507109317
+
+Since COP-308, `coppa_link_stats` reports a link's signal. Set the
+`struct_size` of a `coppa_link_stats_t` to `sizeof(coppa_link_stats_t)` and
+pass it with the link. `heard` is 0 until the link decodes a frame. After
+that, `snr_db`, `cfo_hz` and `speed_level` describe the last decoded frame.
+`frames_retransmitted` and `frames_failed` count since the session started.
+The call needs ABI 1.2. `crates/coppa-ffi/tests/c/link_stats.c` checks it,
+built as C11 and as C++17.
 
 ## Driving a link from Python
 

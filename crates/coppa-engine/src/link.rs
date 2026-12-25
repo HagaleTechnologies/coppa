@@ -1285,11 +1285,6 @@ impl Link {
         let Ok(ack) = session.handle_connect_req(&pdu.payload, now) else {
             return;
         };
-<<<<<<< HEAD
-        // A repeated or simultaneous REQ belongs to a session already started.
-        if self.phase == Phase::Idle {
-            self.restart_session_counters();
-=======
         if restart {
             // The peer restarted (ADR-015 decision 3): end the old session
             // without a DISCONNECT, which the peer would apply to its new
@@ -1297,7 +1292,11 @@ impl Link {
             let rx_mode = self.rx_mode;
             self.end_session(DisconnectReason::Remote, now, false);
             self.rx_mode = rx_mode;
->>>>>>> 002e44cf469c6af391540b43e50c65f507109317
+        }
+        // A repeated or simultaneous REQ belongs to a session already started;
+        // a restart above ends the old one first, so its counters restart too.
+        if self.phase == Phase::Idle {
+            self.restart_session_counters();
         }
         self.reset_session_state();
         self.session = Some(session);
@@ -1533,6 +1532,7 @@ impl Link {
             kind: FrameKind::Cfm,
             mode: None,
             bytes,
+            retransmit: false,
         });
     }
 

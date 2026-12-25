@@ -4265,9 +4265,18 @@ mod tests {
             // SAFETY: `l` is a live link and `&mut out` points to a writable `CoppaLinkStats`
             // whose `struct_size` is set.
             assert_eq!(unsafe { coppa_link_stats(l, &mut out) }, COPPA_OK);
+            // Read the Rust-side value through `with_link`, like every other call
+            // that takes a link, instead of dereferencing the raw pointer here.
+            let mut want = None;
             // SAFETY: `l` is a live link from `coppa_link_new`, and no other call on it is in
             // progress, so reading through its lock is sound.
-            let want = unsafe { (*l).inner.lock().unwrap().link.stats() };
+            unsafe {
+                with_link(l, "coppa_link_stats", |inner| {
+                    want = Some(inner.link.stats());
+                    Ok(COPPA_OK)
+                });
+            }
+            let want = want.expect("the link is live");
             let frame = want.last_frame.expect("the link decoded its peer's frames");
             assert_eq!(out.struct_size, 32);
             assert_eq!(out.heard, 1);
