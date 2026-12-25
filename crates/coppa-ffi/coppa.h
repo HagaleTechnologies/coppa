@@ -180,12 +180,13 @@
 #define COPPA_LINK_REASON_LOCAL 1
 
 /**
- * Disconnect reason: the peer sent DISCONNECT.
+ * Disconnect reason: the peer sent DISCONNECT, or called again after restarting.
  */
 #define COPPA_LINK_REASON_REMOTE 2
 
 /**
- * Disconnect reason: the session timed out.
+ * Disconnect reason: nothing was heard from the peer (180 s on an idle link),
+ * or the handshake or session timed out.
  */
 #define COPPA_LINK_REASON_TIMEOUT 3
 
@@ -828,6 +829,10 @@ COPPA_API struct coppa_link_t *coppa_link_new(const struct coppa_link_config_t *
 /**
  * Destroy a link and set `*link` to null. Null or already-null is a no-op.
  *
+ * Destroying a connected link keys nothing. The peer notices when this
+ * station calls it again 30 s or more after the session was established, or
+ * 180 s after it last heard this station.
+ *
  * # Safety
  *
  * `link` must be null or point to a variable holding a pointer from
@@ -837,6 +842,11 @@ COPPA_API void coppa_link_destroy(struct coppa_link_t **link);
 
 /**
  * Accept (`on = true`) or refuse incoming connections while idle.
+ *
+ * A listening link also answers its connected peer when that peer calls
+ * again 30 s or more after the session was established (a restarted app):
+ * the old session ends with [`COPPA_LINK_REASON_REMOTE`], then the link
+ * connects again.
  *
  * # Safety
  *

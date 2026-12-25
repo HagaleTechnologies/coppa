@@ -43,3 +43,4 @@
 - [What keeps full CI coverage intact when splitting optimized tests?](pages/full-ci-tests.md) — Profile checks, no-audio coverage and virtual-time measurement traps.
 - [What will bite you about coppad's channel monitor?](pages/channel-monitor.md) — Receive taps in the dispatch loops, transmit_frames for every MAC site, and the four dashboard tab tests.
 - [What will bite you when testing the library Link against coppad?](pages/library-link-against-coppad.md) — Floor watch, one direction at a time, matching compression and the 180 s idle end.
+- [What will bite you when changing how coppad handles a lost sound card?](pages/audio-device-loss.md) — Shared xrun classifier, placeholder ring, report before stop, the exit backstop and the COP-292 wake rule.

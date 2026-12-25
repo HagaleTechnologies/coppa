@@ -117,6 +117,9 @@ jobs:
             LD_LIBRARY_PATH=target/debug "$dir/$name"
             LD_LIBRARY_PATH=target/debug "$dir/${name}_cpp"
           done
+          # COP-272: the caller restarts without disconnecting and dials again.
+          LD_LIBRARY_PATH=target/debug "$dir/link_loopback" restart
+          LD_LIBRARY_PATH=target/debug "$dir/link_loopback_cpp" restart
       # COP-139: scenario 1, two Python processes hold a link over a socketpair.
       - name: Python binding tests
         run: COPPA_LIB="$PWD/target/debug/libcoppa_ffi.so" python3 -m unittest discover -s bindings/python/tests -v
