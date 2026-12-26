@@ -85,7 +85,7 @@ enum TncPhase {
 /// [`is_idle`](Self::is_idle)), every sample retained
 /// until the audio-out ring accepts it, and PTT released after the frame's
 /// last sample is predicted to have played plus the 50 ms tail, the whole
-/// key-down never exceeding [`MAX_KEY_DOWN`].
+/// key-down never exceeding `MAX_KEY_DOWN`.
 /// Advanced from `run_tnc`'s select loop so receive forwarding and shutdown
 /// stay serviceable while TX is backpressured.
 pub struct TncTx {
@@ -135,7 +135,7 @@ impl TncTx {
 
     /// Frames keyed or queued: the transmitter's share of an AGWPE `y`
     /// reply. The active frame counts until `poll` clears it, which is after
-    /// its PTT tail (clipped to [`MAX_KEY_DOWN`]), or, for a cancelled
+    /// its PTT tail (clipped to `MAX_KEY_DOWN`), or, for a cancelled
     /// frame, after its discard settles.
     pub fn pending_frames(&self) -> usize {
         self.frames.len() + usize::from(self.active.is_some())
