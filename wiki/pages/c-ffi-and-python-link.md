@@ -56,26 +56,20 @@ the next ABI major.
 
 COP-308 took the C ABI from 1.1 to 1.2. Each of these changed with it:
 
-- `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs`, and its four
-  pins in that file's tests: two in `test_abi_version_matches_constants`, and
-  the `#define` line in `test_checked_in_header_declares_version_accessors`
-  and in `test_checked_in_header_documents_abi_and_threads`.
-- `crates/coppa-ffi/cbindgen.toml`: a rename entry for each new struct, or
-  the header keeps the Rust name, and the preamble line that says which calls
-  need the new minor. Then regenerate and commit `coppa.h`.
-- `REQUIRED_ABI` and `ABI_VERSION_MINOR` in `bindings/python/coppa/_ffi.py`,
-  and their two pins in `bindings/python/tests/test_link.py`. Bump
-  `REQUIRED_ABI` in the same commit as the new `_DECLS` entry. `_open`
-  resolves every `_DECLS` name after `check_abi`, so without the bump an
-  older library fails with an `AttributeError` instead of the readable ABI
-  error.
-- The ABI rule in `bindings/python/README.md`.
-- The `for src in` list in `.github/workflows/ci.yml`. CI builds no C file
-  that is not listed there.
+- `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs` and its four test
+  pins (two in `test_abi_version_matches_constants`, the `#define` line in
+  `test_checked_in_header_declares_version_accessors` and
+  `test_checked_in_header_documents_abi_and_threads`).
+- `crates/coppa-ffi/cbindgen.toml`: a rename per new struct and the preamble
+  line naming the calls that need the minor; then regenerate `coppa.h`.
+- `REQUIRED_ABI` and `ABI_VERSION_MINOR` in `bindings/python/coppa/_ffi.py`, their
+  two pins in `bindings/python/tests/test_link.py`, and the README's ABI rule.
+  Bump `REQUIRED_ABI` with the new `_DECLS` entry: `_open` resolves every name
+  after `check_abi`, so an older library otherwise fails with `AttributeError`.
+- The `for src in` list in `.github/workflows/ci.yml`; CI builds no other C file.
 
-`tools/ffi/install.sh` and `tools/ffi/test_install.py` read the minor from
-`coppa.h`, so they need no edit. `bindings/python/tests/test_header_constants.py`
-fails until `_ffi.py` and `coppa.h` agree.
+`tools/ffi/install.sh` and its test read the minor from `coppa.h`;
+`bindings/python/tests/test_header_constants.py` fails until `_ffi.py` agrees.
 
 ## `build.rs` can leave a stale header
 
