@@ -936,6 +936,27 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:9e94b02e5c096a93ad1e21c4999bdfb8a2c44b895db24179584b0ea9cfddceb8",
+      "id": "tnc-key-down-cap",
+      "kind": "gotcha",
+      "links": [
+        "overview"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/tnc-key-down-cap.md",
+      "sources": [
+        "crates/coppa-daemon/src/tnc.rs",
+        "crates/coppa-daemon/src/audio_output.rs",
+        "docs/TNC.md"
+      ],
+      "status": "current",
+      "title": "What will bite you about the packet TNC's key-down cap?",
+      "verified_commit": "716ecdb",
+      "verified_date": "2026-12-25",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:9dbaaaff3bc7512ae0bf49a1c7f17d440c0613cbe0a8d6e4b9eed90b847da0c0",
       "id": "watterson-level-4-gap",
       "kind": "gotcha",

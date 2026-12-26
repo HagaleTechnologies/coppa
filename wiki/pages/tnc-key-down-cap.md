@@ -1,0 +1,39 @@
+---
+id: tnc-key-down-cap
+title: What will bite you about the packet TNC's key-down cap?
+kind: gotcha
+status: current
+maintainer: agent
+sources:
+  - crates/coppa-daemon/src/tnc.rs
+  - crates/coppa-daemon/src/audio_output.rs
+  - docs/TNC.md
+verified:
+  commit: 716ecdb
+  date: 2026-12-25
+links:
+  - overview
+---
+COP-317 caps every TNC key-down at 30 s (`MAX_KEY_DOWN`) and drops host frames
+over 1024 bytes (`MAX_HOST_FRAME_LEN`) in `crates/coppa-daemon/src/tnc.rs`.
+Four things about how those caps are wired:
+
+- `PlayoutWatch::poll` checks `played >= target` **before** its watchdog, so a
+  frame whose last sample lands exactly at the 30 s mark reports `Played` and
+  is never cut. The tail entered on completion is clipped to the key-down
+  deadline both arms carry (`TncPhase::Playing`/`Nominal` hold it), so PTT
+  releases at the mark, not 50 ms later. Only a frame still short of its
+  target at 30 s takes `Failed(Watchdog)`. A test that asserts a cut needs a
+  frame longer than 30 s of playout, not merely 30 s long.
+- The no-output-device path never touches `PlayoutWatch`: `TncPhase::Nominal`
+  carries its own `until` and `cut` (nominal duration capped at
+  `MAX_KEY_DOWN`). A cap changed in one arm does not cap the other; both arms
+  log the same `TNC key-down reached the 30 s limit` ERROR line.
+- The 1024-byte check lives in `HostTx::accept` only. `Digipeater::submit`
+  deliberately bypasses it (repeats are bounded by the 30 s cap; a follow-up
+  ticket covers the length check), so do not move the check into
+  `TxMode::encode` and assume the digipeater path is covered.
+- `MAX_KISS_FRAME_LEN` (64 KiB, closes the connection) in
+  `coppa-host/src/kiss.rs` is a different limit shared with the OFDM datagram
+  port, which has its own per-level size limit. Do not lower it to 1024 to
+  "fix" the key-down problem.

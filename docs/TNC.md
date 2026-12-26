@@ -26,7 +26,9 @@ What it does:
   The KISS client builds complete AX.25 frames without FCS; digipeating
   inspects only their address fields.
 - `--il2p` selects maximum-FEC IL2P transmission with up to 1023 information bytes
-  for losslessly representable two-address UI frames. Other frames use transparent
+  for losslessly representable two-address UI frames (the codec's own limit: the
+  1024-byte host frame cap in [Channel access](#channel-access) holds KISS and AGWPE
+  submission to 1008 information bytes on that frame shape). Other frames use transparent
   encapsulation with a 1023-byte limit on the entire AX.25 frame.
   `--il2p` and `--fx25` are mutually exclusive.
 - Modulates and demodulates Bell 202 (1200 Hz mark, 2200 Hz space) or G3RUH 9600 at 48 kHz.
@@ -41,6 +43,10 @@ What it does not do:
   a future link layer; UI-View interoperability has not been verified.
 - Only KISS port 0 carries data. A data frame addressed to any other KISS port is dropped.
 - No beaconing and no configuration file.
+- A host frame longer than 1024 bytes is never transmitted. It is dropped before PTT with one
+  warning that names its length and the limit (COP-317); see [Channel access](#channel-access).
+- PTT stays keyed for at most 30 s per frame. A frame still playing at 30 s is cut mid-frame
+  and PTT released (COP-317); see [Channel access](#channel-access).
 - `--vox` keys nothing. It behaves like no PTT, so the radio's own VOX has to key it.
 - IL2P is 1200 baud only.
 - Ordinary AX.25 uses FCS validation. IL2P uses Reed-Solomon correction and has no
@@ -102,6 +108,18 @@ The rules:
 - **One frame at a time.** Each frame runs the procedure and keys PTT on its own.
 - **60 s limit.** A frame that has not keyed 60 s after the TNC took it is dropped with one
   warning, PTT is never keyed for it, and the next queued frame starts its own 60 s.
+- **1024-byte limit.** A host frame longer than 1024 bytes is dropped with one warning that
+  names its length, and PTT is never keyed for it. The 1024 counts the whole AX.25 frame
+  without FCS, matching the AGWPE body limit, so a two-address type-1 UI frame carries at
+  most 1008 information bytes through a host port; IL2P's 1023 figures are the codec's own
+  limits, not this one.
+- **30 s key-down limit.** PTT stays keyed for at most 30 s per frame, counting playback,
+  the PTT tail and digipeater repeats. A frame still keyed at 30 s is cut and the rest
+  dropped; one that finishes playing exactly at the deadline releases PTT then, with no
+  tail. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
+  real-time playback a legal frame never reaches the limit. What it cuts is a frame the
+  1024-byte check never saw, and an accepted frame whose playback is still going at 30 s,
+  for example on an output making slower than real-time progress.
 - **TXDELAY sets the lead-in.** The lead-in is `max(1, round(TXDELAY x 10 ms x baud / 8))`
   HDLC flags: 1.5 flags per unit at 1200 baud and 12 at 9600 baud. TXDELAY 30 gives 45 flags
   (300 ms) at 1200 baud and 360 flags (300 ms) at 9600 baud. IL2P uses the same count of
@@ -113,7 +131,7 @@ The rules:
   KISS values.
 - **Digipeater repeats are unchanged.** They keep the fixed 36-flag lead-in (240 ms at 1200
   baud, 30 ms at 9600 baud) and their existing 5 s wait for a clear channel, with no
-  persistence draw.
+  persistence draw. The 30 s key-down limit applies to repeats too.
 - **Other commands.** Commands on other KISS ports (type byte `0x11`, `0x21`, ...) are ignored,
   as data on those ports is. Command 4 (TXtail, obsolete in the KISS specification) and `0xFF`
   are ignored. A command with no parameter byte sets the value 0.
@@ -123,6 +141,8 @@ The log lines a packet user will look for:
 ```text
 INFO coppa_host::kiss: KISS TXDELAY changed peer=127.0.0.1:40122 value=30 ms=300
 WARN coppa_daemon::tnc::channel_access: TNC dropped a host frame after waiting 60 s for the channel busy=true
+WARN coppa_daemon::tnc: TNC host frame is longer than 1024 bytes; dropped before PTT bytes=60000 max_bytes=1024
+ERROR coppa_daemon::tnc: TNC key-down reached the 30 s limit; rest of frame dropped, PTT released limit_s=30 discarded=406528
 ```
 
 A `KISS ... changed` line prints only when a command changes the stored value, so a host that
