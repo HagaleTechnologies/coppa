@@ -874,7 +874,7 @@ vara_data_port = 8301
 websocket_enabled = true
 websocket_bind_address = "0.0.0.0"
 websocket_port = 8400
-websocket_token = "replace-with-generated-station-token"
+websocket_token = "paste the output of openssl rand -hex 32 here"
 websocket_allowed_origins = ["http://coppad.local:8400"]
 mdns_enabled = true
 ```
@@ -1266,8 +1266,11 @@ openssl rand -hex 32
 ```toml
 [host]
 websocket_enabled = true
-websocket_token = "3f9c0e5b7a2d4c1e8f6a0b9d2c7e4a1f5b8d0c3e6a9f2b5d8c1e4a7f0b3d6c9e"
+websocket_token = "paste the output of openssl rand -hex 32 here"
 ```
+
+Replace the placeholder with your own value. coppad refuses to start with the
+placeholder, and with the token an earlier version of this guide printed here.
 
 Make the config file readable only by the account `coppad` runs as
 (`chmod 600`). `coppad --check` does not check the token; starting the daemon
