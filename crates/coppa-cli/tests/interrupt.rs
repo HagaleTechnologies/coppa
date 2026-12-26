@@ -182,3 +182,19 @@ fn second_sigint_forces_exit_130() {
         "{err}"
     );
 }
+
+#[test]
+fn sighup_then_sigint_forces_exit_130() {
+    let scratch = Scratch::new();
+    let capture = spawn(&scratch, &["rx", "-"], Vec::new(), false);
+    let err = wait_for(&capture.stderr, "Reading raw s16le audio");
+    signal(&capture.child, "HUP");
+    std::thread::sleep(Duration::from_millis(200));
+    signal(&capture.child, "INT");
+    let (code, out, err) = finish(capture, Vec::new(), err);
+    assert_eq!(code, Some(130), "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        err.contains("Interrupted again; exiting without cleanup."),
+        "{err}"
+    );
+}

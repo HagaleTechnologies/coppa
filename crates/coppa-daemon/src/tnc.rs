@@ -1122,17 +1122,22 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
     let mut tx_tick = tokio::time::interval(PROGRESS_TICK);
     tx_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // COP-31: SIGTERM (`systemctl stop`, `kill`) shuts down like Ctrl-C.
-    // `select!` branches cannot carry `#[cfg]`, so the platform difference
-    // lives in this future: it resolves on SIGTERM on Unix and never
-    // elsewhere.
+    // COP-31/COP-320: SIGTERM and SIGHUP shut down like Ctrl-C. The
+    // platform-specific future keeps the select arm available on Windows.
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let terminate = async move {
         #[cfg(unix)]
-        sigterm.recv().await;
+        {
+            tokio::select! {
+                _ = sigterm.recv() => "SIGTERM",
+                _ = sighup.recv() => "SIGHUP",
+            }
+        }
         #[cfg(not(unix))]
-        std::future::pending::<()>().await;
+        std::future::pending::<&'static str>().await
     };
     tokio::pin!(terminate);
 
@@ -1207,9 +1212,9 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 break;
             }
 
-            // SIGTERM: the same graceful shutdown (COP-31)
-            _ = &mut terminate => {
-                tracing::info!("TNC shutting down (SIGTERM)");
+            // SIGTERM or SIGHUP: the same graceful shutdown (COP-31/COP-320)
+            signal_name = &mut terminate => {
+                tracing::info!("TNC shutting down ({signal_name})");
                 shut_down_tnc(&shutdown, &tnc_tx, ptt.as_mut());
                 break;
             }
@@ -1289,7 +1294,7 @@ async fn stop_started_workers(shutdown: &AtomicBool, workers: Vec<tokio::task::J
 }
 
 /// Stop the TNC: tell the audio threads to stop and, if a frame is keyed or
-/// queued, release PTT. Shared by `run_tnc`'s Ctrl-C and SIGTERM branches so
+/// queued, release PTT. Shared by `run_tnc`'s Ctrl-C, SIGTERM and SIGHUP branches so
 /// the two cannot drift.
 fn shut_down_tnc(shutdown: &AtomicBool, tnc_tx: &TncTx, ptt: &mut dyn PttControl) {
     shutdown.store(true, Ordering::Release);

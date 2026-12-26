@@ -20,7 +20,7 @@ User-facing behaviour is in [Getting started](../../docs/tutorials/getting-start
 
 - stdout is data only: decoded frames, `--json`, `--raw`, raw PCM and the `profiles`/`devices`/`doctor`/`loopback`/`completions`/`man` reports. Status lines go to stderr. `#![cfg_attr(not(test), deny(clippy::print_stdout))]` in `main.rs` enforces it, so write stdout through `emit`/`emit_raw`/`write_json`, never `println!`.
 - A closed stdout pipe is a quiet exit 0. `stdout_error` turns a broken pipe on a stdout write (`emit`, `emit_raw`, the raw PCM sink) into `StdoutClosed`, and `main` exits 0 on that type only. A broken pipe on any other stream (a rigctld or TNC socket) stays an error. Keep the `io::Error` as an error source (`.context(..)`, not `anyhow!("{e}")`) or `is_broken_pipe` cannot see it.
-- Interrupted `rx` exits 0, or 1 on a decode failure. Interrupted live `tx`/`tune` exits 130 after releasing PTT. A second Ctrl-C exits 130 with no cleanup. The handler is installed only by `cmd_rx` and `transmit_live`.
+- Interrupted `rx` exits 0, or 1 on a decode failure. Interrupted live `tx`/`tune` releases PTT and exits 130, or 1 if cleanup fails. SIGHUP from a terminal hang-up follows the same stop path. A second signal exits 130 with no cleanup. The handler is installed only by `cmd_rx` and `transmit_live`.
 - The COP-73 tutorial guard in `ci.yml` captures `2>&1`. Without it, it would pass vacuously once status left stdout.
 - COP-51's library-diagnostic test now uses `RawPcmReader`'s truncated-sample `WARN`. `WavSink` no longer logs a second error after a failed `stop()`.
 - `clap_complete` lists hidden subcommands, so `completion_command()` drops them before generating.

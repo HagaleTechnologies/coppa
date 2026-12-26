@@ -1,4 +1,4 @@
-//! Ctrl-C and SIGTERM for `coppa rx` (COP-86, H-076): the first signal sets a
+//! Ctrl-C, SIGTERM and SIGHUP for `coppa rx` (COP-86, H-076): the first signal sets a
 //! flag the decode loop polls, so the trailing flush, `source.stop()` and the
 //! summary still run; a second one exits at once with status 130, so an
 //! operator is never stuck behind a stalled device or stdin producer.
@@ -19,7 +19,7 @@ use std::sync::Arc;
 /// Printed when a second signal arrives before the first was handled.
 const INTERRUPTED_AGAIN: &str = "Interrupted again; exiting without cleanup.";
 
-/// A process-wide "stop now" flag set by SIGINT or SIGTERM (Ctrl-C on Windows).
+/// A process-wide "stop now" flag set by SIGINT, SIGTERM or SIGHUP (Ctrl-C on Windows).
 #[derive(Debug)]
 pub(crate) struct Interrupt {
     flag: Arc<AtomicBool>,
@@ -99,9 +99,14 @@ fn on_signal(flag: &AtomicBool) {
 #[cfg(unix)]
 async fn listen(flag: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<std::io::Result<()>>) {
     use tokio::signal::unix::{signal, SignalKind};
-    let registered = signal(SignalKind::interrupt())
-        .and_then(|interrupt| Ok((interrupt, signal(SignalKind::terminate())?)));
-    let (mut interrupt, mut terminate) = match registered {
+    let registered = signal(SignalKind::interrupt()).and_then(|interrupt| {
+        Ok((
+            interrupt,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+        ))
+    });
+    let (mut interrupt, mut terminate, mut hangup) = match registered {
         Ok(streams) => streams,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -113,6 +118,7 @@ async fn listen(flag: Arc<AtomicBool>, ready: std::sync::mpsc::Sender<std::io::R
         tokio::select! {
             _ = interrupt.recv() => on_signal(&flag),
             _ = terminate.recv() => on_signal(&flag),
+            _ = hangup.recv() => on_signal(&flag),
         }
     }
 }
