@@ -241,6 +241,13 @@ and restart.
 | The same, with serial PTT | The operating system, which drops DTR/RTS when it closes the port. This has not been checked on real hardware. |
 | Restart after any of the above | coppad releases PTT at startup (rigctld `T 0`, the serial/GPIO line set to its RX level, or the CM108 report written). If that fails, it logs `Could not release PTT at startup; ...`, keeps running, and logs `Daemon running degraded` with `PTT release at startup failed: ...` in place of `Daemon ready`. |
 
+coppad refuses to start, and refuses a reload, if `[radio] max_tx_duration_s`
+is outside 1-3600 or if `ptt_pre_delay_ms` plus `ptt_tail_delay_ms` is not
+less than `max_tx_duration_s` x 1000 (COP-321). A frame that joins a keyed
+transmission near its limit has its pre-delay cut at the limit: coppad logs
+`PTT pre-delay exceeds what is left of max TX; capping it` and cancels the
+frame there. `coppa tx` and `coppa tune` do not apply this rule.
+
 The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM and
 Ctrl-C.
 
@@ -361,8 +368,8 @@ key until a restart:
 
 | Key | When it takes effect |
 |---|---|
-| `[radio] ptt_pre_delay_ms`, `ptt_tail_delay_ms` | the next transmission. A connected session keeps the ARQ timeout it computed from them when it started. |
-| `[radio] max_tx_duration_s` | the next transmission, and the 500 ms PTT backstop at once |
+| `[radio] ptt_pre_delay_ms`, `ptt_tail_delay_ms` | the next transmission. A connected session keeps the ARQ timeout it computed from them when it started. Together they must be less than `max_tx_duration_s` x 1000; a reload that breaks this is refused. |
+| `[radio] max_tx_duration_s` | the next transmission, and the 500 ms PTT backstop at once. Must be 1-3600; a reload outside that range is refused. |
 | `[radio] turnaround_ms` | the next key-up. A connected session keeps the ARQ timeout it computed when it started. The startup warning about turnaround and tail delay is re-checked. |
 | `[radio] host_rig_control` | the next `FREQ`/`MODE` set from a host |
 | `[station_id] busy_hold_ms`, `id_interval_secs`, `beacon_interval_secs`, `cwid_wpm` | their next use |
@@ -1737,7 +1744,7 @@ part, including its 7-unit lead-in:
 | `N1CALL/P` | 108 | 6.48 s | 12.96 s |
 | `00000000` (longest 8-character call) | 180 | 10.80 s | 21.60 s |
 
-`[radio] max_tx_duration_s` (default 30) cuts any transmission that runs
+`[radio] max_tx_duration_s` (default 30, 1-3600) cuts any transmission that runs
 longer. If the DISCONNECT frame plus the CW ID would not fit inside
 `max_tx_duration_s` less a 2 s margin, coppad sends the frame alone and
 logs a warning:

@@ -40,8 +40,10 @@ a real bug — breaking them will reintroduce that bug.
   drain with a sleep. The same rule now covers the PTT pre-delay and every
   transmit encode: COP-258 moved the encodes onto blocking jobs and made the
   pre-delay a draining wait for the same reason (see the COP-258 entry in
-  `docs/LIMITATIONS.md`). See `docs/OPERATING.md` and
-  `docs/testing/cable-loop-turnaround.md`.
+  `docs/LIMITATIONS.md`). COP-321 caps the pre-delay at the keyed
+  interval's `max_tx_duration_s` deadline, like the tail; it stays a draining
+  wait (rule: `docs/OPERATING.md`, "PTT safety when coppad stops"). See
+  `docs/OPERATING.md` and `docs/testing/cable-loop-turnaround.md`.
 - **The first transmission after startup identifies (COP-61).**
   `last_id_time` is `None` until the first ID, and `id_due` treats `None` as
   due. Seeding it with `Instant::now()` sent every transmission in the first
