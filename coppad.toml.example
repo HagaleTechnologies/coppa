@@ -115,13 +115,16 @@ turnaround_ms = 500
 # kiss_port = 8100
 
 # What a host application sends and receives on each port: docs/HOST-API.md.
-# Address all host servers (VARA-style TCP, WebSocket) bind to.
+# Address the host servers bind to: the VARA-style, ARDOP and KISS ports
+# always, and the WebSocket port unless websocket_bind_address (below) is set.
 # Default "127.0.0.1" restricts access to this machine only.
 # WARNING: setting this to "0.0.0.0" (or any non-loopback address) exposes the
-# VARA-style ports, which have NO authentication, to the network. Anyone who can
-# reach this host could key your transmitter. The WebSocket port needs
-# websocket_token (below), but over plain ws:// the token crosses the network
-# in clear text. Only change this on a trusted, firewalled network.
+# VARA-style, ARDOP and KISS ports, which have NO authentication, to the
+# network. Anyone who can reach this host could key your transmitter. The
+# WebSocket port needs websocket_token (below), but over plain ws:// the token
+# crosses the network in clear text. Only change this on a trusted, firewalled
+# network. To reach the dashboard from a phone, leave this on loopback and set
+# websocket_bind_address instead.
 bind_address = "127.0.0.1"
 # VARA-style TCP control interface (not RF/waveform-compatible with VARA)
 vara_enabled = false
@@ -147,6 +150,14 @@ vara_data_port = 8301
 #   openssl rand -hex 32
 # and keep this file readable only by the account coppad runs as.
 websocket_enabled = false
+# Address for the WebSocket port alone (COP-303), in the same syntax as
+# bind_address. Unset (the default), WebSocket uses bind_address. Set it to
+# "0.0.0.0" or this host's LAN address to reach the dashboard from a phone or
+# tablet while the VARA-style, ARDOP and KISS ports stay on bind_address. Only
+# on a trusted, firewalled network: over plain ws:// the token crosses the LAN
+# in clear text. Restart-only: a SIGHUP reload keeps the running address. It
+# does not apply to `coppad --tnc` or `coppa tnc`, which have no WebSocket port.
+# websocket_bind_address = "0.0.0.0"
 websocket_port = 8400
 # websocket_token = "paste the output of openssl rand -hex 32 here"
 # Browser pages allowed to connect, as exact origins: scheme://host[:port].
@@ -168,8 +179,10 @@ websocket_port = 8400
 # page at / and the health check at /health). Phones, tablets, macOS, Windows
 # and browsers resolve .local names themselves; a Linux client needs nss-mdns
 # (Avahi). Needs a coppad built with --features mdns, websocket_enabled = true,
-# and a bind_address other hosts can reach (for example "0.0.0.0"; read the
-# bind_address warning above first). Uses UDP port 5353. A page opened at
+# and a WebSocket address other hosts can reach: websocket_bind_address =
+# "0.0.0.0" with bind_address left on "127.0.0.1" (read the warnings above
+# first). A legacy bind_address = "0.0.0.0" with no websocket_bind_address also
+# works, but exposes every enabled port. Uses UDP port 5353. A page opened at
 # http://coppad.local:8400/ needs "http://coppad.local:8400" in
 # websocket_allowed_origins.
 mdns_enabled = false

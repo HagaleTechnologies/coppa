@@ -410,7 +410,9 @@ impl std::fmt::Debug for SecretToken {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HostConfig {
-    /// Address all host servers bind to. Defaults to "127.0.0.1" (loopback only).
+    /// Address the host servers bind to. Defaults to "127.0.0.1" (loopback only).
+    /// The VARA-style, ARDOP and OFDM KISS ports always use it; the WebSocket
+    /// listener uses it unless `websocket_bind_address` is set.
     ///
     /// WARNING: binding to a non-loopback address (e.g. "0.0.0.0") exposes the
     /// VARA-style, ARDOP and KISS ports, which have no authentication and can key a
@@ -418,6 +420,13 @@ pub struct HostConfig {
     /// `websocket_token`, but over `ws://` the token crosses the network in
     /// clear text. Only change this on a trusted, firewalled network.
     pub bind_address: String,
+    /// COP-303: address for the WebSocket listener alone (the operator page,
+    /// `/ws` and `/health`), in the same syntax as `bind_address`. Unset (the
+    /// default), the listener uses `bind_address`. Setting it, for example to
+    /// "0.0.0.0", lets a phone on the LAN reach the dashboard while the
+    /// unauthenticated host-program ports stay on `bind_address`. The token
+    /// still crosses the network in clear text over `ws://`. Restart-only.
+    pub websocket_bind_address: Option<String>,
     /// Enable VARA-style TCP control interface (not RF/waveform-compatible with VARA).
     pub vara_enabled: bool,
     /// VARA command port.
@@ -458,7 +467,8 @@ pub struct HostConfig {
     /// `coppad.local`, with one `_coppa._tcp` service for the WebSocket port
     /// (the operator page at `/` and the health check at `/health`), and
     /// nothing else. Needs a build with the `mdns` feature,
-    /// `websocket_enabled = true`, and a `bind_address` other hosts can reach.
+    /// `websocket_enabled = true`, and a WebSocket bind address
+    /// (`websocket_bind_address`, else `bind_address`) other hosts can reach.
     pub mdns_enabled: bool,
     /// Allow data-port and WebSocket host data to transmit without an established
     /// session. Off by default; intended for sessionless bench rigs. Enabling it
@@ -828,10 +838,23 @@ impl Default for RadioConfig {
     }
 }
 
+impl HostConfig {
+    /// COP-303: the config key the WebSocket listener's address comes from,
+    /// and that address: `websocket_bind_address` when it is set, else the
+    /// shared `bind_address`.
+    pub fn websocket_bind_setting(&self) -> (&'static str, &str) {
+        match &self.websocket_bind_address {
+            Some(address) => ("websocket_bind_address", address),
+            None => ("bind_address", &self.bind_address),
+        }
+    }
+}
+
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
             bind_address: "127.0.0.1".to_string(),
+            websocket_bind_address: None,
             vara_enabled: false,
             vara_command_port: 8300,
             vara_data_port: 8301,
@@ -1447,9 +1470,11 @@ impl DaemonConfig {
 
     /// COP-140: `[host] mdns_enabled = true` needs a build with the `mdns`
     /// feature (`built`), the WebSocket listener it advertises, and a
-    /// `bind_address` other hosts can reach. A host name such as `localhost`
-    /// passes here; run mode checks the address it binds to as well. Checked
-    /// by run mode before any hardware is touched; `--check` does not call it.
+    /// WebSocket bind address other hosts can reach (COP-303:
+    /// `websocket_bind_address` when set, else `bind_address`). A host name
+    /// such as `localhost` passes here; run mode checks the address it binds
+    /// to as well. Checked by run mode before any hardware is touched;
+    /// `--check` does not call it.
     pub fn check_mdns(&self, built: bool) -> Result<(), String> {
         let host = &self.host;
         if !host.mdns_enabled {
@@ -1470,14 +1495,12 @@ impl DaemonConfig {
                     .to_string(),
             );
         }
-        let literal = host
-            .bind_address
-            .trim_start_matches('[')
-            .trim_end_matches(']');
+        let (key, address) = host.websocket_bind_setting();
+        let literal = address.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
             let bound = std::net::SocketAddr::new(ip, host.websocket_port);
             if crate::mdns::advertisement(bound).is_err() {
-                return Err(crate::mdns::unreachable_bind_address(&host.bind_address));
+                return Err(crate::mdns::unreachable_bind_address(key, address));
             }
         }
         Ok(())
@@ -2638,18 +2661,20 @@ beacon_interval_secs = 600
 
     #[test]
     fn check_mdns_refuses_a_loopback_bind_address() {
-        for bind in ["127.0.0.1", "127.0.0.2", "::1", "[::1]"] {
+        // No websocket_bind_address: WebSocket inherits bind_address.
+        for bind in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "::ffff:127.0.0.1"] {
             assert_eq!(
                 mdns_config(bind).check_mdns(true),
-                Err(crate::mdns::unreachable_bind_address(bind)),
+                Err(crate::mdns::unreachable_bind_address("bind_address", bind)),
                 "{bind}"
             );
         }
         let err = mdns_config("127.0.0.1").check_mdns(true).unwrap_err();
         assert!(
             err.starts_with(
-                "[host] mdns_enabled = true needs a bind_address other hosts can reach, but \
-                 bind_address = \"127.0.0.1\" is loopback, so coppad.local would send"
+                "[host] mdns_enabled = true needs a WebSocket bind address other hosts can \
+                 reach, but bind_address = \"127.0.0.1\" is loopback. Set \
+                 websocket_bind_address = \"0.0.0.0\""
             ),
             "{err}"
         );
@@ -2658,6 +2683,143 @@ beacon_interval_secs = 600
         }
         // A host name: the bound-address check in run mode decides it.
         assert_eq!(mdns_config("localhost").check_mdns(true), Ok(()));
+    }
+
+    /// COP-303 (AC9): mDNS judges the WebSocket listener's own address, so
+    /// the shared address can stay on loopback, and a loopback override is
+    /// refused whatever the shared address is.
+    #[test]
+    fn check_mdns_uses_the_websocket_bind_address() {
+        let mut lan = mdns_config("127.0.0.1");
+        lan.host.websocket_bind_address = Some("0.0.0.0".to_string());
+        assert_eq!(lan.check_mdns(true), Ok(()));
+        for override_address in ["[::]", "192.168.1.20"] {
+            lan.host.websocket_bind_address = Some(override_address.to_string());
+            assert_eq!(lan.check_mdns(true), Ok(()), "{override_address}");
+        }
+
+        for bind in ["0.0.0.0", "[::]", "192.168.1.20"] {
+            for override_address in ["127.0.0.1", "[::1]", "::ffff:127.0.0.1"] {
+                let mut config = mdns_config(bind);
+                config.host.websocket_bind_address = Some(override_address.to_string());
+                assert_eq!(
+                    config.check_mdns(true),
+                    Err(crate::mdns::unreachable_bind_address(
+                        "websocket_bind_address",
+                        override_address
+                    )),
+                    "{bind} / {override_address}"
+                );
+            }
+        }
+        let mut config = mdns_config("0.0.0.0");
+        config.host.websocket_bind_address = Some("127.0.0.1".to_string());
+        assert_eq!(
+            config.check_mdns(true).unwrap_err(),
+            "[host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, \
+             but websocket_bind_address = \"127.0.0.1\" is loopback. Set \
+             websocket_bind_address = \"0.0.0.0\" or this host's LAN address on a trusted, \
+             firewalled network"
+        );
+        // A host-name override is left to the bound-address check, as before.
+        config.host.websocket_bind_address = Some("localhost".to_string());
+        assert_eq!(config.check_mdns(true), Ok(()));
+    }
+
+    /// COP-303 (AC1): an explicit `websocket_bind_address` wins over the
+    /// shared `bind_address` and survives a print-and-parse round trip.
+    #[test]
+    fn websocket_bind_address_overrides_the_shared_address() {
+        let parsed: DaemonConfig = toml::from_str(
+            "[host]\nbind_address = \"127.0.0.1\"\nwebsocket_bind_address = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.host.bind_address, "127.0.0.1");
+        assert_eq!(
+            parsed.host.websocket_bind_address.as_deref(),
+            Some("0.0.0.0")
+        );
+        assert_eq!(
+            parsed.host.websocket_bind_setting(),
+            ("websocket_bind_address", "0.0.0.0")
+        );
+
+        let printed = toml::to_string(&parsed).unwrap();
+        assert!(
+            printed.contains("websocket_bind_address = \"0.0.0.0\""),
+            "{printed}"
+        );
+        let reparsed: DaemonConfig = toml::from_str(&printed).unwrap();
+        assert_eq!(
+            reparsed.host.websocket_bind_setting(),
+            ("websocket_bind_address", "0.0.0.0")
+        );
+        assert_eq!(reparsed.host.bind_address, "127.0.0.1");
+
+        // Bracketed IPv6 keeps the shared key's syntax.
+        let ipv6: DaemonConfig =
+            toml::from_str("[host]\nwebsocket_bind_address = \"[::]\"\n").unwrap();
+        assert_eq!(
+            ipv6.host.websocket_bind_setting(),
+            ("websocket_bind_address", "[::]")
+        );
+        // Still strict: a misspelled key is refused, naming it.
+        let err = toml::from_str::<DaemonConfig>("[host]\nwebsocket_bind_addr = \"0.0.0.0\"\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("websocket_bind_addr"), "{err}");
+    }
+
+    /// COP-303 (AC2): a legacy config with only `bind_address` gives that
+    /// address to WebSocket too, and the default omits the optional key and
+    /// keeps WebSocket on loopback.
+    #[test]
+    fn websocket_bind_address_inherits_the_shared_address() {
+        let legacy: DaemonConfig = toml::from_str("[host]\nbind_address = \"0.0.0.0\"\n").unwrap();
+        assert_eq!(legacy.host.websocket_bind_address, None);
+        assert_eq!(
+            legacy.host.websocket_bind_setting(),
+            ("bind_address", "0.0.0.0")
+        );
+
+        let default = DaemonConfig::default();
+        assert_eq!(default.host.websocket_bind_address, None);
+        assert_eq!(
+            default.host.websocket_bind_setting(),
+            ("bind_address", "127.0.0.1")
+        );
+        let printed = toml::to_string(&default).unwrap();
+        assert!(!printed.contains("websocket_bind_address"), "{printed}");
+        assert!(
+            printed.contains("bind_address = \"127.0.0.1\""),
+            "{printed}"
+        );
+    }
+
+    /// COP-303 (AC3): a reload keeps the running WebSocket address and lists
+    /// an override change as restart-only.
+    #[test]
+    fn websocket_bind_address_is_restart_only() {
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.host.websocket_bind_address = Some("0.0.0.0".to_string());
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(plan.restart_required, ["[host] websocket_bind_address"]);
+        assert_eq!(plan.effective.host.websocket_bind_address, None);
+        assert_eq!(
+            plan.effective.host.websocket_bind_setting(),
+            ("bind_address", "127.0.0.1")
+        );
+        assert!(!RELOADABLE_KEYS.contains(&("host", "websocket_bind_address")));
+
+        // Removing a running override is restart-only as well.
+        let plan = plan_reload(&file, &running).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(plan.restart_required, ["[host] websocket_bind_address"]);
+        assert_eq!(
+            plan.effective.host.websocket_bind_address.as_deref(),
+            Some("0.0.0.0")
+        );
     }
 
     #[test]
@@ -2808,6 +2970,36 @@ beacon_interval_secs = 600
             origins_line,
             "no commented websocket_allowed_origins line in [host]"
         );
+
+        // COP-303: the WebSocket-only address is documented in [host] as an
+        // opt-in, commented out, so the example keeps every listener on
+        // bind_address.
+        let mut table = String::new();
+        let mut address_line = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start_matches('#').trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains(' ') {
+                table = trimmed.to_string();
+            }
+            if trimmed.starts_with("websocket_bind_address = ") {
+                assert!(
+                    line.trim_start().starts_with('#'),
+                    "websocket_bind_address must stay commented out: {line:?}"
+                );
+                assert_eq!(
+                    table, "[host]",
+                    "websocket_bind_address outside [host]: {line:?}"
+                );
+                address_line = true;
+            }
+        }
+        assert!(
+            address_line,
+            "no commented websocket_bind_address line in [host]"
+        );
+        let example: DaemonConfig = toml::from_str(&text).unwrap();
+        assert_eq!(example.host.websocket_bind_address, None);
+        assert_eq!(example.host.bind_address, "127.0.0.1");
         assert!(text.contains("openssl rand -hex 32"));
 
         let config: DaemonConfig = toml::from_str(&text).unwrap();

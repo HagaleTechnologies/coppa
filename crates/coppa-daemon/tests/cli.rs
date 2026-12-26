@@ -1220,6 +1220,8 @@ fn a_taken_vara_data_port_is_a_startup_error() {
     );
 }
 
+/// COP-32, and COP-303 (AC10): the bind error names the `[host]` key the
+/// WebSocket address came from, inherited or overridden, and the port key.
 #[cfg(feature = "websocket")]
 #[test]
 fn a_taken_websocket_port_is_a_startup_error() {
@@ -1230,8 +1232,25 @@ fn a_taken_websocket_port_is_a_startup_error() {
             "[host]\nwebsocket_enabled = true\nwebsocket_port = {port}\n\
              websocket_token = \"{WS_TOKEN}\"\n"
         ),
-        &format!("failed to bind the WebSocket port to 127.0.0.1:{port}"),
+        &format!(
+            "failed to bind the WebSocket port to 127.0.0.1:{port} \
+             ([host] bind_address, websocket_port)"
+        ),
     );
+    // A loopback override under a wildcard shared address binds (and
+    // fails on) the override alone.
+    run_startup_error(
+        &format!(
+            "[host]\nbind_address = \"0.0.0.0\"\nwebsocket_bind_address = \"127.0.0.1\"\n\
+             websocket_enabled = true\nwebsocket_port = {port}\n\
+             websocket_token = \"{WS_TOKEN}\"\n"
+        ),
+        &format!(
+            "failed to bind the WebSocket port to 127.0.0.1:{port} \
+             ([host] websocket_bind_address, websocket_port)"
+        ),
+    );
+    drop(taken);
 }
 
 // --- WebSocket access (COP-53) ----------------------------------------------
@@ -1270,18 +1289,25 @@ fn an_invalid_websocket_origin_is_a_startup_error() {
     );
 }
 
-/// Send one WebSocket upgrade request for `target` with the given extra
-/// header lines, and return the response's status line.
+/// Send one WebSocket upgrade request for `target` over TCP to `addr`, with
+/// `Host: {host}` and the given extra header lines, and return the
+/// response's status line. COP-303: the connect address and the HTTP Host
+/// are separate, so a test can reach a discovered IP as `coppad.local`.
 #[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
-fn upgrade_status(port: u16, target: &str, headers: &[String]) -> String {
+fn upgrade_status(
+    addr: impl std::net::ToSocketAddrs,
+    host: &str,
+    target: &str,
+    headers: &[String],
+) -> String {
     use std::io::{BufRead, BufReader, Write};
 
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect");
     stream
         .set_read_timeout(Some(DEADLINE))
         .expect("set read timeout");
     let mut request = format!(
-        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\n\
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n\
          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
     );
@@ -1338,7 +1364,12 @@ fn websocket_handshake_requires_an_allowed_origin_and_the_token() {
         ),
     ];
     for (target, headers, expected) in &cases {
-        let status = upgrade_status(port, target, headers);
+        let status = upgrade_status(
+            ("127.0.0.1", port),
+            &format!("127.0.0.1:{port}"),
+            target,
+            headers,
+        );
         assert!(
             status.starts_with(expected),
             "{headers:?}: expected {expected}, got {status:?}"
@@ -1806,24 +1837,106 @@ fn a_degraded_daemon_reports_degraded_health() {
     kill_without_leaking_the_token(&mut daemon);
 }
 
+/// The value of `key=` in a startup summary line, up to the next space.
+#[cfg(not(feature = "cpal-backend"))]
+fn summary_field<'a>(line: &'a str, key: &str) -> &'a str {
+    let marker = format!(" {key}=");
+    let at = line
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no {key} in {line:?}"));
+    line[at + marker.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+}
+
+/// The port of a `127.0.0.1:N` summary field, after checking it is loopback.
+#[cfg(all(feature = "mdns", not(feature = "cpal-backend")))]
+fn loopback_port(line: &str, key: &str) -> u16 {
+    let value = summary_field(line, key);
+    value
+        .strip_prefix("127.0.0.1:")
+        .unwrap_or_else(|| panic!("{key} is not on loopback: {line}"))
+        .parse()
+        .unwrap_or_else(|_| panic!("{key} has no port: {line}"))
+}
+
 /// COP-140, scenario "The daemon can be found", through the real binary: a
 /// client on the network browses for `_coppa._tcp`, resolves `coppad.local`
 /// to an address other hosts can use, and reads `/health` there. The client
 /// is `mdns-sd` itself, because glibc resolves `.local` only with nss-mdns.
+///
+/// COP-303: this is the phone recipe. `websocket_bind_address = "0.0.0.0"`
+/// puts the dashboard on the LAN while `bind_address` keeps the VARA-style
+/// ports (and ARDOP and OFDM KISS, when built) on loopback. At the discovered
+/// address the page loads and its `/ws` upgrade needs the token, while both
+/// VARA ports refuse TCP there and still accept it through loopback.
 #[cfg(all(feature = "mdns", not(feature = "cpal-backend")))]
 #[test]
 fn the_daemon_can_be_found_as_coppad_local() {
     use mdns_sd::{HostnameResolutionEvent, ServiceDaemon, ServiceEvent};
 
-    let dir = TempDir::new("mdns");
-    dir.write(
-        "station.toml",
-        &ws_host_toml("bind_address = \"0.0.0.0\"\nmdns_enabled = true\n"),
+    // The page's origin as a phone's address bar shows it. Fixed, because
+    // the allowlist is written before the OS assigns the port.
+    const PHONE_ORIGIN: &str = "http://coppad.local:8400";
+    let ardop = cfg!(feature = "ardop");
+    let kiss = cfg!(feature = "kiss-tnc");
+    let mut host = format!(
+        "[engine]\ncallsign = \"N1CALL\"\n\
+         [host]\nbind_address = \"127.0.0.1\"\n\
+         vara_enabled = true\nvara_command_port = 0\nvara_data_port = 0\n\
+         websocket_enabled = true\nwebsocket_bind_address = \"0.0.0.0\"\nwebsocket_port = 0\n\
+         websocket_token = \"{WS_TOKEN}\"\n\
+         websocket_allowed_origins = [\"{PHONE_ORIGIN}\"]\n\
+         mdns_enabled = true\n"
     );
+    if ardop {
+        host.push_str("ardop_enabled = true\nardop_command_port = 0\nardop_data_port = 0\n");
+    }
+    if kiss {
+        host.push_str("kiss_enabled = true\nkiss_port = 0\n");
+    }
+    let dir = TempDir::new("mdns");
+    dir.write("station.toml", &host);
     let args = ["--config", "station.toml"];
     let (mut daemon, _) = start_until(dir.path(), &args, &[("NO_COLOR", "1")], "Daemon ready");
     let stdout = daemon.stdout();
     let port = websocket_port(&stdout);
+
+    // The summary shows the split: WebSocket on the wildcard, everything
+    // unauthenticated on loopback.
+    let (_, listeners) = line_with(&stdout, "Host listeners");
+    assert_eq!(summary_field(listeners, "bind_address"), "127.0.0.1");
+    assert_eq!(
+        summary_field(listeners, "websocket"),
+        format!("0.0.0.0:{port}")
+    );
+    let vara_command = loopback_port(listeners, "vara_command");
+    let vara_data = loopback_port(listeners, "vara_data");
+    if ardop {
+        loopback_port(listeners, "ardop_command");
+        loopback_port(listeners, "ardop_data");
+    } else {
+        assert_eq!(summary_field(listeners, "ardop_command"), "not-built");
+    }
+    if kiss {
+        loopback_port(listeners, "kiss");
+    } else {
+        assert_eq!(summary_field(listeners, "kiss"), "not-built");
+    }
+    // The LAN-facing WebSocket is still worth one exposure warning.
+    let warnings: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("accept connections from other hosts"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stdout}");
+    assert!(warnings[0].contains(" WARN "), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("for local host programs"),
+        "{}",
+        warnings[0]
+    );
+
     let line = stdout
         .lines()
         .find(|l| l.contains("mDNS advertisement"))
@@ -1857,13 +1970,13 @@ fn the_daemon_can_be_found_as_coppad_local() {
                 if let Some(ip) = found
                     .iter()
                     .map(|a| a.to_ip_addr())
-                    .find(|ip| !ip.is_loopback())
+                    .find(|ip| ip.is_ipv4() && !ip.is_loopback())
                 {
                     break ip;
                 }
             }
             Ok(HostnameResolutionEvent::SearchTimeout(name)) => {
-                panic!("{name} resolved to no non-loopback address")
+                panic!("{name} resolved to no non-loopback IPv4 address")
             }
             Ok(_) => {}
             Err(e) => panic!("coppad.local. did not resolve: {e}"),
@@ -1878,24 +1991,85 @@ fn the_daemon_can_be_found_as_coppad_local() {
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(body, "{\"status\":\"ok\"}\n");
 
+    // The phone's browser loads the dashboard...
+    let (head, body) = raw_http(
+        (ip, port),
+        "GET / HTTP/1.1\r\nHost: coppad.local:8400\r\nAccept: text/html\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        body.contains("<title>Coppa operator dashboard</title>"),
+        "{body}"
+    );
+    assert!(
+        !body.contains(WS_TOKEN),
+        "the page must never embed the token"
+    );
+    // ...and its /ws upgrade from that origin needs the token.
+    let origin = format!("Origin: {PHONE_ORIGIN}");
+    let bearer = format!("Authorization: Bearer {WS_TOKEN}");
+    for (headers, expected) in [
+        (vec![origin.clone(), bearer], "HTTP/1.1 101"),
+        (vec![origin], "HTTP/1.1 401"),
+    ] {
+        let status = upgrade_status((ip, port), "coppad.local:8400", "/ws", &headers);
+        assert!(
+            status.starts_with(expected),
+            "{headers:?}: expected {expected}, got {status:?}"
+        );
+    }
+
+    // The host-program ports answer on loopback and refuse the LAN address.
+    for (name, vara_port) in [("command", vara_command), ("data", vara_data)] {
+        std::net::TcpStream::connect(("127.0.0.1", vara_port))
+            .unwrap_or_else(|e| panic!("VARA {name} port refused loopback: {e}"));
+        let lan = std::net::SocketAddr::new(ip, vara_port);
+        match std::net::TcpStream::connect_timeout(&lan, DEADLINE) {
+            Ok(_) => panic!("VARA {name} port accepted a connection at {lan}"),
+            Err(e) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused,
+                "VARA {name} port at {lan}: {e}"
+            ),
+        }
+    }
+
     kill_without_leaking_the_token(&mut daemon);
 }
 
 /// COP-140: `localhost` is a host name, so check_mdns cannot judge it; the
 /// address it binds to is loopback, and startup stops there.
+///
+/// COP-303 (AC9): the message names the key WebSocket took its address from,
+/// inherited `bind_address` or an explicit `websocket_bind_address`, with the
+/// IP the host name bound to.
 #[cfg(all(feature = "mdns", not(feature = "cpal-backend")))]
 #[test]
 fn a_localhost_bind_address_is_refused_after_binding() {
-    let (_, stderr) = run_startup_error(
-        &ws_host_toml("bind_address = \"localhost\"\nmdns_enabled = true\n"),
-        "[host] mdns_enabled = true needs a bind_address other hosts can reach, but \
-         bind_address = \"",
-    );
-    assert!(
-        stderr.contains("bind_address = \"127.0.0.1\"")
-            || stderr.contains("bind_address = \"::1\""),
-        "the message names the bound loopback address: {stderr}"
-    );
+    for (extra, key) in [
+        ("bind_address = \"localhost\"\n", "bind_address"),
+        (
+            "bind_address = \"0.0.0.0\"\nwebsocket_bind_address = \"localhost\"\n",
+            "websocket_bind_address",
+        ),
+    ] {
+        let (_, stderr) = run_startup_error(
+            &ws_host_toml(&format!("{extra}mdns_enabled = true\n")),
+            &format!(
+                "[host] mdns_enabled = true needs a WebSocket bind address other hosts can \
+                 reach, but {key} = \""
+            ),
+        );
+        assert!(
+            stderr.contains(&format!("{key} = \"127.0.0.1\""))
+                || stderr.contains(&format!("{key} = \"::1\"")),
+            "the message names the bound loopback address: {stderr}"
+        );
+        assert!(
+            stderr.contains("Set websocket_bind_address = \"0.0.0.0\""),
+            "{stderr}"
+        );
+    }
 }
 
 #[cfg(feature = "cpal-backend")]
@@ -2103,15 +2277,34 @@ fn the_default_config_states_that_nothing_is_listening() {
     );
 }
 
+/// COP-50, and COP-303 (AC6, AC7): a legacy config whose only bind setting
+/// is `bind_address = "0.0.0.0"` binds every enabled listener there,
+/// WebSocket included, and logs the exposure warning once.
 #[cfg(not(feature = "cpal-backend"))]
 #[test]
 fn a_non_loopback_bind_address_is_warned_about() {
-    let dir = TempDir::new("summary-exposed");
-    dir.write(
-        "station.toml",
-        "[host]\nbind_address = \"0.0.0.0\"\nvara_enabled = true\n\
+    let mut toml = String::from(
+        "[engine]\ncallsign = \"N1CALL\"\n\
+         [host]\nbind_address = \"0.0.0.0\"\nvara_enabled = true\n\
          vara_command_port = 0\nvara_data_port = 0\n",
     );
+    let mut enabled = vec!["vara_command", "vara_data"];
+    if cfg!(feature = "ardop") {
+        toml.push_str("ardop_enabled = true\nardop_command_port = 0\nardop_data_port = 0\n");
+        enabled.extend(["ardop_command", "ardop_data"]);
+    }
+    if cfg!(feature = "kiss-tnc") {
+        toml.push_str("kiss_enabled = true\nkiss_port = 0\n");
+        enabled.push("kiss");
+    }
+    if cfg!(feature = "websocket") {
+        toml.push_str(&format!(
+            "websocket_enabled = true\nwebsocket_port = 0\nwebsocket_token = \"{WS_TOKEN}\"\n"
+        ));
+        enabled.push("websocket");
+    }
+    let dir = TempDir::new("summary-exposed");
+    dir.write("station.toml", &toml);
     let (mut daemon, _) = start_until_ready(
         dir.path(),
         &["--config", "station.toml"],
@@ -2119,9 +2312,24 @@ fn a_non_loopback_bind_address_is_warned_about() {
     );
     let (stdout, _) = daemon.kill();
     let (_, host) = line_with(&stdout, "Host listeners");
-    assert!(host.contains("vara_command=0.0.0.0:"), "{host}");
-    let (_, warning) = line_with(&stdout, "accept connections from other hosts");
-    assert!(warning.contains(" WARN "), "{warning}");
+    assert_eq!(summary_field(host, "bind_address"), "0.0.0.0", "{host}");
+    for key in enabled {
+        assert!(
+            summary_field(host, key).starts_with("0.0.0.0:"),
+            "{key} is not on the shared wildcard: {host}"
+        );
+    }
+    let warnings: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("accept connections from other hosts"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stdout}");
+    assert!(warnings[0].contains(" WARN "), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("bind_address=0.0.0.0"),
+        "{}",
+        warnings[0]
+    );
 }
 
 #[cfg(not(feature = "websocket"))]

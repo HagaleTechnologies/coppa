@@ -32,10 +32,10 @@ INFO coppad: PTT method="rigctld 127.0.0.1:4532" active=rigctld state="released"
 | `Coppa Daemon starting` | `version` | The `coppad` version. |
 | | `git_sha` | The commit HEAD pointed at when `coppad` was built (12 hex digits), or `unknown` for a build from a tree without `.git`. Packagers building from a tarball set `COPPA_GIT_SHA` (7-40 hex digits) at build time. It does not flag uncommitted changes. |
 | | `features` | `coppa-daemon`'s cargo features in this build (`cpal-backend`, `gpio-ptt`, `kiss-tnc`, `mdns`, `serial-ptt`, `websocket`), comma-separated, or `none`. |
-| `Host listeners` | `bind_address` | `[host] bind_address`. |
+| `Host listeners` | `bind_address` | `[host] bind_address`, the shared config value. The VARA-style, ARDOP and KISS ports always use it; WebSocket uses it unless `[host] websocket_bind_address` is set (COP-303). The per-listener fields below show the actual sockets. |
 | | `vara_command`, `vara_data`, `ardop_command`, `ardop_data`, `websocket`, `kiss` | The bound `ip:port` (the real port when 0 is configured), `disabled`, or, `not-built` when the listener feature (`websocket`, `ardop` or `kiss-tnc`) is absent. The `websocket` port also serves the operator dashboard over plain HTTP at `GET /` (COP-79, COP-83; see [Operator dashboard](#operator-dashboard)) and answers `GET /health` (COP-140, see [Health check](#health-check)). |
-| `Host listeners accept connections from other hosts; ...` (WARN) | `bind_address` | Logged when a listener is bound to a non-loopback address such as `0.0.0.0`. Exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires `websocket_token`; over `ws://` the token crosses the network in clear text. Use `bind_address = "127.0.0.1"` unless this network is trusted and firewalled. |
-| `mDNS advertisement` | `host`, `service`, `port`, `addresses` | Only with `[host] mdns_enabled = true` in an `mdns` build. The advertised host (`coppad.local.`), service instance (`coppad._coppa._tcp.local.`), bound WebSocket port, and `every non-loopback IPv4 address` (`bind_address = "0.0.0.0"`), `every non-loopback address` (`"[::]"`) or the single bound address. See [Finding coppad on the network](#finding-coppad-on-the-network-mdns). |
+| `Host listeners accept connections from other hosts; ...` (WARN) | `bind_address` | Logged once when any enabled listener is bound to a non-loopback address such as `0.0.0.0`, including a WebSocket listener on its own `websocket_bind_address`. Not logged when every enabled listener is on loopback. Exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires `websocket_token`; over `ws://` the token crosses the network in clear text. Use `bind_address = "127.0.0.1"` for local host programs. Expose WebSocket only on a trusted, firewalled network. |
+| `mDNS advertisement` | `host`, `service`, `port`, `addresses` | Only with `[host] mdns_enabled = true` in an `mdns` build. The advertised host (`coppad.local.`), service instance (`coppad._coppa._tcp.local.`), bound WebSocket port, and `every non-loopback IPv4 address` (WebSocket bound to `"0.0.0.0"`), `every non-loopback address` (`"[::]"`) or the single bound address. See [Finding coppad on the network](#finding-coppad-on-the-network-mdns). |
 | `mDNS name already in use on this network; ...` (WARN) | `original`, `new_name` | Another host answers for the name, so the responder renamed this daemon, for example to `coppad-2.local.`. Clients must use the new name. |
 | `mDNS responder error` (WARN) | `error` | A socket or interface problem the responder hit after startup. |
 | `Audio devices` | `input`, `output` | The device cpal opened, as its name and cpal id, for example `Default Audio Device (alsa:default)`. On ALSA, `default` is whatever PulseAudio, PipeWire or `.asoundrc` route it to; coppad cannot see further. A named device shows its own description and id. |
@@ -372,7 +372,7 @@ key until a restart:
 | `[session] max_codewords_per_frame` | the next frame |
 | `[host] sessionless_tx_enabled` | the next host send |
 
-Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_address`, every
+Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_address`, `websocket_bind_address`, every
 `*_enabled` switch, `websocket_token`, `websocket_allowed_origins`,
 `mdns_enabled`, `listen_on_start`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
 `frequency_hz`, `band`; `[engine] profile`, `arq_enabled`,
@@ -860,11 +860,48 @@ without knowing its address. The feature turns on `websocket` too:
 cargo build --release -p coppa-daemon --features cpal-backend,websocket,mdns
 ```
 
+This is the complete `[host]` block for a station whose host program (Pat,
+for example) runs on the same machine. Merge these keys into your existing
+`[host]` table and replace the placeholder token with the output of
+`openssl rand -hex 32`:
+
 ```toml
 [host]
-bind_address = "0.0.0.0"
+bind_address = "127.0.0.1"
+vara_enabled = true
+vara_command_port = 8300
+vara_data_port = 8301
 websocket_enabled = true
+websocket_bind_address = "0.0.0.0"
+websocket_port = 8400
+websocket_token = "replace-with-generated-station-token"
+websocket_allowed_origins = ["http://coppad.local:8400"]
 mdns_enabled = true
+```
+
+`websocket_bind_address` (COP-303) puts only the WebSocket listener (the
+operator page, `/ws` and `/health`) on the LAN. `bind_address` keeps the
+VARA-style, ARDOP and KISS ports, which have no authentication, on loopback,
+so Pat still uses `127.0.0.1:8300` and `127.0.0.1:8301`. Restart `coppad`
+after editing either bind setting: both are restart-only. On a trusted,
+firewalled LAN, allow TCP 8400 and multicast UDP 5353 as needed.
+
+`websocket_bind_address` takes the same syntax as `bind_address`: `"0.0.0.0"`,
+this host's own LAN IP, or a bracketed IPv6 address such as `"[::]"`. Leave
+it unset and WebSocket uses `bind_address`, as before. An older config that
+sets only `bind_address = "0.0.0.0"` still works, but it exposes every enabled
+listener, and the startup WARN says so.
+
+HTTP serves the page without a token. The page's `/ws` upgrade needs the token
+and the exact allowlisted Origin. Over plain `ws://` the token crosses the LAN
+in clear text, so anyone who can watch that traffic can reuse it; `coppad` has
+no TLS. With this block, the startup summary reads (timestamps omitted):
+
+```text
+INFO coppad: Host listeners bind_address=127.0.0.1 vara_command=127.0.0.1:8300 vara_data=127.0.0.1:8301 ardop_command=disabled ardop_data=disabled websocket=0.0.0.0:8400 kiss=disabled
+WARN coppad: Host listeners accept connections from other hosts; exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires websocket_token; over ws:// the token crosses the network in clear text. Use bind_address = "127.0.0.1" for local host programs. Expose WebSocket only on a trusted, firewalled network bind_address=127.0.0.1
+INFO coppad: mDNS advertisement host=coppad.local. service=coppad._coppa._tcp.local. port=8400 addresses="every non-loopback IPv4 address"
+INFO coppad: Daemon ready
 ```
 
 `mdns_enabled = true` needs all three of:
@@ -872,9 +909,9 @@ mdns_enabled = true
 - a `coppad` built with `--features mdns`;
 - `websocket_enabled = true`, because the WebSocket port is the only one
   advertised;
-- a `bind_address` other hosts can reach, such as `"0.0.0.0"` or this host's
-  LAN address. Read the `bind_address` warning in `coppad.toml.example` first,
-  and use it only on a trusted, firewalled network.
+- a WebSocket bind address other hosts can reach: `websocket_bind_address`
+  when it is set, else `bind_address`. Use `"0.0.0.0"` or this host's LAN
+  address, only on a trusted, firewalled network.
 
 Otherwise `coppad` stops at startup, before it touches audio or PTT, with one
 of:
@@ -882,11 +919,13 @@ of:
 ```text
 Error: [host] mdns_enabled = true is set, but this coppad was built without the mdns feature and advertises nothing; rebuild with --features mdns, or set mdns_enabled = false
 Error: [host] mdns_enabled = true needs [host] websocket_enabled = true: coppad advertises its WebSocket port (the operator page and /health) and nothing else
-Error: [host] mdns_enabled = true needs a bind_address other hosts can reach, but bind_address = "127.0.0.1" is loopback, so coppad.local would send clients to a port that refuses them; set bind_address = "0.0.0.0" or this host's LAN address, on a trusted, firewalled network
+Error: [host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, but websocket_bind_address = "127.0.0.1" is loopback. Set websocket_bind_address = "0.0.0.0" or this host's LAN address on a trusted, firewalled network
 ```
 
-A `bind_address` host name that resolves to loopback, such as `localhost`, gets
-the third message after the listener binds, naming the bound address.
+When WebSocket inherits `bind_address`, the third message names
+`bind_address` and gives the same remedy. A host name that resolves to
+loopback, such as `localhost`, gets the third message after the listener
+binds, naming the key it came from and the bound address.
 
 mDNS uses multicast on UDP port 5353; allow it through the host firewall.
 The responder runs inside `coppad` and needs no Avahi or Bonjour daemon. The
@@ -926,9 +965,10 @@ own log.
 ## WebSocket access
 
 The WebSocket port can key the transmitter, so `coppad` refuses a client
-unless it presents a shared-secret token. This applies on every
-`bind_address`, loopback included: a web page open in your own browser can
-reach `127.0.0.1` too.
+unless it presents a shared-secret token. This applies on every bind
+address, loopback included: a web page open in your own browser can reach
+`127.0.0.1` too. The WebSocket listener binds `[host] websocket_bind_address`
+when it is set, else `bind_address` (COP-303).
 
 For a host author's overview of every port, including the WebSocket
 handshake outcomes and request table, see [HOST-API.md](HOST-API.md). This
@@ -1301,8 +1341,9 @@ WebSocket handshake from 127.0.0.1:50358 rejected (403): origin "https://evil.ex
 WebSocket handshake from 127.0.0.1:50360 rejected (401): token missing or invalid
 ```
 
-On a non-loopback `bind_address`, the token crosses the network in clear text
-over `ws://`. Anyone who can watch that traffic can reuse it.
+On a non-loopback WebSocket address (`websocket_bind_address`, or
+`bind_address` when that is unset), the token crosses the network in clear
+text over `ws://`. Anyone who can watch that traffic can reuse it.
 
 ### What this does not cover
 
@@ -1346,9 +1387,11 @@ TUNE and tells transmitting from a hang without a terminal.
    reload asks for it again; an automatic reconnect reuses it.
 
 **From a phone or tablet** (COP-122): set up mDNS as in
-[Finding coppad on the network](#finding-coppad-on-the-network-mdns), open
-`http://coppad.local:8400/`, and add that exact origin,
-`"http://coppad.local:8400"`, to `websocket_allowed_origins`. Below 800 px
+[Finding coppad on the network](#finding-coppad-on-the-network-mdns), with
+`websocket_bind_address = "0.0.0.0"` and `bind_address` left on
+`"127.0.0.1"`, open `http://coppad.local:8400/`, and add that exact origin,
+`"http://coppad.local:8400"`, to `websocket_allowed_origins`. Enter the token
+and press **Connect**. Over `ws://` the token crosses the LAN in clear text. Below 800 px
 wide the page is one column, and every button and input is at least 44 px
 in both directions. This is tested at 390 px in headless Chrome on the
 Station tab (`crates/coppa-daemon/tests/dashboard_touch.rs`), not on the
