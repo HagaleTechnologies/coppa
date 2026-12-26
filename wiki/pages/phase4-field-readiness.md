@@ -11,8 +11,8 @@ sources:
   - docs/OPERATING.md
   - docs/SPEC.md
 verified:
-  commit: dc18b8b
-  date: 2026-11-03
+  commit: 4876594
+  date: 2026-12-26
 links:
   - overview
   - coppa-engine
