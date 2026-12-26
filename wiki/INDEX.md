@@ -34,6 +34,7 @@
 - [What will bite you when a paused-clock test drives the daemon's timers?](pages/paused-clock-timers.md) — Under start_paused only tokio's clock is virtual; daemon timers must use clock_now().
 - [What will bite you when measuring coppa's TNC against Direwolf?](pages/tnc-direwolf-benchmark.md) — Misnamed track, two Direwolf defaults, 48 kHz input.
 - [What will bite you about the 9600 baud G3RUH TNC?](pages/tnc-g3ruh-9600.md) — Discriminator wiring, duplicate window and fixed phases.
+- [What will bite you about the packet TNC's key-down cap?](pages/tnc-key-down-cap.md) — Completion beats the watchdog, the no-output arm caps itself, and the 1024-byte check covers host frames only.
 - [What will bite you about session fade protection?](pages/session-fade-protection.md) — HARQ keys, delayed ACKs and the burst-duration guard.
 - [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; chat bytes stay out of BUFFER.
 - [What will bite you adding a WebSocket request the daemon can refuse?](pages/websocket-request-replies.md) — The ack leaves first; refuse from the snapshot, push_to for the race.

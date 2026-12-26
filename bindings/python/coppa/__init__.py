@@ -27,6 +27,7 @@ import ctypes
 from array import array
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Optional
 
 from . import _ffi
 from ._ffi import (
@@ -57,9 +58,11 @@ __all__ = [
     "ERR_PANIC",
     "ERR_POISONED",
     "EventKind",
+    "FrameSignal",
     "Link",
     "LinkEvent",
     "LinkState",
+    "LinkStats",
     "NONE_PENDING",
     "OK",
     "abi_version",
@@ -154,6 +157,39 @@ class LinkEvent:
     kind: EventKind
     remote: str
     reason: DisconnectReason
+
+
+@dataclass(frozen=True)
+class FrameSignal:
+    """The signal of one decoded OFDM frame (COP-308): ``snr_db`` is the
+    frame's per-carrier SNR estimate in dB, ``cfo_hz`` the carrier frequency
+    offset the receiver measured for it in Hz, and ``speed_level`` the speed
+    level (1-9) the sending station encoded it at."""
+
+    snr_db: float
+    cfo_hz: float
+    speed_level: int
+
+
+@dataclass(frozen=True)
+class LinkStats:
+    """A link's signal report, from ``Link.stats`` (COP-308).
+
+    ``last_frame`` is the FrameSignal of the last OFDM frame this link
+    decoded, from any station, or None until it decodes its first frame. It
+    is never cleared, and a floor-waveform frame leaves it unchanged.
+    ``frames_retransmitted`` counts frames keyed again because their data was
+    not acknowledged; handshake re-sends are not counted. ``frames_failed``
+    counts frames whose header decoded but whose payload did not, plus frames
+    whose payload failed to decompress; it misses frames whose header never
+    decoded, every floor-waveform failure, and failures heard while no
+    session is open. Both counters start over with each session and stay
+    readable after it ends.
+    """
+
+    last_frame: Optional[FrameSignal]
+    frames_retransmitted: int
+    frames_failed: int
 
 
 class Link:
@@ -273,6 +309,16 @@ class Link:
         out = ctypes.c_size_t(0)
         _check(_ffi.lib.coppa_link_pending(self._handle(), ctypes.byref(out)))
         return out.value
+
+    @property
+    def stats(self):
+        """This link's signal report, a LinkStats. It is not cleared at
+        disconnect; the counters start over with each session."""
+        out = _ffi.LinkStatsStruct()
+        out.struct_size = ctypes.sizeof(_ffi.LinkStatsStruct)
+        _check(_ffi.lib.coppa_link_stats(self._handle(), ctypes.byref(out)))
+        last_frame = FrameSignal(out.snr_db, out.cfo_hz, out.speed_level) if out.heard else None
+        return LinkStats(last_frame, out.frames_retransmitted, out.frames_failed)
 
     def close(self):
         """Destroy the link. Call only after other threads are done with it.

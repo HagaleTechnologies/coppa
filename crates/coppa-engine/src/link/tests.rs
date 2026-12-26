@@ -8,6 +8,8 @@ const TICK: Duration = Duration::from_millis(20);
 /// the other's previous block (960 samples = 20 ms at 48 kHz). `drop_a`/
 /// `drop_b` list 0-based frame indices (`Link::frames_transmitted()` before
 /// the frame keyed) whose samples the cable replaces with silence.
+/// `damage_a` lists A's frames, by the same index, of which the cable keeps
+/// only the first 30 percent and silences the rest (COP-308).
 struct Cable {
     a: Link,
     b: Link,
@@ -19,8 +21,11 @@ struct Cable {
     b_out: Vec<f32>,
     drop_a: Vec<u64>,
     drop_b: Vec<u64>,
+    damage_a: Vec<u64>,
     a_dropping: bool,
     b_dropping: bool,
+    /// Samples of A's damaged frame still to pass intact, while one plays.
+    a_keep: Option<usize>,
 }
 
 impl Cable {
@@ -39,8 +44,10 @@ impl Cable {
             b_out: vec![0.0; BLOCK],
             drop_a: Vec::new(),
             drop_b: Vec::new(),
+            damage_a: Vec::new(),
             a_dropping: false,
             b_dropping: false,
+            a_keep: None,
         }
     }
 
@@ -86,7 +93,24 @@ impl Cable {
             let mut out = vec![0.0; BLOCK];
             c.process(now, &b_in, &mut out);
         }
+        let a_before = self.a.frames_transmitted();
         self.a_out = Self::step(&mut self.a, now, &a_in, &self.drop_a, &mut self.a_dropping);
+        if self.a.frames_transmitted() > a_before && self.damage_a.contains(&a_before) {
+            // The frame is longer than one block, so `tx_samples` still holds
+            // all of it right after `process`.
+            self.a_keep = Some(self.a.tx_samples.len() * 3 / 10);
+        }
+        if let Some(keep) = self.a_keep {
+            if keep >= BLOCK {
+                self.a_keep = Some(keep - BLOCK);
+            } else {
+                self.a_out[keep..].fill(0.0);
+                self.a_keep = Some(0);
+            }
+            if !self.a.is_transmitting() {
+                self.a_keep = None;
+            }
+        }
         self.b_out = Self::step(&mut self.b, now, &b_in, &self.drop_b, &mut self.b_dropping);
         self.t += TICK;
     }
@@ -294,6 +318,7 @@ fn retries_exhausted_ends_the_link() {
     );
     // REQ, CFM, data, CFM + data (the one retransmission), DISCONNECT.
     assert_eq!(c.a.frames_transmitted(), 6);
+    assert_eq!(c.a.stats().frames_retransmitted, 1, "max_retransmit is 1");
 }
 
 #[test]
@@ -377,6 +402,109 @@ fn frames_for_other_stations_are_ignored() {
     assert_eq!(observer.state(), LinkState::Idle);
     assert_eq!(observer.frames_transmitted(), 0);
     assert!(observer.poll_event().is_none());
+    assert!(observer.stats().last_frame.is_some(), "C heard A's frames");
+}
+
+#[test]
+fn stats_idle_link_has_heard_nothing() {
+    let mut link = Link::new(LinkConfig::new("N0AAA")).expect("config");
+    assert_eq!(link.stats(), LinkStats::default());
+    assert!(link.stats().last_frame.is_none());
+    assert_eq!(link.stats().frames_retransmitted, 0);
+    assert_eq!(link.stats().frames_failed, 0);
+    link.connect("N0BBB", Instant::now()).expect("connect");
+    assert_eq!(link.stats(), LinkStats::default());
+    assert!(link.stats().last_frame.is_none());
+}
+
+#[test]
+fn stats_report_the_last_decoded_frame() {
+    let mut c = Cable::pair();
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    let a = c.a.stats();
+    let frame = a.last_frame.expect("A decoded B's frames");
+    assert_eq!(frame.speed_level, 1);
+    assert!(
+        frame.snr_db > 15.0,
+        "SNR {} dB on a clean cable",
+        frame.snr_db
+    );
+    assert!(frame.cfo_hz.abs() < 1.0, "offset {} Hz", frame.cfo_hz);
+    assert!(c.b.stats().last_frame.is_some(), "B decoded A's frames");
+    for s in [a, c.b.stats()] {
+        assert_eq!(s.frames_retransmitted, 0);
+        assert_eq!(s.frames_failed, 0);
+    }
+}
+
+#[test]
+fn stats_count_one_retransmission_for_a_lost_data_frame() {
+    let mut c = Cable::pair();
+    c.drop_a = vec![2];
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    assert_eq!(c.a.stats().frames_retransmitted, 1);
+    // Silence has no header to fail.
+    assert_eq!(c.b.stats().frames_failed, 0);
+}
+
+#[test]
+fn stats_count_a_damaged_frame_as_failed() {
+    let mut c = Cable::pair();
+    // A third, idle station hears the same damaged frame.
+    c.observer = Some(Link::new(LinkConfig::new("N0CCC")).expect("config"));
+    c.damage_a = vec![2];
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    assert_eq!(c.b.stats().frames_failed, 1);
+    assert_eq!(c.a.stats().frames_retransmitted, 1);
+    let observer = c.observer.as_ref().expect("observer").stats();
+    assert!(observer.last_frame.is_some(), "C heard A's frames");
+    assert_eq!(observer.frames_failed, 0, "an idle link counts no failures");
+}
+
+#[test]
+fn stats_counters_restart_with_each_session() {
+    let mut c = Cable::pair();
+    c.damage_a = vec![2];
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    c.a.disconnect(c.now()).expect("disconnect");
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| a.state() == LinkState::Idle
+            && b.state() == LinkState::Idle),
+        "the session did not end"
+    );
+    // The counters survive the session's end.
+    assert_eq!(c.a.stats().frames_retransmitted, 1);
+    assert_eq!(c.b.stats().frames_failed, 1);
+    let a_last = c.a.stats().last_frame;
+    let b_last = c.b.stats().last_frame;
+    assert!(a_last.is_some() && b_last.is_some());
+
+    c.damage_a.clear();
+    c.a.connect("N0BBB", c.now()).expect("second connect");
+    assert_eq!(c.a.stats().frames_retransmitted, 0);
+    assert_eq!(c.a.stats().frames_failed, 0);
+    assert_eq!(
+        c.a.stats().last_frame,
+        a_last,
+        "last_frame is never cleared"
+    );
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| {
+            a.state() == LinkState::Connected && b.state() == LinkState::Connected
+        }),
+        "second handshake did not complete"
+    );
+    assert_eq!(c.b.stats().frames_retransmitted, 0);
+    assert_eq!(c.b.stats().frames_failed, 0);
+    assert!(c.b.stats().last_frame.is_some());
 }
 
 #[test]
@@ -708,7 +836,8 @@ fn floor_rto_covers_configured_turnaround() {
         QueuedFrame {
             kind: FrameKind::Data,
             bytes: vec![0; 21],
-            mode: None
+            mode: None,
+            retransmit: false,
         },
         now
     ));
@@ -974,7 +1103,8 @@ fn floor_probe_chunk_fits_level_one_after_compression() {
         QueuedFrame {
             kind: FrameKind::Data,
             bytes: frame,
-            mode: None
+            mode: None,
+            retransmit: false,
         },
         now
     ));
@@ -1171,6 +1301,11 @@ fn floor_fragment_of_delivered_segment_gets_the_ordinary_ack() {
     assert_eq!(c.b.received_len(), 0, "the segment was delivered twice");
     assert_eq!(c.a.state(), LinkState::Connected);
     assert_eq!(c.b.state(), LinkState::Connected);
+    assert_eq!(
+        c.a.stats().frames_retransmitted,
+        2,
+        "one OFDM retry, then the first fragment"
+    );
 }
 
 #[test]
@@ -1208,7 +1343,8 @@ fn floor_oversized_data_without_fragments_keys_ofdm() {
         QueuedFrame {
             kind: FrameKind::Data,
             bytes: frame,
-            mode: None
+            mode: None,
+            retransmit: false,
         },
         Instant::now()
     ));
@@ -1335,6 +1471,10 @@ fn floor_dead_fragment_exchange_ends_with_retries_exhausted() {
     assert!(
         cfm_replayed,
         "no CONNECT_CFM replay before a fragment retry"
+    );
+    assert_eq!(
+        c.a.stats().frames_retransmitted,
+        u64::from(c.a.config().max_retransmit)
     );
 }
 
