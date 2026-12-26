@@ -54,7 +54,7 @@ pub enum Addresses {
     /// Bound to "0.0.0.0": every non-loopback IPv4 address. The
     /// listener refuses IPv6 there, so AAAA records would mislead.
     AllIpv4,
-    /// Bound to "[::]": every non-loopback address.
+    /// Bound to `"[::]"`: every non-loopback address.
     All,
     /// Bound to a specific address: that address alone.
     Only(IpAddr),
