@@ -161,6 +161,46 @@ fn sighup_with_an_invalid_file_keeps_the_running_settings() {
     assert!(version_reply(daemon.vara_ports().0).starts_with("VERSION "));
 }
 
+/// COP-321: a reload whose PTT timing defeats the key-down limit is refused
+/// whole, so the running values stay in force.
+#[test]
+fn sighup_with_ptt_timing_that_defeats_the_key_down_limit_keeps_the_running_values() {
+    let mut daemon = Daemon::start("reload-ptt-timing", &config("", ""), READY_DEADLINE);
+
+    daemon.rewrite_config(&config("ptt_pre_delay_ms = 45000", ""));
+    sighup(&daemon);
+    daemon.wait_for_count(RELOAD_FAILED, 1, LOG_DEADLINE);
+    let refused = line_with(&daemon, RELOAD_FAILED);
+    for key in ["[radio] ptt_pre_delay_ms", "max_tx_duration_s"] {
+        assert!(refused.contains(key), "{key} missing: {refused}");
+    }
+    assert!(daemon.try_exit().is_none(), "{}", daemon.output());
+
+    daemon.rewrite_config(&config("max_tx_duration_s = 0", ""));
+    sighup(&daemon);
+    daemon.wait_for_count(RELOAD_FAILED, 2, LOG_DEADLINE);
+    assert!(
+        daemon
+            .output()
+            .contains("[radio] max_tx_duration_s = 0 is outside 1-3600"),
+        "{}",
+        daemon.output()
+    );
+    assert!(daemon.try_exit().is_none(), "{}", daemon.output());
+
+    // Only the tail differs from the running values, so the refused pre-delay
+    // and limit never took effect.
+    daemon.rewrite_config(&config("ptt_tail_delay_ms = 250", ""));
+    sighup(&daemon);
+    daemon.wait_for_log(&format!("{RELOADED} applied="), LOG_DEADLINE);
+    let applied = line_with(&daemon, &format!("{RELOADED} applied="));
+    assert!(applied.contains("[radio] ptt_tail_delay_ms"), "{applied}");
+    for key in ["ptt_pre_delay_ms", "max_tx_duration_s"] {
+        assert!(!applied.contains(key), "{key} applied: {applied}");
+    }
+    assert!(daemon.try_exit().is_none(), "{}", daemon.output());
+}
+
 #[test]
 fn sighup_names_restart_only_changes_and_keeps_the_old_listener() {
     let mut daemon = Daemon::start("reload-restart", &config("", ""), READY_DEADLINE);

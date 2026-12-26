@@ -770,7 +770,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:49767c8368185c8f13203f3b00cdc71db2230b3e19ca4deef8da705eff153a20",
+      "hash": "sha256:b1706fa8699c46040a797223bd68c60f2413777220f5ff5217fc2ddbf0286674",
       "id": "phase4-field-readiness",
       "kind": "gotcha",
       "links": [
@@ -791,7 +791,7 @@
       ],
       "status": "current",
       "title": "What will bite you in the daemon's real-radio TX/RX path?",
-      "verified_commit": "4876594",
+      "verified_commit": "3be2706",
       "verified_date": "2026-12-26",
       "visibility": "public"
     },
