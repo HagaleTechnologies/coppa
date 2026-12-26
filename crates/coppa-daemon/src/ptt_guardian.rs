@@ -15,8 +15,12 @@
 //! unkeys it; the guardian must write the RX report.
 //!
 //! The daemon side ([`PttGuardian`]) is told about PTT only from
-//! `EventLoop::set_ptt`, the one place the daemon drives its PTT backend; a
-//! new direct `self.ptt.set_ptt` call elsewhere must report too.
+//! `EventLoop::set_ptt` (`K`) and `EventLoop::release_ptt_backend` (`R`), the
+//! RX path `set_ptt(false)` and the running loop's retries of a refused
+//! release share (COP-316), so `R` follows the first release the backend
+//! accepts. The exit-only `release_ptt_for_forced_exit` reports too, and a
+//! new direct `self.ptt.set_ptt` call elsewhere must as well. What releases
+//! PTT in each situation: `docs/OPERATING.md`, "PTT safety when coppad stops".
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};

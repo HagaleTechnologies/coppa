@@ -67,10 +67,13 @@ a real bug — breaking them will reintroduce that bug.
   `Drop` (rigctld, serial, GPIO, CM108), an explicit release at shutdown and
   at startup, an in-loop backstop on the 500 ms tick, and an out-of-process
   `coppad --ptt-guardian` for rigctld/GPIO/CM108 that releases after a SIGKILL
-  or crash. `EventLoop::set_ptt` is the only place the guardian is told about PTT
-  state, so any new direct `self.ptt.set_ptt` call must report to it too, or
-  the guardian will miss a key or fire a duplicate release. Exit-path table
-  and residuals: `docs/OPERATING.md`, "PTT safety when coppad stops".
+  or crash. The guardian hears `K` from `EventLoop::set_ptt` and `R` from
+  `EventLoop::release_ptt_backend`, the RX path shared by `set_ptt(false)` and
+  the running loop's 500 ms retries of a refused release (COP-316), so `R`
+  comes only after the backend accepts. Any new direct `self.ptt.set_ptt` call
+  must report to it too, or the guardian will miss a key or fire a duplicate
+  release. Situation table and residuals: `docs/OPERATING.md`, "PTT safety
+  when coppad stops".
 - **Every ARQ retransmission must call `ArqTx::mark_retransmitted`.** Before
   this was wired, `get_retransmits`'s expiry check never advanced: every
   unacked segment retransmitted every 500 ms forever, and the `max_retransmit`

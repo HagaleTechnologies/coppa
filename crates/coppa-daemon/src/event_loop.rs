@@ -166,6 +166,10 @@ const VARA_KEEPALIVE_PERIOD: Duration = Duration::from_secs(60);
 /// in `transmit_samples` panicked before reporting.
 const PTT_BACKSTOP_GRACE: Duration = Duration::from_secs(2);
 
+/// COP-316: how long after a failed PTT release returns the running loop
+/// tries the release again.
+const PTT_RELEASE_RETRY: Duration = Duration::from_millis(500);
+
 const KISS_DATAGRAM_QUEUE_DEPTH: usize = 8;
 
 /// Largest datagram that fits a single frame, after the MAC header.
@@ -1055,6 +1059,11 @@ pub struct EventLoop {
     /// each job's start, so transmissions queued behind an active one cannot
     /// push the forced unkey back. Cleared whenever PTT is released.
     tx_keyed_since: Option<tokio::time::Instant>,
+    /// COP-316: when the next attempt at a PTT release the backend refused
+    /// is due. `Some` from a failed release until a release succeeds; a
+    /// new key-down keeps it, but no retry runs while that transmission is
+    /// keyed (its own release resolves or reschedules it).
+    ptt_release_retry_at: Option<tokio::time::Instant>,
     /// Playback-progress record for the current continuous keyed interval,
     /// shared by every transmission queued in it so the no-progress bound is
     /// not restarted by each newer job. Cleared whenever PTT is released.
@@ -1498,6 +1507,7 @@ impl EventLoop {
             output_feedback: None,
             tx_generation: 0,
             tx_keyed_since: None,
+            ptt_release_retry_at: None,
             tx_stall_clock: None,
             #[cfg(test)]
             panic_in_completion_task: false,
@@ -5658,25 +5668,64 @@ impl EventLoop {
             .clone()
             .map(|senders| spawn_vara_keepalive(senders, self.vara_keepalive_period));
 
+        /// What woke one turn of the loop below.
+        enum Wake {
+            Event(Option<DaemonEvent>),
+            AudioPoll,
+            Retransmit,
+            Beacon,
+            SessionCleanup,
+            PttReleaseRetry,
+        }
+
         while self.running {
             // COP-270: keep the WebSocket dial pre-check in step with every
             // session change, within one loop turn.
             self.publish_link_holder().await;
+            // COP-316: a refused PTT release whose retry is due goes before
+            // anything else this turn could dispatch.
+            self.retry_pending_ptt_release();
             // COP-42: events a busy-channel wait set aside come first.
             if let Some(event) = self.deferred_events.pop_front() {
                 self.dispatch_event(Some(event)).await;
                 continue;
             }
-            tokio::select! {
-                event = self.event_rx.recv() => {
+            // COP-316: the retry wake wins when it and a normal source are
+            // ready together; the normal sources keep their fair (unbiased)
+            // order among themselves. Both selects only pick the wake source
+            // (every branch is cancel-safe), and the handlers run below, so
+            // the retry wake can never cancel a handler mid-flight.
+            let retry_at = self.ptt_release_retry_wake();
+            let wake = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(
+                    retry_at.unwrap_or_else(tokio::time::Instant::now)
+                ), if retry_at.is_some() => Wake::PttReleaseRetry,
+                wake = async {
+                    tokio::select! {
+                        event = self.event_rx.recv() => Wake::Event(event),
+                        _ = audio_poll.tick() => Wake::AudioPoll,
+                        _ = retransmit_poll.tick() => Wake::Retransmit,
+                        _ = beacon_poll.tick() => Wake::Beacon,
+                        _ = session_cleanup.tick() => Wake::SessionCleanup,
+                    }
+                } => wake,
+            };
+            match wake {
+                Wake::PttReleaseRetry => {
+                    self.retry_pending_ptt_release();
+                }
+                Wake::Event(event) => {
                     self.dispatch_event(event).await;
                 }
-                _ = audio_poll.tick() => {
+                Wake::AudioPoll => {
                     self.poll_audio_input().await;
                 }
-                _ = retransmit_poll.tick() => {
-                    // COP-31: first, so a stuck keyed interval is released
-                    // before anything else on this tick can extend it.
+                Wake::Retransmit => {
+                    // COP-316: a due release retry first, then COP-31's
+                    // backstop, so a stuck keyed interval is released before
+                    // anything else on this tick can extend it.
+                    self.retry_pending_ptt_release();
                     self.enforce_ptt_backstop().await;
                     // E6: Check for ARQ retransmits
                     self.check_arq_retransmits().await;
@@ -5691,10 +5740,10 @@ impl EventLoop {
                     // COP-83: heartbeat, limits, link stats, speed level.
                     self.publish_ws_snapshot().await;
                 }
-                _ = beacon_poll.tick() => {
+                Wake::Beacon => {
                     self.maybe_send_beacon().await;
                 }
-                _ = session_cleanup.tick() => {
+                Wake::SessionCleanup => {
                     self.reap_timed_out_sessions().await;
                     self.send_due_keepalives().await;
                 }
@@ -8182,13 +8231,15 @@ impl EventLoop {
                     return Some(cut);
                 }
                 self.observe_busy_gate_from_audio_input().await;
-                tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                self.sleep_serving_ptt_release_retry(Duration::from_millis(hold_ms))
+                    .await;
                 self.release_overdue_ptt_while_waiting().await;
                 self.mark_clear_channel_wait(true).await;
             }
 
             let holdoff_secs: f32 = rand::rng().random_range(0.5f32..2.0f32);
-            tokio::time::sleep(Duration::from_secs_f32(holdoff_secs)).await;
+            self.sleep_serving_ptt_release_retry(Duration::from_secs_f32(holdoff_secs))
+                .await;
             self.release_overdue_ptt_while_waiting().await;
             self.mark_clear_channel_wait(true).await;
             self.observe_busy_gate_from_audio_input().await; // pick up anything that arrived during the holdoff
@@ -8242,10 +8293,35 @@ impl EventLoop {
     /// interval's own `TxComplete`) for as long as the channel reads busy.
     /// Releases without draining the TX queue: draining would recurse into
     /// `transmit_samples`, which called the wait this runs in.
+    ///
+    /// COP-316: also retries a refused PTT release whose deadline has passed
+    /// (`retry_pending_ptt_release`, backend only), since the wait holds the
+    /// loop's own retry wake too.
     async fn release_overdue_ptt_while_waiting(&mut self) {
+        self.retry_pending_ptt_release();
         if let Some(keyed) = self.ptt_backstop_overdue() {
             self.log_ptt_backstop(keyed);
             self.force_release_ptt().await;
+        }
+    }
+
+    /// COP-316: one sleep of `wait_until_channel_clear`, woken early at each
+    /// pending PTT release retry's deadline to serve it
+    /// (`release_overdue_ptt_while_waiting`) and then resumed until its
+    /// original end. The end is fixed once, so retries never stretch it.
+    async fn sleep_serving_ptt_release_retry(&mut self, duration: Duration) {
+        let end = tokio::time::Instant::now() + duration;
+        loop {
+            match self.ptt_release_retry_wake() {
+                Some(retry_at) if retry_at < end => {
+                    tokio::time::sleep_until(retry_at).await;
+                    self.release_overdue_ptt_while_waiting().await;
+                }
+                _ => {
+                    tokio::time::sleep_until(end).await;
+                    return;
+                }
+            }
         }
     }
 
@@ -10027,6 +10103,12 @@ impl EventLoop {
     /// leaves the guardian armed. A new direct `self.ptt.set_ptt` call must
     /// report too, as the exit-only `release_ptt_for_forced_exit` (COP-85)
     /// does.
+    ///
+    /// COP-316: a release goes through `release_ptt_backend`, which keeps a
+    /// refused release pending so the running loop retries it every
+    /// `PTT_RELEASE_RETRY` (`retry_pending_ptt_release`). The software side
+    /// (`PTT OFF`, keyed-interval bookkeeping) still ends here, at the first
+    /// attempt.
     async fn set_ptt(&mut self, tx: bool) {
         let state = if tx { PttState::Tx } else { PttState::Rx };
         // COP-278: transmit spans are marked in the recording, not muted.
@@ -10044,22 +10126,19 @@ impl EventLoop {
             if let Some(guardian) = self.ptt_guardian.as_mut() {
                 guardian.report(true);
             }
-        }
-        match self.ptt.set_ptt(state) {
-            Ok(()) => {
-                if !tx {
-                    if let Some(guardian) = self.ptt_guardian.as_mut() {
-                        guardian.report(false);
-                    }
-                }
+            if let Err(e) = self.ptt.set_ptt(state) {
+                tracing::warn!(error = %e, "PTT control error");
             }
-            Err(e) => tracing::warn!(error = %e, "PTT control error"),
+        } else {
+            self.release_ptt_backend();
         }
         tracing::info!(state = if tx { "TX" } else { "RX" }, "PTT state change");
         // COP-83: the level the frame being keyed was encoded at.
         self.publish_speed_level().await;
-        // Telemetry: VaraResponse::Ptt at the same moment physical PTT changes
-        // (decision 8), not a separately-timed emission.
+        // Telemetry: VaraResponse::Ptt right after the first attempt to change
+        // physical PTT (decision 8), not a separately-timed emission. COP-316:
+        // `PTT OFF` does not confirm the backend accepted the release; a
+        // refused one is retried without another `PTT OFF`.
         self.emit_vara(VaraResponse::Ptt(tx)).await;
         #[cfg(feature = "ardop")]
         self.emit_ardop(ArdopResponse::Ptt(tx)).await;
@@ -10077,6 +10156,59 @@ impl EventLoop {
             // played or been discarded (only the newest generation unkeys).
             self.tx_on_air_bytes = 0;
             self.report_buffer().await;
+        }
+    }
+
+    /// COP-316: drive the PTT backend to RX, the one release path shared by
+    /// `set_ptt(false)` and the running loop's retries. On success, tell the
+    /// guardian `R` and end any pending retry (logging the recovery at INFO
+    /// when one was pending). On failure, schedule the next attempt
+    /// `PTT_RELEASE_RETRY` after this one returned: the first failure of a
+    /// pending episode logs at ERROR, later ones at DEBUG.
+    fn release_ptt_backend(&mut self) {
+        match self.ptt.set_ptt(PttState::Rx) {
+            Ok(()) => {
+                if let Some(guardian) = self.ptt_guardian.as_mut() {
+                    guardian.report(false);
+                }
+                if self.ptt_release_retry_at.take().is_some() {
+                    tracing::info!("PTT release succeeded");
+                }
+            }
+            Err(e) => {
+                if self.ptt_release_retry_at.is_some() {
+                    tracing::debug!(error = %e, "PTT release retry failed");
+                } else {
+                    tracing::error!(
+                        error = %e,
+                        "PTT release failed. Transmitter may still be keyed"
+                    );
+                }
+                self.ptt_release_retry_at = Some(tokio::time::Instant::now() + PTT_RELEASE_RETRY);
+            }
+        }
+    }
+
+    /// COP-316: when the running loop should next wake to retry a refused
+    /// PTT release; `None` with nothing pending, or while a transmission is
+    /// keyed (its own release resolves or reschedules the pending one).
+    fn ptt_release_retry_wake(&self) -> Option<tokio::time::Instant> {
+        if self.is_transmitting {
+            return None;
+        }
+        self.ptt_release_retry_at
+    }
+
+    /// COP-316: retry a refused PTT release once its deadline has passed. The
+    /// one due check every wake path uses (`run`'s retry wake and 500 ms tick,
+    /// and `release_overdue_ptt_while_waiting`). Touches only the backend and
+    /// the guardian: no host telemetry, generation, audio or queue drain.
+    fn retry_pending_ptt_release(&mut self) {
+        if self
+            .ptt_release_retry_wake()
+            .is_some_and(|at| at <= tokio::time::Instant::now())
+        {
+            self.release_ptt_backend();
         }
     }
 
@@ -27407,6 +27539,8 @@ mod tests {
         struct RecordingRig {
             addr: String,
             commands: Arc<std::sync::Mutex<Vec<String>>>,
+            /// COP-316: each answer, in the same order as `commands`.
+            replies: Arc<std::sync::Mutex<Vec<String>>>,
             ptt: Arc<std::sync::Mutex<String>>,
         }
 
@@ -27421,15 +27555,40 @@ mod tests {
         }
 
         fn recording_rigctld(initial_ptt: &str, freq: &str, refuse_ptt: bool) -> RecordingRig {
+            rigctld_refusing_releases(initial_ptt, freq, refuse_ptt, 0)
+        }
+
+        /// `recording_rigctld`, but the first `refusals` `T 0` commands that
+        /// arrive while the rig is keyed are answered `RPRT -5` and leave it
+        /// keyed (COP-316). A release while unkeyed (startup) is accepted.
+        fn rigctld_refusing_releases(
+            initial_ptt: &str,
+            freq: &str,
+            refuse_ptt: bool,
+            refusals: usize,
+        ) -> RecordingRig {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let replies = Arc::new(std::sync::Mutex::new(Vec::new()));
             let ptt = Arc::new(std::sync::Mutex::new(initial_ptt.to_string()));
-            let (log, state, freq) = (Arc::clone(&commands), Arc::clone(&ptt), freq.to_string());
+            let refusals = Arc::new(std::sync::Mutex::new(refusals));
+            let (log, answers, state, freq) = (
+                Arc::clone(&commands),
+                Arc::clone(&replies),
+                Arc::clone(&ptt),
+                freq.to_string(),
+            );
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { return };
-                    let (log, state, freq) = (Arc::clone(&log), Arc::clone(&state), freq.clone());
+                    let (log, answers, state, freq, refusals) = (
+                        Arc::clone(&log),
+                        Arc::clone(&answers),
+                        Arc::clone(&state),
+                        freq.clone(),
+                        Arc::clone(&refusals),
+                    );
                     std::thread::spawn(move || {
                         let mut writer = stream.try_clone().unwrap();
                         for line in BufReader::new(stream).lines() {
@@ -27439,6 +27598,13 @@ mod tests {
                             let reply = match cmd.as_str() {
                                 "f" => freq.clone(),
                                 "t" => state.lock().unwrap().clone(),
+                                "T 0"
+                                    if *state.lock().unwrap() == "1"
+                                        && *refusals.lock().unwrap() > 0 =>
+                                {
+                                    *refusals.lock().unwrap() -= 1;
+                                    "RPRT -5".to_string()
+                                }
                                 c if c.starts_with("T ") => {
                                     if refuse_ptt {
                                         "RPRT -1".to_string()
@@ -27449,6 +27615,7 @@ mod tests {
                                 }
                                 _ => "RPRT -1".to_string(),
                             };
+                            answers.lock().unwrap().push(reply.clone());
                             if writeln!(writer, "{reply}").is_err() {
                                 break;
                             }
@@ -27459,6 +27626,7 @@ mod tests {
             RecordingRig {
                 addr,
                 commands,
+                replies,
                 ptt,
             }
         }
@@ -27948,6 +28116,427 @@ mod tests {
             let log = log.lock().unwrap().clone();
             assert_eq!(log, ["guardian:K", "ptt:Tx", "ptt:Rx", "guardian:R"]);
             assert_eq!(log.last().map(String::as_str), Some("guardian:R"));
+        }
+
+        // ── COP-316: a refused release is retried while coppad runs ──
+
+        /// Every release attempt's Tokio time, refused or accepted.
+        type Releases = Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>;
+
+        /// PTT backend whose first `failures` releases fail at once with an
+        /// I/O error. Keys and accepted releases log `ptt:Tx`/`ptt:Rx`, and a
+        /// refused release `ptt:Rx refused`, into a [`SharedLog`]; every
+        /// release attempt's time also goes into a [`Releases`].
+        struct FlakyPtt {
+            log: SharedLog,
+            releases: Releases,
+            failures: usize,
+        }
+
+        impl PttControl for FlakyPtt {
+            fn set_ptt(&mut self, state: PttState) -> Result<()> {
+                if state == PttState::Rx {
+                    self.releases
+                        .lock()
+                        .unwrap()
+                        .push(tokio::time::Instant::now());
+                    if self.failures > 0 {
+                        self.failures -= 1;
+                        self.log.lock().unwrap().push("ptt:Rx refused".into());
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "PTT link lost",
+                        )
+                        .into());
+                    }
+                }
+                self.log.lock().unwrap().push(format!("ptt:{state:?}"));
+                Ok(())
+            }
+
+            fn get_ptt(&mut self) -> Result<PttState> {
+                Ok(PttState::Rx)
+            }
+        }
+
+        /// `tx_config` with no PTT pre- or tail delay.
+        fn prompt_ptt_config() -> DaemonConfig {
+            let mut config = tx_config();
+            config.radio.ptt_pre_delay_ms = 0;
+            config.radio.ptt_tail_delay_ms = 0;
+            config
+        }
+
+        /// An event loop on `config` whose PTT is a [`FlakyPtt`] refusing its
+        /// first `failures` releases, with a guardian in the same log. Its
+        /// station ID is already sent, so a keyed frame is the payload alone.
+        fn flaky_event_loop(
+            config: DaemonConfig,
+            failures: usize,
+        ) -> (EventLoop, SharedLog, Releases) {
+            let mut event_loop = EventLoop::new(config).unwrap();
+            mark_identified(&mut event_loop);
+            let log = SharedLog::default();
+            let releases = Releases::default();
+            event_loop.ptt = PttBackend::Other(Box::new(FlakyPtt {
+                log: log.clone(),
+                releases: releases.clone(),
+                failures,
+            }));
+            event_loop.set_ptt_guardian(PttGuardian::from_writer(Box::new(GuardianLink(
+                log.clone(),
+            ))));
+            (event_loop, log, releases)
+        }
+
+        /// Step Tokio time forward by `steps` 10 ms waits, so every retry
+        /// opportunity in between runs.
+        async fn step_10ms(steps: u32) {
+            for _ in 0..steps {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// Run `event_loop` for two seconds of Tokio time, then stop it.
+        /// Returns the `PTT ON`/`PTT OFF` lines hosts had received when the
+        /// first release attempt was seen, and those received after it.
+        async fn run_two_seconds(
+            event_loop: &mut EventLoop,
+            releases: &Releases,
+            mut vara: mpsc::Receiver<VaraResponse>,
+        ) -> (Option<Vec<bool>>, Vec<bool>) {
+            let events = event_loop.event_sender();
+            let watched = Arc::clone(releases);
+            let observer = tokio::spawn(async move {
+                let mut at_first_attempt = None;
+                for _ in 0..200 {
+                    step_10ms(1).await;
+                    if at_first_attempt.is_none() && watched.lock().unwrap().len() == 1 {
+                        at_first_attempt = Some(ptt_lines(&mut vara));
+                    }
+                }
+                events.send(DaemonEvent::Shutdown).await.unwrap();
+                (at_first_attempt, ptt_lines(&mut vara))
+            });
+            tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                .await
+                .expect("the run must stop when asked")
+                .unwrap();
+            observer.await.unwrap()
+        }
+
+        /// Captured lines at `level` carrying `message`.
+        fn lines_with(logs: &LogCapture, level: &str, message: &str) -> Vec<String> {
+            logs.contents()
+                .lines()
+                .filter(|line| line.contains(level) && line.contains(message))
+                .map(str::to_string)
+                .collect()
+        }
+
+        const RELEASE_FAILED: &str = "PTT release failed. Transmitter may still be keyed";
+        const RELEASE_SUCCEEDED: &str = "PTT release succeeded";
+
+        /// AC1: rigctld refuses the first two post-key `T 0`s with `RPRT -5`;
+        /// the running loop keeps sending `T 0` until one gets `RPRT 0`, and
+        /// then stops. The sequence is read inside `run()`, before shutdown
+        /// or drop cleanup could send another `T 0`.
+        #[tokio::test(start_paused = true)]
+        async fn rigctld_refusal_retries_until_accepted() {
+            let rig = rigctld_refusing_releases("0", "14074000", false, 2);
+            let mut event_loop = EventLoop::new(rigctld_config(&rig)).unwrap();
+            mark_identified(&mut event_loop);
+            assert_eq!(rig.commands(), ["T 0"], "startup release");
+            assert_eq!(*rig.replies.lock().unwrap(), ["RPRT 0"], "accepted");
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+            assert!(event_loop.is_transmitting);
+
+            let events = event_loop.event_sender();
+            let (commands, replies) = (Arc::clone(&rig.commands), Arc::clone(&rig.replies));
+            let observer = tokio::spawn(async move {
+                step_10ms(200).await;
+                let seen = commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .zip(replies.lock().unwrap().iter().cloned())
+                    .filter(|(command, _)| command.starts_with("T "))
+                    .map(|(command, reply)| format!("{command} -> {reply}"))
+                    .collect::<Vec<_>>();
+                events.send(DaemonEvent::Shutdown).await.unwrap();
+                seen
+            });
+            tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                .await
+                .expect("the run must stop when asked")
+                .unwrap();
+            let seen = observer.await.unwrap();
+
+            assert_eq!(
+                seen,
+                [
+                    "T 0 -> RPRT 0",
+                    "T 1 -> RPRT 0",
+                    "T 0 -> RPRT -5",
+                    "T 0 -> RPRT -5",
+                    "T 0 -> RPRT 0",
+                ],
+                "retried until accepted, then no further T 0"
+            );
+            assert_eq!(rig.ptt(), "0");
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+        }
+
+        /// AC2, AC4, AC5, AC6, AC8: a backend refusing two releases at once.
+        /// Each retry follows the failed attempt within 500 ms; one ERROR for
+        /// the episode, one INFO on recovery; the guardian hears `R` only
+        /// after the accepted release; hosts get one `PTT OFF`, at the first
+        /// attempt.
+        #[tokio::test(start_paused = true)]
+        async fn release_retry_is_due_within_500_ms() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let (mut event_loop, log, releases) = flaky_event_loop(prompt_ptt_config(), 2);
+            let vara = capture_vara(&mut event_loop);
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+            assert!(event_loop.is_transmitting);
+
+            let (at_first_attempt, later) = run_two_seconds(&mut event_loop, &releases, vara).await;
+
+            assert_eq!(
+                at_first_attempt,
+                Some(vec![true, false]),
+                "PTT OFF at the first release attempt"
+            );
+            assert!(later.is_empty(), "no PTT line for a retry: {later:?}");
+            let releases = releases.lock().unwrap().clone();
+            assert_eq!(releases.len(), 3, "two refused, one accepted: {releases:?}");
+            for pair in releases.windows(2) {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    gap > Duration::ZERO && gap <= PTT_RELEASE_RETRY,
+                    "retried {gap:?} after the failed attempt"
+                );
+            }
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "guardian:K",
+                    "ptt:Tx",
+                    "ptt:Rx refused",
+                    "ptt:Rx refused",
+                    "ptt:Rx",
+                    "guardian:R",
+                ]
+            );
+            let errors = lines_with(&logs, "ERROR", RELEASE_FAILED);
+            assert_eq!(errors.len(), 1, "{}", logs.contents());
+            assert!(errors[0].contains("PTT link lost"), "{}", errors[0]);
+            assert_eq!(
+                lines_with(&logs, "INFO", RELEASE_SUCCEEDED).len(),
+                1,
+                "{}",
+                logs.contents()
+            );
+            assert!(!logs.contents().contains("PTT control error"));
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+        }
+
+        /// AC3: the session's last frame (its DISCONNECT) is keyed, nothing
+        /// else is queued, and every release fails with an I/O error. In the
+        /// two seconds after the first attempt, with no new transmission, the
+        /// backend is asked to release at least three more times.
+        #[tokio::test(start_paused = true)]
+        async fn last_disconnect_retries_while_idle() {
+            let (mut event_loop, log, releases) =
+                flaky_event_loop(super::telemetry::session_config(), usize::MAX);
+            super::telemetry::seed_established(&mut event_loop);
+            let _vara = capture_vara(&mut event_loop);
+            let events = event_loop.event_sender();
+            events
+                .send(DaemonEvent::Host(HostEvent::DisconnectRequest {
+                    client_id: 1,
+                }))
+                .await
+                .unwrap();
+
+            let watched = Arc::clone(&releases);
+            let observer = tokio::spawn(async move {
+                let mut first = None;
+                for _ in 0..500 {
+                    step_10ms(1).await;
+                    first = watched.lock().unwrap().first().copied();
+                    if first.is_some() {
+                        break;
+                    }
+                }
+                let first = first.expect("the DISCONNECT frame's release was attempted");
+                step_10ms(200).await;
+                let more = watched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&at| at > first && at <= first + Duration::from_secs(2))
+                    .count();
+                events.send(DaemonEvent::Shutdown).await.unwrap();
+                more
+            });
+            tokio::time::timeout(Duration::from_secs(20), event_loop.run())
+                .await
+                .expect("the run must stop when asked")
+                .unwrap();
+            let more = observer.await.unwrap();
+
+            assert!(more >= 3, "{more} more release attempts in 2 s");
+            assert!(event_loop.session_mgr.active_sessions().is_empty());
+            assert!(event_loop.tx_queue.is_empty());
+            let log = log.lock().unwrap().clone();
+            assert_eq!(
+                log.iter().filter(|entry| *entry == "ptt:Tx").count(),
+                1,
+                "no new transmission: {log:?}"
+            );
+            assert!(!log.iter().any(|entry| entry == "guardian:R"), "{log:?}");
+        }
+
+        /// AC7, AC8: an accepted first release is the only one, and hosts
+        /// see one `PTT OFF` at it, as before COP-316.
+        #[tokio::test(start_paused = true)]
+        async fn first_release_success_never_retries() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let (mut event_loop, log, releases) = flaky_event_loop(prompt_ptt_config(), 0);
+            let vara = capture_vara(&mut event_loop);
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+
+            let (at_first_attempt, later) = run_two_seconds(&mut event_loop, &releases, vara).await;
+
+            assert_eq!(at_first_attempt, Some(vec![true, false]));
+            assert!(later.is_empty(), "{later:?}");
+            assert_eq!(releases.lock().unwrap().len(), 1, "exactly one release");
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["guardian:K", "ptt:Tx", "ptt:Rx", "guardian:R"]
+            );
+            assert!(lines_with(&logs, "", RELEASE_FAILED).is_empty());
+            assert!(lines_with(&logs, "", RELEASE_SUCCEEDED).is_empty());
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+        }
+
+        /// AC9: a release already pending gets its retry within 500 ms while
+        /// the next transmission waits out a 1.5 s busy-channel sleep.
+        #[tokio::test(start_paused = true)]
+        async fn busy_wait_services_pending_release() {
+            let mut config = prompt_ptt_config();
+            config.station_id.busy_hold_ms = 1_500;
+            let (mut event_loop, log, releases) = flaky_event_loop(config, 1);
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+            event_loop.handle_tx_complete(1, true).await;
+            let failed_at = releases.lock().unwrap()[0];
+            assert!(event_loop.ptt_release_retry_at.is_some(), "release pending");
+
+            let mut counter = 1u32;
+            for _ in 0..10 {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.01, &mut counter));
+            }
+            for _ in 0..busy_burst_blocks(&event_loop.busy_gate) {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.5, &mut counter));
+            }
+            assert!(event_loop.busy_gate.current());
+
+            let waited = tokio::time::timeout(
+                Duration::from_millis(1_200),
+                event_loop.transmit_samples(&[0.25f32; 480]),
+            )
+            .await;
+            assert!(waited.is_err(), "still inside the first busy sleep");
+
+            let releases = releases.lock().unwrap().clone();
+            assert_eq!(releases.len(), 2, "{releases:?}");
+            assert!(releases[1] - failed_at <= PTT_RELEASE_RETRY);
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+            assert!(!event_loop.is_transmitting, "the waiting frame never keyed");
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "guardian:K",
+                    "ptt:Tx",
+                    "ptt:Rx refused",
+                    "ptt:Rx",
+                    "guardian:R"
+                ]
+            );
+        }
+
+        /// AC10: a new key-down proceeds while a release is pending, and no
+        /// retry drives RX while it is keyed, even past the old deadline.
+        /// Its own release then ends the episode (accepted) or reschedules
+        /// it (refused, then accepted by the retry).
+        #[tokio::test(start_paused = true)]
+        async fn new_tx_defers_pending_release_until_its_completion() {
+            for failures in [1usize, 2] {
+                let logs = LogCapture::default();
+                let _guard = logs.install();
+                let (mut event_loop, log, releases) =
+                    flaky_event_loop(prompt_ptt_config(), failures);
+                event_loop.transmit_samples(&[0.25f32; 480]).await;
+                event_loop.handle_tx_complete(1, true).await;
+                assert!(event_loop.ptt_release_retry_at.is_some(), "release pending");
+
+                event_loop
+                    .transmit_samples(&vec![0.25f32; 48_000 * 10])
+                    .await;
+                assert!(event_loop.is_transmitting, "the new key-down proceeds");
+                let generation = event_loop.tx_generation;
+                assert_eq!(generation, 2);
+
+                let events = event_loop.event_sender();
+                let watched = Arc::clone(&releases);
+                let observer = tokio::spawn(async move {
+                    // Twice the old retry deadline, with the new frame keyed.
+                    step_10ms(100).await;
+                    let while_keyed = watched.lock().unwrap().len();
+                    events
+                        .send(DaemonEvent::TxComplete {
+                            generation,
+                            completed: true,
+                        })
+                        .await
+                        .unwrap();
+                    step_10ms(100).await;
+                    let after = watched.lock().unwrap().len();
+                    events.send(DaemonEvent::Shutdown).await.unwrap();
+                    (while_keyed, after)
+                });
+                tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                    .await
+                    .expect("the run must stop when asked")
+                    .unwrap();
+                let (while_keyed, after) = observer.await.unwrap();
+
+                assert_eq!(while_keyed, 1, "no retry while the new frame is keyed");
+                assert_eq!(after, failures + 1, "failures {failures}");
+                assert_eq!(event_loop.ptt_release_retry_at, None);
+                let mut expected = vec!["guardian:K", "ptt:Tx", "ptt:Rx refused"];
+                expected.extend(["guardian:K", "ptt:Tx"]);
+                if failures == 2 {
+                    expected.push("ptt:Rx refused");
+                }
+                expected.extend(["ptt:Rx", "guardian:R"]);
+                assert_eq!(*log.lock().unwrap(), expected, "failures {failures}");
+                assert_eq!(
+                    lines_with(&logs, "ERROR", RELEASE_FAILED).len(),
+                    1,
+                    "one pending episode: {}",
+                    logs.contents()
+                );
+                assert_eq!(lines_with(&logs, "INFO", RELEASE_SUCCEEDED).len(), 1);
+            }
         }
     }
 
