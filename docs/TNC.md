@@ -26,7 +26,9 @@ What it does:
   The KISS client builds complete AX.25 frames without FCS; digipeating
   inspects only their address fields.
 - `--il2p` selects maximum-FEC IL2P transmission with up to 1023 information bytes
-  for losslessly representable two-address UI frames. Other frames use transparent
+  for losslessly representable two-address UI frames (the codec's own limit: the
+  1024-byte host frame cap in [Channel access](#channel-access) holds KISS and AGWPE
+  submission to 1008 information bytes on that frame shape). Other frames use transparent
   encapsulation with a 1023-byte limit on the entire AX.25 frame.
   `--il2p` and `--fx25` are mutually exclusive.
 - Modulates and demodulates Bell 202 (1200 Hz mark, 2200 Hz space) or G3RUH 9600 at 48 kHz.
@@ -107,11 +109,17 @@ The rules:
 - **60 s limit.** A frame that has not keyed 60 s after the TNC took it is dropped with one
   warning, PTT is never keyed for it, and the next queued frame starts its own 60 s.
 - **1024-byte limit.** A host frame longer than 1024 bytes is dropped with one warning that
-  names its length, and PTT is never keyed for it. 1024 is the AGWPE body limit and one byte
-  more than IL2P's 1023.
-- **30 s key-down limit.** PTT stays keyed for at most 30 s per frame, digipeater repeats
-  included. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so the
-  limit only cuts frames the 1024-byte check never saw.
+  names its length, and PTT is never keyed for it. The 1024 counts the whole AX.25 frame
+  without FCS, matching the AGWPE body limit, so a two-address type-1 UI frame carries at
+  most 1008 information bytes through a host port; IL2P's 1023 figures are the codec's own
+  limits, not this one.
+- **30 s key-down limit.** PTT stays keyed for at most 30 s per frame, counting playback,
+  the PTT tail and digipeater repeats. A frame still keyed at 30 s is cut and the rest
+  dropped; one that finishes playing exactly at the deadline releases PTT then, with no
+  tail. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
+  real-time playback a legal frame never reaches the limit. What it cuts is a frame the
+  1024-byte check never saw, and an accepted frame whose playback is still going at 30 s,
+  for example on an output making slower than real-time progress.
 - **TXDELAY sets the lead-in.** The lead-in is `max(1, round(TXDELAY x 10 ms x baud / 8))`
   HDLC flags: 1.5 flags per unit at 1200 baud and 12 at 9600 baud. TXDELAY 30 gives 45 flags
   (300 ms) at 1200 baud and 360 flags (300 ms) at 9600 baud. IL2P uses the same count of

@@ -34,28 +34,42 @@ const TNC_TAIL: Duration = Duration::from_millis(50);
 const MAX_QUEUED_FRAMES: usize = 1;
 
 /// Longest host frame (a KISS or AGWPE payload, i.e. AX.25 without FCS) the
-/// TNC will modulate: the AGWPE body limit and one byte more than IL2P's
-/// 1023-byte limit. Longer frames are dropped before PTT with one warning,
+/// TNC will modulate: the AGWPE body limit. The count covers the whole
+/// frame, so a two-address type-1 UI frame carries at most 1008 information
+/// bytes here; IL2P's 1023 figures are the codec's own limits. Longer
+/// frames are dropped before PTT with one warning,
 /// so one bad frame cannot key the rig for minutes (COP-317). The KISS
 /// server's own 64 KiB disconnect threshold stays as it is: the OFDM
 /// datagram port shares that decoder and has its own per-level limit.
 const MAX_HOST_FRAME_LEN: usize = 1024;
 
-/// Longest key-down. A frame still playing this long after PTT keyed is cut
-/// mid-frame, PTT released and the rest dropped, with or without an output
-/// device (COP-317). A legal 1024-byte frame at 1200 baud keys for about
-/// 7.2 s at TXDELAY 30, so the limit only cuts frames the 1024-byte check
-/// never saw.
+/// Longest key-down, playback and PTT tail included. A frame still playing
+/// this long after PTT keyed is cut mid-frame, PTT released and the rest
+/// dropped, with or without an output device; a frame that finishes playing
+/// at the limit releases PTT with no tail time left (COP-317). A legal
+/// 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
+/// real-time playback the limit cuts only frames the 1024-byte check never
+/// saw; slow playback of an accepted frame is cut too.
 const MAX_KEY_DOWN: Duration = Duration::from_secs(30);
 
 /// Where the active TNC transmission is.
 #[derive(Debug)]
 enum TncPhase {
-    /// Waiting for the frame's last sample to play.
-    Playing(PlayoutWatch),
+    /// Waiting for the frame's last sample to play. `deadline` is the
+    /// key-down limit: the tail entered on completion is clipped to it, so
+    /// a frame that finishes at the limit releases PTT without one.
+    Playing {
+        watch: PlayoutWatch,
+        deadline: Instant,
+    },
     /// No playback feedback (no output device): nominal duration, capped at
     /// [`MAX_KEY_DOWN`]. `cut` marks a nominal duration beyond the cap.
-    Nominal { until: Instant, cut: bool },
+    /// `deadline` is the key-down limit the tail is clipped to.
+    Nominal {
+        until: Instant,
+        cut: bool,
+        deadline: Instant,
+    },
     /// Last sample played; holding PTT for the tail.
     Tail(Instant),
     /// Cancelled with PTT released: holding the next frame until every
@@ -69,8 +83,9 @@ enum TncPhase {
 /// behind it (at most `MAX_QUEUED_FRAMES`; host frames first wait for the
 /// channel in `HostTx`, which hands one over only while
 /// [`is_idle`](Self::is_idle)), every sample retained
-/// until the audio-out ring accepts it, and PTT released only after the
-/// frame's last sample is predicted to have played plus the 50 ms tail.
+/// until the audio-out ring accepts it, and PTT released after the frame's
+/// last sample is predicted to have played plus the 50 ms tail, the whole
+/// key-down never exceeding [`MAX_KEY_DOWN`].
 /// Advanced from `run_tnc`'s select loop so receive forwarding and shutdown
 /// stay serviceable while TX is backpressured.
 pub struct TncTx {
@@ -120,7 +135,8 @@ impl TncTx {
 
     /// Frames keyed or queued: the transmitter's share of an AGWPE `y`
     /// reply. The active frame counts until `poll` clears it, which is after
-    /// its PTT tail, or, for a cancelled frame, after its discard settles.
+    /// its PTT tail (clipped to [`MAX_KEY_DOWN`]), or, for a cancelled
+    /// frame, after its discard settles.
     pub fn pending_frames(&self) -> usize {
         self.frames.len() + usize::from(self.active.is_some())
     }
@@ -143,6 +159,9 @@ impl TncTx {
                 if let Err(e) = ptt.set_ptt(PttState::Tx) {
                     tracing::error!(error = %e, "PTT error");
                 }
+                // The key-down limit spans playback and the tail that follows
+                // it, so a frame that finishes at the limit has no tail left.
+                let deadline = now + MAX_KEY_DOWN;
                 self.active = Some(match self.feedback {
                     Some(_) => {
                         let target = self.pending.push(&frame);
@@ -150,7 +169,10 @@ impl TncTx {
                             feedback.finish_through(target);
                         }
                         self.pending.flush(out);
-                        TncPhase::Playing(PlayoutWatch::new(target, now, Some(MAX_KEY_DOWN)))
+                        TncPhase::Playing {
+                            watch: PlayoutWatch::new(target, now, Some(MAX_KEY_DOWN)),
+                            deadline,
+                        }
                     }
                     None => {
                         // Nothing drains the ring without an output device,
@@ -160,18 +182,22 @@ impl TncTx {
                         TncPhase::Nominal {
                             until: now + nominal.min(MAX_KEY_DOWN),
                             cut: nominal > MAX_KEY_DOWN,
+                            deadline,
                         }
                     }
                 });
             }
-            Some(TncPhase::Playing(watch)) => {
+            Some(TncPhase::Playing { watch, deadline }) => {
                 let (played, failed) = match self.feedback.as_ref() {
                     Some(fb) => (fb.played(), fb.is_failed()),
                     None => (0, true),
                 };
                 match watch.poll(played, failed, now) {
                     PlayoutState::Pending => {}
-                    PlayoutState::Played => self.active = Some(TncPhase::Tail(now + TNC_TAIL)),
+                    PlayoutState::Played => {
+                        let deadline = *deadline;
+                        self.enter_tail(now, deadline, ptt);
+                    }
                     PlayoutState::Failed(why) => {
                         let discarded = self.pending.clear();
                         let through = self.pending.submitted();
@@ -203,7 +229,11 @@ impl TncTx {
                     }
                 }
             }
-            Some(TncPhase::Nominal { until, cut }) => {
+            Some(TncPhase::Nominal {
+                until,
+                cut,
+                deadline,
+            }) => {
                 if now >= *until {
                     if *cut {
                         tracing::error!(
@@ -213,7 +243,8 @@ impl TncTx {
                         let _ = ptt.set_ptt(PttState::Rx);
                         self.active = None;
                     } else {
-                        self.active = Some(TncPhase::Tail(now + TNC_TAIL));
+                        let deadline = *deadline;
+                        self.enter_tail(now, deadline, ptt);
                     }
                 }
             }
@@ -237,6 +268,19 @@ impl TncTx {
                     self.active = None;
                 }
             }
+        }
+    }
+
+    /// Enter the tail after the active frame finished playing, clipped to
+    /// the key-down `deadline`: a frame that finishes at the deadline has
+    /// no tail time left, so PTT is released at once instead.
+    fn enter_tail(&mut self, now: Instant, deadline: Instant, ptt: &mut dyn PttControl) {
+        let until = (now + TNC_TAIL).min(deadline);
+        if until > now {
+            self.active = Some(TncPhase::Tail(until));
+        } else {
+            let _ = ptt.set_ptt(PttState::Rx);
+            self.active = None;
         }
     }
 }
@@ -2573,6 +2617,68 @@ mod tests {
             vec![PttState::Tx, PttState::Rx, PttState::Tx, PttState::Rx]
         );
         assert!(!tx.is_busy());
+    }
+
+    /// A frame whose playback completes exactly at the 30 s deadline is not
+    /// cut: the tail after completion is clipped to the key-down limit, so
+    /// PTT releases at the deadline itself, with no ERROR or WARN logged.
+    #[test]
+    fn key_down_completing_at_the_30_s_limit_releases_ptt_with_no_tail() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut h = Harness::new();
+        let t0 = h.now;
+        // Real-time playback (240 samples per 5 ms tick) finishes this frame
+        // just before the deadline, and the worker publishes progress one
+        // tick behind the sink, so the poll at exactly 30 s is the first to
+        // observe completion.
+        h.tx.submit(vec![0.5f32; 30 * 48_000 - 2 * 240]);
+        h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        while h.now < t0 + MAX_KEY_DOWN {
+            h.tick(240);
+        }
+        assert_eq!(h.now, t0 + MAX_KEY_DOWN);
+        assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        assert!(!h.tx.is_busy());
+        let contents = capture.contents();
+        assert!(
+            contents
+                .lines()
+                .all(|l| !(l.contains("WARN") || l.contains("ERROR"))),
+            "{contents}"
+        );
+    }
+
+    /// Without an output device, a frame whose nominal duration equals the
+    /// 30 s limit completes at the deadline: the tail is clipped to the
+    /// limit, so PTT releases at 30 s itself, with no ERROR or WARN logged.
+    #[test]
+    fn nominal_key_down_completing_at_the_30_s_limit_releases_ptt_with_no_tail() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let (mut out, _outer) = coppa_audio::audio_ring(65536);
+        let mut tx = TncTx::new(None, 48_000);
+        let mut ptt = RecordingPtt::default();
+        let mut now = Instant::now();
+        // 1,440,000 samples at 48 kHz is a nominal 30 s: exactly the limit.
+        tx.submit(vec![0.5f32; 30 * 48_000]);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(*ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        now += MAX_KEY_DOWN - Duration::from_millis(1);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(*ptt.0.lock().unwrap(), vec![PttState::Tx]);
+        now += Duration::from_millis(1);
+        tx.poll(now, &mut out, &mut ptt);
+        assert_eq!(*ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        assert!(!tx.is_busy());
+        let contents = capture.contents();
+        assert!(
+            contents
+                .lines()
+                .all(|l| !(l.contains("WARN") || l.contains("ERROR"))),
+            "{contents}"
+        );
     }
 
     #[test]

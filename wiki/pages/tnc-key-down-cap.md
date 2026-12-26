@@ -19,8 +19,10 @@ over 1024 bytes (`MAX_HOST_FRAME_LEN`) in `crates/coppa-daemon/src/tnc.rs`.
 Four things about how those caps are wired:
 
 - `PlayoutWatch::poll` checks `played >= target` **before** its watchdog, so a
-  frame whose last sample lands exactly at the 30 s mark reports `Played`
-  (plus the 50 ms tail) and is never cut. Only a frame still short of its
+  frame whose last sample lands exactly at the 30 s mark reports `Played` and
+  is never cut. The tail entered on completion is clipped to the key-down
+  deadline both arms carry (`TncPhase::Playing`/`Nominal` hold it), so PTT
+  releases at the mark, not 50 ms later. Only a frame still short of its
   target at 30 s takes `Failed(Watchdog)`. A test that asserts a cut needs a
   frame longer than 30 s of playout, not merely 30 s long.
 - The no-output-device path never touches `PlayoutWatch`: `TncPhase::Nominal`

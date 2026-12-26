@@ -579,9 +579,13 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
   before PTT with `TNC frame cannot be encoded as IL2P; dropping frame`.
 - A data frame longer than 1024 bytes (AX.25 without FCS) is dropped before PTT with
   `TNC host frame is longer than 1024 bytes; dropped before PTT`. The connection stays open.
-  The AGWPE port has the same 1024-byte ceiling.
-- PTT stays keyed for at most 30 s per frame. A frame still playing at 30 s is cut with
-  `TNC key-down reached the 30 s limit; rest of frame dropped, PTT released` at ERROR.
+  The AGWPE port has the same 1024-byte ceiling. The 1024 counts the whole frame, so a
+  two-address type-1 UI frame carries at most 1008 information bytes through these ports;
+  the IL2P figures above are the codec's own limits.
+- PTT stays keyed for at most 30 s per frame, the PTT tail included. A frame still playing
+  at 30 s is cut with
+  `TNC key-down reached the 30 s limit; rest of frame dropped, PTT released` at ERROR, and
+  one that finishes playing at the deadline releases PTT at the deadline.
 - Direwolf 1.7 IL2P has Reed-Solomon FEC but no trailing CRC. Beyond-bound
   corruption is not always detectable. See [the interop record](testing/tnc-direwolf-il2p.md).
 - Every client gets each decoded frame, unless it falls more than 64 frames behind: then it
