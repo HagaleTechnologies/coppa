@@ -36,8 +36,15 @@ Every table below was checked against coppad 0.3.0 at commit `b9fdb8d` (see
 | KISS (AFSK 1200 or G3RUH 9600 TNC mode) | 8001 | `coppad --tnc`, or `coppa tnc --port N --baud 9600` for G3RUH | `kiss-tnc` (and `cpal-backend` for audio) | none |
 
 - Every `[host]` server is off by default and binds `bind_address`, which defaults to
-  `127.0.0.1`. The keys and their defaults are in [coppad.toml.example](../coppad.toml.example);
-  `coppad --print-default-config` prints them too.
+  `127.0.0.1`. The one exception is WebSocket: when `[host] websocket_bind_address` is set
+  (COP-303), the WebSocket listener (the dashboard, `/ws` and `/health`) binds that address
+  instead, and the VARA-style, ARDOP and OFDM KISS ports stay on `bind_address`. Unset, WebSocket
+  uses `bind_address`, so an older config with only `bind_address = "0.0.0.0"` still exposes
+  every enabled listener. Both keys are restart-only. The keys and their defaults are in
+  [coppad.toml.example](../coppad.toml.example); `coppad --print-default-config` prints them too.
+- The packet TNC (`coppad --tnc` and `coppa tnc`) does not read `[host]`. Its AFSK KISS and
+  AGWPE listeners share their own address, `coppa tnc --bind-address` (default loopback), and
+  it has no WebSocket listener, so `websocket_bind_address` does not apply to it.
 - `cargo build -p coppa-daemon` with no features has the VARA-style ports only. A config that
   enables WebSocket, ARDOP or KISS in a build without that feature stops coppad at startup with an
   error naming the feature, for example `[host] websocket_enabled = true is set, but this coppad
@@ -610,14 +617,17 @@ frame, including an escape sequence split across reads, and forwards it only aft
 
 - The VARA-style, ARDOP, AGWPE and both KISS ports have **no authentication**. Anything that can open a TCP
   connection to them can key your transmitter. `bind_address` defaults to `127.0.0.1`; change it
-  only on a trusted, firewalled network.
+  only on a trusted, firewalled network. To reach the dashboard from another host, set
+  `websocket_bind_address` instead and leave `bind_address` on loopback (COP-303). The AFSK KISS
+  and AGWPE ports use the packet TNC's own `--bind-address`.
 - A web page cannot use these ports (COP-269). Each one closes a connection whose first bytes
   are `GET `, `HEAD `, `POST ` or `OPTIONS ` followed by a space, or `0x16 0x03` (a TLS
   handshake), before coppad acts on any byte of it, and logs
   `Refused a web request; closing the connection` with the port's name. These are the only
   requests a browser sends to a server that has not answered it.
-- The WebSocket port needs the token on every `bind_address`. Over `ws://` on a non-loopback
-  address the token crosses the network in clear text.
+- The WebSocket port needs the token on every handshake, whatever address it binds
+  (`websocket_bind_address`, else `bind_address`). Over `ws://` on a non-loopback address the
+  token crosses the network in clear text; coppad has no TLS.
 
 A browser sends `GET`, `HEAD` or `POST` without the server's permission. For any other method
 it first sends an `OPTIONS` preflight. These ports refuse `OPTIONS`, so no preflight succeeds

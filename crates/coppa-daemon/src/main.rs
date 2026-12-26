@@ -441,17 +441,19 @@ async fn run_daemon(
 
     // COP-32: bind host listeners on this path, before audio, so a port that
     // is already taken is a startup error instead of a spawned task's log.
+    // COP-303: the unauthenticated host-program ports (VARA, ARDOP, KISS)
+    // always bind `bind_address`; only WebSocket may use its own address.
     let vara_listeners = if config.host.vara_enabled {
         let cmd = bind_host_port(
             "VARA command port",
-            &config.host.bind_address,
+            ("bind_address", &config.host.bind_address),
             config.host.vara_command_port,
             "vara_command_port",
         )
         .await?;
         let data = bind_host_port(
             "VARA data port",
-            &config.host.bind_address,
+            ("bind_address", &config.host.bind_address),
             config.host.vara_data_port,
             "vara_data_port",
         )
@@ -465,14 +467,14 @@ async fn run_daemon(
     let ardop_listeners = if config.host.ardop_enabled {
         let cmd = bind_host_port(
             "ARDOP command port",
-            &config.host.bind_address,
+            ("bind_address", &config.host.bind_address),
             config.host.ardop_command_port,
             "ardop_command_port",
         )
         .await?;
         let data = bind_host_port(
             "ARDOP data port",
-            &config.host.bind_address,
+            ("bind_address", &config.host.bind_address),
             config.host.ardop_data_port,
             "ardop_data_port",
         )
@@ -486,7 +488,7 @@ async fn run_daemon(
         Some(
             bind_host_port(
                 "KISS datagram port",
-                &config.host.bind_address,
+                ("bind_address", &config.host.bind_address),
                 config.host.kiss_port,
                 "kiss_port",
             )
@@ -507,7 +509,7 @@ async fn run_daemon(
         Some(
             bind_host_port(
                 "WebSocket port",
-                &config.host.bind_address,
+                config.host.websocket_bind_setting(),
                 config.host.websocket_port,
                 "websocket_port",
             )
@@ -761,7 +763,7 @@ async fn run_daemon(
         // own /ws upgrade still passes the token and Origin gate above.
         let mut ws_server = coppa_host::websocket::WebSocketServer::with_bind_addr(
             config.host.websocket_port,
-            config.host.bind_address.clone(),
+            config.host.websocket_bind_setting().1.to_string(),
         )
         .with_auth(auth)
         .with_index_html(web::INDEX_HTML)
@@ -839,8 +841,8 @@ async fn run_daemon(
             "Host listeners accept connections from other hosts; exposed VARA-style, ARDOP \
              and KISS ports have no authentication and let anyone who can reach them key \
              the transmitter. WebSocket requires websocket_token; over ws:// the token \
-             crosses the network in clear text. Use bind_address = \"127.0.0.1\" unless \
-             this network is trusted and firewalled"
+             crosses the network in clear text. Use bind_address = \"127.0.0.1\" for local \
+             host programs. Expose WebSocket only on a trusted, firewalled network"
         );
     }
     #[cfg(feature = "cpal-backend")]
@@ -878,13 +880,15 @@ async fn run_daemon(
 
     // COP-140: advertise the bound WebSocket port as coppad.local, last, so
     // no later startup failure leaves peers caching a daemon that never ran.
-    // The bound address decides it, so a host-name bind_address such as
-    // "localhost" that check_mdns could not judge is refused here.
+    // The bound address decides it, so a host-name WebSocket bind address
+    // such as "localhost" that check_mdns could not judge is refused here,
+    // naming the key it came from (COP-303).
     #[cfg(feature = "mdns")]
     let mdns_responder = match &ws_state {
         startup_report::Listener::Listening(addr) if config.host.mdns_enabled => {
             let ad = mdns::advertisement(*addr).map_err(|_| {
-                anyhow::anyhow!(mdns::unreachable_bind_address(&addr.ip().to_string()))
+                let (key, _) = config.host.websocket_bind_setting();
+                anyhow::anyhow!(mdns::unreachable_bind_address(key, &addr.ip().to_string()))
             })?;
             let names = mdns::Names::for_instance(instance.as_deref());
             let responder = mdns::Responder::start_named(&ad, &names)
@@ -951,16 +955,18 @@ async fn run_daemon(
 }
 
 /// COP-32: bind one host listener on `run_daemon`'s own path, so a taken
-/// port fails startup.
+/// port fails startup. `address` is the `[host]` key the address came from
+/// and its value (COP-303), so the error names the keys to change.
 async fn bind_host_port(
     what: &str,
-    bind_address: &str,
+    address: (&str, &str),
     port: u16,
-    key: &str,
+    port_key: &str,
 ) -> Result<tokio::net::TcpListener> {
+    let (address_key, bind_address) = address;
     let addr = format!("{bind_address}:{port}");
     tokio::net::TcpListener::bind(&addr).await.with_context(|| {
-        format!("failed to bind the {what} to {addr} ([host] bind_address, {key})")
+        format!("failed to bind the {what} to {addr} ([host] {address_key}, {port_key})")
     })
 }
 

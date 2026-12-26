@@ -431,22 +431,33 @@ an UNAUTHENTICATED control plane to the network. Anyone who can reach this
 host could key your transmitter."
 
 Optional, on a trusted, firewalled LAN: to open the operator page from a phone
-or laptop as `coppad.local`, set under `[host]`:
+or laptop as `coppad.local`, merge these keys into `[host]` (replace the
+placeholder with the output of `openssl rand -hex 32`):
 
 ```toml
-bind_address = "0.0.0.0"
+[host]
+bind_address = "127.0.0.1"
+vara_enabled = true
+vara_command_port = 8300
+vara_data_port = 8301
 websocket_enabled = true
-websocket_token = "paste the output of openssl rand -hex 32 here"
+websocket_bind_address = "0.0.0.0"
+websocket_port = 8400
+websocket_token = "replace-with-generated-station-token"
 websocket_allowed_origins = ["http://coppad.local:8400"]
 mdns_enabled = true
 ```
 
-Restart coppad, then open `http://coppad.local:8400/` (or probe
-`http://coppad.local:8400/health`). `bind_address` applies to every listener,
-so with `vara_enabled = true` the VARA-style ports become reachable too. Allow
-UDP port 5353 through any firewall. A Linux client needs nss-mdns to resolve
-`.local` names. See
-[OPERATING.md](../OPERATING.md#monitoring-and-discovery) for the details.
+`websocket_bind_address` puts only the WebSocket listener on the LAN.
+`bind_address` keeps the VARA-style, ARDOP and KISS ports, which have no
+authentication, on loopback, so Pat still connects to `127.0.0.1`. Restart
+coppad, then open `http://coppad.local:8400/` (or probe
+`http://coppad.local:8400/health`), enter the token and press **Connect**.
+Over plain `ws://` the token crosses the LAN in clear text. Allow TCP port
+8400 and UDP port 5353 through any firewall. A Linux client needs nss-mdns to
+resolve `.local` names. See
+[OPERATING.md](../OPERATING.md#finding-coppad-on-the-network-mdns) for the
+full recipe.
 
 ## 9. Change the configuration
 

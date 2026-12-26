@@ -46,15 +46,17 @@ impl Names {
 /// host on the network can read it.
 pub const TXT: [(&str, &str); 3] = [("txtvers", "1"), ("path", "/"), ("health", "/health")];
 
-/// Which of this host's addresses the host name resolves to.
+/// Which of this host's addresses the host name resolves to, from the
+/// WebSocket listener's bound address (COP-303: `websocket_bind_address`
+/// when set, else `bind_address`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Addresses {
-    /// `bind_address = "0.0.0.0"`: every non-loopback IPv4 address. The
+    /// Bound to "0.0.0.0": every non-loopback IPv4 address. The
     /// listener refuses IPv6 there, so AAAA records would mislead.
     AllIpv4,
-    /// `bind_address = "[::]"`: every non-loopback address.
+    /// Bound to "[::]": every non-loopback address.
     All,
-    /// A specific `bind_address`: that address alone.
+    /// Bound to a specific address: that address alone.
     Only(IpAddr),
 }
 
@@ -94,14 +96,17 @@ pub fn advertisement(bound: SocketAddr) -> Result<Advertisement, String> {
     })
 }
 
-/// The startup error for an mDNS config whose `bind_address` (as written, or
-/// the address a host name bound to) other hosts cannot reach.
-pub fn unreachable_bind_address(bind_address: &str) -> String {
+/// The startup error for an mDNS config whose WebSocket bind address (as
+/// written, or the address a host name bound to) other hosts cannot reach.
+/// `key` is the `[host]` key that address came from: `websocket_bind_address`
+/// when set, else `bind_address` (COP-303). The remedy names
+/// `websocket_bind_address` either way, so the unauthenticated host-program
+/// ports can stay on loopback.
+pub fn unreachable_bind_address(key: &str, address: &str) -> String {
     format!(
-        "[host] mdns_enabled = true needs a bind_address other hosts can reach, but \
-         bind_address = {bind_address:?} is loopback, so coppad.local would send clients to \
-         a port that refuses them; set bind_address = \"0.0.0.0\" or this host's LAN address, \
-         on a trusted, firewalled network"
+        "[host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, \
+         but {key} = {address:?} is loopback. Set websocket_bind_address = \"0.0.0.0\" or \
+         this host's LAN address on a trusted, firewalled network"
     )
 }
 
@@ -336,11 +341,18 @@ mod tests {
     #[test]
     fn the_unreachable_bind_address_message_names_the_address() {
         assert_eq!(
-            unreachable_bind_address("127.0.0.1"),
-            "[host] mdns_enabled = true needs a bind_address other hosts can reach, but \
-             bind_address = \"127.0.0.1\" is loopback, so coppad.local would send clients to a \
-             port that refuses them; set bind_address = \"0.0.0.0\" or this host's LAN \
-             address, on a trusted, firewalled network"
+            unreachable_bind_address("websocket_bind_address", "127.0.0.1"),
+            "[host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, \
+             but websocket_bind_address = \"127.0.0.1\" is loopback. Set \
+             websocket_bind_address = \"0.0.0.0\" or this host's LAN address on a trusted, \
+             firewalled network"
+        );
+        // An inherited address names the shared key, with the same remedy.
+        assert_eq!(
+            unreachable_bind_address("bind_address", "::1"),
+            "[host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, \
+             but bind_address = \"::1\" is loopback. Set websocket_bind_address = \"0.0.0.0\" \
+             or this host's LAN address on a trusted, firewalled network"
         );
     }
 }
