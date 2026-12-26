@@ -1279,9 +1279,10 @@ pub const COPPA_LINK_EVENT_DISCONNECTED: i32 = 2;
 pub const COPPA_LINK_REASON_NONE: i32 = 0;
 /// Disconnect reason: this side called `coppa_link_disconnect`.
 pub const COPPA_LINK_REASON_LOCAL: i32 = 1;
-/// Disconnect reason: the peer sent DISCONNECT.
+/// Disconnect reason: the peer sent DISCONNECT, or called again after restarting.
 pub const COPPA_LINK_REASON_REMOTE: i32 = 2;
-/// Disconnect reason: the session timed out.
+/// Disconnect reason: nothing was heard from the peer (180 s on an idle link),
+/// or the handshake or session timed out.
 pub const COPPA_LINK_REASON_TIMEOUT: i32 = 3;
 /// Disconnect reason: a data frame used up its retransmissions.
 pub const COPPA_LINK_REASON_RETRIES_EXHAUSTED: i32 = 4;
@@ -1501,6 +1502,10 @@ pub unsafe extern "C" fn coppa_link_new(cfg: *const CoppaLinkConfig) -> *mut Cop
 
 /// Destroy a link and set `*link` to null. Null or already-null is a no-op.
 ///
+/// Destroying a connected link keys nothing. The peer notices when this
+/// station calls it again 30 s or more after the session was established, or
+/// 180 s after it last heard this station.
+///
 /// # Safety
 ///
 /// `link` must be null or point to a variable holding a pointer from
@@ -1518,6 +1523,11 @@ pub unsafe extern "C" fn coppa_link_destroy(link: *mut *mut CoppaLink) {
 }
 
 /// Accept (`on = true`) or refuse incoming connections while idle.
+///
+/// A listening link also answers its connected peer when that peer calls
+/// again 30 s or more after the session was established (a restarted app):
+/// the old session ends with [`COPPA_LINK_REASON_REMOTE`], then the link
+/// connects again.
 ///
 /// # Safety
 ///

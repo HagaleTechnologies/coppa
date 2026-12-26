@@ -1,0 +1,45 @@
+---
+id: audio-device-loss
+title: What will bite you when changing how coppad handles a lost sound card?
+kind: gotcha
+status: current
+maintainer: agent
+sources:
+  - crates/coppa-audio/src/cpal_backend.rs
+  - crates/coppa-daemon/src/audio_input.rs
+  - crates/coppa-daemon/src/audio_output.rs
+  - docs/OPERATING.md
+verified:
+  commit: 10ed023
+  date: 2026-12-25
+links:
+  - cpal-feature-gate
+  - paused-clock-timers
+---
+COP-304 makes coppad exit with status 1 when an audio stream fails after
+`Daemon ready`, so its service manager restarts it. What the operator sees
+is in [OPERATING.md](../../docs/OPERATING.md#when-the-sound-card-disappears).
+These are the traps in the code behind it.
+
+- One classifier, `is_terminal_stream_error`, serves both directions: only
+  `Xrun` and `RealtimeDenied` are non-terminal. cpal's `ErrorKind` is
+  `#[non_exhaustive]`, so a new kind is fatal until someone decides otherwise.
+- `CpalSource`'s constructors install a placeholder ring whose producer is
+  already dropped. `read_capture` only treats an abandoned ring as a lost
+  callback while a stream is running, or every read before `start` would
+  fail.
+- The output worker calls `on_failure` before `sink.stop()`. A pause on a
+  vanished device is not known to return, and the report must not wait on it.
+- Dropping the tokio runtime waits, with no timeout, for every
+  `spawn_blocking` task, and both audio workers are such tasks. That is why
+  `report_audio_failure` gives up on a full channel once the shutdown flag is
+  set, and why `run_daemon` arms `arm_exit_backstop` (5 s) when the loop
+  returns an error.
+- COP-292 rule: a capture read that blocks until audio arrives must also wake
+  on the stream's failure flag and on the ring producer's abandonment, or an
+  unplug leaves the input worker blocked forever.
+- The end-to-end tests run the real workers with `spawn_blocking` under a
+  plain `#[tokio::test]`, not `start_paused`: the workers sleep on real
+  threads, so a paused clock would not move them.
+- The KISS TNC shares `audio_input::pump_input` but only logs a loss; its
+  exit is COP-330.

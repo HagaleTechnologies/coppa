@@ -16,6 +16,22 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
+- COP-304: coppad no longer keeps running deaf when its sound card
+  disappears. When the audio input or output stream fails after `Daemon
+  ready`, coppad logs `Audio device lost; stopping coppad so its service
+  manager can restart it` at ERROR, releases PTT if keyed, logs `audio input
+  device lost: ...` (or `audio output device lost: ...`) and exits with
+  status 1, so the packaged systemd units and launchd plist restart it. If
+  teardown hangs, it exits 1 after 5 s. An xrun is still not fatal; an input
+  xrun now logs WARN `CPAL input overrun (stream recovered)` instead of ERROR
+  `CPAL input error`. `CpalSource::read` and `LiveSource::read` on a running
+  stream now return an error after a terminal stream error or once the
+  capture callback is gone, instead of `Ok(0)` forever, so `coppa rx` and
+  `coppa listen` on a live device end with an error. A playback stream no
+  longer fails on cpal's `RealtimeDenied`. The KISS TNC only logs an input
+  loss (COP-330). No public Rust API is added or removed; the `coppa-daemon`
+  `DaemonEvent` enum gains an `AudioFailed` variant and `OutputWorker::run`
+  an `on_failure` argument (`coppa-daemon` is not semver-checked).
 - COP-270: a coppad driven only from its web dashboard can answer inbound
   calls. The WebSocket API gains a `listen` request,
   `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
@@ -34,6 +50,23 @@ Older releases have no entry here. Their on-air breaks are listed in
   `WsClientMessage::Listen` and `WsServerMessage::Listening` variants, and a
   new `listening` field on the `WsServerMessage::Status` variant and on
   `WsStatus`.
+- COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
+  silent peer, following coppad's rules (ADR-015). A listening link answers
+  a restarted peer's call that arrives 30 s or more after the session was
+  established: it ends the old session with `Disconnected { Remote }` (C
+  `COPPA_LINK_REASON_REMOTE`), then connects again. A lost CONNECT_CFM no
+  longer leaves the two ends disagreeing: the initiator re-sends its cached
+  CFM up to three times at its CONNECT_REQ retry interval while nothing is
+  in flight, until it hears the responder. An idle link keys one DISCONNECT
+  and ends with `Disconnected { Timeout }` 180 s after it last heard its
+  peer (375 s after the peer's last data). A received keepalive no longer
+  resets the link's keepalive timer, so both ends of an idle link key their
+  own; keep `keepalive_interval` at 60 s or less. The C example gains a
+  `link_loopback restart` run, in which the caller restarts without
+  disconnecting and dials again; with no argument it prints what it printed
+  before. No wire-format change, and COP-272 changes none of the version
+  numbers. See ADR-011 and ADR-015.
 - COP-308: host apps using the library link can read the session's signal
   quality. `Link::stats()` returns a `LinkStats`. Its `last_frame` is a
   `FrameSignal` with the last decoded frame's SNR, carrier offset and speed

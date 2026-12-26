@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-25T03:00:00Z",
-  "head_commit": "f5acf4c",
+  "generated_at": "2026-12-25T09:00:00Z",
+  "head_commit": "10ed023",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -243,6 +243,29 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:361179f4b19ba14748cdb2170820bffa1ddfef9450187b27dd9751a0fcc78e61",
+      "id": "audio-device-loss",
+      "kind": "gotcha",
+      "links": [
+        "cpal-feature-gate",
+        "paused-clock-timers"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/audio-device-loss.md",
+      "sources": [
+        "crates/coppa-audio/src/cpal_backend.rs",
+        "crates/coppa-daemon/src/audio_input.rs",
+        "crates/coppa-daemon/src/audio_output.rs",
+        "docs/OPERATING.md"
+      ],
+      "status": "current",
+      "title": "What will bite you when changing how coppad handles a lost sound card?",
+      "verified_commit": "10ed023",
+      "verified_date": "2026-12-25",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:4b03203a8f24a3216b84e8d3e61c67683429f382e98c710e2d4ebf0df57c23ac",
       "id": "band-conventions",
       "kind": "interface",
@@ -266,7 +289,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:ea1669db8a5d381c75a88455e02904370692bd1118571822fd7741bfbb746f38",
+      "hash": "sha256:a00469e5f4ba6dc45e4be5deddceeb85d87c9bff82f1703be4b3a40a69ca85eb",
       "id": "c-ffi-and-python-link",
       "kind": "gotcha",
       "links": [
@@ -286,7 +309,7 @@
       ],
       "status": "current",
       "title": "What will bite you when calling coppa from C or Python?",
-      "verified_commit": "10ed023",
+      "verified_commit": "4fa0d320f6dc9c9c8db454437fcb698407a7bdc7",
       "verified_date": "2026-12-25",
       "visibility": "public"
     },
