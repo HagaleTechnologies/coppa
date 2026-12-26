@@ -225,9 +225,10 @@ default pull-down can hold low.
 ## PTT safety when coppad stops
 
 coppad releases PTT when it stops, including in the middle of a
-transmission. What does the release depends on how it stops:
+transmission. The table shows what releases PTT during operation, shutdown
+and restart.
 
-| How coppad stops | What releases PTT |
+| Situation | What releases PTT |
 |---|---|
 | `systemctl stop`, SIGTERM or Ctrl-C (SIGINT) | coppad, before it exits. The log shows `Releasing PTT before shutdown`, and VARA hosts see `PTT OFF`. A frame waiting for a busy channel (`[station_id] busy_hold_ms`) is dropped: `Shutdown during the busy-channel wait: dropping the waiting frame`. |
 | A second Ctrl-C, SIGINT or SIGTERM while stopping | coppad, at once: it logs `Received SIGINT again; forcing exit` and `Releasing PTT for a forced exit`, drives PTT to RX on its own backend, tells the guardian, and exits with status 130 (COP-85). It skips the mDNS goodbye, so peers drop `coppad.local` when its records expire. If this cannot finish within 2 s, coppad logs `Shutdown did not finish within 2 s of the second stop signal; exiting now` and exits 130 without it; the guardian then releases rigctld or GPIO PTT. |
@@ -235,6 +236,7 @@ transmission. What does the release depends on how it stops:
 | The audio input or output device is lost after `Daemon ready` (COP-304) | coppad, before it exits with status 1. The log shows `Audio device lost; stopping coppad so its service manager can restart it`, then `Releasing PTT before shutdown` if it was keyed. See [When the sound card disappears](#when-the-sound-card-disappears). |
 | An error or a panic | The PTT backend, as coppad unwinds. |
 | coppad keeps running, but the task that ends a transmission has died | A check that runs every 500 ms. Once PTT has been keyed for `max_tx_duration_s` plus 2 s, it forces PTT off and logs `PTT backstop: keyed past max_tx_duration_s plus grace with no release; forcing PTT off`. |
+| coppad keeps running after the PTT backend fails to release | coppad logs `PTT release failed. Transmitter may still be keyed` at ERROR and schedules another attempt after 500 ms. It keeps trying until the backend accepts a release. It then logs `PTT release succeeded` and reports the release to the guardian if enabled. Hosts see `PTT OFF` at the first attempt. |
 | `kill -9`, an out-of-memory kill or a crash, with rigctld, GPIO or CM108 PTT | The PTT guardian (below). |
 | The same, with serial PTT | The operating system, which drops DTR/RTS when it closes the port. This has not been checked on real hardware. |
 | Restart after any of the above | coppad releases PTT at startup (rigctld `T 0`, the serial/GPIO line set to its RX level, or the CM108 report written). If that fails, it logs `Could not release PTT at startup; ...`, keeps running, and logs `Daemon running degraded` with `PTT release at startup failed: ...` in place of `Daemon ready`. |
