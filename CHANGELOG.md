@@ -16,6 +16,12 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
+- COP-329: coppad now refuses the WebSocket example token once printed in
+  `docs/OPERATING.md` with `[host] websocket_token is an example value published
+  in coppa's documentation`. A station that used that example must generate a
+  new token with `openssl rand -hex 32`. No public Rust API is added or removed
+  (`coppa-daemon` is not semver-checked).
+
 - COP-304: coppad no longer keeps running deaf when its sound card
   disappears. When the audio input or output stream fails after `Daemon
   ready`, coppad logs `Audio device lost; stopping coppad so its service

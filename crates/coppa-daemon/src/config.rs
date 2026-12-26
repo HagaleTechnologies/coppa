@@ -2,6 +2,7 @@
 
 pub use coppa_radio::band::FrequencyConfig;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -75,11 +76,14 @@ pub struct RadioConfig {
     pub ptt_method: String,
     /// rigctld address (e.g., "127.0.0.1:4532").
     pub rigctld_address: String,
-    /// Delay in ms after asserting PTT before transmitting audio.
+    /// Delay in ms after asserting PTT before transmitting audio. With the
+    /// other delay, less than `max_tx_duration_s` x 1000 (COP-321).
     pub ptt_pre_delay_ms: u64,
-    /// Delay in ms after audio ends before releasing PTT.
+    /// Delay in ms after audio ends before releasing PTT. With the other
+    /// delay, less than `max_tx_duration_s` x 1000 (COP-321).
     pub ptt_tail_delay_ms: u64,
-    /// Maximum TX duration in seconds before forced PTT unkey (safety).
+    /// Maximum TX duration in seconds before forced PTT unkey (safety),
+    /// 1-3600 (COP-321).
     pub max_tx_duration_s: u64,
     /// Minimum time in ms between the end of a frame this station decodes and
     /// this station keying PTT (half-duplex RX->TX turnaround, COP-60). The
@@ -234,8 +238,8 @@ impl PttConfig {
                     "rts" => PttSerialLine::Rts,
                     other => {
                         return Err(PttConfigError(format!(
-                        "unknown serial PTT line {other:?} in {s:?}; expected \"dtr\" or \"rts\""
-                    )))
+                            "unknown serial PTT line {other:?} in {s:?}; expected \"dtr\" or \"rts\""
+                        )));
                     }
                 };
                 if port.is_empty() {
@@ -262,7 +266,7 @@ impl PttConfig {
                                 return Err(PttConfigError(format!(
                                     "invalid CM108 GPIO {gpio:?} in {s:?}; expected a number \
                                      from 1 to 8 (most interfaces use 3)"
-                                )))
+                                )));
                             }
                         }
                     }
@@ -722,7 +726,9 @@ fn deserialize_fade_protection<'de, D: serde::Deserializer<'de>>(
         "off" => Ok(FadeProtection::Off),
         "accept" => Ok(FadeProtection::Accept),
         "request" => Ok(FadeProtection::Request),
-        _ => Err(serde::de::Error::custom(format!("invalid [session] fade_protection ({value:?}); must be one of \"off\", \"accept\", \"request\""))),
+        _ => Err(serde::de::Error::custom(format!(
+            "invalid [session] fade_protection ({value:?}); must be one of \"off\", \"accept\", \"request\""
+        ))),
     }
 }
 
@@ -776,6 +782,13 @@ pub struct RecordingConfig {
 
 /// COP-278: the longest `[recording] max_file_minutes` run mode accepts.
 pub const MAX_RECORDING_FILE_MINUTES: u32 = 60;
+
+/// COP-321: shortest `[radio] max_tx_duration_s` run mode accepts. A zero
+/// limit cancels every transmission the moment PTT is keyed.
+pub const MIN_MAX_TX_DURATION_S: u64 = 1;
+/// COP-321: longest `[radio] max_tx_duration_s` run mode accepts. It keeps
+/// the event loop's keyed-interval deadline arithmetic far from overflow.
+pub const MAX_MAX_TX_DURATION_S: u64 = 3600;
 
 impl Default for RecordingConfig {
     fn default() -> Self {
@@ -1266,7 +1279,7 @@ impl DaemonConfig {
             match std::fs::metadata(path) {
                 Ok(_) => {}
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    continue
+                    continue;
                 }
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                     permission_denied.push(path.clone());
@@ -1306,6 +1319,7 @@ impl DaemonConfig {
         self.check_session()?;
         self.check_station_id()?;
         self.check_recording()?;
+        self.check_radio_timing()?;
         self.check_websocket_auth()?;
         self.check_websocket_built(cfg!(feature = "websocket"))?;
         self.check_ardop_built(cfg!(feature = "ardop"))?;
@@ -1409,6 +1423,40 @@ impl DaemonConfig {
         if !(1..=MAX_RECORDING_FILE_MINUTES).contains(&minutes) {
             return Err(format!(
                 "[recording] max_file_minutes = {minutes} is outside 1-{MAX_RECORDING_FILE_MINUTES}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// COP-321: validate the `[radio]` PTT timing, naming the keys and the
+    /// rule on failure. `max_tx_duration_s` must be 1-3600, and
+    /// `ptt_pre_delay_ms + ptt_tail_delay_ms` must be less than
+    /// `max_tx_duration_s` x 1000. Without this, a zero limit cancels every
+    /// transmission the moment PTT is keyed; delays that fill the limit key a
+    /// silent carrier while the event loop is held in the pre-delay wait and
+    /// cannot run the PTT backstop; and an absurd `max_tx_duration_s`
+    /// overflows the event loop's keyed-interval deadline arithmetic while
+    /// PTT is keyed. Called by run mode before any hardware or socket is
+    /// touched, and by every SIGHUP reload through [`Self::check_for_run`];
+    /// `--check` does not call it.
+    pub fn check_radio_timing(&self) -> Result<(), String> {
+        let radio = &self.radio;
+        let max = radio.max_tx_duration_s;
+        if !(MIN_MAX_TX_DURATION_S..=MAX_MAX_TX_DURATION_S).contains(&max) {
+            return Err(format!(
+                "[radio] max_tx_duration_s = {max} is outside \
+                 {MIN_MAX_TX_DURATION_S}-{MAX_MAX_TX_DURATION_S}"
+            ));
+        }
+        let pre = radio.ptt_pre_delay_ms;
+        let tail = radio.ptt_tail_delay_ms;
+        let delays = pre.saturating_add(tail);
+        // Cannot overflow: the range check above caps `max` at 3600.
+        let limit_ms = max * 1000;
+        if delays >= limit_ms {
+            return Err(format!(
+                "[radio] ptt_pre_delay_ms ({pre}) + ptt_tail_delay_ms ({tail}) = {delays} ms \
+                 must be less than [radio] max_tx_duration_s ({max} s = {limit_ms} ms)"
             ));
         }
         Ok(())
@@ -1575,6 +1623,13 @@ impl DaemonConfig {
                     .to_string(),
             );
         }
+        if is_published_example_token(token) {
+            return Err(
+                "[host] websocket_token is an example value published in coppa's documentation, \
+                 so anyone can read it; generate a new one with `openssl rand -hex 32`"
+                    .to_string(),
+            );
+        }
         for entry in &self.host.websocket_allowed_origins {
             check_origin_entry(entry).map_err(|reason| {
                 format!("[host] websocket_allowed_origins entry {entry:?} {reason}")
@@ -1586,6 +1641,19 @@ impl DaemonConfig {
 
 /// COP-53: the shortest `[host] websocket_token` run mode accepts.
 const MIN_WEBSOCKET_TOKEN_CHARS: usize = 16;
+
+/// COP-329: SHA-256 of the WebSocket token printed by docs/OPERATING.md in 638ee1a.
+const PUBLISHED_EXAMPLE_TOKEN_SHA256: [[u8; 32]; 1] = [[
+    0xeb, 0x65, 0xdc, 0x6a, 0x7a, 0x33, 0x9b, 0xf0, 0x5a, 0x0b, 0x75, 0x70, 0x59, 0xf1, 0x77, 0xb4,
+    0x08, 0x46, 0x24, 0x46, 0x94, 0x75, 0x7c, 0xae, 0xab, 0x4d, 0x63, 0xfc, 0xfd, 0xce, 0xfd, 0xeb,
+]];
+
+fn is_published_example_token(token: &str) -> bool {
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    PUBLISHED_EXAMPLE_TOKEN_SHA256
+        .iter()
+        .any(|published| digest.as_slice() == published)
+}
 
 /// COP-53: why `entry` is not a browser origin (`scheme "://" host [":"
 /// port]`), or `Ok`. The caller prefixes the key and the entry. The first
@@ -2390,6 +2458,94 @@ beacon_interval_secs = 600
         );
     }
 
+    /// COP-321: a zero key-down limit cancels every transmission at once, and
+    /// an absurd one overflows the event loop's deadline arithmetic.
+    #[test]
+    fn cop321_max_tx_duration_must_be_1_through_3600() {
+        let with_max = |max: u64| {
+            let mut config = DaemonConfig::default();
+            config.radio.max_tx_duration_s = max;
+            config.check_radio_timing()
+        };
+        assert_eq!(with_max(1), Ok(()));
+        assert_eq!(with_max(3600), Ok(()));
+        assert_eq!(
+            with_max(0).unwrap_err(),
+            "[radio] max_tx_duration_s = 0 is outside 1-3600"
+        );
+        assert_eq!(
+            with_max(3601).unwrap_err(),
+            "[radio] max_tx_duration_s = 3601 is outside 1-3600"
+        );
+        assert_eq!(
+            with_max(u64::MAX).unwrap_err(),
+            format!("[radio] max_tx_duration_s = {} is outside 1-3600", u64::MAX)
+        );
+        assert_eq!(DaemonConfig::default().check_radio_timing(), Ok(()));
+    }
+
+    /// COP-321: PTT delays that fill the key-down limit key a silent carrier.
+    /// The rule is strict, its sum saturates, and the range check runs first.
+    #[test]
+    fn cop321_ptt_delays_must_be_less_than_max_tx_duration() {
+        let with = |pre: u64, tail: u64, max: u64| {
+            let mut config = DaemonConfig::default();
+            config.radio.ptt_pre_delay_ms = pre;
+            config.radio.ptt_tail_delay_ms = tail;
+            config.radio.max_tx_duration_s = max;
+            config.check_radio_timing()
+        };
+        assert_eq!(
+            with(45_000, 200, 30).unwrap_err(),
+            "[radio] ptt_pre_delay_ms (45000) + ptt_tail_delay_ms (200) = 45200 ms must be \
+             less than [radio] max_tx_duration_s (30 s = 30000 ms)"
+        );
+        assert_eq!(
+            with(29_800, 200, 30).unwrap_err(),
+            "[radio] ptt_pre_delay_ms (29800) + ptt_tail_delay_ms (200) = 30000 ms must be \
+             less than [radio] max_tx_duration_s (30 s = 30000 ms)"
+        );
+        assert_eq!(with(29_799, 200, 30), Ok(()));
+        assert_eq!(
+            with(0, 30_000, 30).unwrap_err(),
+            "[radio] ptt_pre_delay_ms (0) + ptt_tail_delay_ms (30000) = 30000 ms must be \
+             less than [radio] max_tx_duration_s (30 s = 30000 ms)"
+        );
+        assert_eq!(
+            with(u64::MAX, 200, 30).unwrap_err(),
+            format!(
+                "[radio] ptt_pre_delay_ms ({max}) + ptt_tail_delay_ms (200) = {max} ms must \
+                 be less than [radio] max_tx_duration_s (30 s = 30000 ms)",
+                max = u64::MAX
+            )
+        );
+        assert_eq!(
+            with(50, 200, 0).unwrap_err(),
+            "[radio] max_tx_duration_s = 0 is outside 1-3600"
+        );
+    }
+
+    /// COP-321: startup and SIGHUP reload refuse bad PTT timing with the same
+    /// text, and the defaults pass all three gates.
+    #[test]
+    fn cop321_reload_gate_refuses_bad_radio_timing() {
+        let config = DaemonConfig::default();
+        assert_eq!(config.check_radio_timing(), Ok(()));
+        assert_eq!(config.check_for_run(), Ok(()));
+        assert_eq!(config.check_for_reload(), Ok(()));
+
+        let mut zero = DaemonConfig::default();
+        zero.radio.max_tx_duration_s = 0;
+        let mut long_pre = DaemonConfig::default();
+        long_pre.radio.ptt_pre_delay_ms = 45_000;
+        for config in [zero, long_pre] {
+            let err = config.check_radio_timing();
+            assert!(err.is_err());
+            assert_eq!(config.check_for_run(), err);
+            assert_eq!(config.check_for_reload(), err);
+        }
+    }
+
     #[test]
     fn cop84_example_config_sets_the_cwid_keys_under_station_id() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../coppad.toml.example");
@@ -2895,6 +3051,50 @@ beacon_interval_secs = 600
             ws(Some("abc-def.ghi_jkl~mno"), &[]).check_websocket_auth(),
             Ok(())
         );
+    }
+
+    #[test]
+    fn check_websocket_auth_rejects_the_token_the_docs_once_published() {
+        // Public since 638ee1a. Keep this literal so the digest gate cannot drift.
+        // gitleaks:allow
+        let published = "3f9c0e5b7a2d4c1e8f6a0b9d2c7e4a1f5b8d0c3e6a9f2b5d8c1e4a7f0b3d6c9e";
+        let config = ws(Some(published), &[]);
+        let err = config.check_websocket_auth().unwrap_err();
+        assert!(
+            err.starts_with("[host] websocket_token is an example value published"),
+            "{err}"
+        );
+        assert!(err.contains("openssl rand -hex 32"), "{err}");
+        assert!(!err.contains(published));
+        assert_eq!(config.check_for_run(), Err(err.clone()));
+        assert_eq!(config.check_for_reload(), Err(err));
+        assert_eq!(ws(Some(GOOD), &[]).check_websocket_auth(), Ok(()));
+    }
+
+    #[test]
+    fn docs_never_print_a_websocket_token_coppad_accepts() {
+        const PLACEHOLDER: &str = "paste the output of openssl rand -hex 32 here";
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        for name in [
+            "docs/OPERATING.md",
+            "coppad.toml.example",
+            "docs/tutorials/raspberry-pi-install.md",
+        ] {
+            let doc = std::fs::read_to_string(format!("{root}/{name}")).unwrap();
+            let mut count = 0;
+            for line in doc.lines() {
+                let line = line.trim_start().trim_start_matches('#').trim();
+                if let Some(value) = line.strip_prefix("websocket_token = \"") {
+                    count += 1;
+                    let value = value
+                        .strip_suffix('"')
+                        .expect("token example must end in a quote");
+                    assert_eq!(value, PLACEHOLDER, "{name}");
+                    assert!(ws(Some(value), &[]).check_websocket_auth().is_err());
+                }
+            }
+            assert!(count > 0, "{name} has no websocket_token example");
+        }
     }
 
     #[test]
@@ -3518,6 +3718,11 @@ beacon_interval_secs = 600
         let mut config = DaemonConfig::default();
         config.audio.buffer_size = 0;
         assert_eq!(config.check_for_run(), config.check_buffer_size());
+        assert!(config.check_for_run().is_err());
+
+        let mut config = DaemonConfig::default();
+        config.radio.max_tx_duration_s = 0;
+        assert_eq!(config.check_for_run(), config.check_radio_timing());
         assert!(config.check_for_run().is_err());
 
         let mut config = DaemonConfig::default();

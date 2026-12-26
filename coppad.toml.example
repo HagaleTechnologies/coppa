@@ -61,11 +61,15 @@ ptt_method = "none"
 ptt_invert = false
 # rigctld TCP address (hamlib)
 rigctld_address = "127.0.0.1:4532"
-# Delay in ms after keying PTT before sending audio
+# Delay in ms after keying PTT before sending audio. Together with
+# ptt_tail_delay_ms it must be less than max_tx_duration_s x 1000, or coppad
+# refuses the file at startup and on reload (COP-321).
 ptt_pre_delay_ms = 50
-# Delay in ms after audio ends before unkeying PTT
+# Delay in ms after audio ends before unkeying PTT (see ptt_pre_delay_ms)
 ptt_tail_delay_ms = 200
-# Safety: max TX duration in seconds before forced unkey
+# Safety: max TX duration in seconds before forced unkey, 1-3600. A frame
+# that joins a keyed transmission near this limit has its pre-delay cut at
+# the limit and is cancelled there.
 max_tx_duration_s = 30
 # COP-31: PTT guardian. With rigctld, GPIO or CM108 PTT, coppad starts a small
 # helper process ("coppad --ptt-guardian ...") that releases PTT if coppad

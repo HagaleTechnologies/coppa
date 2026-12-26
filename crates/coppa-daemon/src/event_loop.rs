@@ -8031,23 +8031,42 @@ impl EventLoop {
         let keyed_since = *self
             .tx_keyed_since
             .get_or_insert_with(tokio::time::Instant::now);
+        // What is left of `max_tx_duration_s` for the continuous keyed
+        // interval this job joins. A job queued behind an active one gets
+        // only the remainder, so its watchdog fires no later than the active
+        // job's would have. COP-321: the pre-delay below is capped at it too.
+        let deadline =
+            keyed_since + std::time::Duration::from_secs(self.config.radio.max_tx_duration_s);
         let played_now = self.output_feedback.as_ref().map_or(0, |f| f.played());
         let stall_clock = self
             .tx_stall_clock
             .get_or_insert_with(|| Arc::new(StallClock::new(played_now, keyed_since)))
             .clone();
         // Enforce PTT pre-delay before writing audio. COP-258: a draining
-        // wait, not a plain sleep -- the pre-delay is unbounded in config
-        // (`ptt_pre_delay_ms` is reloadable), and a slow rig's lead longer
-        // than the 8,192-sample ring's 170 ms would otherwise overflow the
-        // input ring on every key-up. Same narrow drain helper
-        // `wait_for_rx_turnaround` uses (busy-gate observation only, no
-        // dispatch; the keyed samples' audio keeps its existing path to
-        // normal receive handling).
+        // wait, not a plain sleep -- a slow rig's lead longer than the
+        // 8,192-sample ring's 170 ms would otherwise overflow the input ring
+        // on every key-up. Same narrow drain helper `wait_for_rx_turnaround`
+        // uses (busy-gate observation only, no dispatch; the keyed samples'
+        // audio keeps its existing path to normal receive handling).
+        // COP-321: config validation keeps `ptt_pre_delay_ms +
+        // ptt_tail_delay_ms` below `max_tx_duration_s`, and the wait is also
+        // capped at the keyed interval's deadline, so a frame that joins late,
+        // or a config that bypassed validation, cannot hold PTT past the
+        // limit while this loop keeps `run()`'s backstop tick from running.
+        // After the cap, the playout watchdog cancels the frame.
         let pre_delay_ms = self.config.radio.ptt_pre_delay_ms;
         if pre_delay_ms > 0 {
-            let until =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(pre_delay_ms);
+            let now = tokio::time::Instant::now();
+            let pre_delay = std::time::Duration::from_millis(pre_delay_ms);
+            let remaining = deadline.saturating_duration_since(now);
+            if pre_delay > remaining {
+                tracing::warn!(
+                    pre_delay_ms,
+                    remaining_max_tx_ms = remaining.as_millis() as u64,
+                    "PTT pre-delay exceeds what is left of max TX; capping it"
+                );
+            }
+            let until = now + pre_delay.min(remaining);
             loop {
                 self.observe_busy_gate_from_audio_input().await;
                 let remaining = until.saturating_duration_since(tokio::time::Instant::now());
@@ -8075,12 +8094,8 @@ impl EventLoop {
         let generation = self.tx_generation;
         let target = self.tx_output().submitted();
         let tail = std::time::Duration::from_millis(self.config.radio.ptt_tail_delay_ms);
-        // What is left of `max_tx_duration_s` for the continuous keyed
-        // interval this job joins. A job queued behind an active one gets
-        // only the remainder, so its watchdog fires no later than the active
-        // job's would have.
-        let deadline =
-            keyed_since + std::time::Duration::from_secs(self.config.radio.max_tx_duration_s);
+        // `deadline` (bound right after keying) gives this job only what is
+        // left of the keyed interval's `max_tx_duration_s`.
         let max_tx = deadline.saturating_duration_since(tokio::time::Instant::now());
         // Whenever an output worker is wired, completion comes only from its
         // feedback -- even if its end of the ring is gone, so a failed or
@@ -28023,6 +28038,120 @@ mod tests {
                 backstop_deadline()
             );
             assert!(log[1].1 < shutdown_at, "released before shutdown");
+        }
+
+        // ── COP-321: the pre-delay never outlasts the keyed interval ──
+
+        const COP321_CAP_WARN: &str = "PTT pre-delay exceeds what is left of max TX; capping it";
+
+        /// `TxRig` with `max_tx_duration_s = 30` and a [`RecordingPtt`].
+        fn cop321_rig() -> (TxRig, RecordingPtt) {
+            let mut config = tx_config();
+            config.radio.max_tx_duration_s = 30;
+            let mut rig = TxRig::new(config);
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            (rig, rec)
+        }
+
+        /// Whether `elapsed` is the 30 s limit, within 50 ms.
+        fn at_the_limit(elapsed: Duration) -> bool {
+            let limit = Duration::from_secs(30);
+            elapsed >= limit && elapsed < limit + Duration::from_millis(50)
+        }
+
+        /// Drain completions until `generation`'s, returning it.
+        async fn completion_of(rig: &mut TxRig, generation: u64) -> bool {
+            loop {
+                let (got, completed) = rig.next_completion().await;
+                if got == generation {
+                    return completed;
+                }
+                assert!(got < generation, "generation {got} after {generation}");
+            }
+        }
+
+        /// Scenario 4: a frame that joins a keyed interval 29 s in, with a
+        /// 2 s pre-delay, has its pre-delay cut at the 30 s limit and is
+        /// cancelled there; PTT is released at 30 s, not 31 s.
+        #[tokio::test(start_paused = true)]
+        async fn cop321_joined_frame_pre_delay_ends_at_the_max_tx_deadline() {
+            let (mut rig, rec) = cop321_rig();
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            rig.event_loop.config.radio.ptt_pre_delay_ms = 2_000;
+            let samples = vec![0.25f32; 480];
+            let start = tokio::time::Instant::now();
+
+            rig.event_loop.transmit_samples(&samples).await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_secs(2),
+                "a pre-delay that fits is waited in full"
+            );
+            assert!(
+                !logs.contents().contains(COP321_CAP_WARN),
+                "{}",
+                logs.contents()
+            );
+
+            // The first frame's completion stays unconsumed, so the interval
+            // stays keyed.
+            tokio::time::sleep_until(start + Duration::from_secs(29)).await;
+            assert!(rig.event_loop.is_transmitting);
+
+            rig.event_loop.transmit_samples(&samples).await;
+            assert!(
+                at_the_limit(start.elapsed()),
+                "joined frame's pre-delay ended {:?} after keying; the limit is 30 s",
+                start.elapsed()
+            );
+            assert!(!completion_of(&mut rig, 2).await, "cancelled at the limit");
+            assert!(at_the_limit(start.elapsed()), "{:?}", start.elapsed());
+
+            rig.event_loop.handle_tx_complete(2, false).await;
+            let log = rec.log.lock().unwrap().clone();
+            let (last, at) = *log.last().expect("PTT was keyed");
+            assert_eq!(last, PttState::Rx, "{log:?}");
+            assert!(
+                at_the_limit(at - start),
+                "PTT released {:?} after keying",
+                at - start
+            );
+            assert_eq!(
+                log.iter().filter(|(s, _)| *s == PttState::Rx).count(),
+                1,
+                "nothing released PTT earlier: {log:?}"
+            );
+            assert_eq!(logs.contents().matches(COP321_CAP_WARN).count(), 1);
+        }
+
+        /// The cap holds even when validation is bypassed: a 45 s pre-delay
+        /// set straight on the event loop ends at the 30 s limit.
+        #[tokio::test(start_paused = true)]
+        async fn cop321_pre_delay_past_the_limit_ends_at_the_deadline() {
+            let (mut rig, rec) = cop321_rig();
+            rig.event_loop.config.radio.ptt_pre_delay_ms = 45_000;
+            let start = tokio::time::Instant::now();
+
+            rig.event_loop.transmit_samples(&vec![0.25f32; 480]).await;
+            assert!(
+                at_the_limit(start.elapsed()),
+                "pre-delay ended {:?} after keying; the limit is 30 s",
+                start.elapsed()
+            );
+            assert!(!completion_of(&mut rig, 1).await, "cancelled at the limit");
+            assert!(at_the_limit(start.elapsed()), "{:?}", start.elapsed());
+
+            rig.event_loop.handle_tx_complete(1, false).await;
+            let log = rec.log.lock().unwrap().clone();
+            assert_eq!(
+                log.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+                [PttState::Tx, PttState::Rx]
+            );
+            assert_eq!(log[0].1, start);
+            assert!(at_the_limit(log[1].1 - start), "{:?}", log[1].1 - start);
+            assert_eq!(rig.event_loop.tx_output().pending_len(), 0);
         }
 
         /// Same busy-burst injection as `station_id`'s

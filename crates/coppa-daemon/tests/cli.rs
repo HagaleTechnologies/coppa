@@ -713,6 +713,7 @@ sample_rate = 44100
 [radio]
 ptt_method = "definitely-not-a-ptt-backend"
 rigctld_address = "127.0.0.1:1"
+max_tx_duration_s = 0
 
 [host]
 bind_address = "203.0.113.1"
@@ -1162,6 +1163,28 @@ fn a_zero_buffer_size_is_a_startup_error() {
         "[audio] buffer_size = 0 is not supported",
     );
     assert!(stdout.contains("set buffer_size = 8192"), "{stdout}");
+}
+
+#[test]
+fn a_zero_max_tx_duration_is_a_startup_error() {
+    // COP-321: a zero key-down limit cancels every transmission the moment
+    // PTT is keyed. --check still accepts it (see
+    // check_only_deserializes_and_never_touches_hardware_or_listeners).
+    run_startup_error(
+        "[radio]\nmax_tx_duration_s = 0\n",
+        "[radio] max_tx_duration_s = 0 is outside 1-3600",
+    );
+}
+
+#[test]
+fn ptt_delays_that_fill_the_key_down_limit_are_a_startup_error() {
+    // COP-321: a pre-delay past the limit keys a silent carrier while the
+    // event loop cannot run the PTT backstop.
+    run_startup_error(
+        "[radio]\nptt_pre_delay_ms = 45000\nmax_tx_duration_s = 30\n",
+        "[radio] ptt_pre_delay_ms (45000) + ptt_tail_delay_ms (200) = 45200 ms must be \
+         less than [radio] max_tx_duration_s (30 s = 30000 ms)",
+    );
 }
 
 #[cfg(not(feature = "cpal-backend"))]
