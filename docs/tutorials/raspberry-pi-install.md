@@ -443,7 +443,7 @@ vara_data_port = 8301
 websocket_enabled = true
 websocket_bind_address = "0.0.0.0"
 websocket_port = 8400
-websocket_token = "replace-with-generated-station-token"
+websocket_token = "paste the output of openssl rand -hex 32 here"
 websocket_allowed_origins = ["http://coppad.local:8400"]
 mdns_enabled = true
 ```

@@ -70,6 +70,7 @@ tracing-subscriber = { workspace = true }
 mdns-sd = { version = "0.22", optional = true }
 axum = { version = "0.8", optional = true }
 serde_path_to_error = { version = "0.1", optional = true }
+sha2 = "0.10"
 
 [dev-dependencies]
 # COP-140: the round-trip test browses and resolves with the same crate.
