@@ -51,6 +51,18 @@ class HeaderConstantTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(s), 24)
         self.assertEqual(s.remote.offset, 8)
 
+    def test_link_stats_layout(self):
+        # COP-308: the same 32 bytes and offsets on 32- and 64-bit builds.
+        s = _ffi.LinkStatsStruct
+        self.assertEqual(ctypes.sizeof(s), 32)
+        self.assertEqual(s.struct_size.offset, 0)
+        self.assertEqual(s.heard.offset, 4)
+        self.assertEqual(s.speed_level.offset, 5)
+        self.assertEqual(s.snr_db.offset, 8)
+        self.assertEqual(s.cfo_hz.offset, 12)
+        self.assertEqual(s.frames_retransmitted.offset, 16)
+        self.assertEqual(s.frames_failed.offset, 24)
+
 
 if __name__ == "__main__":
     unittest.main()

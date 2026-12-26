@@ -52,6 +52,25 @@ Adding a field to the public `CoppaConfig` fails `cargo-semver-checks`
 structs start with `uint32_t struct_size` instead; `coppa_config_t` waits for
 the next ABI major.
 
+## An ABI minor bump touches more than the constant
+
+COP-308 took the C ABI from 1.1 to 1.2. Each of these changed with it:
+
+- `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs` and its four test
+  pins (two in `test_abi_version_matches_constants`, the `#define` line in
+  `test_checked_in_header_declares_version_accessors` and
+  `test_checked_in_header_documents_abi_and_threads`).
+- `crates/coppa-ffi/cbindgen.toml`: a rename per new struct and the preamble
+  line naming the calls that need the minor; then regenerate `coppa.h`.
+- `REQUIRED_ABI` and `ABI_VERSION_MINOR` in `bindings/python/coppa/_ffi.py`, their
+  two pins in `bindings/python/tests/test_link.py`, and the README's ABI rule.
+  Bump `REQUIRED_ABI` with the new `_DECLS` entry: `_open` resolves every name
+  after `check_abi`, so an older library otherwise fails with `AttributeError`.
+- The `for src in` list in `.github/workflows/ci.yml`; CI builds no other C file.
+
+`tools/ffi/install.sh` and its test read the minor from `coppa.h`;
+`bindings/python/tests/test_header_constants.py` fails until `_ffi.py` agrees.
+
 ## `build.rs` can leave a stale header
 
 `build.rs` prints `cbindgen: skipping header generation (parse error)` and keeps

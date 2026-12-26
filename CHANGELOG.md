@@ -67,12 +67,29 @@ Older releases have no entry here. Their on-air breaks are listed in
   disconnecting and dials again; with no argument it prints what it printed
   before. No wire-format change, and COP-272 changes none of the version
   numbers. See ADR-011 and ADR-015.
+- COP-308: host apps using the library link can read the session's signal
+  quality. `Link::stats()` returns a `LinkStats`. Its `last_frame` is a
+  `FrameSignal` with the last decoded frame's SNR, carrier offset and speed
+  level, and is `None` until the link decodes a frame. Its
+  `frames_retransmitted` and `frames_failed` count the frames keyed again and
+  the frames that failed to decode since the session started. C gets
+  `coppa_link_stats()` and `coppa_link_stats_t`, whose `struct_size` the
+  caller sets and whose `heard` is 0 until a frame is decoded. Python gets
+  the `Link.stats` property, which returns `coppa.LinkStats` and
+  `coppa.FrameSignal`. C ABI 1.2: `COPPA_ABI_VERSION_MINOR` goes to 2, and
+  the Python binding refuses an ABI 1.1 library. New Rust items, all
+  additive: `coppa_engine::FrameSignal` and `coppa_engine::LinkStats` (both
+  non-exhaustive) and `Link::stats`. What the counters miss is in
+  `docs/LIMITATIONS.md`.
 - **Crate version:** 0.20.0. Minor bump over 0.19.0 for the `coppa-host`
   changes above.
 - **Air-protocol version:** unchanged.
 - **Host-API version:** 1, unchanged. The `listen` request, the `listening`
   message and the `status.listening` field are additive.
-- **C ABI version:** unchanged.
+- **C ABI version:** 1.1 to 1.2 (COP-308), compatible additions only:
+  `coppa_link_stats()` and `coppa_link_stats_t`. No existing function,
+  struct layout or constant changed, so binaries built against 1.1 keep
+  working.
 
 ## Unreleased: 0.19.0
 
