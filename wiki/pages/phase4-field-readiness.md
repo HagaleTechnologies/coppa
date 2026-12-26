@@ -11,7 +11,7 @@ sources:
   - docs/OPERATING.md
   - docs/SPEC.md
 verified:
-  commit: 4876594
+  commit: 3be2706
   date: 2026-12-26
 links:
   - overview
