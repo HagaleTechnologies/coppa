@@ -36,7 +36,9 @@ cargo fmt --all -- --check
   only). `ci-full.yml` runs the full `cargo test --workspace` suite, clippy with `-D warnings`,
   the MSRV check, cargo-semver-checks, the C ABI compatibility check
   (`docs/testing/c-abi-check.md`), cargo-deny, the security audit, bench and fuzz builds, and
-  `wiki-lint` on `wiki/`. Run the full `cargo test --workspace` locally before pushing; it is
+  `wiki-lint` on `wiki/`. On a push to main whose SHA the merge queue already tested, it
+  short-circuits to one lookup job (COP-311). Run the full `cargo test --workspace` locally
+  before pushing; it is
   faster feedback than waiting for `ci-full.yml`.
 - To exercise feature-gated code, use CI's feature set:
   `--features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns`. `cpal-backend` needs

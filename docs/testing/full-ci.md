@@ -61,7 +61,9 @@ executes the profile's debug checks, injects errors into every command
 position, executes the actual fan-in shell, and exercises the actual
 watchdog against queued, running and completed job fixtures. It also runs
 the fan-in's fast-tier poll against slow, never-completing, absent and
-failed fixtures.
+failed fixtures. Since COP-311 it also runs the push probe's lookup and the
+fan-in's already-proven branch against fake check-run fixtures, and
+`tests/semgrep_contract.rs` does the same for `semgrep.yml`.
 
 ## Measurement environment
 
@@ -128,6 +130,33 @@ The relay step's GitHub App token is minted after the wait, because an
 installation token expires after an hour. ci.yml's `test-features` and
 `platform` jobs keep their own 90-minute cap (COP-207), which frees a hung
 runner.
+
+## Push short-circuit (COP-311)
+
+A push to main whose SHA already carries a completed, successful `CI`
+check-run from the `github-actions` app of a different run is not re-tested:
+the queue fast-forwards main onto the exact commit its `merge_group` run
+tested, so the push SHA is the queue SHA. A push-only lookup job
+(`probe-prior-ci`) reads the commit's check-runs and outputs
+`already_proven=true` only for that case; the ten gated job definitions
+skip on that output, and the `ci` fan-in accepts exactly the
+skipped-or-success set, skips the fast-tier wait (the merge-group run's
+`CI` success already cross-checked it on the same SHA) and reports the
+required check successful. The lookup fails open: a direct or admin push,
+an API error, a malformed page, a check from another app, or a check still
+running or failed leaves `already_proven=false` and every gated job runs.
+`merge_group` and `workflow_dispatch` runs skip the probe job itself and
+are otherwise unchanged. `semgrep.yml` short-circuits its push scan the
+same way, keyed on a prior successful `semgrep/ci`.
+
+Two consequences. First, once push runs skip, `workflow_dispatch` is the
+only trigger that saves gated-tier caches in `refs/heads/main`'s cache
+scope (merge-group saves land under `gh-readonly-queue/*` refs no PR can
+read, and ci.yml's push runs seed only the fast tier); any later
+`save-if` rule must keep allowing `workflow_dispatch` (COP-312). Second,
+the Semgrep push run was the only scan uploaded to Semgrep Cloud under
+`refs/heads/main`; the default-branch view there now refreshes only on a
+direct push or a manual `workflow_dispatch` of `semgrep.yml`.
 
 ## Hosted confirmation
 
