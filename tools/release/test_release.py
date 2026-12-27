@@ -258,6 +258,16 @@ UNIX_LAYOUT = [
     "contrib/io.github.hagaletechnologies.coppad.plist",
 ]
 
+# COP-176: the DigiPi package every Linux archive also carries, with its mode.
+DIGIPI_LAYOUT = {
+    "contrib/digipi/README.md": 0o644,
+    "contrib/digipi/coppa.service": 0o644,
+    "contrib/digipi/coppa.sh": 0o755,
+    "contrib/digipi/coppad.toml.template": 0o644,
+    "contrib/digipi/install.sh": 0o755,
+}
+LINUX_LAYOUT = UNIX_LAYOUT + list(DIGIPI_LAYOUT)
+
 
 class Packaging(unittest.TestCase):
     def setUp(self) -> None:
@@ -291,12 +301,13 @@ class Packaging(unittest.TestCase):
             self.assertEqual(names[0].rstrip("/"), root)
             self.assertTrue(members[0].isdir())
             files = {m.name[len(root) + 1:]: m for m in members[1:]}
-            self.assertEqual(sorted(files), sorted(UNIX_LAYOUT))
+            self.assertEqual(sorted(files), sorted(LINUX_LAYOUT))
             self.assertTrue(all(n == root or n.startswith(f"{root}/") for n in names))
             for name, m in files.items():
                 with self.subTest(name=name):
                     self.assertTrue(m.isfile())
-                    self.assertEqual(m.mode, 0o755 if name in ("coppa", "coppad") else 0o644)
+                    executable = name in ("coppa", "coppad") or DIGIPI_LAYOUT.get(name) == 0o755
+                    self.assertEqual(m.mode, 0o755 if executable else 0o644)
                     self.assertEqual((m.uid, m.gid, m.uname, m.gname), (0, 0, "", ""))
             self.assertEqual(tar.extractfile(f"{root}/coppad").read(), b"fake coppad\n")
             self.assertEqual(
@@ -322,6 +333,38 @@ class Packaging(unittest.TestCase):
             self.assertEqual(zf.read(f"{root}/coppa.exe"), b"fake coppa\n")
             self.assertEqual((zf.getinfo(f"{root}/coppad.exe").external_attr >> 16) & 0o777, 0o755)
             self.assertEqual((zf.getinfo(f"{root}/README.md").external_attr >> 16) & 0o777, 0o644)
+
+    def test_linux_archives_carry_the_digipi_files(self) -> None:
+        # COP-176: each Linux archive carries contrib/digipi/ with the two
+        # scripts executable, byte for byte the repository's files; the
+        # Windows and macOS archives do not carry it.
+        for target in release.LINUX_TARGETS:
+            with self.subTest(target=target):
+                self._fake_bins()
+                r = self._package(target, self.tmp / f"dist-{target}")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                root = release.top_dir("0.11.0", target)
+                path = self.tmp / f"dist-{target}" / release.asset_name("0.11.0", target)
+                with tarfile.open(path) as tar:
+                    for rel, mode in DIGIPI_LAYOUT.items():
+                        m = tar.getmember(f"{root}/{rel}")
+                        self.assertTrue(m.isfile(), rel)
+                        self.assertEqual(m.mode, mode, rel)
+                        self.assertEqual(
+                            tar.extractfile(m).read(), (REPO_ROOT / rel).read_bytes(), rel
+                        )
+        self._fake_bins(".exe")
+        r = self._package("x86_64-pc-windows-msvc", self.tmp / "dist-windows")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        zip_path = self.tmp / "dist-windows" / "coppa-0.11.0-x86_64-pc-windows-msvc.zip"
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertFalse([n for n in zf.namelist() if "contrib/digipi/" in n])
+        self._fake_bins()
+        r = self._package("universal-apple-darwin", self.tmp / "dist-macos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        mac_path = self.tmp / "dist-macos" / "coppa-0.11.0-universal-apple-darwin.tar.gz"
+        with tarfile.open(mac_path) as tar:
+            self.assertFalse([n for n in tar.getnames() if "contrib/digipi/" in n])
 
     def test_package_is_reproducible(self) -> None:
         env = {**os.environ, "SOURCE_DATE_EPOCH": "1762732800"}
@@ -524,6 +567,159 @@ class DevPackaging(unittest.TestCase):
         self.assertIn(self.version, r.stderr)
         self.assertIn("expected 0.0.1", r.stderr)
         self._assert_no_archive(out)
+
+
+# COP-176: the X6100 Buildroot package installs the armv7 release archive.
+BUILDROOT_PKG = REPO_ROOT / "contrib" / "buildroot" / "package" / "coppa"
+ARMV7 = "armv7-unknown-linux-gnueabihf"
+
+
+def mk_variables(text: str) -> dict[str, str]:
+    """Every `NAME = value` assignment in a Buildroot .mk file."""
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"^([A-Z0-9_]+)\s*=\s*(.*)$", line)
+        if m:
+            values[m.group(1)] = m.group(2).strip()
+    return values
+
+
+def mk_define(text: str, name: str) -> list[str]:
+    """The command lines of `define NAME ... endef`, continuations joined."""
+    m = re.search(rf"^define {name}\n(.*?)^endef$", text, re.MULTILINE | re.DOTALL)
+    if m is None:
+        raise AssertionError(f"coppa.mk has no define {name}")
+    body = m.group(1).replace("\\\n", " ")
+    return [" ".join(line.split()) for line in body.splitlines() if line.strip()]
+
+
+class BuildrootPackage(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.mk = (BUILDROOT_PKG / "coppa.mk").read_text(encoding="utf-8")
+        self.vars = mk_variables(self.mk)
+        self.version = self.vars["COPPA_VERSION"]
+
+    def _expand(self, value: str) -> str:
+        return value.replace("$(COPPA_VERSION)", self.version)
+
+    def test_mk_names_the_armv7_release_asset(self) -> None:
+        r = run("asset-name", "--version", self.version, "--target", ARMV7)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._expand(self.vars["COPPA_SOURCE"]), r.stdout.strip())
+        self.assertEqual(
+            self._expand(self.vars["COPPA_SITE"]),
+            f"{release.REPOSITORY}/releases/download/v{self.version}",
+        )
+        self.assertEqual(self.vars["COPPA_DEPENDENCIES"], "alsa-lib")
+        self.assertEqual(self.vars["COPPA_LICENSE"], "MIT or Apache-2.0")
+
+    def test_mk_installs_the_files_the_package_ships(self) -> None:
+        members = release.archive_members(self.version, ARMV7)
+        target = mk_define(self.mk, "COPPA_INSTALL_TARGET_CMDS")
+        init = mk_define(self.mk, "COPPA_INSTALL_INIT_SYSV")
+        for line in target + init:
+            for rel in re.findall(r"\$\(COPPA_PKGDIR\)/(\S+)", line):
+                self.assertTrue((BUILDROOT_PKG / rel).is_file(), f"{line}: {rel} is not in the package")
+            for rel in re.findall(r"\$\(@D\)/(\S+)", line):
+                self.assertIn(rel, members, f"{line}: the release archive has no {rel}")
+        self.assertIn("$(INSTALL) -D -m 0755 $(@D)/coppad $(TARGET_DIR)/usr/bin/coppad", target)
+        self.assertIn("$(INSTALL) -D -m 0755 $(@D)/coppa $(TARGET_DIR)/usr/bin/coppa", target)
+        self.assertIn(
+            "$(INSTALL) -D -m 0644 $(COPPA_PKGDIR)/coppad.toml.default "
+            "$(TARGET_DIR)/usr/share/coppa/coppad.toml.default",
+            target,
+        )
+        self.assertEqual(
+            init,
+            ["$(INSTALL) -D -m 0755 $(COPPA_PKGDIR)/S97coppad $(TARGET_DIR)/etc/init.d/S97coppad"],
+        )
+        self.assertTrue(os.access(BUILDROOT_PKG / "S97coppad", os.X_OK), "S97coppad is not executable")
+        licences = self.vars["COPPA_LICENSE_FILES"].split()
+        self.assertEqual(sorted(licences), sorted(release.BUILDROOT_LICENSE_FILES))
+        for rel in licences:
+            self.assertIn(rel, members, f"the release archive carries no {rel}")
+        self.assertIn("$(eval $(generic-package))", self.mk)
+
+    def test_config_in_requires_glibc_eabihf_and_selects_alsa(self) -> None:
+        text = (BUILDROOT_PKG / "Config.in").read_text(encoding="utf-8")
+        blocks = re.split(r"\n(?=\S)", text.strip())
+        config = next(b for b in blocks if b.startswith("config BR2_PACKAGE_COPPA\n"))
+        lines = [line.strip() for line in config.splitlines()]
+        self.assertIn('bool "coppa"', lines)
+        self.assertIn("depends on BR2_arm && BR2_ARM_EABIHF", lines)
+        self.assertIn("depends on BR2_TOOLCHAIN_USES_GLIBC", lines)
+        self.assertIn("select BR2_PACKAGE_ALSA_LIB", lines)
+        comment = next(b for b in blocks if b.startswith("comment "))
+        self.assertIn(
+            "depends on !BR2_arm || !BR2_ARM_EABIHF || !BR2_TOOLCHAIN_USES_GLIBC",
+            [line.strip() for line in comment.splitlines()],
+        )
+
+    def _armv7_archive(self) -> tuple[Path, dict[str, bytes]]:
+        """A release archive for armv7 built by `release.py package` from a
+        stand-in repository, and the licence files it holds."""
+        repo = self.tmp / "repo"
+        contents: dict[str, bytes] = {}
+        for rel in list(release.DOC_FILES) + [r for r, _ in release.linux_doc_files(ARMV7)]:
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = f"stand-in {rel}\n".encode()
+            path.write_bytes(data)
+            contents[rel] = data
+        bins = self.tmp / "bin"
+        bins.mkdir()
+        for b in release.BINARIES:
+            (bins / b).write_bytes(f"fake {b}\n".encode())
+        notices = self.tmp / "notices.txt"
+        contents[release.NOTICES_NAME] = b"third-party notices\n"
+        notices.write_bytes(contents[release.NOTICES_NAME])
+        r = run("package", "--version", self.version, "--target", ARMV7, "--bin-dir", str(bins),
+                "--notices", str(notices), "--out", str(self.tmp / "dist"), "--repo-root", str(repo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return Path(r.stdout.strip()), contents
+
+    def test_hash_file_from_archive(self) -> None:
+        archive, contents = self._armv7_archive()
+        r = run("buildroot-hash", "--archive", str(archive))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(
+            lines[0],
+            "# Computed by tools/release/release.py buildroot-hash from the published release archive",
+        )
+
+        def sha(data: bytes) -> str:
+            return hashlib.sha256(data).hexdigest()
+
+        self.assertEqual(
+            lines[1:],
+            [
+                f"sha256  {sha(archive.read_bytes())}  coppa-{self.version}-{ARMV7}.tar.gz",
+                f"sha256  {sha(contents['LICENSE-MIT'])}  LICENSE-MIT",
+                f"sha256  {sha(contents['LICENSE-APACHE'])}  LICENSE-APACHE",
+                f"sha256  {sha(contents['THIRD-PARTY-LICENSES.txt'])}  THIRD-PARTY-LICENSES.txt",
+            ],
+        )
+
+    def test_hash_refuses_other_targets(self) -> None:
+        for name in (
+            f"coppa-{self.version}-aarch64-unknown-linux-gnu.tar.gz",
+            f"coppa-{self.version}-x86_64-pc-windows-msvc.zip",
+            f"coppa-{self.version}-{ARMV7}.zip",
+            f"coppa-latest-{ARMV7}.tar.gz",
+        ):
+            path = self.tmp / name
+            path.write_bytes(b"not a release archive\n")
+            r = run("buildroot-hash", "--archive", str(path))
+            self.assertEqual(r.returncode, 1, name)
+            self.assertEqual(r.stdout, "", name)
+            self.assertIn(
+                f"buildroot-hash: {name} is not the {ARMV7} release archive; "
+                "the X6100 package uses that one",
+                r.stderr,
+            )
 
 
 class Checksums(unittest.TestCase):
@@ -1168,3 +1364,43 @@ exit 0
         result = subprocess.run(["sh", str(script), "install"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("manual coppad.service", result.stderr)
+
+
+class ImagePackageVersions(unittest.TestCase):
+    """COP-176: the image packages name the release version in three more
+    places. RELEASING.md step 2 updates them with the README install table."""
+
+    def readme_version(self):
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        match = re.search(r"\| `coppa-(\d+\.\d+\.\d+)-armv7-unknown-linux-gnueabihf\.tar\.gz` \|", text)
+        self.assertIsNotNone(match, "README install table must name the armv7 asset")
+        return match.group(1)
+
+    def test_package_versions_follow_the_install_docs(self):
+        version = self.readme_version()
+        digipi = (REPO_ROOT / "docs/tutorials/digipi.md").read_text(encoding="utf-8")
+        self.assertRegex(digipi, rf"(?m)^v={re.escape(version)};")
+        self.assertEqual(
+            sorted(set(re.findall(r"\bv=(\d+\.\d+\.\d+)", digipi))),
+            [version],
+            "every v= line of docs/tutorials/digipi.md must name the README version",
+        )
+        x6100 = (REPO_ROOT / "docs/tutorials/x6100.md").read_text(encoding="utf-8")
+        self.assertIn(version, x6100)
+        stale = {
+            v
+            for v in re.findall(r"coppa-(\d+\.\d+\.\d+)-armv7", x6100)
+            + re.findall(r"COPPA_VERSION = (\d+\.\d+\.\d+)", x6100)
+            if v != version
+        }
+        self.assertEqual(stale, set(), "docs/tutorials/x6100.md names another version")
+        mk = (REPO_ROOT / "contrib/buildroot/package/coppa/coppa.mk").read_text(encoding="utf-8")
+        self.assertRegex(mk, rf"(?m)^COPPA_VERSION = {re.escape(version)}$")
+        releasing = (REPO_ROOT / "docs/RELEASING.md").read_text(encoding="utf-8")
+        step2 = releasing.split("2. **Update the version in the install docs**", 1)[1].split("\n3. ", 1)[0]
+        for path in (
+            "contrib/buildroot/package/coppa/coppa.mk",
+            "docs/tutorials/digipi.md",
+            "docs/tutorials/x6100.md",
+        ):
+            self.assertIn(path, step2, f"docs/RELEASING.md step 2 must name {path}")

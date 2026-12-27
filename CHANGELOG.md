@@ -16,6 +16,21 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+- COP-176: two image packages and one new daemon key. `contrib/digipi/`
+  holds a DigiPi launcher, systemd unit, config template and installer; the
+  three Linux release archives now carry it, and
+  `docs/tutorials/digipi.md` is the guide. `contrib/buildroot/package/coppa/`
+  is a Buildroot package for the X6100 image that installs the armv7 release
+  binary and starts coppad at boot, receive only (`docs/tutorials/x6100.md`);
+  `release.py buildroot-hash` writes its hash file from the published
+  archive. The new `[host] websocket_allow_address_origin` key (off by
+  default, restart-only) lets a browser open the dashboard by the IP address
+  and port the connection reached, for a phone on the radio's Wi-Fi; host
+  names and `https` never match it, and the token is still required. Neither
+  package has run on its device, and neither has been offered upstream yet
+  (`docs/tutorials/upstream-packages.md`). Host-API version: the WebSocket
+  handshake accepts one more origin form when the key is on; nothing else
+  changes.
 - COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) can hold a call while another station is on the air. The
   link feeds the receive audio it already gets to the same busy detector

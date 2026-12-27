@@ -136,7 +136,9 @@ jobs:
       - name: Shell scripts pass shellcheck
         run: |
           command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
-          shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh
+          shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh \
+            contrib/digipi/coppa.sh contrib/digipi/install.sh \
+            contrib/buildroot/package/coppa/S97coppad
       # COP-73: run the tutorial's loopback/tx/rx shell blocks and require
       # every stdout line to appear verbatim in the doc, so the tutorial
       # cannot drift from the CLI again (this class has recurred 3 times).

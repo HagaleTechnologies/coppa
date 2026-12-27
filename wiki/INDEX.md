@@ -32,6 +32,7 @@
 - [What will bite you when a daemon test waits on a quiet window?](pages/daemon-test-quiet-windows.md) — Positive waits should collect the signal itself; runner stalls can close a quiet window early.
 - [What will bite you when calling coppa from C or Python?](pages/c-ffi-and-python-link.md) — SONAME, struct_size, stale header, debug speed, profile and C++ traps.
 - [What will bite you about the library link's busy-channel wait?](pages/link-busy-wait.md) — C gets a setter, not a config field; channel_busy can read clear while the call still holds.
+- [What will bite you about the DigiPi and X6100 image packages?](pages/image-packages.md) — The X6100 GUI owns PTT, the image is glibc, DigiPi stop lists, cpal card names, the address-origin rule.
 - [What will bite you when a paused-clock test drives the daemon's timers?](pages/paused-clock-timers.md) — Under start_paused only tokio's clock is virtual; daemon timers must use clock_now().
 - [What will bite you when measuring coppa's TNC against Direwolf?](pages/tnc-direwolf-benchmark.md) — Misnamed track, two Direwolf defaults, 48 kHz input.
 - [What will bite you about the 9600 baud G3RUH TNC?](pages/tnc-g3ruh-9600.md) — Discriminator wiring, duplicate window and fixed phases.

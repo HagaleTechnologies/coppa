@@ -34,6 +34,7 @@ follows the
 | CM108 PTT | Implemented, no feature flag | Daemon CM108/CM119 HID GPIO PTT (AIOC, Digirig Lite, DRA) through a Linux `/dev/hidraw` node (`ptt_method = "cm108:<hidraw-path>[:<gpio>]"`); tested only against a regular-file stand-in |
 | Release binaries | Provided, not hardware-verified | Linux x86-64/aarch64/armv7 (glibc 2.31+), Windows x86-64, macOS 11+ universal; see [Install](#install) |
 | Service files | Provided, not hardware-verified | systemd unit and macOS launchd agent in `contrib/`; Raspberry Pi 4 install guide in [docs/tutorials/raspberry-pi-install.md](docs/tutorials/raspberry-pi-install.md) |
+| Image packages | Provided, not hardware-verified, not yet upstream | DigiPi package in [`contrib/digipi/`](contrib/digipi/README.md) with [docs/tutorials/digipi.md](docs/tutorials/digipi.md); X6100 Buildroot package in [`contrib/buildroot/`](contrib/buildroot/README.md) with [docs/tutorials/x6100.md](docs/tutorials/x6100.md), receive only; upstream status in [docs/tutorials/upstream-packages.md](docs/tutorials/upstream-packages.md) |
 | KISS datagrams (HF OFDM) | Implemented | Reticulum TCP KISS on port 8100; see [docs/RETICULUM.md](docs/RETICULUM.md) |
 | KISS TNC (AFSK 1200) | Implemented, bring-up and testing only | Needs the kiss-tnc and cpal-backend features; not a Direwolf replacement; see [docs/TNC.md](docs/TNC.md) |
 | IR-HARQ | Unwired codec primitive | Redundancy-version and combining support exists in the codec; engine/daemon retransmissions do not wire it into an operational IR-HARQ feature |

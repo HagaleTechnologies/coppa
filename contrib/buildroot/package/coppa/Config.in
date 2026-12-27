@@ -1,0 +1,15 @@
+config BR2_PACKAGE_COPPA
+	bool "coppa"
+	depends on BR2_arm && BR2_ARM_EABIHF
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	select BR2_PACKAGE_ALSA_LIB
+	help
+	  coppad, the Coppa OFDM HF modem daemon, from the project's
+	  prebuilt armv7 release (needs glibc 2.31 or later and ALSA).
+	  /etc/init.d/S97coppad starts it at boot, receive only, with
+	  its operator dashboard on port 8400.
+
+	  https://github.com/HagaleTechnologies/coppa
+
+comment "coppa needs an ARM hard-float glibc toolchain"
+	depends on !BR2_arm || !BR2_ARM_EABIHF || !BR2_TOOLCHAIN_USES_GLIBC

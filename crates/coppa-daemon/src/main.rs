@@ -738,6 +738,7 @@ async fn run_daemon(
         tracing::info!(
             addr = %vara_wiring::listen_addr(&ws_listener),
             allowed_origins = config.host.websocket_allowed_origins.len(),
+            allow_address_origin = config.host.websocket_allow_address_origin,
             "WebSocket server listening"
         );
         // COP-53: every handshake must present the token and, from a browser,
@@ -750,7 +751,9 @@ async fn run_daemon(
                 .as_ref()
                 .map_or("", config::SecretToken::expose),
             &config.host.websocket_allowed_origins,
-        );
+        )
+        // COP-176: also allow the page opened by this host's IP address.
+        .allow_address_origin(config.host.websocket_allow_address_origin);
         // COP-140: /health reports the same verdict as "Daemon ready" /
         // "Daemon running degraded" below; startup_problems() is fixed by
         // EventLoop::new.
