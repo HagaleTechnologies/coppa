@@ -103,13 +103,17 @@ if [ "$mode" = deep ]; then
   fi
 fi
 targets=$(selected)
-# shellcheck disable=SC2086 # target names are validated [[bin]] names
-preflight $targets
+# One array element per validated [[bin]] name; empty output yields an empty array.
+target_list=()
+for t in $targets; do
+  target_list+=("$t")
+done
+preflight "${target_list[@]}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 build
 failed=0
-for t in $targets; do
+for t in "${target_list[@]}"; do
   if [ "$mode" = smoke ]; then
     run_target "$t" -seed=1 -runs="$(smoke_runs "$t")" -entropic=0 -max_total_time="$smoke_cap_seconds" || failed=1
   else
