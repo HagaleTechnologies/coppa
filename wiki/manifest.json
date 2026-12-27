@@ -581,7 +581,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:c302eaddd3de874a4bcb411ae06d3c239523a2b6b79625956f24d23bcf6488f5",
+      "hash": "sha256:1e93b9cca6d67e277644223c70b353be3ee32aaf5ae7da6d19063dbe1db2af28",
       "id": "full-ci-tests",
       "kind": "gotcha",
       "links": [
@@ -594,6 +594,7 @@
       "sources": [
         "docs/testing/full-ci.md",
         "tools/ci/run-full-tests.sh",
+        "tools/ci/run-fuzz.sh",
         ".github/workflows/ci-full.yml",
         "crates/coppa-host/src/vara/command.rs"
       ],

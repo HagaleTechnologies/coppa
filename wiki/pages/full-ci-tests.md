@@ -7,6 +7,7 @@ maintainer: agent
 sources:
   - docs/testing/full-ci.md
   - tools/ci/run-full-tests.sh
+  - tools/ci/run-fuzz.sh
   - .github/workflows/ci-full.yml
   - crates/coppa-host/src/vara/command.rs
 verified:
@@ -51,3 +52,5 @@ github-actions app of another run skips the gated tier and the fast-tier wait
 (COP-311); the lookup job fails open, so a direct push still runs everything, and
 only `workflow_dispatch` runs still save gated-tier caches in main's scope. See
 [the push short-circuit](../../docs/testing/full-ci.md#push-short-circuit).
+
+COP-310 adds a fixed-seed fuzz smoke job. Per-target run counts live in `tools/ci/run-fuzz.sh`; the cargo-fuzz release binary needs `--target x86_64-unknown-linux-gnu` because it otherwise defaults to musl. `fuzz/Cargo.lock` is separate from the workspace lockfile and can become stale after a release.

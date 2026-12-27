@@ -27,3 +27,4 @@ workspace = true
 # preamble searches, read by `crates/coppa-protocol/examples/confirm_perf.rs`.
 # Additive and non-default: zero code when off.
 perf-instrument = []
+_fuzzing = []

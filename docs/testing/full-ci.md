@@ -279,3 +279,15 @@ accepts the workflow; pre-existing workflow shellcheck warnings are
 unchanged. The offline wiki manifest tests pass. Private sunto wiki-lint
 is unavailable; the local guard verifies page fields and body hashes.
 The final default-profile workspace gate is reported by the phase.
+
+## COP-310 fuzz smoke
+
+`bash tools/ci/run-fuzz.sh install` installs pinned nightly and cargo-fuzz after checksum checks. `FUZZ_OUT=$(mktemp -d) bash tools/ci/run-fuzz.sh smoke` runs all ten targets; `cargo run --example write_fuzz_seeds -- --check` verifies the committed corpus. Each target gets `-seed=1 -entropic=0`, a fixed run count, and `-max_total_time=30`; the job has a 10-minute timeout. Planning measured a 76-second cold fuzz build and a 45-51-second run phase.
+
+To verify crash propagation, temporarily change the `MacPdu::decode` length guard in `crates/coppa-protocol/src/mac.rs` to `bytes.len() < 2`, then run `FUZZ_TARGETS=fuzz_mac_stack FUZZ_OUT=$(mktemp -d) bash tools/ci/run-fuzz.sh smoke`. The runner must print `exit=77`, exit nonzero, and retain a `crash-*` input and `fuzz.log`. Restore the guard immediately afterward.
+
+Local COP-310 verification on 2026-12-27: `install` reported `channel-rust-nightly.toml: OK`, `cargo-fuzz.tgz: OK`, and `cargo-fuzz 0.13.2`. The cold nightly fuzz build took 56 s. The smoke run exited 0 and reported: `fuzz_callsign` 1 s, `fuzz_outer_packet` 2 s, `fuzz_mac_stack` 5 s, `fuzz_floor_broadcast` 1 s, `fuzz_ofdm_header` 10 s, `fuzz_ax25_link` 24 s, `fuzz_kiss` 9 s, `fuzz_agw` 15 s, `fuzz_host_ports` 13 s, and `fuzz_decompress` 4 s. The deliberately weakened MAC guard made `fuzz_mac_stack` exit 77 after two inputs; the runner exited 1 and retained `crash-17afb21cb329464baefa0972b8fa12c27da5ee42` plus `fuzz.log`. Restoring the guard left `git diff -- crates/coppa-protocol/src/mac.rs` empty.
+
+After reducing the committed corpus to one seed per target, the same injected MAC fault still failed on the first run: `fuzz_mac_stack seconds=0 exit=77`, runner exit 1, crash input `AwU=` and `fuzz.log`. The guard was restored afterward.
+
+The implementation checks passed locally: `cargo build --all-targets`; `cargo test --test full_ci_contract` (36 passed); `cargo run --example write_fuzz_seeds -- --check`; `cd fuzz && cargo check && cargo check --locked`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo clippy -p coppa-codec --features _fuzzing -- -D warnings`; `cargo fmt --all -- --check`; and `cargo test --workspace`. The hosted `Fuzz smoke` duration will be available after the branch's gated CI run.

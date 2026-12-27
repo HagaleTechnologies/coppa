@@ -193,6 +193,7 @@ fn fanin_rejects_unsuccessful_test_group() {
                 .env("GITHUB_OUTPUT", s.0.join("out"));
             for key in [
                 "BENCH_FUZZ",
+                "FUZZ_SMOKE",
                 "CLIPPY",
                 "MSRV",
                 "DENY",
@@ -249,6 +250,7 @@ fn watchdog_requires_each_group_to_start() {
                 let names = [
                     "Create CI check-run on the reviewed SHA",
                     "Bench & Fuzz Compilation",
+                    "Fuzz smoke",
                     "Clippy",
                     "MSRV Check",
                     "Supply-chain check (cargo-deny)",
@@ -587,6 +589,7 @@ if [ "$n" -lt {pending_polls} ]; then cat "$MOCK_STATE/pending"; else cat "$MOCK
         .env("MOCK_FAIL", fail);
     for key in [
         "BENCH_FUZZ",
+        "FUZZ_SMOKE",
         "CLIPPY",
         "MSRV",
         "DENY",
@@ -973,6 +976,7 @@ fn fan_in_proven(overrides: &[(&str, &str)]) -> FanIn {
     for key in [
         "TEST_FULL",
         "BENCH_FUZZ",
+        "FUZZ_SMOKE",
         "CLIPPY",
         "MSRV",
         "DENY",
@@ -1177,4 +1181,394 @@ fn gated_jobs_skip_only_when_the_push_sha_is_already_proven() {
         "{WORKFLOW}"
     );
     assert!(include_str!("../.github/workflows/ci.yml").contains("push:\n    branches: [main]"));
+}
+
+fn fuzz_targets() -> Vec<String> {
+    fs::read_to_string("fuzz/Cargo.toml")
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("name = \"fuzz_")
+                .and_then(|x| x.strip_suffix('"'))
+                .map(|x| format!("fuzz_{x}"))
+        })
+        .collect()
+}
+#[test]
+fn every_fuzz_target_is_budgeted_seeded_and_documented() {
+    let readme = fs::read_to_string("fuzz/README.md").unwrap();
+    let runner = fs::read_to_string("tools/ci/run-fuzz.sh").unwrap();
+    for target in fuzz_targets() {
+        assert!(
+            Path::new("fuzz/fuzz_targets")
+                .join(format!("{target}.rs"))
+                .exists(),
+            "{target}"
+        );
+        assert!(
+            fs::read_dir(Path::new("fuzz/seeds").join(&target))
+                .unwrap()
+                .next()
+                .is_some(),
+            "{target}"
+        );
+        assert!(readme.contains(&target), "{target}");
+        assert!(runner.contains(&target), "{target}");
+    }
+}
+#[test]
+fn legacy_fuzz_targets_are_gone() {
+    for name in ["fuzz_frame_parse", "fuzz_viterbi"] {
+        assert!(!fs::read_to_string("fuzz/Cargo.toml")
+            .unwrap()
+            .contains(name));
+        assert!(!fs::read_to_string("ARCHITECTURE.md")
+            .unwrap()
+            .contains(name));
+        assert!(!Path::new("fuzz/fuzz_targets")
+            .join(format!("{name}.rs"))
+            .exists());
+    }
+}
+#[test]
+fn fuzz_smoke_job_runs_the_runner_and_uploads_crashes() {
+    let job = WORKFLOW
+        .split("\n  fuzz-smoke:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n  clippy:\n")
+        .next()
+        .unwrap();
+    for text in [
+        "name: Fuzz smoke",
+        "timeout-minutes: 10",
+        "bash tools/ci/run-fuzz.sh install",
+        "bash tools/ci/run-fuzz.sh smoke",
+        "if: failure()",
+        "name: fuzz-crashes",
+        "path: ${{ runner.temp }}/fuzz-artifacts",
+        "cache-bin: \"false\"",
+        "ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.head_sha || github.sha) || github.sha }}",
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    ] {
+        assert!(job.contains(text), "{text}");
+    }
+    assert!(!job.contains("continue-on-error"));
+    assert!(!job.contains("FUZZ_TARGETS"));
+    assert!(!job.contains("secrets."));
+    assert!(
+        job.find("cache-bin:").unwrap()
+            < job.find("run: bash tools/ci/run-fuzz.sh install").unwrap()
+    );
+}
+#[test]
+fn fuzz_smoke_budget_fits_ten_minutes() {
+    assert!(WORKFLOW.contains("timeout-minutes: 10"));
+    assert!(fs::read_to_string("tools/ci/run-fuzz.sh")
+        .unwrap()
+        .contains("smoke_cap_seconds=30"));
+    assert!(fuzz_targets().len() * 30 <= 360);
+}
+#[test]
+fn fuzz_tools_are_pinned_and_verified() {
+    let script = fs::read_to_string("tools/ci/run-fuzz.sh").unwrap();
+    assert!(script.contains("nightly_date=2026-12-20"));
+    assert!(script.contains("cargo_fuzz_version=0.13.2"));
+    assert_eq!(script.matches("sha256sum -c -").count(), 2);
+    for key in ["nightly_manifest_sha256=", "cargo_fuzz_sha256="] {
+        let value = script.split(key).nth(1).unwrap().lines().next().unwrap();
+        assert_eq!(value.len(), 64);
+        assert!(value.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(!WORKFLOW.contains(value));
+    }
+}
+#[test]
+fn dependabot_watches_the_fuzz_lockfile() {
+    assert!(fs::read_to_string(".github/dependabot.yml")
+        .unwrap()
+        .contains("directory: \"/fuzz\""));
+}
+#[test]
+fn fuzz_deep_workflow_is_manual_and_reads_inputs_from_env() {
+    let workflow = fs::read_to_string(".github/workflows/fuzz-deep.yml").unwrap();
+    assert!(workflow.contains("workflow_dispatch:"));
+    assert!(workflow.contains("contents: read"));
+    assert!(workflow.contains("FUZZ_TARGETS: ${{ inputs.targets }}"));
+    assert!(workflow.contains("bash tools/ci/run-fuzz.sh deep"));
+    assert!(!WORKFLOW.contains("\n  fuzz-deep:"));
+    for line in workflow
+        .lines()
+        .filter(|line| line.trim_start().starts_with("run:"))
+    {
+        assert!(!line.contains("${{ inputs."));
+    }
+    for event in ["pull_request:", "merge_group:", "push:"] {
+        assert!(!workflow.contains(event));
+    }
+}
+
+fn mock_fuzz_run(crash: Option<&str>) -> (Scratch, std::process::Output) {
+    let s = Scratch::new();
+    let bin = s.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    s.executable(
+        "cargo",
+        "#!/bin/bash\necho \"$*\" >> \"$MOCK_STATE/cargo.log\"\n",
+    );
+    for target in fuzz_targets() {
+        let path = bin.join(&target);
+        fs::write(
+            &path,
+            r#"#!/bin/bash
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$MOCK_STATE/runs"
+last="${!#}"
+[ -n "$(ls -A "$last")" ] || exit 3
+touch "$last/mutated"
+if [ "$(basename "$0")" = "$CRASH_TARGET" ]; then
+  for arg in "$@"; do
+    case "$arg" in -artifact_prefix=*) touch "${arg#-artifact_prefix=}crash-mock";; esac
+  done
+  exit 77
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new("bash")
+        .arg("tools/ci/run-fuzz.sh")
+        .arg("smoke")
+        .env(
+            "PATH",
+            format!("{}:{}", s.0.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("MOCK_STATE", &s.0)
+        .env("FUZZ_BIN_DIR", &bin)
+        .env("FUZZ_OUT", s.0.join("out"))
+        .env("CRASH_TARGET", crash.unwrap_or(""))
+        .output()
+        .unwrap();
+    (s, out)
+}
+#[test]
+fn fuzz_runner_runs_every_target_with_fixed_seed_and_runs() {
+    let (s, out) = mock_fuzz_run(None);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let runs = fs::read_to_string(s.0.join("runs")).unwrap();
+    for target in fuzz_targets() {
+        let line = runs.lines().find(|l| l.starts_with(&target)).unwrap();
+        for flag in [
+            "-seed=1",
+            "-runs=",
+            "-entropic=0",
+            "-max_total_time=30",
+            "-timeout=25",
+        ] {
+            assert!(line.contains(flag), "{line}");
+        }
+    }
+    assert_eq!(runs.lines().count(), fuzz_targets().len());
+    assert!(fs::read_to_string(s.0.join("cargo.log"))
+        .unwrap()
+        .contains("fuzz build -O -a --target x86_64-unknown-linux-gnu"));
+    for target in fuzz_targets() {
+        assert!(!Path::new("fuzz/seeds")
+            .join(target)
+            .join("mutated")
+            .exists());
+    }
+}
+#[test]
+fn fuzz_runner_fails_and_keeps_the_crash_input() {
+    let (s, out) = mock_fuzz_run(Some("fuzz_mac_stack"));
+    assert!(!out.status.success());
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        log.contains("fuzz-smoke target=fuzz_mac_stack"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(log.contains("exit=77"));
+    assert_eq!(
+        fs::read_to_string(s.0.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
+        fuzz_targets().len()
+    );
+    assert!(s.0.join("out/fuzz_mac_stack/crash-mock").exists());
+    assert!(s.0.join("out/fuzz_mac_stack/fuzz.log").exists());
+}
+#[test]
+fn fanin_rejects_unsuccessful_fuzz_smoke() {
+    let body = shell("- name: Check all jobs (including the fast tier's own native results)")
+        .replace("${{ needs.create-ci-check.result }}", "success");
+    let body = body.split("# ci.yml's own fast tier").next().unwrap();
+    for result in ["success", "failure", "cancelled", "skipped", "timed_out"] {
+        let s = Scratch::new();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-e", "-c", body])
+            .env("GITHUB_OUTPUT", s.0.join("out"));
+        for key in [
+            "TEST_FULL",
+            "BENCH_FUZZ",
+            "CLIPPY",
+            "MSRV",
+            "DENY",
+            "SEMVER",
+            "FFI_ABI",
+            "AUDIT",
+            "WIKI_LINT",
+            "CHECKS_QUEUE_WATCHDOG",
+        ] {
+            cmd.env(key, "success");
+        }
+        let out = cmd.env("FUZZ_SMOKE", result).output().unwrap();
+        assert_eq!(out.status.success(), result == "success", "{result}");
+    }
+}
+#[test]
+fn fuzz_runner_refuses_an_unbudgeted_or_unseeded_target() {
+    let (s, _) = mock_fuzz_run(None);
+    let manifest = s.0.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "{}\n[[bin]]\nname = \"fuzz_unbudgeted\"\npath = \"fuzz_targets/fuzz_unbudgeted.rs\"\n",
+            fs::read_to_string("fuzz/Cargo.toml").unwrap()
+        ),
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg("tools/ci/run-fuzz.sh")
+        .arg("smoke")
+        .env("FUZZ_MANIFEST", &manifest)
+        .env("FUZZ_OUT", s.0.join("refuse"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no smoke run count"));
+    let seeds = s.0.join("seeds");
+    fs::create_dir(&seeds).unwrap();
+    let out = Command::new("bash")
+        .arg("tools/ci/run-fuzz.sh")
+        .arg("smoke")
+        .env("FUZZ_SEEDS_DIR", &seeds)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no seed corpus"));
+}
+#[test]
+fn fuzz_runner_rejects_bad_deep_inputs() {
+    for seconds in ["abc", "0", "3601"] {
+        let out = Command::new("bash")
+            .arg("tools/ci/run-fuzz.sh")
+            .arg("deep")
+            .env("FUZZ_SECONDS", seconds)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{seconds}");
+    }
+    let out = Command::new("bash")
+        .arg("tools/ci/run-fuzz.sh")
+        .arg("deep")
+        .env("FUZZ_SECONDS", "5")
+        .env("FUZZ_TARGETS", "fuzz_kiss;true")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown fuzz target"));
+}
+#[test]
+fn watchdog_requires_fuzz_smoke_to_start() {
+    let body = shell("- name: Cancel the run if any downstream job never starts")
+        .replace("local deadline=2700", "local deadline=0");
+    for status in ["in_progress", "completed", "queued"] {
+        let s = Scratch::new();
+        let names = [
+            "Full test suite (workspace)",
+            "Full test suite (daemon-unit)",
+            "Full test suite (daemon-integration)",
+            "Full test suite (no-audio)",
+            "Bench & Fuzz Compilation",
+            "Fuzz smoke",
+            "Clippy",
+            "MSRV Check",
+            "Supply-chain check (cargo-deny)",
+            "Semver check (cargo-semver-checks)",
+            "C ABI compatibility",
+            "Security Audit",
+            "Wiki lint",
+        ];
+        let jobs = names
+            .into_iter()
+            .map(|name| {
+                format!(
+                    r#"{{"name":"{name}","status":"{}"}}"#,
+                    if name == "Fuzz smoke" {
+                        status
+                    } else {
+                        "completed"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(s.0.join("jobs"), format!(r#"{{"jobs":[{jobs}]}}"#)).unwrap();
+        s.executable("gh", "#!/bin/sh\ncat \"$MOCK_STATE/jobs\"\n");
+        let out = Command::new("bash")
+            .args(["-e", "-c", &body])
+            .env(
+                "PATH",
+                format!("{}:{}", s.0.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("MOCK_STATE", &s.0)
+            .env("EVENT_NAME", "push")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            status != "queued",
+            "{status}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+#[test]
+fn fuzz_deep_runs_selected_target_with_bounded_seconds() {
+    let (s, smoke) = mock_fuzz_run(None);
+    assert!(smoke.status.success());
+    fs::remove_file(s.0.join("runs")).unwrap();
+    let out = Command::new("bash")
+        .arg("tools/ci/run-fuzz.sh")
+        .arg("deep")
+        .env(
+            "PATH",
+            format!("{}:{}", s.0.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("MOCK_STATE", &s.0)
+        .env("FUZZ_BIN_DIR", s.0.join("bin"))
+        .env("FUZZ_OUT", s.0.join("deep"))
+        .env("FUZZ_TARGETS", "fuzz_kiss")
+        .env("FUZZ_SECONDS", "5")
+        .env("CRASH_TARGET", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let runs = fs::read_to_string(s.0.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1);
+    assert!(runs.starts_with("fuzz_kiss "));
+    assert!(runs.contains("-max_total_time=5"));
+    assert!(!runs.contains("-seed=1"));
+    assert!(s.0.join("deep/corpus/fuzz_kiss/mutated").exists());
 }

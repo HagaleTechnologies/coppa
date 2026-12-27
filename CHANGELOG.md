@@ -16,6 +16,8 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
+- COP-310: gated CI now runs fixed-seed fuzz smoke across production over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes codec decoders to `fuzz/` without changing the default API.
+
 - COP-329: coppad now refuses the WebSocket example token once printed in
   `docs/OPERATING.md` with `[host] websocket_token is an example value published
   in coppa's documentation`. A station that used that example must generate a
