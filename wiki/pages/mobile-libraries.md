@@ -60,6 +60,17 @@ the APK then claims armeabi, armeabi-v7a, mips, mips64 and x86 too, where
 coppa fails to load. Set `ndk { abiFilters += listOf("arm64-v8a", "x86_64") }`
 (measured in the COP-171 plan phase).
 
+## Mobile header checks
+
+`tools/ffi/mobile.py` reads function declarations from `coppa.h`. The iOS
+and Android release jobs check the library's `coppa_*` exports against
+those declarations.
+
+Mirror integer constants named `COPPA_OK`, `COPPA_NONE_PENDING`,
+`COPPA_ERR_*` or `COPPA_LINK_*` in `CoppaConstants` in the Kotlin sample's
+`CoppaNative.kt`. The JVM CI step runs `HeaderConstantsTest`, which compares
+those constants with `coppa.h`.
+
 ## The decoder waits for 20 ms more audio at levels 1-4
 
 At speed levels 1-4, `coppa_next_frame` returns a frame only after one more

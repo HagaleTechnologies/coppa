@@ -17,6 +17,7 @@ verified:
 links:
   - overview
   - coppa-engine
+  - mobile-libraries
 ---
 COP-139 added readable FFI errors (`coppa_last_error`), an ABI version
 (`coppa_abi_version`), the `coppa_link_*` connected-link API over
@@ -68,16 +69,8 @@ COP-308 (1.1 to 1.2) and COP-309 (1.2 to 1.3) each changed all of these:
   after `check_abi`, so an older library otherwise fails with `AttributeError`.
 - The `for src in` list in `.github/workflows/ci.yml`; CI builds no other C file.
 
-`tools/ffi/install.sh` and its test read the minor from `coppa.h`;
-`bindings/python/tests/test_header_constants.py` fails until `_ffi.py` agrees.
-`tools/ffi/mobile.py` (COP-171) reads the declared functions from `coppa.h`
-too, so a new function needs no edit there; but the iOS and Android release
-jobs fail if a library exports a `coppa_*` function the header does not
-declare. See [mobile libraries](mobile-libraries.md).
-A new `COPPA_OK`, `COPPA_NONE_PENDING`, `COPPA_ERR_*` or `COPPA_LINK_*` constant
-also needs its Kotlin mirror in `CoppaConstants` in
-`bindings/kotlin-sample/lib/.../CoppaNative.kt`: `HeaderConstantsTest`, run by
-the ci.yml step "Kotlin sample tests on the JVM (COP-171)", fails otherwise.
+`tools/ffi/install.sh` reads the minor from `coppa.h`. Python's `test_header_constants.py`
+and the [Kotlin constant test](mobile-libraries.md#mobile-header-checks) check their bindings against the header.
 
 ## `build.rs` can leave a stale header
 
