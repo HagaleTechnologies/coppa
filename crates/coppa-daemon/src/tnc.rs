@@ -1339,15 +1339,11 @@ async fn stop_started_workers(shutdown: &AtomicBool, workers: Vec<tokio::task::J
 }
 
 /// Stop the TNC: tell the audio threads to stop and, if a frame is keyed or
-<<<<<<< HEAD
-/// queued, release PTT. Shared by `run_tnc`'s Ctrl-C, SIGTERM and SIGHUP branches so
-/// the two cannot drift.
-=======
 /// queued or a refused release awaits its retry, make one release attempt.
 /// A refusal is logged at ERROR before the TNC exits, even when the running
 /// TNC already logged one; the rigctld backend's release on drop follows
-/// (COP-319). Shared by `run_tnc`'s shutdown branches so they cannot drift.
->>>>>>> 1be0f27c507243ba576e2fe58a02fdc06e0e0177
+/// (COP-319). Shared by `run_tnc`'s Ctrl-C, SIGTERM and SIGHUP shutdown
+/// branches (COP-320) so they cannot drift.
 fn shut_down_tnc(shutdown: &AtomicBool, tnc_tx: &TncTx, ptt: &mut dyn PttControl) {
     shutdown.store(true, Ordering::Release);
     if tnc_tx.is_busy() {
