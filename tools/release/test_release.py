@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s tools/release -v
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import platform
 import re
@@ -223,7 +224,29 @@ class AssetNames(unittest.TestCase):
                     r.stderr,
                 )
 
-    def test_assets_lists_all_eight(self) -> None:
+    def test_mobile_asset_names(self) -> None:
+        for platform_name, name in (("ios", "coppa-ffi-0.21.0-ios.xcframework.zip"),
+                                    ("android", "coppa-ffi-0.21.0-android.aar")):
+            with self.subTest(platform=platform_name):
+                self.assertEqual(release.mobile_asset_name("0.21.0", platform_name), name)
+                r = run("asset-name", "--version", "0.21.0", "--mobile", platform_name)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), name)
+        cases = (
+            (("--mobile", "windows"), "error: mobile assets are built for: android, ios"),
+            (("--mobile", "ios", "--target", "x86_64-unknown-linux-gnu"),
+             "error: use --mobile without --target or --dev"),
+            (("--mobile", "android", "--dev"), "error: use --mobile without --target or --dev"),
+            ((), "error: asset-name needs --target or --mobile"),
+        )
+        for extra, message in cases:
+            with self.subTest(args=extra):
+                r = run("asset-name", "--version", "0.21.0", *extra)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertIn(message, r.stderr)
+
+    def test_assets_lists_all_ten(self) -> None:
         r = run("assets", "--version", "0.18.0")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(
@@ -237,6 +260,8 @@ class AssetNames(unittest.TestCase):
                 "coppa-dev-0.18.0-aarch64-unknown-linux-gnu.tar.gz",
                 "coppa-dev-0.18.0-armv7-unknown-linux-gnueabihf.tar.gz",
                 "coppa-dev-0.18.0-x86_64-unknown-linux-gnu.tar.gz",
+                "coppa-ffi-0.18.0-android.aar",
+                "coppa-ffi-0.18.0-ios.xcframework.zip",
             ],
         )
         bad = run("assets", "--version", "0.18")
@@ -526,6 +551,189 @@ class DevPackaging(unittest.TestCase):
         self._assert_no_archive(out)
 
 
+# The Design section 3 listing of the COP-171 plan: every AAR entry.
+AAR_LAYOUT = [
+    "AndroidManifest.xml",
+    "META-INF/LICENSE-APACHE",
+    "META-INF/LICENSE-MIT",
+    "META-INF/THIRD-PARTY-LICENSES.txt",
+    "R.txt",
+    "classes.jar",
+    "jni/arm64-v8a/libcoppa_ffi.so",
+    "jni/x86_64/libcoppa_ffi.so",
+]
+
+AAR_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.hagaletechnologies.coppa.ffi">
+    <uses-sdk android:minSdkVersion="24" />
+</manifest>
+"""
+
+# The Design section 2 listing of the COP-171 plan: every zip entry.
+XCFRAMEWORK_LAYOUT = [
+    "CoppaFFI.xcframework/",
+    "CoppaFFI.xcframework/Info.plist",
+    "CoppaFFI.xcframework/LICENSE-APACHE",
+    "CoppaFFI.xcframework/LICENSE-MIT",
+    "CoppaFFI.xcframework/THIRD-PARTY-LICENSES.txt",
+    "CoppaFFI.xcframework/ios-arm64/",
+    "CoppaFFI.xcframework/ios-arm64/Headers/",
+    "CoppaFFI.xcframework/ios-arm64/Headers/CoppaFFI/",
+    "CoppaFFI.xcframework/ios-arm64/Headers/CoppaFFI/coppa.h",
+    "CoppaFFI.xcframework/ios-arm64/Headers/CoppaFFI/module.modulemap",
+    "CoppaFFI.xcframework/ios-arm64/libcoppa_ffi.a",
+    "CoppaFFI.xcframework/ios-arm64-simulator/",
+    "CoppaFFI.xcframework/ios-arm64-simulator/Headers/",
+    "CoppaFFI.xcframework/ios-arm64-simulator/Headers/CoppaFFI/",
+    "CoppaFFI.xcframework/ios-arm64-simulator/Headers/CoppaFFI/coppa.h",
+    "CoppaFFI.xcframework/ios-arm64-simulator/Headers/CoppaFFI/module.modulemap",
+    "CoppaFFI.xcframework/ios-arm64-simulator/libcoppa_ffi.a",
+]
+
+
+class MobilePackaging(unittest.TestCase):
+    """release.py package-android and package-ios (COP-171). The library bytes
+    are fakes: tools/ffi/mobile.py checks the binaries, release.py only packs."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.notices = self.tmp / "THIRD-PARTY-LICENSES.txt"
+        self.notices.write_text("third-party notices\n", encoding="utf-8")
+        self.env = {**os.environ, "SOURCE_DATE_EPOCH": "1700000000"}
+
+    def _jni(self, *abis: str, extra: str | None = None) -> Path:
+        jni = self.tmp / "jni"
+        for abi in abis:
+            (jni / abi).mkdir(parents=True)
+            (jni / abi / "libcoppa_ffi.so").write_bytes(f"fake {abi} library".encode())
+        if extra:
+            (jni / extra).parent.mkdir(parents=True, exist_ok=True)
+            (jni / extra).write_bytes(b"extra")
+        return jni
+
+    def _android(self, jni: Path, out: Path):
+        return run("package-android", "--version", "0.21.0", "--jni", str(jni),
+                   "--notices", str(self.notices), "--out", str(out), env=self.env)
+
+    def _xcframework(self, *, extra_slice: str | None = None, plist: bool = True,
+                     name: str = "CoppaFFI.xcframework") -> Path:
+        fw = self.tmp / "out" / name
+        fw.mkdir(parents=True)
+        if plist:
+            (fw / "Info.plist").write_bytes(b"<plist/>")
+        for ident in ("ios-arm64", "ios-arm64-simulator", *([extra_slice] if extra_slice else [])):
+            headers = fw / ident / "Headers" / "CoppaFFI"
+            headers.mkdir(parents=True)
+            shutil.copyfile(HEADER, headers / "coppa.h")
+            (headers / "module.modulemap").write_text("module CoppaFFI {}\n", encoding="utf-8")
+            (fw / ident / "libcoppa_ffi.a").write_bytes(f"fake {ident} archive".encode())
+        return fw
+
+    def _ios(self, fw: Path, out: Path):
+        return run("package-ios", "--version", "0.21.0", "--xcframework", str(fw),
+                   "--notices", str(self.notices), "--out", str(out), env=self.env)
+
+    def test_package_android_layout_and_modes(self) -> None:
+        jni = self._jni("arm64-v8a", "x86_64")
+        out = self.tmp / "dist"
+        r = self._android(jni, out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path = out / "coppa-ffi-0.21.0-android.aar"
+        self.assertEqual(r.stdout.strip(), str(path))
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            self.assertEqual([i.filename for i in infos], AAR_LAYOUT)
+            for info in infos:
+                mode = (info.external_attr >> 16) & 0o777
+                want = 0o755 if info.filename.endswith(".so") else 0o644
+                self.assertEqual(mode, want, info.filename)
+            self.assertEqual(zf.read("AndroidManifest.xml").decode(), AAR_MANIFEST)
+            self.assertEqual(zf.read("R.txt"), b"")
+            self.assertEqual(zf.read("jni/arm64-v8a/libcoppa_ffi.so"), b"fake arm64-v8a library")
+            self.assertEqual(zf.read("jni/x86_64/libcoppa_ffi.so"), b"fake x86_64 library")
+            self.assertEqual(zf.read("META-INF/LICENSE-MIT"),
+                             (REPO_ROOT / "LICENSE-MIT").read_bytes())
+            self.assertEqual(zf.read("META-INF/THIRD-PARTY-LICENSES.txt"), b"third-party notices\n")
+            classes = zipfile.ZipFile(io.BytesIO(zf.read("classes.jar")))
+            self.assertEqual(classes.namelist(), ["META-INF/MANIFEST.MF"])
+            self.assertEqual(classes.read("META-INF/MANIFEST.MF"),
+                             b"Manifest-Version: 1.0\r\nCreated-By: coppa release.py\r\n\r\n")
+
+    def test_package_android_is_reproducible(self) -> None:
+        jni = self._jni("arm64-v8a", "x86_64")
+        first = self._android(jni, self.tmp / "a")
+        second = self._android(jni, self.tmp / "b")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        name = "coppa-ffi-0.21.0-android.aar"
+        self.assertEqual((self.tmp / "a" / name).read_bytes(), (self.tmp / "b" / name).read_bytes())
+
+    def test_package_android_rejects_bad_stage(self) -> None:
+        cases = {
+            "no x86_64": (("arm64-v8a",), None, "missing x86_64/libcoppa_ffi.so"),
+            "extra armeabi-v7a": (("arm64-v8a", "x86_64", "armeabi-v7a"), None,
+                                  "unexpected armeabi-v7a/"),
+            "extra file": (("arm64-v8a", "x86_64"), "x86_64/libjnidispatch.so",
+                           "unexpected x86_64/libjnidispatch.so"),
+        }
+        for label, (abis, extra, message) in cases.items():
+            with self.subTest(case=label):
+                shutil.rmtree(self.tmp / "jni", ignore_errors=True)
+                out = self.tmp / "dist"
+                shutil.rmtree(out, ignore_errors=True)
+                r = self._android(self._jni(*abis, extra=extra), out)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(message, r.stderr)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+
+    def test_package_ios_zip_layout(self) -> None:
+        fw = self._xcframework()
+        out = self.tmp / "dist"
+        r = self._ios(fw, out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path = out / "coppa-ffi-0.21.0-ios.xcframework.zip"
+        self.assertEqual(r.stdout.strip(), str(path))
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            self.assertEqual([i.filename for i in infos], XCFRAMEWORK_LAYOUT)
+            for info in infos:
+                mode = (info.external_attr >> 16) & 0o777
+                self.assertEqual(mode, 0o755 if info.filename.endswith("/") else 0o644,
+                                 info.filename)
+            self.assertEqual(zf.read("CoppaFFI.xcframework/ios-arm64/Headers/CoppaFFI/coppa.h"),
+                             HEADER.read_bytes())
+            self.assertEqual(zf.read("CoppaFFI.xcframework/LICENSE-APACHE"),
+                             (REPO_ROOT / "LICENSE-APACHE").read_bytes())
+
+    def test_package_ios_is_reproducible(self) -> None:
+        fw = self._xcframework()
+        first = self._ios(fw, self.tmp / "a")
+        second = self._ios(fw, self.tmp / "b")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        name = "coppa-ffi-0.21.0-ios.xcframework.zip"
+        self.assertEqual((self.tmp / "a" / name).read_bytes(), (self.tmp / "b" / name).read_bytes())
+
+    def test_package_ios_rejects_bad_xcframework(self) -> None:
+        cases = {
+            "no Info.plist": ({"plist": False}, "has no Info.plist"),
+            "another directory name": ({"name": "Coppa.xcframework"},
+                                       "is not named CoppaFFI.xcframework"),
+            "a third slice": ({"extra_slice": "ios-x86_64-simulator"}, "expected ['Info.plist'"),
+        }
+        for label, (kwargs, message) in cases.items():
+            with self.subTest(case=label):
+                shutil.rmtree(self.tmp / "out", ignore_errors=True)
+                out = self.tmp / "dist"
+                shutil.rmtree(out, ignore_errors=True)
+                r = self._ios(self._xcframework(**kwargs), out)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(message, r.stderr)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+
+
 class Checksums(unittest.TestCase):
     def test_sums_lists_archives_sorted_in_sha256sum_format(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -534,6 +742,8 @@ class Checksums(unittest.TestCase):
             "coppa-0.11.0-x86_64-pc-windows-msvc.zip": b"zip",
             "coppa-0.11.0-aarch64-unknown-linux-gnu.tar.gz": b"arm",
             "coppa-0.11.0-universal-apple-darwin.tar.gz": b"mac",
+            "coppa-ffi-0.11.0-android.aar": b"aar",
+            "coppa-ffi-0.11.0-ios.xcframework.zip": b"xcframework",
             "notes.md": b"not an archive",
             "other.tar.gz": b"not ours",
         }
@@ -584,6 +794,19 @@ class Notes(unittest.TestCase):
                 self.assertIn(f"`{release.dev_asset_name('0.11.0', target)}`", r.stdout)
         self.assertIn("lib/pkgconfig/coppa.pc", r.stdout)
         self.assertIn("libcoppa_ffi.so.1", r.stdout)
+
+    def test_notes_list_mobile_assets(self) -> None:
+        r = run("notes", "--version", "0.21.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(
+            "| iOS library (XCFramework: arm64 device and arm64 simulator, iOS 15 or later) "
+            "| `coppa-ffi-0.21.0-ios.xcframework.zip` |", r.stdout)
+        self.assertIn(
+            "| Android library (AAR: arm64-v8a and x86_64, Android 7.0, API 24, or later) "
+            "| `coppa-ffi-0.21.0-android.aar` |", r.stdout)
+        self.assertIn(
+            "The two `coppa-ffi-` files hold the same C library for phone apps: static for iOS, "
+            "shared for Android.", " ".join(r.stdout.split()))
 
     def test_notes_refuse_leftover_placeholders(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -736,11 +959,58 @@ class Workflow(unittest.TestCase):
         self.assertLess(run_lib, package)
         self.assertLess(package, upload)
 
+    def _mobile_job(self, name: str, next_job: str, title: str, runner: str, targets: str,
+                    upload: str) -> tuple[list[str], list[tuple[int, str]]]:
+        lines = self._job(name, next_job)
+        text = "\n".join(lines)
+        self.assertIn(f"    name: {title}\n", text)
+        self.assertIn(f"    runs-on: {runner}\n", text)
+        self.assertIn("    needs: [verify, notices]\n", text)
+        self.assertNotRegex(text, r"(?m)^    if:")
+        self.assertIn(f"          targets: {targets}\n", text)
+        self.assertEqual(sum(f"name: {upload}" in line for line in lines), 1)
+        return lines, run_blocks(lines)
+
+    def _one(self, blocks: list[tuple[int, str]], *needles: str) -> int:
+        found = [i for i, body in blocks if all(n in body for n in needles)]
+        self.assertEqual(len(found), 1, f"expected one step with {needles}, found {found}")
+        return found[0]
+
+    def test_release_workflow_builds_the_ios_xcframework(self) -> None:
+        lines, blocks = self._mobile_job("ios", "android", "Build the iOS XCFramework", "macos-15",
+                                         "aarch64-apple-ios,aarch64-apple-ios-sim", "dist-ios")
+        build = self._one(blocks, "tools/ffi/package-ios.sh")
+        package = self._one(blocks, "release.py package-ios", "SOURCE_DATE_EPOCH", "--out dist",
+                            "--mobile ios")
+        upload = next(i for i, line in enumerate(lines) if "name: dist-ios" in line)
+        self.assertLess(build, package)
+        self.assertLess(package, upload)
+
+    def test_release_workflow_builds_the_android_aar(self) -> None:
+        lines, blocks = self._mobile_job("android", "publish", "Build the Android AAR",
+                                         "ubuntu-24.04",
+                                         "aarch64-linux-android,x86_64-linux-android",
+                                         "dist-android")
+        install = self._one(blocks, "tools/ffi/install-android-ndk.sh")
+        build = self._one(blocks, "tools/ffi/package-android.sh", '--ndk "$COPPA_NDK"')
+        package = self._one(blocks, "release.py package-android", "SOURCE_DATE_EPOCH",
+                            "--out dist", "--mobile android")
+        upload = next(i for i, line in enumerate(lines) if "name: dist-android" in line)
+        self.assertLess(install, build)
+        self.assertLess(build, package)
+        self.assertLess(package, upload)
+
+    def test_publish_needs_every_build_job(self) -> None:
+        lines = self._job("publish", None)
+        needs = [line.strip() for line in lines if line.strip().startswith("needs:")]
+        self.assertEqual(needs, ["needs: [verify, linux, windows, macos, ios, android]"])
+
     def test_publish_expects_every_asset(self) -> None:
         text = self._text()
         self.assertNotIn("Exactly the five archives", text)
+        self.assertNotIn("Exactly the eight archives", text)
         lines = self._job("publish", None)
-        start = next(i for i, line in enumerate(lines) if "name: Exactly the eight archives" in line)
+        start = next(i for i, line in enumerate(lines) if "name: Exactly the ten archives" in line)
         body = next(b for i, b in run_blocks(lines) if i > start)
         self.assertIn('expected=$(python3 tools/release/release.py assets --version "$VERSION"', body)
         self.assertIn("find dist -maxdepth 1 -type f", body)
@@ -1145,7 +1415,7 @@ exit 0
         workflow = WORKFLOW.read_text()
         self.assertIn("debs-${{ matrix.deb_arch }}", workflow)
         self.assertIn("name: dist-${{ matrix.target }}", workflow)
-        self.assertIn("Exactly the eight archives", workflow)
+        self.assertIn("Exactly the ten archives", workflow)
 
     def test_deb_preserves_preexisting_token_on_purge(self) -> None:
         root = self.tmp / "sandbox"

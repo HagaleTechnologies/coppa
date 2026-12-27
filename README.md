@@ -28,6 +28,7 @@ follows the
 | VARA-style TCP interface | Implemented, opt-in | Control/data ports default to 8300/8301; server disabled by default; not RF-compatible with VARA; verified with Pat (Winlink) — see [docs/PAT.md](docs/PAT.md); protocol guide in [docs/HOST-API.md](docs/HOST-API.md) |
 | C FFI | Implemented | Shared/static library with one-shot encode/decode, streaming decode, connected links (`coppa_link_*`), readable errors and an ABI version |
 | Python binding | Implemented, not published | `bindings/python`: a stdlib-only `ctypes` binding that drives a connected link; Linux-tested; see [bindings/python/README.md](bindings/python/README.md) |
+| iOS and Android libraries | Provided, not device-tested | Each release carries `coppa-ffi-<version>-ios.xcframework.zip` (arm64 device and simulator, iOS 15+) and `coppa-ffi-<version>-android.aar` (arm64-v8a and x86_64, API 24+); no sample host or phone measurement yet (COP-340); see [docs/tutorials/embedding.md](docs/tutorials/embedding.md#use-the-library-on-ios-and-android) |
 | Operating profiles | Implemented | 48 kHz OFDM profiles with runtime speed-level selection within the configured band |
 | Link adaptation | Implemented, limited calibration | Measurement-driven speed selection and ACK-driven RateLoop with ARQ enabled; no model inference; performance targets remain unmet, see [BENCHMARKS.md](BENCHMARKS.md) |
 | Serial/GPIO PTT | Implemented, feature-gated | Daemon serial DTR/RTS uses `serial-ptt`; Linux GPIO (character device, `gpio:<chip>:<line>`; deprecated sysfs `gpio:<number>`) uses `gpio-ptt` |
@@ -49,6 +50,7 @@ follows the
 - VARA-style TCP command/data interface for host applications, disabled by default and not RF-compatible with VARA.
 - C FFI shared/static library with one-shot encode/decode, streaming decode, connected links (`coppa_link_*`), readable errors and an ABI version.
 - Python binding (`bindings/python`, not published) that drives a connected link over audio samples.
+- The same C library for phone apps in every release: an iOS XCFramework (arm64 device and simulator) and an Android AAR (arm64-v8a and x86_64), built in CI from the tag.
 - Deterministic link adaptation and spectrum sensing. Short-CP recommendation and negotiation are opt-in; IR-HARQ remains an unwired codec primitive.
 
 ## Install

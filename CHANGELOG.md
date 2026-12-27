@@ -16,6 +16,18 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+- COP-171: each release also carries coppa's C library for phone apps, built
+  in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
+  `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
+  simulator, iOS 15.0 or later, module `CoppaFFI`), and
+  `coppa-ffi-<version>-android.aar` holds the shared library for arm64-v8a and
+  x86_64 (API 24 or later, 16 KB page aligned). The new release jobs "Build
+  the iOS XCFramework" and "Build the Android AAR" check every library with
+  `tools/ffi/mobile.py` (architecture, platform, minimum OS, SONAME, linked
+  libraries and exports against `coppa.h`), and `publish` now expects ten
+  archives. The C ABI stays 1.3 and the wire format is unchanged. The Swift
+  and Kotlin sample hosts and the audio-deadline bench are not in this release
+  yet, and no phone has run the libraries (COP-340).
 - COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) can hold a call while another station is on the air. The
   link feeds the receive audio it already gets to the same busy detector

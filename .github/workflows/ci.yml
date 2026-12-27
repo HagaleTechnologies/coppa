@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: "1.98.0"
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # COP-47: no libudev-dev. serialport builds without its libudev feature,
       # so the --all-features check and rustdoc below prove none is needed.
@@ -59,6 +59,15 @@ jobs:
       # Compiling is not running: see coppa-protocol's "Portability" docs.
       - name: Library crates compile for wasm32-unknown-unknown
         run: cargo check --target wasm32-unknown-unknown -p coppa-dsp -p coppa-codec -p coppa-protocol -p coppa-ml -p coppa-engine
+      # COP-171: the C library compiles for the four mobile targets the release
+      # workflow builds (iOS device and simulator, Android arm64-v8a and x86_64).
+      # Checking needs no linker; the release jobs link with Xcode and the NDK.
+      - name: coppa-ffi compiles for iOS and Android (COP-171)
+        run: |
+          set -euo pipefail
+          for t in aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android x86_64-linux-android; do
+            cargo check --locked -p coppa-ffi --target "$t"
+          done
       # COP-63: a per-crate aarch64-linux build of the CLI or daemon must not
       # reach alsa-sys unless the crate's own cpal-backend feature asks for it.
       # The --workspace checks cannot see this, because they build coppa-audio
@@ -136,7 +145,8 @@ jobs:
       - name: Shell scripts pass shellcheck
         run: |
           command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
-          shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh
+          shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh \
+            tools/ffi/install-android-ndk.sh tools/ffi/package-android.sh tools/ffi/package-ios.sh
       # COP-73: run the tutorial's loopback/tx/rx shell blocks and require
       # every stdout line to appear verbatim in the doc, so the tutorial
       # cannot drift from the CLI again (this class has recurred 3 times).

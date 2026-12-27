@@ -70,6 +70,10 @@ COP-308 (1.1 to 1.2) and COP-309 (1.2 to 1.3) each changed all of these:
 
 `tools/ffi/install.sh` and its test read the minor from `coppa.h`;
 `bindings/python/tests/test_header_constants.py` fails until `_ffi.py` agrees.
+`tools/ffi/mobile.py` (COP-171) reads the declared functions from `coppa.h`
+too, so a new function needs no edit there; but the iOS and Android release
+jobs fail if a library exports a `coppa_*` function the header does not
+declare. See [mobile libraries](mobile-libraries.md).
 
 ## `build.rs` can leave a stale header
 
