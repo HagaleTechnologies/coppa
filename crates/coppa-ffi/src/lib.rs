@@ -4396,9 +4396,19 @@ mod tests {
         // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
         let mut l = unsafe { coppa_link_new(&cfg) };
         assert!(!l.is_null());
+        // Read the link's own reading through `with_link`, the null-checked accessor every
+        // `coppa_link_*` export uses, rather than dereferencing the handle here.
+        let mut want = None;
         // SAFETY: `l` is a live link from `coppa_link_new`, and no other call on it is in
-        // progress, so reading through its lock is sound.
-        let want = unsafe { (*l).inner.lock().unwrap().link.channel_busy() };
+        // progress.
+        let rc = unsafe {
+            with_link(l, "test", |inner| {
+                want = Some(inner.link.channel_busy());
+                Ok(COPPA_OK)
+            })
+        };
+        assert_eq!(rc, COPPA_OK);
+        let want = want.expect("with_link ran the closure");
         // SAFETY: `l` is a live link from `coppa_link_new`.
         assert_eq!(unsafe { coppa_link_channel_busy(l) }, i32::from(want));
         // SAFETY: `l` is destroyed once through its own slot, and nothing uses it afterwards.
