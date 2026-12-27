@@ -336,6 +336,24 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
   RF, fading or real-time audio claim. See [BROADCAST.md](BROADCAST.md).
 - **Release binaries (COP-47) are verified only in CI and emulation.** The release workflow (`.github/workflows/release.yml`) is the verification of record: its run on a pull request that touches the release machinery, or a `workflow_dispatch` rehearsal, builds all five targets and checks them before anything is published. What it checks: each Linux binary's ELF machine type, a highest needed glibc version of at most 2.31, a `NEEDED` list limited to the C library family and `libasound.so.2`, and no `libudev.so.1` (`tools/release/smoke-linux.sh inspect`); `coppa --version`, `coppa loopback`, `coppad --version` and the `coppad` start-up banner against Debian 11's glibc 2.31 and ALSA 1.2.4, through the 2.31 loader on x86-64 and qemu-user on aarch64 and armv7 (`smoke-linux.sh run`); on Windows, `--version` and loopback, and no `VCRUNTIME*.dll` or `api-ms-win-crt-*.dll` import; on macOS, a two-architecture universal binary with a minimum OS of 11.0, a valid ad-hoc signature, and arm64 runs of `--version`, loopback and the `coppad` banner (the x86-64 half runs only if the runner has Rosetta, otherwise the job prints a notice). What it does not check: no release archive has been run on real Raspberry Pi hardware or with a real sound card or radio; the macOS and Windows binaries are not signed or notarized, so Gatekeeper and SmartScreen may warn; there are no ARMv6 (Raspberry Pi 1, Zero, Zero W), musl or fully static Linux builds, and the Linux binaries need glibc 2.31 or later and `libasound.so.2`; `cargo binstall` needs `--git` and an explicit `@version` until the crates are on crates.io (H-130), and its `universal-apple-darwin` fallback has not been tried on a real Mac. In the COP-47 implement session the three Linux builds were also cross-built locally with the workflow's scripts and passed `smoke-linux.sh inspect` and `run` (x86-64 through the 2.31 loader, aarch64 and armv7 under qemu-user 7.2); the Windows and macOS builds were checked only on GitHub runners. The first published release, and the first run on a Pi, are post-merge steps in `docs/RELEASING.md`. See `docs/DECISIONS/2026-11-09-release-binaries-and-versioning.md`.
 - **The sync confirm derotation's absolute phase is an `f32` (COP-294, tracked as COP-295).** `derotate_window` in `crates/coppa-codec/src/ofdm/sync_detector.rs` computes the phase from the absolute stream sample index as an `f32`, which loses precision as a receiver's stream counter grows. Modelled coherence of the confirm correlation: 1.000 at 0.1 Hz at any uptime, but 0.968 at 150 Hz after 1.55 h, 0.601 at 150 Hz after 6.2 h, and 0.780 at 30 Hz after 24.9 h. Near 0 Hz (a clean cable or a well-tuned pair) there is no loss. COP-294's magnitude selection does not depend on the phase origin, but the score it compares still loses coherence. Fixing the precision changes every confirmed value slightly, so it was left to COP-295.
+- **The packet TNC's PTT release retry (COP-319) has three gaps.** The TNC logs a refused rigctld PTT release once at ERROR and retries it every 5 ms, and drops a frame whose key-down fails; `docs/TNC.md` ("PTT failures") describes the behaviour.
+  - **A rig can stay keyed until rigctld accepts a release.** The retry runs as long as the
+    TNC does, with no limit and no guardian process: if rigctld never accepts the release,
+    the rig stays keyed until the TNC exits and the rigctld client's release on close runs.
+    Nothing keys in the meantime. The one frame already queued behind the keyed frame waits
+    with no limit; a host frame waiting for the channel is dropped after 60 s and a
+    digipeater repeat after 5 s, as before. Only the first refusal is logged, so a host frame
+    dropped meanwhile shows just the channel-access warning; the earlier release ERROR is
+    the cause.
+  - **An unresponsive rigctld holds up the TNC loop.** `set_ptt` runs on the TNC's event
+    loop and waits up to 2 s for rigctld's reply, or for a reconnect. The release retry has
+    no back-off, so while rigctld stays unresponsive the retries keep the loop blocked almost
+    all the time, delaying receive forwarding and host intake. A rigctld that refuses
+    connections is instead reconnected to on every 5 ms tick until it accepts a release.
+  - **A key-down with a lost reply can leave the rig keyed.** A frame whose key-down fails
+    is dropped and no release follows. If the `T 1` reached the rig but its reply did not
+    reach the TNC (a 2 s time-out), the rig stays keyed until the next frame's release or
+    the rigctld client's release on close.
 
 ## COP-119 session fade protection
 

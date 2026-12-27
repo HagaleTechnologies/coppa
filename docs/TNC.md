@@ -46,7 +46,10 @@ What it does not do:
 - A host frame longer than 1024 bytes is never transmitted. It is dropped before PTT with one
   warning that names its length and the limit (COP-317); see [Channel access](#channel-access).
 - PTT stays keyed for at most 30 s per frame. A frame still playing at 30 s is cut mid-frame
-  and PTT released (COP-317); see [Channel access](#channel-access).
+  and PTT release is attempted at once (COP-317); see [Channel access](#channel-access).
+- A refused PTT release is logged and retried every 5 ms until the rig accepts it, and a frame
+  whose key-down is refused is dropped unplayed (COP-319); see
+  [PTT failures](#ptt-failures).
 - `--vox` keys nothing. It behaves like no PTT, so the radio's own VOX has to key it.
 - IL2P is 1200 baud only.
 - Ordinary AX.25 uses FCS validation. IL2P uses Reed-Solomon correction and has no
@@ -114,9 +117,10 @@ The rules:
   most 1008 information bytes through a host port; IL2P's 1023 figures are the codec's own
   limits, not this one.
 - **30 s key-down limit.** PTT stays keyed for at most 30 s per frame, counting playback,
-  the PTT tail and digipeater repeats. A frame still keyed at 30 s is cut and the rest
-  dropped; one that finishes playing exactly at the deadline releases PTT then, with no
-  tail. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
+  the PTT tail and digipeater repeats. A frame still keyed at 30 s is cut, the rest
+  dropped and PTT release attempted at the deadline; one that finishes playing exactly at
+  the deadline attempts the release then, with no tail. A refused release is retried as
+  [PTT failures](#ptt-failures) describes. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
   real-time playback a legal frame never reaches the limit. What it cuts is a frame the
   1024-byte check never saw, and an accepted frame whose playback is still going at 30 s,
   for example on an output making slower than real-time progress.
@@ -142,8 +146,11 @@ The log lines a packet user will look for:
 INFO coppa_host::kiss: KISS TXDELAY changed peer=127.0.0.1:40122 value=30 ms=300
 WARN coppa_daemon::tnc::channel_access: TNC dropped a host frame after waiting 60 s for the channel busy=true
 WARN coppa_daemon::tnc: TNC host frame is longer than 1024 bytes; dropped before PTT bytes=60000 max_bytes=1024
-ERROR coppa_daemon::tnc: TNC key-down reached the 30 s limit; rest of frame dropped, PTT released limit_s=30 discarded=406528
+ERROR coppa_daemon::tnc: TNC key-down reached the 30 s limit; rest of frame dropped limit_s=30 discarded=406528
 ```
+
+Without an output device the 30 s line has no `discarded` field. If rigctld refuses the
+release that follows, the release ERROR below comes right after it.
 
 A `KISS ... changed` line prints only when a command changes the stored value, so a host that
 repeats its settings before every frame does not fill the log. `busy` on the warning is the
@@ -155,6 +162,39 @@ clear 268 ms after it ends. A frame queued in the first 237 ms of another statio
 still key over it. At 9600 baud, G3RUH packets of 63 ms and 113 ms were never sensed, so
 channel access does little for most 9600 traffic. COP-299 tracks a faster carrier detect built
 on the demodulators' HDLC flags. See [LIMITATIONS.md](LIMITATIONS.md).
+
+## PTT failures
+
+rigctld is the only PTT the TNC drives. Its `set_ptt` fails when rigctld refuses the command
+(`RPRT -5`, for example), does not answer within 2 s, or has closed the connection (COP-319).
+
+- **Refused release.** When the release after a frame's 50 ms tail, a cancel or a 30 s cut
+  fails, the TNC logs one ERROR that the transmitter may still be keyed. It then sends the
+  release again on every 5 ms tick until rigctld accepts it, and logs one INFO when it does.
+  The retries in between log nothing. While the release is pending, no frame keys: a queued
+  frame waits for it, and host frames waiting for the channel and digipeater repeats wait
+  within their existing 60 s and 5 s limits. The AGWPE `y` count does not include the pending
+  release.
+- **Release at shutdown.** On Ctrl-C or SIGTERM with a frame keyed or queued, or a release
+  pending, the TNC sends one release. If rigctld refuses it, the TNC logs an ERROR with
+  `phase="shutdown"` before it exits, even if the running TNC already logged one. The rigctld
+  client then makes its own release attempt as it closes, and logs its own ERROR if that
+  fails too.
+- **Refused key-down.** When the key-down for a frame fails, the frame is dropped before any
+  of it reaches the audio output, with one ERROR. The TNC sends no release for it and takes
+  the next frame as usual.
+
+The log lines, with rigctld refusing the release twice and then accepting it, and with
+rigctld gone when a host frame arrives:
+
+```text
+ERROR coppa_daemon::tnc: PTT release failed. Transmitter may still be keyed error=rigctld set_ptt failed: RPRT -5
+INFO coppa_daemon::tnc: PTT release succeeded
+ERROR coppa_daemon::tnc: PTT release failed. Transmitter may still be keyed phase="shutdown" error=rigctld set_ptt failed: RPRT -5
+ERROR coppa_daemon::tnc: PTT key-down failed. Frame dropped without playback error=Failed to send command: Broken pipe (os error 32)
+```
+
+See [LIMITATIONS.md](LIMITATIONS.md) for what the retry cannot cover.
 
 ## Digipeating
 
