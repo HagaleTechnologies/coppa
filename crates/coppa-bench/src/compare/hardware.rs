@@ -70,7 +70,8 @@ pub struct HardwareArgs {
     /// Quiet seconds between trials, after both sessions are aborted
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(0..=600))]
     pub settle_s: u64,
-    /// Where hardware.csv and the setup copy go. Default: <repo>/results/compare
+    /// Where hardware.csv and the setup copy go. Default: results/compare in
+    /// the repository
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
 }
@@ -344,6 +345,17 @@ impl TrialRecord {
     }
 }
 
+/// Connect to one station's command and data ports. Dropping the host resets
+/// the data connection, so the station frees that data-port slot even though
+/// it never writes to it. Without the reset, a station that only sends keeps
+/// the slot of every cleanly closed data connection and drops new ones once
+/// its 16 slots are taken.
+fn attach(command: &str, data: &str) -> Result<Host> {
+    let host = Host::connect(command, data)?;
+    host.reset_data_on_drop()?;
+    Ok(host)
+}
+
 /// Discard whatever B's data port holds until it has been quiet for 200 ms,
 /// at most 5 s, so a previous session's late bytes are never scored.
 fn drain(host: &mut Host) -> Result<usize> {
@@ -458,9 +470,9 @@ pub fn run_trial(
     let started_unix_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut host_a = Host::connect(&stations.a_command, &stations.a_data)
+    let mut host_a = attach(&stations.a_command, &stations.a_data)
         .with_context(|| format!("station A {}", stations.a_command))?;
-    let mut host_b = Host::connect(&stations.b_command, &stations.b_data)
+    let mut host_b = attach(&stations.b_command, &stations.b_data)
         .with_context(|| format!("station B {}", stations.b_command))?;
     let mut start = Instant::now();
     let result = drain(&mut host_b).and_then(|discarded| {
@@ -505,7 +517,7 @@ pub fn run_trial(
 
 /// Connect to one station and read its `VERSION` reply.
 fn station_version(name: &str, command: &str, data: &str) -> Result<String> {
-    let mut host = Host::connect(command, data)
+    let mut host = attach(command, data)
         .map_err(|e| anyhow!("station {name} {command}: {e:#}; no trial recorded"))?;
     let reply = vara::version(&mut host)
         .map_err(|e| anyhow!("station {name} {command}: {e:#}; no trial recorded"))?;
@@ -947,5 +959,57 @@ notes = ""
         assert_eq!(next_port("[::1]:8310").unwrap(), "[::1]:8311");
         assert!(next_port("127.0.0.1:65535").is_err());
         assert!(next_port("localhost").is_err());
+    }
+
+    /// coppad's VARA-style server on two loopback ports, with its events
+    /// drained. Returns the command and data addresses.
+    fn vara_server() -> (String, String) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let command = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send((
+                    command.local_addr().unwrap().to_string(),
+                    data.local_addr().unwrap().to_string(),
+                ))
+                .unwrap();
+                let mut server = coppa_host::vara::VaraServer::new(0, 0);
+                let mut events = server.take_event_rx().unwrap();
+                tokio::spawn(async move { while events.recv().await.is_some() {} });
+                let _ = server.run_with_listeners(command, data).await;
+            });
+        });
+        rx.recv().unwrap()
+    }
+
+    /// Codex review on PR #368: the server holds 16 data connections, and it
+    /// keeps a cleanly closed one until it writes to it, which it never does
+    /// on the sending station. Every connection the harness opens must give
+    /// its slot back, or a cell with more than 15 trials, or a resumed cell,
+    /// finds station A's data port full.
+    #[test]
+    fn closed_connections_free_their_data_port_slots() {
+        let (command, data) = vara_server();
+        // Twice the server's 16 data-port slots.
+        for i in 0..32 {
+            station_version("A", &command, &data)
+                .unwrap_or_else(|e| panic!("connection {i}: {e:#}"));
+        }
+        // A full data port closes a new connection at once; an accepted one
+        // stays open with nothing to read.
+        let mut host = Host::connect(&command, &data).unwrap();
+        let mut bytes = [0u8; 16];
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            match host.receive_data(&mut bytes) {
+                Ok(0) => {}
+                other => panic!("the data port refused connection 33: {other:?}"),
+            }
+        }
     }
 }

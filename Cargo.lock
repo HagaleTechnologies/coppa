@@ -551,6 +551,7 @@ dependencies = [
  "coppa-codec",
  "coppa-dsp",
  "coppa-engine",
+ "coppa-host",
  "coppa-ml",
  "coppa-protocol",
  "cpal",
@@ -560,6 +561,8 @@ dependencies = [
  "rand 0.10.4",
  "rustix",
  "serde",
+ "socket2",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
 ]
 
