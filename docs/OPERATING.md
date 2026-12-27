@@ -241,10 +241,6 @@ and restart.
 | The same, with serial PTT | The operating system, which drops DTR/RTS when it closes the port. This has not been checked on real hardware. |
 | Restart after any of the above | coppad releases PTT at startup (rigctld `T 0`, the serial/GPIO line set to its RX level, or the CM108 report written). If that fails, it logs `Could not release PTT at startup; ...`, keeps running, and logs `Daemon running degraded` with `PTT release at startup failed: ...` in place of `Daemon ready`. |
 
-<<<<<<< HEAD
-The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
-Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops.
-=======
 coppad refuses to start, and refuses a reload, if `[radio] max_tx_duration_s`
 is outside 1-3600 or if `ptt_pre_delay_ms` plus `ptt_tail_delay_ms` is not
 less than `max_tx_duration_s` x 1000 (COP-321). A frame that joins a keyed
@@ -252,9 +248,8 @@ transmission near its limit has its pre-delay cut at the limit: coppad logs
 `PTT pre-delay exceeds what is left of max TX; capping it` and cancels the
 frame there. `coppa tx` and `coppa tune` do not apply this rule.
 
-The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM and
-Ctrl-C.
->>>>>>> ee3c51545dcbcda63e3d91e31bd53376789e6a5d
+The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
+Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops.
 
 ### The PTT guardian
 
