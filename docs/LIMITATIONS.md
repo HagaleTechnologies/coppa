@@ -958,10 +958,15 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   arm64-v8a and x86_64, API 24, 16 KB pages). `tools/ffi/mobile.py` checks
   their architecture, platform, minimum OS, SONAME, page alignment, linked
   libraries and exports. What is not done yet:
-  - The Swift and Kotlin sample hosts, their link exercise and the 2 KB
-    audio-deadline bench (ticket scenarios 1 to 3) are not in the repository.
-    The CI jobs that would run them on an iOS simulator and an Android
-    emulator do not exist yet.
+  - The Kotlin sample (`bindings/kotlin-sample/lib`) runs its link exercise,
+    `ModemPump` and the 2 KB audio-deadline bench on a desktop JVM only, and
+    ci.yml runs its tests (not the bench) on every pull request. Its Android
+    app, the Swift sample (`bindings/swift-sample`) and the CI jobs that would
+    run them on an Android emulator and an iOS simulator are not in the
+    repository yet.
+  - The Kotlin sample's Gradle build pins its plugin and JNA by version, not
+    by checksum, and there is no Gradle wrapper (clean-room policy decision
+    5). `tools/ffi/install-gradle.sh` pins Gradle itself by sha256.
   - No phone has run the libraries (COP-340).
   - The XCFramework has no x86_64 simulator slice and no macOS slice; the
     AAR has no 32-bit ABIs and no Prefab package for NDK C/C++ builds.

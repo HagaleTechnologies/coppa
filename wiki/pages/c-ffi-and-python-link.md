@@ -74,6 +74,10 @@ COP-308 (1.1 to 1.2) and COP-309 (1.2 to 1.3) each changed all of these:
 too, so a new function needs no edit there; but the iOS and Android release
 jobs fail if a library exports a `coppa_*` function the header does not
 declare. See [mobile libraries](mobile-libraries.md).
+A new `COPPA_OK`, `COPPA_NONE_PENDING`, `COPPA_ERR_*` or `COPPA_LINK_*` constant
+also needs its Kotlin mirror in `CoppaConstants` in
+`bindings/kotlin-sample/lib/.../CoppaNative.kt`: `HeaderConstantsTest`, run by
+the ci.yml step "Kotlin sample tests on the JVM (COP-171)", fails otherwise.
 
 ## `build.rs` can leave a stale header
 

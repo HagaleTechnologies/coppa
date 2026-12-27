@@ -75,7 +75,11 @@ Measured in the COP-171 plan phase, on a desktop Ryzen 9 5950X in a Linux contai
 
 ## Not done yet
 
-- The first slice (this change) ships the two release assets, their checks and the docs.
-  The Swift and Kotlin sample hosts (D6-D12), their CI jobs on an iOS simulator and an
-  Android emulator, and the 2 KB audio-deadline bench move to a follow-up.
+- The first slice shipped the two release assets, their checks and the docs. The second
+  slice adds the Kotlin sample's JVM library (`bindings/kotlin-sample/lib`: the JNA
+  binding, the link exercise, `ModemPump`, the 2 KB audio-deadline bench and their tests),
+  `tools/ffi/install-gradle.sh`, the ci.yml step "Kotlin sample tests on the JVM (COP-171)"
+  and a desktop bench row in the sample's README.
+- Still missing: the Kotlin sample's Android app and its emulator job, the Swift sample
+  (D8) and its simulator job.
 - No phone has run the libraries or a sample (COP-340).

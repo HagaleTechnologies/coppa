@@ -171,6 +171,7 @@ and let the PR run of the release workflow prove the result.
 | Debian 11 `libasound2`, `libasound2-dev` (1.2.4-1.1) and `libc6` (2.31-13+deb11u11) for amd64, arm64 and armhf | `tools/release/debian-sysroot.sh` |
 | cargo-about 0.9.3 | the `notices` job in `.github/workflows/release.yml` |
 | Android NDK r30 (linux-x86_64) | `tools/ffi/install-android-ndk.sh` |
+| Gradle 9.7.1 (for the Kotlin sample; not in the release path) | `tools/ffi/install-gradle.sh` |
 | Rust toolchain | `RUST_TOOLCHAIN` in `.github/workflows/release.yml`; keep it equal to `rust-toolchain.toml` |
 | GitHub Actions | `uses:` lines in `.github/workflows/release.yml`, each a full commit SHA with a `# vX` comment |
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import platform
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -28,6 +29,8 @@ HEADER = REPO_ROOT / "crates" / "coppa-ffi" / "coppa.h"
 SMOKE = REPO_ROOT / "tools" / "release" / "smoke-linux.sh"
 MOBILE = HERE / "mobile.py"
 NDK_INSTALLER = HERE / "install-android-ndk.sh"
+GRADLE_INSTALLER = HERE / "install-gradle.sh"
+KOTLIN_SAMPLE = REPO_ROOT / "bindings" / "kotlin-sample"
 PACKAGE_IOS = HERE / "package-ios.sh"
 PACKAGE_ANDROID = HERE / "package-android.sh"
 
@@ -381,6 +384,35 @@ class Installers(unittest.TestCase):
         self.assertFalse(dest.exists() and any(dest.iterdir()))
 
 
+class GradleInstaller(unittest.TestCase):
+    """tools/ffi/install-gradle.sh pins Gradle 9.7.1 by sha256 (AC12)."""
+
+    def test_pins_match_the_plan(self) -> None:
+        text = GRADLE_INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("GRADLE_VERSION=9.7.1\n", text)
+        self.assertIn(
+            'GRADLE_URL="https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"',
+            text)
+        self.assertIn(
+            "GRADLE_SHA256=acd53f1edaf02f1a8ff99879f8a34b302661a057d9b063ae9e35b552f804d20a\n",
+            text)
+
+    def test_wrong_checksum_stops_the_script(self) -> None:
+        tmp = tmpdir(self)
+        junk = tmp / "junk.zip"
+        junk.write_bytes(b"not gradle")
+        dest = tmp / "dest"
+        r = subprocess.run(["bash", str(GRADLE_INSTALLER), str(dest)], capture_output=True,
+                           text=True, check=False,
+                           env={**os.environ, "COPPA_INSTALL_ARCHIVE": str(junk)})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(
+            "error: sha256 mismatch for https://services.gradle.org/distributions/gradle-9.7.1-bin.zip",
+            r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertFalse(dest.exists() and any(dest.iterdir()))
+
+
 class PackagingScripts(unittest.TestCase):
     def test_help_texts(self) -> None:
         for script, first in (
@@ -454,6 +486,66 @@ class SampleDocs(unittest.TestCase):
         self.assertIn("#use-the-library-on-ios-and-android", read("crates/coppa-ffi/README.md"))
         self.assertTrue((REPO_ROOT / "wiki/pages/mobile-libraries.md").is_file())
         self.assertIn("(pages/mobile-libraries.md)", read("wiki/INDEX.md"))
+
+
+# The bench line's fields, in order (plan Design section 7). Kotlin's
+# BENCH_FIELDS must equal this list.
+BENCH_FIELDS = [
+    "platform", "device", "os", "cpu", "level", "bytes", "delivered", "intact", "paced",
+    "callback_frames", "prefill_blocks", "callbacks", "callback_avg_us", "callback_worst_us",
+    "late_callbacks", "dropped_callbacks", "worker_calls", "worker_avg_us", "worker_p99_us",
+    "worker_worst_us", "worker_over_20ms", "clock_late_worst_us", "airtime_s", "verdict",
+]
+BENCH_PREFIX = "coppa-deadline-bench v1 "
+
+
+def parse_bench_line(line: str) -> list[tuple[str, str]]:
+    assert line.startswith(BENCH_PREFIX), line
+    return [tuple(field.split("=", 1)) for field in line[len(BENCH_PREFIX):].split(" ")]
+
+
+class KotlinSampleDocs(unittest.TestCase):
+    """The Kotlin sample's README records a passing paced run (COP-171, AC9 and AC10)."""
+
+    def readme(self) -> str:
+        return (KOTLIN_SAMPLE / "README.md").read_text(encoding="utf-8")
+
+    def test_bench_fields_agree(self) -> None:
+        source = (KOTLIN_SAMPLE / "lib/src/main/kotlin/io/github/hagaletechnologies/coppa/sample"
+                  / "DeadlineBench.kt").read_text(encoding="utf-8")
+        body = source.split("val BENCH_FIELDS: List<String> = listOf(", 1)[1].split(")", 1)[0]
+        self.assertEqual(re.findall(r'"([a-z0-9_]+)"', body), BENCH_FIELDS)
+
+    def test_readme_records_a_passing_desktop_run(self) -> None:
+        section = self.readme().split("\n## Audio deadline\n", 1)[1].split("\n## ", 1)[0]
+        lines = [l for l in section.splitlines() if l.startswith(BENCH_PREFIX)]
+        self.assertEqual(len(lines), 1, "exactly one bench line")
+        fields = parse_bench_line(lines[0])
+        self.assertEqual([k for k, _ in fields], BENCH_FIELDS)
+        values = dict(fields)
+        self.assertEqual(values["platform"], "jvm")
+        self.assertEqual(values["verdict"], "PASS")
+        self.assertEqual(values["delivered"], "2048")
+        self.assertEqual(values["intact"], "true")
+        self.assertEqual(values["late_callbacks"], "0")
+        self.assertEqual(values["dropped_callbacks"], "0")
+        self.assertGreaterEqual(int(values["callbacks"]), 2000)
+        rows = [l for l in section.splitlines() if l.startswith("| Desktop JVM, measured ")]
+        self.assertEqual(len(rows), 1, "one Desktop JVM row")
+        cells = [c.strip() for c in rows[0].strip("|").split("|")]
+        self.assertEqual(cells[3], f"{values['callback_worst_us']} µs")
+        self.assertEqual(cells[4], f"{values['late_callbacks']} / {values['dropped_callbacks']}")
+        self.assertEqual(cells[5], f"{values['worker_worst_us']} µs")
+        self.assertEqual(cells[6], values["worker_over_20ms"])
+        self.assertEqual(cells[7], values["verdict"])
+
+    def test_readme_names_the_phone_follow_up(self) -> None:
+        self.assertIn("| Mid-range Android phone | Not measured yet (COP-340) |", self.readme())
+
+    def test_readme_gives_the_desktop_command(self) -> None:
+        self.assertIn(
+            "gradle -p bindings/kotlin-sample/lib test -Pcoppa.bench=true -Pcoppa.requireDeadline=true",
+            self.readme())
 
 
 # ---------------------------------------------------------------- end to end

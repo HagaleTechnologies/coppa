@@ -133,6 +133,14 @@ jobs:
       # COP-139: scenario 1, two Python processes hold a link over a socketpair.
       - name: Python binding tests
         run: COPPA_LIB="$PWD/target/debug/libcoppa_ffi.so" python3 -m unittest discover -s bindings/python/tests -v
+      # COP-171: the Kotlin sample's binding, link exercise, ModemPump and
+      # ring tests on the JVM, against the same in-tree debug library. Gradle
+      # comes from the sha256-pinned installer (the sample has no wrapper).
+      # The 2 KB deadline bench is opt-in (-Pcoppa.bench=true) and not run here.
+      - name: Kotlin sample tests on the JVM (COP-171)
+        run: |
+          gradle_bin=$(tools/ffi/install-gradle.sh "$RUNNER_TEMP/gradle")
+          "$gradle_bin/gradle" --no-daemon -p bindings/kotlin-sample/lib test -PcoppaLibDir="$PWD/target/debug"
       # COP-277: install the library with tools/ffi/install.sh into an empty
       # prefix (SONAME libcoppa_ffi.so.1, coppa.pc), then build and run C and
       # C++ programs with only pkg-config, shared and static. It runs after
@@ -146,7 +154,8 @@ jobs:
         run: |
           command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
           shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh \
-            tools/ffi/install-android-ndk.sh tools/ffi/package-android.sh tools/ffi/package-ios.sh
+            tools/ffi/install-android-ndk.sh tools/ffi/install-gradle.sh tools/ffi/package-android.sh \
+            tools/ffi/package-ios.sh
       # COP-73: run the tutorial's loopback/tx/rx shell blocks and require
       # every stdout line to appear verbatim in the doc, so the tutorial
       # cannot drift from the CLI again (this class has recurred 3 times).

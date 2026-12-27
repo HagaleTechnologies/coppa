@@ -25,9 +25,13 @@ Older releases have no entry here. Their on-air breaks are listed in
   the iOS XCFramework" and "Build the Android AAR" check every library with
   `tools/ffi/mobile.py` (architecture, platform, minimum OS, SONAME, linked
   libraries and exports against `coppa.h`), and `publish` now expects ten
-  archives. The C ABI stays 1.3 and the wire format is unchanged. The Swift
-  and Kotlin sample hosts and the audio-deadline bench are not in this release
-  yet, and no phone has run the libraries (COP-340).
+  archives. The C ABI stays 1.3 and the wire format is unchanged. The Kotlin
+  sample (`bindings/kotlin-sample/lib`) binds the library with JNA, runs the
+  encode/decode and link exercise, keeps coppa off the audio thread with
+  `ModemPump`, and measures a paced 2 KB transfer with 20 ms callbacks on a
+  desktop JVM; ci.yml runs its tests on every pull request. Its Android app
+  and the Swift sample are not in this release yet, and no phone has run the
+  libraries (COP-340).
 - COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) can hold a call while another station is on the air. The
   link feeds the receive audio it already gets to the same busy detector

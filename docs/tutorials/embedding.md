@@ -370,6 +370,10 @@ times the block length) as `now_ms` to `coppa_link_process`, `coppa_link_connect
 `coppa_link_disconnect`, so the times one link sees never decrease. The library runs at
 48 kHz only: `coppa_engine_new_with` rejects any other `sample_rate`.
 
+The Kotlin sample in [`bindings/kotlin-sample`](../../bindings/kotlin-sample/README.md) does
+all of this: a JNA binding, `ModemPump` between the audio callback and the link, and a bench
+that runs a 2 KB transfer with 20 ms callbacks and records each callback's cost.
+
 ## What the library does not do
 
 - **No sessions or ARQ.** The library sends and receives single frames. It does not connect to
