@@ -1167,17 +1167,22 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
     let mut tx_tick = tokio::time::interval(PROGRESS_TICK);
     tx_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // COP-31: SIGTERM (`systemctl stop`, `kill`) shuts down like Ctrl-C.
-    // `select!` branches cannot carry `#[cfg]`, so the platform difference
-    // lives in this future: it resolves on SIGTERM on Unix and never
-    // elsewhere.
+    // COP-31/COP-320: SIGTERM and SIGHUP shut down like Ctrl-C. The
+    // platform-specific future keeps the select arm available on Windows.
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let terminate = async move {
         #[cfg(unix)]
-        sigterm.recv().await;
+        {
+            tokio::select! {
+                _ = sigterm.recv() => "SIGTERM",
+                _ = sighup.recv() => "SIGHUP",
+            }
+        }
         #[cfg(not(unix))]
-        std::future::pending::<()>().await;
+        std::future::pending::<&'static str>().await
     };
     tokio::pin!(terminate);
 
@@ -1252,9 +1257,9 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 break;
             }
 
-            // SIGTERM: the same graceful shutdown (COP-31)
-            _ = &mut terminate => {
-                tracing::info!("TNC shutting down (SIGTERM)");
+            // SIGTERM or SIGHUP: the same graceful shutdown (COP-31/COP-320)
+            signal_name = &mut terminate => {
+                tracing::info!("TNC shutting down ({signal_name})");
                 shut_down_tnc(&shutdown, &tnc_tx, ptt.as_mut());
                 break;
             }
@@ -1337,7 +1342,8 @@ async fn stop_started_workers(shutdown: &AtomicBool, workers: Vec<tokio::task::J
 /// queued or a refused release awaits its retry, make one release attempt.
 /// A refusal is logged at ERROR before the TNC exits, even when the running
 /// TNC already logged one; the rigctld backend's release on drop follows
-/// (COP-319). Shared by `run_tnc`'s shutdown branches so they cannot drift.
+/// (COP-319). Shared by `run_tnc`'s Ctrl-C, SIGTERM and SIGHUP shutdown
+/// branches (COP-320) so they cannot drift.
 fn shut_down_tnc(shutdown: &AtomicBool, tnc_tx: &TncTx, ptt: &mut dyn PttControl) {
     shutdown.store(true, Ordering::Release);
     if tnc_tx.is_busy() {

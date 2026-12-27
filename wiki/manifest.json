@@ -338,7 +338,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:904fee87bf54c08c38d8604aacea4ac0c0d721e1af546335b4b54e00dd780aba",
+      "hash": "sha256:4b8ae8685196d0be9555f5801002238ab453e331c6fe1532cf34a15df0c1c73c",
       "id": "cli-output",
       "kind": "gotcha",
       "links": [],

@@ -248,8 +248,8 @@ transmission near its limit has its pre-delay cut at the limit: coppad logs
 `PTT pre-delay exceeds what is left of max TX; capping it` and cancels the
 frame there. `coppa tx` and `coppa tune` do not apply this rule.
 
-The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM and
-Ctrl-C.
+The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
+Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops.
 
 ### The PTT guardian
 
@@ -316,8 +316,9 @@ Nothing in coppad can release PTT in these cases:
   process after 2 s, but without its own release; the guardian, if
   running, then releases rigctld or GPIO PTT.
 - A second Ctrl-C in `coppa tx` or `coppa tune`, which exits at once without
-  cleanup. The first Ctrl-C (or SIGTERM) releases PTT and stops the audio
-  before exiting with status 130 (COP-86). Errors and panics in them also
+  cleanup. The first Ctrl-C, SIGTERM, or SIGHUP from a terminal hang-up
+  releases PTT and stops the audio before exiting non-zero (COP-86). Errors
+  and panics in them also
   release PTT.
 
 Turn on your rig's TX time-out timer (TOT), set a little longer than
