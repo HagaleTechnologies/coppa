@@ -854,3 +854,317 @@ fn fanin_accepts_a_pass_from_an_earlier_fast_tier_run_on_the_same_sha() {
         "{stdout}"
     );
 }
+
+// COP-311: a push to main whose SHA already carries a completed, successful "CI"
+// check-run from the github-actions app of a different run (its merge-queue run) skips
+// the gated tier; everything else fails open to the full run the repository has today.
+
+/// One fake check-run row with an explicit status, conclusion and details_url (the URL
+/// the probe's self-exclusion filters on). A not-yet-completed row renders its JSON
+/// `null` conclusion as the string "null", which the probe's select never matches.
+fn proof_row(name: &str, app: &str, status: &str, conclusion: &str, details: &str) -> String {
+    format!(
+        r#"{{"name":"{name}","app":{{"slug":"{app}"}},"status":"{status}","conclusion":"{conclusion}","details_url":"{details}"}}"#
+    )
+}
+
+/// One fake `gh api --paginate` response page wrapping the comma-joined rows.
+fn page(rows: &str) -> String {
+    format!(r#"{{"check_runs":[{rows}]}}"#)
+}
+
+/// Runs the probe-prior-ci step's real script against a fake `gh` that prints `body` and
+/// exits `gh_exit`. Returns the step's process output and what it wrote to
+/// `$GITHUB_OUTPUT`. RUN_ID is 7, so a check-run from run 7 is this run's own.
+fn probe(body: &str, gh_exit: i32) -> (std::process::Output, String) {
+    let script = shell("- name: Look up a prior successful CI check-run on this SHA");
+    let s = Scratch::new();
+    fs::write(s.0.join("page"), body).unwrap();
+    s.executable(
+        "gh",
+        &format!(
+            r#"#!/usr/bin/env bash
+cat "$MOCK_STATE/page"
+exit {gh_exit}
+"#
+        ),
+    );
+    let out = Command::new("bash")
+        .args(["-e", "-c", &script])
+        .env(
+            "PATH",
+            format!("{}:{}", s.0.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("MOCK_STATE", &s.0)
+        .env("REPO", "test/repo")
+        .env("HEAD_SHA", "d1ee7d15")
+        .env("RUN_ID", "7")
+        .env("GITHUB_OUTPUT", s.0.join("out"))
+        .output()
+        .unwrap();
+    let github_output = fs::read_to_string(s.0.join("out")).unwrap_or_default();
+    (out, github_output)
+}
+
+/// A job's text from its `  <id>:` header line to the next job header (a line of exactly
+/// two spaces, an identifier and a colon; job keys sit at four spaces, so only a job
+/// header matches).
+fn job_body<'a>(workflow: &'a str, job: &str) -> &'a str {
+    let header = format!("\n  {job}:\n");
+    let start = workflow
+        .find(&header)
+        .unwrap_or_else(|| panic!("job {job} missing"))
+        + 1;
+    let rest = &workflow[start..];
+    let is_job_header = |line: &str| {
+        let id = line
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("  ")
+            .unwrap_or("");
+        !id.is_empty()
+            && !id.starts_with(' ')
+            && id.ends_with(':')
+            && id[..id.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    let mut consumed = 0;
+    for (i, line) in rest.split_inclusive('\n').enumerate() {
+        if i > 0 && is_job_header(line) {
+            break;
+        }
+        consumed += line.len();
+    }
+    &rest[..consumed]
+}
+
+/// Runs the fan-in step with its wait cut to zero and `ALREADY_PROVEN=true`,
+/// `PROOF_URL` set, and the ten gated job results defaulted to `skipped` with
+/// `overrides` applied, against a fake `gh` that only logs its calls (the proven branch
+/// must poll nothing). Returns the usual FanIn record.
+fn fan_in_proven(overrides: &[(&str, &str)]) -> FanIn {
+    const DEADLINE: &str = "fast_tier_deadline=$((SECONDS + fast_tier_wait_minutes * 60))";
+    let body = shell("- name: Check all jobs (including the fast tier's own native results)")
+        .replace("${{ needs.create-ci-check.result }}", "success");
+    assert!(body.contains(DEADLINE), "fan-in deadline line changed");
+    let body = body
+        .replace(DEADLINE, "fast_tier_deadline=$((SECONDS + 0))")
+        .replace("sleep 30", "sleep 0.05");
+    let s = Scratch::new();
+    s.executable(
+        "gh",
+        "#!/usr/bin/env bash\necho \"$*\" >> \"$MOCK_STATE/calls\"\n",
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["-e", "-c", &body])
+        .env(
+            "PATH",
+            format!("{}:{}", s.0.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("MOCK_STATE", &s.0)
+        .env("REPO", "test/repo")
+        .env("HEAD_SHA", "d1ee7d15")
+        .env("GITHUB_OUTPUT", s.0.join("out"))
+        .env("ALREADY_PROVEN", "true")
+        .env(
+            "PROOF_URL",
+            "https://github.com/test/repo/actions/runs/42/job/1",
+        );
+    for key in [
+        "TEST_FULL",
+        "BENCH_FUZZ",
+        "CLIPPY",
+        "MSRV",
+        "DENY",
+        "SEMVER",
+        "FFI_ABI",
+        "AUDIT",
+        "WIKI_LINT",
+        "CHECKS_QUEUE_WATCHDOG",
+    ] {
+        cmd.env(key, "skipped");
+    }
+    for (key, value) in overrides {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().unwrap();
+    FanIn {
+        out,
+        polls: fs::read_to_string(s.0.join("calls"))
+            .map(|c| c.lines().count())
+            .unwrap_or(0),
+        github_output: fs::read_to_string(s.0.join("out")).unwrap_or_default(),
+    }
+}
+
+#[test]
+fn probe_proves_a_sha_with_a_prior_successful_ci_from_another_run() {
+    const PROOF: &str = "https://github.com/test/repo/actions/runs/42/job/1";
+    let single = page(&proof_row("CI", "github-actions", "completed", "success", PROOF));
+    let (out, output) = probe(&single, 0);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(output, format!("already_proven=true\nproof_url={PROOF}\n"));
+    // Two pages, the way `gh api --paginate` concatenates them: page 1 is this run's own
+    // CI check-run (RUN_ID 7), page 2 the merge-queue run's proof.
+    let two = format!(
+        "{}{}",
+        page(&proof_row(
+            "CI",
+            "github-actions",
+            "completed",
+            "success",
+            "https://github.com/test/repo/actions/runs/7/job/1"
+        )),
+        page(&proof_row("CI", "github-actions", "completed", "success", PROOF))
+    );
+    let (out, output) = probe(&two, 0);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(output, format!("already_proven=true\nproof_url={PROOF}\n"));
+}
+
+#[test]
+fn probe_fails_open_and_ignores_everything_else() {
+    let details = |run: u32| format!("https://github.com/test/repo/actions/runs/{run}/job/1");
+    let own = page(&proof_row(
+        "CI",
+        "github-actions",
+        "completed",
+        "success",
+        &details(7),
+    ));
+    let cases = vec![
+        // A dispatch's PR-head CI is posted by hagale-agent, not github-actions.
+        page(&proof_row(
+            "CI",
+            "hagale-agent",
+            "completed",
+            "success",
+            &details(42),
+        )),
+        // This run's own CI check-run must not prove itself.
+        own.clone(),
+        // A check still running, a failed one, and the dispatch run's renamed native job.
+        page(&proof_row(
+            "CI",
+            "github-actions",
+            "in_progress",
+            "null",
+            &details(42),
+        )),
+        page(&proof_row(
+            "CI",
+            "github-actions",
+            "completed",
+            "failure",
+            &details(42),
+        )),
+        page(&proof_row(
+            "CI (native, workflow_dispatch)",
+            "github-actions",
+            "completed",
+            "success",
+            &details(42),
+        )),
+        // An empty page, and a body without check_runs.
+        page(""),
+        "{\"message\":\"Server Error\"}".to_owned(),
+    ];
+    for body in &cases {
+        let (out, output) = probe(body, 0);
+        assert!(
+            out.status.success(),
+            "{body}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(output, "already_proven=false\n", "{body}");
+    }
+    // gh failing outright also fails open, and the step still exits 0.
+    let (out, output) = probe(&own, 1);
+    assert!(out.status.success());
+    assert_eq!(output, "already_proven=false\n");
+}
+
+#[test]
+fn fanin_accepts_an_already_proven_push_without_running_the_tier() {
+    const PROOF: &str = "https://github.com/test/repo/actions/runs/42/job/1";
+    let run = fan_in_proven(&[]);
+    let stdout = String::from_utf8_lossy(&run.out.stdout);
+    assert!(run.out.status.success(), "{stdout}");
+    assert!(run.github_output.contains("outcome=success"), "{stdout}");
+    assert!(
+        stdout.contains("d1ee7d15 was already proven by a successful CI check-run"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(PROOF), "{stdout}");
+    assert_eq!(
+        run.polls, 0,
+        "the proven branch must not poll the fast tier: {stdout}"
+    );
+}
+
+#[test]
+fn fanin_refuses_a_proven_push_where_a_gated_job_was_not_skipped() {
+    for result in ["failure", "cancelled", "timed_out"] {
+        let run = fan_in_proven(&[("TEST_FULL", result)]);
+        let stdout = String::from_utf8_lossy(&run.out.stdout);
+        assert!(!run.out.status.success(), "{result}: {stdout}");
+        assert!(
+            run.github_output.contains("outcome=failure"),
+            "{result}: {stdout}"
+        );
+        assert!(
+            stdout.contains("already-proven push short-circuit refused"),
+            "{result}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn gated_jobs_skip_only_when_the_push_sha_is_already_proven() {
+    const GATED: [&str; 10] = [
+        "test-full",
+        "bench-fuzz",
+        "clippy",
+        "msrv",
+        "deny",
+        "semver",
+        "ffi-abi",
+        "audit",
+        "wiki-lint",
+        "checks-queue-watchdog",
+    ];
+    let probe = job_body(WORKFLOW, "probe-prior-ci");
+    assert!(probe.contains("if: github.event_name == 'push'"), "{probe}");
+    assert!(probe.contains("checks: read"), "{probe}");
+    assert!(probe.contains("timeout-minutes: 5"), "{probe}");
+    const GATE: &str =
+        "if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}";
+    assert_eq!(
+        WORKFLOW.matches(GATE).count(),
+        GATED.len(),
+        "the gated if must gate exactly the ten gated job definitions"
+    );
+    for job in GATED {
+        let body = job_body(WORKFLOW, job);
+        assert!(body.contains("needs: probe-prior-ci"), "{job}: {body}");
+        assert!(body.contains(GATE), "{job}: {body}");
+    }
+    let ci = job_body(WORKFLOW, "ci");
+    assert!(ci.contains("probe-prior-ci"), "{ci}");
+    assert!(WORKFLOW.contains(
+        "ALREADY_PROVEN: ${{ needs.probe-prior-ci.outputs.already_proven }}"
+    ));
+    assert!(
+        WORKFLOW.contains("PROOF_URL: ${{ needs.probe-prior-ci.outputs.proof_url }}"),
+        "{WORKFLOW}"
+    );
+    assert!(include_str!("../.github/workflows/ci.yml").contains("push:\n    branches: [main]"));
+}
