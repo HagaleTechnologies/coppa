@@ -236,6 +236,13 @@ unmodified coppad processes through the same channel for a harness self-test,
 and `compare channel-check` measures the Watterson presets (COP-214,
 `docs/LIMITATIONS.md`).
 
+COP-136 adds `compare hardware`. It drives two running coppad stations whose
+audio goes through an external channel simulator, one grid cell per run, and
+records those rows in `results/compare/hardware.csv` and their own
+"Hardware simulator" region of the comparison page. They are never pooled
+with the library or black-box rows. None are recorded yet; the run book is
+`docs/testing/hardware-matrix.md`.
+
 ## Log index
 
 Every section title of the pre-COP-146 file, in its original order. Grouped logs retain each section unchanged.

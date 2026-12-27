@@ -54,6 +54,16 @@ Not on crates.io and not a product crate. From a clone of the repository:
   from the expected value for its seed and size, or the requested cell's
   rows carry another capture gain (recalibration can cross a whole-dB
   boundary; pin the powers with `--ref-power A,B` to resume instead).
+- `cargo run --release -p coppa-bench -- compare hardware --setup <file> --station-a HOST:PORT --station-b HOST:PORT --channel <c> --snr <dB> --size <bytes>`
+  (COP-136) records one grid cell through an external channel simulator. It
+  attaches to two coppad stations that are already running, with their audio
+  wired through the simulator, and talks only to their VARA-style ports. It
+  launches nothing and needs no feature flag. `--channel` and `--snr` say what
+  the simulator is set to now, so they have no default. Each trial sends the
+  same seeded payload as the library and black-box trials of that cell and is
+  appended to `results/compare/hardware.csv`; recorded trials are skipped.
+  `--setup` names a file like `tools/compare/hardware-setup.example.toml`. The
+  run book is [docs/testing/hardware-matrix.md](../../docs/testing/hardware-matrix.md).
 
 Results are logged in [BENCHMARKS.md](https://github.com/HagaleTechnologies/coppa/blob/main/BENCHMARKS.md).
 Read its [Conventions](../../BENCHMARKS.md) section and the
