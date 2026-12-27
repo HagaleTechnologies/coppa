@@ -59,6 +59,16 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.20.0
 
+- COP-136: `coppa-bench compare hardware` drives two running coppad stations
+  wired through an external channel simulator and appends each trial to
+  `results/compare/hardware.csv`, with the same seeds, payloads and scoring as
+  the library and black-box rows. The comparison page gains a "Hardware
+  simulator" region, which reads "Not recorded yet." because no simulator
+  run has been made. `docs/testing/hardware-matrix.md` is the run book for the
+  IONOS matrix, the VHF-FM two-rig test and the HF NVIS test with Pat. No
+  public API outside `coppa-bench` changes (`coppa-bench` is not
+  semver-checked).
+
 - COP-329: coppad now refuses the WebSocket example token once printed in
   `docs/OPERATING.md` with `[host] websocket_token is an example value published
   in coppa's documentation`. A station that used that example must generate a

@@ -1,0 +1,21 @@
+# COP-136: one hardware-simulator bench, described once. Copy this file,
+# fill it in, and pass it to `coppa-bench compare hardware --setup`.
+# The harness copies it to <out-dir>/hardware-setup-<name>.toml on the first
+# run and refuses a later run whose file under the same name differs, so a
+# changed bench needs a new name. No value may contain a comma, CR or LF.
+name = "ionos-1"
+# Model and firmware, as the unit shows them.
+simulator = "Teensy IONOS HF rev 2.03"
+# The simulator's noise bandwidth setting in Hz. The 2020 study used 3000.
+noise_bandwidth_hz = 3000
+# The [engine] profile both coppads run.
+mode = "HF_STANDARD"
+# MYCALL for each station. On a simulator no RF leaves the bench.
+call_a = "N0AAA"
+call_b = "N0BBB"
+# Host, operating system and sound card of each station.
+station_a = "x86-64 Linux laptop with a DRA-30"
+station_b = "x86-64 Linux laptop with a DRA-30"
+# How the TX level into each simulator port was set.
+level_calibration = "TUNE 20 on each station; output set to 450 mV peak on the simulator input"
+notes = ""

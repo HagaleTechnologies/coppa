@@ -123,6 +123,8 @@ enum CompareCmd {
     BlackboxProbe,
     /// Measure the Watterson channel presets at audio sample rate.
     ChannelCheck(ChannelCheckArgs),
+    /// Drive two running coppad stations wired through an external channel simulator, one grid cell per run
+    Hardware(coppa_bench::compare::hardware::HardwareArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -381,6 +383,7 @@ fn main() {
                 CompareCmd::BlackboxProbe => {
                     coppa_bench::compare::blackbox::probe_child().map(|()| 0)
                 }
+                CompareCmd::Hardware(args) => coppa_bench::compare::hardware::run(args).map(|()| 0),
                 CompareCmd::ChannelCheck(args) => {
                     let out_dir = args
                         .out_dir
@@ -461,6 +464,7 @@ mod tests {
             .to_string();
         assert!(help.contains("blackbox"), "{help}");
         assert!(help.contains("channel-check"), "{help}");
+        assert!(help.contains("hardware"), "{help}");
     }
 
     #[test]
@@ -483,6 +487,113 @@ mod tests {
                 ..
             }))
         ));
+        let args = Args::try_parse_from(HARDWARE_CELL).unwrap();
+        let Some(Cmd::Compare(CompareArgs {
+            sub: Some(CompareCmd::Hardware(hardware)),
+            ..
+        })) = args.cmd
+        else {
+            panic!("hardware command did not parse")
+        };
+        assert_eq!(hardware.channel, Channel::Mpg);
+        assert_eq!(hardware.snr, 20);
+        assert_eq!(hardware.size, 2048);
+        assert_eq!(hardware.trials, 3);
+        assert_eq!(hardware.seed_base, SEED_BASE);
+        assert_eq!(hardware.settle_s, 10);
+        assert_eq!(hardware.station_a, "127.0.0.1:8300");
+        assert!(hardware.station_a_data.is_none());
+        assert!(hardware.out_dir.is_none());
+    }
+
+    /// A complete `compare hardware` invocation for one cell.
+    const HARDWARE_CELL: [&str; 15] = [
+        "coppa-bench",
+        "compare",
+        "hardware",
+        "--setup",
+        "bench/ionos-1.toml",
+        "--station-a",
+        "127.0.0.1:8300",
+        "--station-b",
+        "127.0.0.1:8310",
+        "--channel",
+        "mpg",
+        "--snr",
+        "20",
+        "--size",
+        "2048",
+    ];
+
+    #[test]
+    fn hardware_cell_flags_are_required() {
+        let help = Args::command()
+            .find_subcommand_mut("compare")
+            .unwrap()
+            .find_subcommand_mut("hardware")
+            .unwrap()
+            .render_help()
+            .to_string();
+        for flag in [
+            "--setup",
+            "--station-a",
+            "--station-a-data",
+            "--station-b",
+            "--station-b-data",
+            "--channel",
+            "--snr",
+            "--size",
+            "--trials",
+            "--seed-base",
+            "--settle-s",
+            "--out-dir",
+        ] {
+            assert!(help.contains(flag), "{flag} missing from {help}");
+        }
+        // Each required flag, left out, is a usage error naming it.
+        for (flag_at, flag) in [
+            (3, "--setup"),
+            (5, "--station-a"),
+            (7, "--station-b"),
+            (9, "--channel"),
+            (11, "--snr"),
+            (13, "--size"),
+        ] {
+            let mut argv = HARDWARE_CELL.to_vec();
+            argv.drain(flag_at..flag_at + 2);
+            let error = Args::try_parse_from(argv).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+            assert_eq!(error.exit_code(), 2, "{flag}");
+            assert!(error.to_string().contains(flag), "{flag}: {error}");
+        }
+    }
+
+    #[test]
+    fn hardware_cell_must_be_on_the_grid() {
+        for (at, value, allowed) in [
+            (10, "hf", "wgn, mpg or mpp"),
+            (12, "12", "[30, 25, 20, 15, 10, 5, 0]"),
+            (14, "4096", "[2048, 16384]"),
+        ] {
+            let mut argv = HARDWARE_CELL.to_vec();
+            argv[at] = value;
+            let error = Args::try_parse_from(argv).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains(allowed), "{error}");
+        }
+        for (flag, value) in [("--trials", "0"), ("--settle-s", "601")] {
+            let mut argv = HARDWARE_CELL.to_vec();
+            argv.extend([flag, value]);
+            assert!(Args::try_parse_from(argv).is_err(), "{flag} {value}");
+        }
+        let mut argv = HARDWARE_CELL.to_vec();
+        argv.extend(["--seed-base", "0x10", "--trials", "8", "--settle-s", "0"]);
+        assert!(Args::try_parse_from(argv).is_ok());
     }
 
     #[cfg(not(all(feature = "cpal-backend", target_os = "linux")))]

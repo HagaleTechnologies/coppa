@@ -34,12 +34,22 @@ hound = { workspace = true }
 toml = { workspace = true }
 serde = { workspace = true }
 crc = { workspace = true }
+# COP-136: `compare hardware` resets each data connection it closes, so the
+# coppad station frees that data-port slot (std has no stable SO_LINGER;
+# socket2 is already locked through tokio).
+socket2 = "0.6"
 
 # COP-221: the relay sizes each FIFO so a native-format cable holds the same
 # 20 ms ticks of lead as the f32le 48000 Hz one (rustix is already locked).
 # 1.1.6 is the first release outside RUSTSEC-2026-0486, which cargo-deny denies.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe"] }
+
+[dev-dependencies]
+# COP-136: a unit test runs the real VARA-style server to prove that the
+# hardware harness gives back every data-port slot it uses.
+coppa-host = { path = "../coppa-host" }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

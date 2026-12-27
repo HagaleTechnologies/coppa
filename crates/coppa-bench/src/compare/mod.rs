@@ -9,6 +9,9 @@
 pub mod blackbox;
 pub mod channel_check;
 pub mod grid;
+/// COP-136: drive two running coppad stations wired through an external
+/// channel simulator, one grid cell per run.
+pub mod hardware;
 pub mod link_stack;
 pub mod render;
 pub mod runner;

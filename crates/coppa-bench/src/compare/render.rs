@@ -197,11 +197,18 @@ pub fn render_cell_tables(rows: &[RowSpec], trials: &[TrialRow], version: &str) 
 }
 
 /// Names of the generated regions of the page, in page order.
-pub const REGIONS: [&str; 4] = ["tables", "replay", "blackbox-selftest", "channel-check"];
+pub const REGIONS: [&str; 5] = [
+    "tables",
+    "replay",
+    "blackbox-selftest",
+    "hardware",
+    "channel-check",
+];
 
-/// Render separately recorded black-box and channel measurements. A missing
-/// file renders "Not recorded yet."; an unreadable or malformed one is an
-/// error, so a damaged CSV cannot silently empty its region.
+/// Render separately recorded black-box, hardware-simulator (COP-136) and
+/// channel measurements. A missing file renders "Not recorded yet."; an
+/// unreadable or malformed one is an error, so a damaged CSV cannot silently
+/// empty its region.
 ///
 /// # Errors
 ///
@@ -231,6 +238,28 @@ pub fn data_regions(out_dir: &std::path::Path) -> anyhow::Result<Vec<(&'static s
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMPTY.to_string(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", blackbox_path.display())),
     };
+    let hardware_path = out_dir.join("hardware.csv");
+    let hardware = match std::fs::read_to_string(&hardware_path) {
+        Ok(csv) => {
+            let mut lines = csv.lines();
+            anyhow::ensure!(
+                lines.next() == Some(HARDWARE_HEADER),
+                "{}: not a hardware CSV header",
+                hardware_path.display()
+            );
+            for (i, row) in lines.enumerate() {
+                anyhow::ensure!(
+                    row.split(',').count() == HARDWARE_COLUMNS,
+                    "{}: row {} does not have {HARDWARE_COLUMNS} fields",
+                    hardware_path.display(),
+                    i + 2
+                );
+            }
+            render_hardware(&csv)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMPTY.to_string(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", hardware_path.display())),
+    };
     let channel_path = out_dir.join("channel-check.csv");
     let channel = if channel_path.exists() {
         let rows = super::channel_check::read_csv(&channel_path)
@@ -245,11 +274,13 @@ pub fn data_regions(out_dir: &std::path::Path) -> anyhow::Result<Vec<(&'static s
     };
     Ok(vec![
         ("blackbox-selftest", blackbox),
+        ("hardware", hardware),
         ("channel-check", channel),
     ])
 }
 
 use super::blackbox::{CSV_COLUMNS as BLACKBOX_COLUMNS, CSV_HEADER as BLACKBOX_HEADER};
+use super::hardware::{CSV_COLUMNS as HARDWARE_COLUMNS, CSV_HEADER as HARDWARE_HEADER};
 
 fn render_blackbox(csv: &str) -> String {
     let mut cells: std::collections::BTreeMap<(Channel, i32, usize), Vec<Vec<&str>>> =
@@ -299,6 +330,74 @@ fn render_blackbox(csv: &str) -> String {
         let mode = rows[0][4];
         let size = size_label(size);
         let _ = writeln!(out, "| coppad {version}, VARA-style host, {mode} | {}, {} dB, {} | {n} | {complete}/{n} | {:.0} ({:.0}-{hi}) | {connect_text} | {:.1} s | {drops} | {:.0} ms | {starved} / {overflow} |", channel.name().to_uppercase(), snr, size, ci.mean, ci.lo, wall, lead);
+    }
+    out.trim_end().to_string()
+}
+
+/// COP-136: one line per setup and cell of `hardware.csv`, in setup-name
+/// order and then grid order. The statistics are the black-box table's: n is
+/// the cell's trial count, net B/min is the mean over all n with a Student t
+/// 95% interval, median connect is over the trials that connected, median
+/// wall is over all n. Rows from different setups are never pooled.
+fn render_hardware(csv: &str) -> String {
+    let mut cells: std::collections::BTreeMap<(String, usize), Vec<Vec<&str>>> =
+        std::collections::BTreeMap::new();
+    for row in csv.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        if fields.len() < HARDWARE_COLUMNS || !fields[4].starts_with("VERSION Coppa") {
+            continue;
+        }
+        let (Some(channel), Ok(snr_db), Ok(size_bytes)) = (
+            Channel::parse(fields[5]),
+            fields[6].parse(),
+            fields[7].parse(),
+        ) else {
+            continue;
+        };
+        let cell = Cell {
+            channel,
+            snr_db,
+            size_bytes,
+        };
+        if let Some(index) = cell.index() {
+            cells
+                .entry((fields[0].to_string(), index))
+                .or_default()
+                .push(fields);
+        }
+    }
+    if cells.is_empty() {
+        return "Not recorded yet.".to_string();
+    }
+    let mut out = String::from("| Modem | Setup | Cell | n | completed | net B/min, mean (95% interval) | median connect | median wall | drops |\n|---|---|---|---|---|---|---|---|---|\n");
+    for ((setup, _), rows) in cells {
+        let n = rows.len();
+        let complete = rows.iter().filter(|r| r[11] == "complete").count();
+        let drops = rows.iter().filter(|r| r[11] == "drop").count();
+        let rates: Vec<f64> = rows.iter().map(|r| r[16].parse().unwrap_or(0.0)).collect();
+        let ci = t_interval(&rates).expect("nonempty cell");
+        let hi = if ci.hi.is_finite() {
+            format!("{:.0}", ci.hi)
+        } else {
+            "inf".into()
+        };
+        let connect_times: Vec<f64> = rows.iter().filter_map(|r| r[12].parse().ok()).collect();
+        let connect_text = if connect_times.is_empty() {
+            "-".to_string()
+        } else {
+            format!("{:.1} s", median(connect_times))
+        };
+        let wall = median(rows.iter().filter_map(|r| r[18].parse().ok()).collect());
+        let first = &rows[0];
+        let version = first[4].trim_start_matches("VERSION Coppa ");
+        let mode = first[3];
+        let simulator = first[1];
+        let bandwidth = first[2];
+        let channel = Channel::parse(first[5]).map_or("?", Channel::name);
+        let size = first[7]
+            .parse()
+            .map_or_else(|_| first[7].to_string(), size_label);
+        let _ = writeln!(out, "| coppad {version}, VARA-style host, {mode} | {setup}: {simulator}, {bandwidth} Hz | {}, {} dB, {size} | {n} | {complete}/{n} | {:.0} ({:.0}-{hi}) | {connect_text} | {:.1} s | {drops} |", channel.to_uppercase(), first[6], ci.mean, ci.lo, wall);
     }
     out.trim_end().to_string()
 }
@@ -426,10 +525,16 @@ mod tests {
     use crate::compare::trial::tests::sample_row;
 
     #[test]
-    fn four_regions_in_page_order() {
+    fn regions_in_page_order() {
         assert_eq!(
             REGIONS,
-            ["tables", "replay", "blackbox-selftest", "channel-check"]
+            [
+                "tables",
+                "replay",
+                "blackbox-selftest",
+                "hardware",
+                "channel-check"
+            ]
         );
         let page = skeleton();
         let mut last = 0;
@@ -444,8 +549,21 @@ mod tests {
     fn missing_data_renders_the_empty_state() {
         let dir = std::env::temp_dir().join(format!("coppa-render-empty-{}", std::process::id()));
         let rendered = data_regions(&dir).unwrap();
-        assert_eq!(rendered[0].1, "Not recorded yet.");
-        assert_eq!(rendered[1].1, "Not recorded yet.");
+        let names: Vec<_> = rendered.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["blackbox-selftest", "hardware", "channel-check"]);
+        for name in ["blackbox-selftest", "hardware", "channel-check"] {
+            let body = &rendered.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert_eq!(body, "Not recorded yet.", "{name}");
+        }
+        // COP-136: a hardware CSV holding only its header is the empty state.
+        let dir =
+            std::env::temp_dir().join(format!("coppa-render-header-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hardware.csv"), format!("{HARDWARE_HEADER}\n")).unwrap();
+        let rendered = data_regions(&dir).unwrap();
+        let body = &rendered.iter().find(|(n, _)| *n == "hardware").unwrap().1;
+        assert_eq!(body, "Not recorded yet.");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -462,7 +580,87 @@ mod tests {
         )
         .unwrap();
         assert!(data_regions(&dir).is_err());
+        std::fs::remove_file(dir.join("blackbox-coppad.csv")).unwrap();
+        // COP-136: a hardware CSV with another header, or a row of 20 fields.
+        std::fs::write(dir.join("hardware.csv"), "setup,oops\nionos-1,1\n").unwrap();
+        let error = data_regions(&dir).unwrap_err().to_string();
+        assert!(error.contains("hardware.csv"), "{error}");
+        let short = HARDWARE_ROW.rsplit_once(',').unwrap().0;
+        assert_eq!(short.split(',').count(), 20);
+        std::fs::write(
+            dir.join("hardware.csv"),
+            format!("{HARDWARE_HEADER}\n{HARDWARE_ROW}\n{short}\n"),
+        )
+        .unwrap();
+        let error = data_regions(&dir).unwrap_err().to_string();
+        assert!(error.contains("hardware.csv: row 3"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A complete MPG, 20 dB, 2 KB hardware trial of setup ionos-1.
+    const HARDWARE_ROW: &str = "ionos-1,Teensy IONOS HF rev 2.03,3000,HF_STANDARD,VERSION Coppa 0.20.0,mpg,20,2048,0,0x17120000,600,complete,7.100,2048,true,91.300,1345.892,0,98.400,0xb3f15e0c,1798380000";
+
+    /// `HARDWARE_ROW` with its setup, channel, SNR and size replaced.
+    fn hardware_row(setup: &str, channel: &str, snr: i32, size: usize) -> String {
+        let mut fields: Vec<String> = HARDWARE_ROW.split(',').map(str::to_string).collect();
+        fields[0] = setup.to_string();
+        fields[5] = channel.to_string();
+        fields[6] = snr.to_string();
+        fields[7] = size.to_string();
+        fields.join(",")
+    }
+
+    #[test]
+    fn hardware_region_has_one_row_per_setup_and_cell() {
+        let a = hardware_row("ionos-1", "mpg", 20, 2048);
+        let b = hardware_row("ionos-2", "mpg", 20, 2048)
+            .replace("Teensy IONOS HF rev 2.03", "Teensy IONOS HF rev 2.04");
+        let text = render_hardware(&format!("{HARDWARE_HEADER}\n{a}\n{b}\n{a}\n{b}\n"));
+        assert!(
+            text.starts_with("| Modem | Setup | Cell | n | completed | net B/min, mean (95% interval) | median connect | median wall | drops |"),
+            "{text}"
+        );
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("| coppad "))
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(
+            lines[0],
+            "| coppad 0.20.0, VARA-style host, HF_STANDARD | ionos-1: Teensy IONOS HF rev 2.03, 3000 Hz | MPG, 20 dB, 2 KB | 2 | 2/2 | 1346 (1346-1346) | 7.1 s | 98.4 s | 0 |"
+        );
+        assert!(
+            lines[1].contains(
+                "| ionos-2: Teensy IONOS HF rev 2.04, 3000 Hz | MPG, 20 dB, 2 KB | 2 | 2/2 |"
+            ),
+            "{}",
+            lines[1]
+        );
+        // A row another modem answered is not rendered.
+        let foreign = a.replace("VERSION Coppa 0.20.0", "VERSION Other 1.0");
+        assert_eq!(
+            render_hardware(&format!("{HARDWARE_HEADER}\n{foreign}\n")),
+            "Not recorded yet."
+        );
+    }
+
+    #[test]
+    fn hardware_rows_follow_grid_order() {
+        let rows = [
+            hardware_row("ionos-1", "mpg", 20, 2048),
+            hardware_row("ionos-1", "wgn", 0, 2048),
+            hardware_row("ionos-1", "wgn", 30, 16384),
+        ];
+        let text = render_hardware(&format!("{HARDWARE_HEADER}\n{}\n", rows.join("\n")));
+        let cells: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("| coppad "))
+            .map(|l| l.split(" | ").nth(2).unwrap())
+            .collect();
+        assert_eq!(
+            cells,
+            ["WGN, 30 dB, 16 KB", "WGN, 0 dB, 2 KB", "MPG, 20 dB, 2 KB"]
+        );
     }
 
     #[test]
