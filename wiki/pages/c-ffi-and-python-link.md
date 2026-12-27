@@ -52,9 +52,25 @@ Adding a field to the public `CoppaConfig` fails `cargo-semver-checks`
 structs start with `uint32_t struct_size` instead; `coppa_config_t` waits for
 the next ABI major.
 
+## The busy wait is a setter, and `channel_busy` is not the hold
+
+ABI 1 freezes `coppa_link_config_t`'s layout
+([decision 3](../../docs/DECISIONS/2026-11-03-c-abi-versioning.md)), so
+COP-309 gave C the wait as `coppa_link_set_busy_wait` at ABI 1.3 instead of a
+config field; Rust has the `LinkConfig::busy_wait` field and Python the
+`busy_wait_ms` keyword over the setter. The setter applies to the next
+successful dial only. The wait is off by default. `channel_busy` returns the
+detector's current reading, but after a busy-to-clear reading the call still
+holds for the turnaround plus 500 ms, so it can read clear while the call
+waits. It keeps its last reading while the link transmits. Reason 6
+(`ChannelBusy`) means the first request never keyed; a held retry that hits
+the bound ends with `HandshakeFailed`. See
+[ADR-011](../../docs/adr/011-cop139-library-link.md) decision 9.
+
 ## An ABI minor bump touches more than the constant
 
-COP-308 took the C ABI from 1.1 to 1.2. Each of these changed with it:
+COP-308 took the C ABI from 1.1 to 1.2, and COP-309 from 1.2 to 1.3. Each of
+these changed with them:
 
 - `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs` and its four test
   pins (two in `test_abi_version_matches_constants`, the `#define` line in

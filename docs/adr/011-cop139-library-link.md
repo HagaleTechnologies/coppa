@@ -85,6 +85,42 @@ frames, over a 960-sample-per-20-ms lockstep cable.
    60 s or less instead.
 8. **Python uses `ctypes` and the standard library only**, through the C API,
    with an ABI check at load (`docs/DECISIONS/2026-11-03-c-abi-versioning.md`).
+9. **An opt-in busy-channel wait for the call (COP-309, 2026-12-27).** The
+   link feeds the receive audio `process` already gets to one
+   `coppa_ml::BusyGate`, built at the engine sample rate, before decoding; the
+   gate survives across sessions. `Link::channel_busy()` (C
+   `coppa_link_channel_busy`, Python `Link.channel_busy`) returns its current
+   reading whether or not a wait is set. It starts clear, needs about 250 ms
+   of disagreeing audio to change, and keeps its last reading while the link
+   transmits or gets no receive samples.
+
+   `LinkConfig::busy_wait` (C `coppa_link_set_busy_wait`, Python
+   `busy_wait_ms`) is `Duration::ZERO` by default: the wait is off, and a
+   CONNECT_REQ keys at the first tick the turnaround allows, as before. A
+   positive bound, snapshotted at a successful `connect` and counted from the
+   dial time, holds the opening CONNECT_REQ and its retries while the gate
+   reads busy, and after a busy-to-clear reading until it has read clear for
+   the turnaround plus 500 ms; a fresh busy reading restarts that hold. Before
+   any busy reading a clear channel adds no delay. `channel_busy` can
+   therefore be clear while the hold still delays the call. If the bound
+   expires while the first request is still held, the call ends with one
+   `Disconnected { ChannelBusy }` and no TX; if a retry is held at the bound
+   after a request keyed, the reason is `HandshakeFailed`. While the first
+   request is held its handshake timeout is deferred, so it gets the usual
+   handshake time from key-up (the rule COP-248 set for coppad). Replies
+   (CONNECT_ACK, CFM, ACKs) never wait; nor do retransmits and keepalives
+   inside an established session. `Link::set_busy_wait` changes the bound for
+   the next successful `connect` only.
+
+   The wait is opt-in so existing embedders key exactly as before and an ABI
+   1.2 Python binding never sees a reason it cannot decode. ABI 1 freezes
+   `coppa_link_config_t` (decision 3 of
+   `docs/DECISIONS/2026-11-03-c-abi-versioning.md`), so C gets a setter at ABI
+   1.3 rather than a new config field; the Rust field is a source break for
+   struct literals, released as 0.21.0. The detector's limits (quiet
+   SSB-shaped audio can latch it busy; a steady broadband signal can read
+   clear while on the air) are in `docs/OPERATING.md` ("BUSY lines on the
+   command port"); tuning them is COP-135.
 
 ## Rejected alternatives
 
@@ -105,6 +141,10 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   codeword per frame (COP-69), no busy-channel wait, PTT, beacon or CW ID.
   `docs/LIMITATIONS.md` lists these, and that it has not run against a live
   coppad.
+- **COP-309 update (2026-12-27):** the link has an opt-in busy-channel wait
+  for its CONNECT request (decision 9). It still has no fade hold, PTT,
+  beacon or CW ID, and nothing inside an established session waits for a
+  clear channel.
 - **COP-273 update (2026-12-25):** the link now runs against coppad's event
   loop in CI (`crates/coppa-daemon/tests/link_interop.rs`,
   `event_loop::tests::link_interop`), and its frame builders are pinned to
