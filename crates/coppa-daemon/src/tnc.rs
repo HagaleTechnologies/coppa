@@ -44,9 +44,10 @@ const MAX_QUEUED_FRAMES: usize = 1;
 const MAX_HOST_FRAME_LEN: usize = 1024;
 
 /// Longest key-down, playback and PTT tail included. A frame still playing
-/// this long after PTT keyed is cut mid-frame, PTT released and the rest
-/// dropped, with or without an output device; a frame that finishes playing
-/// at the limit releases PTT with no tail time left (COP-317). A legal
+/// this long after PTT keyed is cut mid-frame, PTT release attempted and the
+/// rest dropped, with or without an output device; a frame that finishes
+/// playing at the limit releases PTT with no tail time left (COP-317). A
+/// refused release is retried like any other (COP-319). A legal
 /// 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
 /// real-time playback the limit cuts only frames the 1024-byte check never
 /// saw; slow playback of an accepted frame is cut too.
@@ -72,7 +73,8 @@ enum TncPhase {
     },
     /// Last sample played; holding PTT for the tail.
     Tail(Instant),
-    /// Cancelled with PTT released: holding the next frame until every
+    /// Cancelled with PTT released (or its release retrying): holding the
+    /// next frame until every
     /// cancelled sample below `through` is dropped (including the final
     /// sink's buffered tail) or `until` passes, so the stale tail cannot
     /// play at the start of the next keyed frame.
@@ -94,6 +96,11 @@ pub struct TncTx {
     active: Option<TncPhase>,
     feedback: Option<Arc<OutputFeedback>>,
     sample_rate: u32,
+    /// A PTT release was refused and the transmitter may still be keyed
+    /// (COP-319). `poll` retries the release on every call until the
+    /// backend accepts it, and no frame keys meanwhile. It carries no frame
+    /// count: [`pending_frames`](Self::pending_frames) leaves it out.
+    release_pending: bool,
 }
 
 impl TncTx {
@@ -106,6 +113,7 @@ impl TncTx {
             active: None,
             feedback,
             sample_rate: sample_rate.max(1),
+            release_pending: false,
         }
     }
 
@@ -122,9 +130,11 @@ impl TncTx {
         self.frames.len() < MAX_QUEUED_FRAMES
     }
 
-    /// True while a frame is keyed or queued.
+    /// True while a frame is keyed or queued, or a refused PTT release
+    /// awaits its retry: `run_tnc`'s 5 ms tick runs while this holds, and
+    /// host frames and digipeater repeats wait for it to clear.
     pub fn is_busy(&self) -> bool {
-        self.active.is_some() || !self.frames.is_empty()
+        self.active.is_some() || !self.frames.is_empty() || self.release_pending
     }
 
     /// True when nothing is keyed or queued: a host frame may test the
@@ -147,17 +157,31 @@ impl TncTx {
         self.has_room() && !self.is_busy()
     }
 
-    /// Advance TX: move retained samples into `out`, start the next frame,
-    /// and complete or cancel the active one.
+    /// Advance TX: move retained samples into `out`, retry a refused PTT
+    /// release, start the next frame, and complete or cancel the active one.
     pub fn poll(&mut self, now: Instant, out: &mut AudioRingProducer, ptt: &mut dyn PttControl) {
         self.pending.flush(out);
+        if self.release_pending {
+            self.release_ptt(ptt);
+        }
         match self.active.as_mut() {
             None => {
+                // The rig may still be keyed: no frame keys until a release
+                // is accepted.
+                if self.release_pending {
+                    return;
+                }
                 let Some(frame) = self.frames.pop_front() else {
                     return;
                 };
+                // A refused key-down drops the frame before any sample
+                // reaches the output, so nothing plays into an unkeyed rig.
+                // No release follows: a `T 1` whose reply was lost may still
+                // have keyed the rig, which the rigctld backend's own release
+                // on drop covers at exit (docs/LIMITATIONS.md).
                 if let Err(e) = ptt.set_ptt(PttState::Tx) {
-                    tracing::error!(error = %e, "PTT error");
+                    tracing::error!(error = %e, "PTT key-down failed. Frame dropped without playback");
+                    return;
                 }
                 // The key-down limit spans playback and the tail that follows
                 // it, so a frame that finishes at the limit has no tail left.
@@ -208,7 +232,7 @@ impl TncTx {
                             tracing::error!(
                                 limit_s = MAX_KEY_DOWN.as_secs(),
                                 discarded,
-                                "TNC key-down reached the 30 s limit; rest of frame dropped, PTT released"
+                                "TNC key-down reached the 30 s limit; rest of frame dropped"
                             );
                         } else {
                             tracing::warn!(
@@ -217,7 +241,7 @@ impl TncTx {
                                 "TNC transmission cancelled; samples discarded"
                             );
                         }
-                        let _ = ptt.set_ptt(PttState::Rx);
+                        self.release_ptt(ptt);
                         let settled = self
                             .feedback
                             .as_ref()
@@ -238,9 +262,9 @@ impl TncTx {
                     if *cut {
                         tracing::error!(
                             limit_s = MAX_KEY_DOWN.as_secs(),
-                            "TNC key-down reached the 30 s limit; rest of frame dropped, PTT released"
+                            "TNC key-down reached the 30 s limit; rest of frame dropped"
                         );
-                        let _ = ptt.set_ptt(PttState::Rx);
+                        self.release_ptt(ptt);
                         self.active = None;
                     } else {
                         let deadline = *deadline;
@@ -250,7 +274,7 @@ impl TncTx {
             }
             Some(TncPhase::Tail(until)) => {
                 if now >= *until {
-                    let _ = ptt.set_ptt(PttState::Rx);
+                    self.release_ptt(ptt);
                     self.active = None;
                 }
             }
@@ -279,8 +303,29 @@ impl TncTx {
         if until > now {
             self.active = Some(TncPhase::Tail(until));
         } else {
-            let _ = ptt.set_ptt(PttState::Rx);
+            self.release_ptt(ptt);
             self.active = None;
+        }
+    }
+
+    /// Release PTT after a keyed frame. The first refusal is logged at
+    /// ERROR and sets `release_pending`, so `poll` retries on every 5 ms
+    /// tick; later refusals in the same episode stay quiet, since the tick
+    /// would repeat the line 200 times a second. An accepted retry logs
+    /// once at INFO and clears the flag (COP-319).
+    fn release_ptt(&mut self, ptt: &mut dyn PttControl) {
+        match ptt.set_ptt(PttState::Rx) {
+            Ok(()) => {
+                if std::mem::take(&mut self.release_pending) {
+                    tracing::info!("PTT release succeeded");
+                }
+            }
+            Err(e) => {
+                if !self.release_pending {
+                    self.release_pending = true;
+                    tracing::error!(error = %e, "PTT release failed. Transmitter may still be keyed");
+                }
+            }
         }
     }
 }
@@ -1289,12 +1334,20 @@ async fn stop_started_workers(shutdown: &AtomicBool, workers: Vec<tokio::task::J
 }
 
 /// Stop the TNC: tell the audio threads to stop and, if a frame is keyed or
-/// queued, release PTT. Shared by `run_tnc`'s Ctrl-C and SIGTERM branches so
-/// the two cannot drift.
+/// queued or a refused release awaits its retry, make one release attempt.
+/// A refusal is logged at ERROR before the TNC exits, even when the running
+/// TNC already logged one; the rigctld backend's release on drop follows
+/// (COP-319). Shared by `run_tnc`'s shutdown branches so they cannot drift.
 fn shut_down_tnc(shutdown: &AtomicBool, tnc_tx: &TncTx, ptt: &mut dyn PttControl) {
     shutdown.store(true, Ordering::Release);
     if tnc_tx.is_busy() {
-        let _ = ptt.set_ptt(PttState::Rx);
+        if let Err(e) = ptt.set_ptt(PttState::Rx) {
+            tracing::error!(
+                phase = "shutdown",
+                error = %e,
+                "PTT release failed. Transmitter may still be keyed"
+            );
+        }
     }
 }
 
@@ -2057,13 +2110,43 @@ mod tests {
         let _ = kiss_task.await;
     }
 
-    /// PTT controller recording every state change.
+    /// PTT controller recording every attempted state change. It refuses
+    /// as many key-downs and releases as [`refuse`](Self::refuse) asks,
+    /// with rigctld's refusal text, and accepts the rest.
     #[derive(Default, Clone)]
-    struct RecordingPtt(Arc<Mutex<Vec<PttState>>>);
+    struct RecordingPtt(Arc<Mutex<Vec<PttState>>>, Arc<Mutex<PttRefusals>>);
+
+    /// Attempts [`RecordingPtt`] still refuses, per direction.
+    #[derive(Default)]
+    struct PttRefusals {
+        tx: usize,
+        rx: usize,
+    }
+
+    impl RecordingPtt {
+        /// Refuse the next `tx` key-downs and the next `rx` releases.
+        fn refuse(&self, tx: usize, rx: usize) {
+            *self.1.lock().unwrap() = PttRefusals { tx, rx };
+        }
+
+        /// Every PTT state set so far, accepted or refused.
+        fn attempts(&self) -> Vec<PttState> {
+            self.0.lock().unwrap().clone()
+        }
+    }
 
     impl PttControl for RecordingPtt {
         fn set_ptt(&mut self, state: PttState) -> Result<()> {
             self.0.lock().unwrap().push(state);
+            let mut refusals = self.1.lock().unwrap();
+            let left = match state {
+                PttState::Tx => &mut refusals.tx,
+                PttState::Rx => &mut refusals.rx,
+            };
+            if *left > 0 {
+                *left -= 1;
+                anyhow::bail!("rigctld set_ptt failed: RPRT -5");
+            }
             Ok(())
         }
         fn get_ptt(&mut self) -> Result<PttState> {
@@ -2679,6 +2762,407 @@ mod tests {
                 .all(|l| !(l.contains("WARN") || l.contains("ERROR"))),
             "{contents}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // COP-319: refused PTT releases and key-downs
+    // -----------------------------------------------------------------
+
+    const RELEASE_FAILED: &str = "PTT release failed. Transmitter may still be keyed";
+    const RELEASE_RECOVERED: &str = "PTT release succeeded";
+    const REFUSAL: &str = "error=rigctld set_ptt failed: RPRT -5";
+
+    /// Lines of `capture` at `level` that contain `text`.
+    fn logged(capture: &LogCapture, level: &str, text: &str) -> Vec<String> {
+        capture
+            .contents()
+            .lines()
+            .filter(|l| l.contains(level) && l.contains(text))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Tick until `ptt` has seen `n` attempts; panics after 10,000 ticks.
+    fn tick_until_attempts(h: &mut Harness, n: usize) {
+        let mut ticks = 0;
+        while h.ptt.attempts().len() < n {
+            h.tick(1024);
+            ticks += 1;
+            assert!(ticks < 10_000, "PTT never reached {n} attempts");
+        }
+    }
+
+    /// Ticket scenario 1: the release after the 50 ms tail is refused. One
+    /// ERROR names the backend error and warns the rig may still be keyed;
+    /// the TNC stays busy and retries once per 5 ms tick, quietly, until the
+    /// release is accepted, then logs one INFO and goes idle.
+    #[test]
+    fn release_retries_on_each_tick_until_accepted() {
+        use PttState::{Rx, Tx};
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut h = Harness::new();
+        h.ptt.refuse(0, 2);
+        h.tx.submit(coppa_codec::afsk::modulate(b"COP-319 release"));
+        h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+        assert_eq!(h.ptt.attempts(), vec![Tx]);
+        let mut ticks = 0;
+        let tail_end = loop {
+            h.tick(1024);
+            ticks += 1;
+            assert!(ticks < 10_000, "the frame never finished playing");
+            if let Some(TncPhase::Tail(until)) = h.tx.active {
+                break until;
+            }
+        };
+        assert_eq!(tail_end, h.now + TNC_TAIL);
+        while h.now + PROGRESS_TICK < tail_end {
+            h.tick(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx], "PTT held through the tail");
+        }
+        // The tail ends: the first release is refused and logged once.
+        h.tick(1024);
+        assert_eq!(h.now, tail_end);
+        assert_eq!(h.ptt.attempts(), vec![Tx, Rx]);
+        assert!(h.tx.is_busy(), "a pending release keeps the 5 ms tick on");
+        assert!(!h.tx.is_idle());
+        assert_eq!(h.tx.pending_frames() + h.host.pending_frames(), 0);
+        let errors = logged(&capture, "ERROR", RELEASE_FAILED);
+        assert_eq!(errors.len(), 1, "{}", capture.contents());
+        assert!(errors[0].contains(REFUSAL), "{}", errors[0]);
+        // The next tick retries; the second refusal adds no log line.
+        let before = capture.contents();
+        h.tick(1024);
+        assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx]);
+        assert!(h.tx.is_busy());
+        assert_eq!(h.tx.pending_frames() + h.host.pending_frames(), 0);
+        assert_eq!(capture.contents(), before, "a repeated refusal is quiet");
+        // The third attempt is accepted: one INFO, and the TNC goes idle.
+        h.tick(1024);
+        assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Rx]);
+        assert!(h.tx.is_idle());
+        assert_eq!(logged(&capture, "INFO", RELEASE_RECOVERED).len(), 1);
+        for _ in 0..20 {
+            h.tick(1024);
+        }
+        assert_eq!(
+            h.ptt.attempts(),
+            vec![Tx, Rx, Rx, Rx],
+            "no retry after the release was accepted"
+        );
+        let contents = capture.contents();
+        let errors = contents.lines().filter(|l| l.contains("ERROR")).count();
+        assert_eq!(errors, 1, "{contents}");
+        assert_eq!(
+            logged(&capture, "INFO", RELEASE_RECOVERED).len(),
+            1,
+            "{contents}"
+        );
+        assert!(contents.lines().all(|l| !l.contains("WARN")), "{contents}");
+    }
+
+    /// A refused release is retried after every release path: a cancelled
+    /// frame (whose audio discard settles on its own clock meanwhile), the
+    /// nominal 30 s cut, and a frame that completes at the deadline with no
+    /// tail left.
+    #[test]
+    fn release_retries_after_cancel_cut_and_zero_tail() {
+        use PttState::{Rx, Tx};
+        // Cancellation: the output stalls and every release is refused.
+        {
+            let capture = LogCapture::default();
+            let _guard = capture.install();
+            let mut h = Harness::new();
+            h.ptt.refuse(0, usize::MAX);
+            h.tx.submit(frame(0xff));
+            h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            let stall_by = h.now + STALL_TIMEOUT + PROGRESS_TICK;
+            while h.ptt.attempts().len() < 2 {
+                assert!(h.now < stall_by, "the stalled frame was never cancelled");
+                h.now += PROGRESS_TICK;
+                h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            }
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx]);
+            assert!(matches!(h.tx.active, Some(TncPhase::Discarding { .. })));
+            assert_eq!(logged(&capture, "ERROR", RELEASE_FAILED).len(), 1);
+            // No output runs, so the discard is still unsettled on a retry.
+            h.now += PROGRESS_TICK;
+            h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx]);
+            assert!(matches!(h.tx.active, Some(TncPhase::Discarding { .. })));
+            // The output drops the cancelled audio while releases are still
+            // refused: the discard settles, one retry per tick goes on.
+            let settle_by = h.now + DISCARD_SETTLE_TIMEOUT + PROGRESS_TICK;
+            while h.tx.active.is_some() {
+                assert!(h.now < settle_by, "the discard never settled");
+                let before = h.ptt.attempts().len();
+                h.tick(1024);
+                assert_eq!(h.ptt.attempts().len(), before + 1);
+            }
+            assert!(h.tx.is_busy(), "the release is still pending");
+            assert_eq!(h.tx.pending_frames(), 0);
+            h.ptt.refuse(0, 0);
+            let before = h.ptt.attempts().len();
+            h.tick(1024);
+            assert_eq!(h.ptt.attempts().len(), before + 1);
+            assert!(h.tx.is_idle());
+            assert_eq!(logged(&capture, "ERROR", RELEASE_FAILED).len(), 1);
+            assert_eq!(logged(&capture, "INFO", RELEASE_RECOVERED).len(), 1);
+            // The next frame keys and plays alone.
+            let next = coppa_codec::afsk::modulate(b"COP-319 after cancel");
+            h.tx.submit(next.clone());
+            h.run_until_idle(1024);
+            assert_eq!(h.ptt.attempts()[before + 1..], [Tx, Rx]);
+            assert_eq!(h.sink.captured, next);
+        }
+        // The nominal 30 s cut, and completion at the deadline with no tail:
+        // one refusal each, then an accepted retry on the next tick.
+        for (seconds, cut) in [(40, true), (30, false)] {
+            let capture = LogCapture::default();
+            let _guard = capture.install();
+            let (mut out, _outer) = coppa_audio::audio_ring(65536);
+            let mut tx = TncTx::new(None, 48_000);
+            let mut ptt = RecordingPtt::default();
+            ptt.refuse(0, 1);
+            let mut now = Instant::now();
+            tx.submit(vec![0.5f32; seconds * 48_000]);
+            tx.poll(now, &mut out, &mut ptt);
+            now += MAX_KEY_DOWN;
+            tx.poll(now, &mut out, &mut ptt);
+            assert_eq!(ptt.attempts(), vec![Tx, Rx], "{seconds} s");
+            assert!(tx.is_busy(), "{seconds} s");
+            assert_eq!(tx.pending_frames(), 0, "{seconds} s");
+            let contents = capture.contents();
+            let errors: Vec<_> = contents.lines().filter(|l| l.contains("ERROR")).collect();
+            if cut {
+                assert_eq!(errors.len(), 2, "{contents}");
+                assert!(
+                    errors[0]
+                        .contains("TNC key-down reached the 30 s limit; rest of frame dropped"),
+                    "{contents}"
+                );
+                assert!(!errors[0].contains("PTT released"), "{contents}");
+            } else {
+                assert_eq!(errors.len(), 1, "{contents}");
+            }
+            assert!(
+                errors.last().unwrap().contains(RELEASE_FAILED),
+                "{contents}"
+            );
+            assert!(errors.last().unwrap().contains(REFUSAL), "{contents}");
+            now += PROGRESS_TICK;
+            tx.poll(now, &mut out, &mut ptt);
+            assert_eq!(ptt.attempts(), vec![Tx, Rx, Rx], "{seconds} s");
+            assert!(tx.is_idle(), "{seconds} s");
+            assert_eq!(logged(&capture, "INFO", RELEASE_RECOVERED).len(), 1);
+        }
+    }
+
+    /// While a refused release is pending, a host frame waiting for channel
+    /// access, a digipeater repeat and a queued frame all wait; once the
+    /// release is accepted they key and play.
+    #[test]
+    fn next_frame_waits_for_ptt_release() {
+        use PttState::{Rx, Tx};
+        // Only the release is pending: the host frame and the repeat wait.
+        {
+            let mut h = Harness::new();
+            h.ptt.refuse(0, 2);
+            h.submit(b"COP-319 first");
+            assert_eq!(h.ptt.attempts(), vec![Tx]);
+            tick_until_attempts(&mut h, 2);
+            assert!(h.tx.active.is_none() && h.tx.frames.is_empty());
+            assert!(h.tx.is_busy());
+            h.submit(b"COP-319 host");
+            assert!(h.host.is_waiting(), "the host frame waits for the release");
+            let mut repeat = PendingRepeat::default();
+            repeat.park(b"COP-319 repeat".to_vec(), h.now);
+            assert!(repeat.poll(h.now, false, h.tx.can_repeat()).is_none());
+            h.tick(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx]);
+            assert!(h.host.is_waiting());
+            assert!(repeat.poll(h.now, false, h.tx.can_repeat()).is_none());
+            assert!(repeat.0.is_some(), "the repeat stays parked in its limit");
+            // Accepted: the transmitter is idle, so both may go.
+            h.tick(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Rx]);
+            assert!(h.tx.is_idle());
+            assert_eq!(
+                repeat.poll(h.now, false, h.tx.can_repeat()),
+                Some(b"COP-319 repeat".to_vec())
+            );
+            h.run_until_idle(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Rx, Tx, Rx]);
+            assert_eq!(
+                demodulate(&h.sink.captured),
+                vec![b"COP-319 first".to_vec(), b"COP-319 host".to_vec()]
+            );
+        }
+        // A frame queued behind the keyed one waits too.
+        {
+            let mut h = Harness::new();
+            h.ptt.refuse(0, 1);
+            let audio = |p: &[u8]| {
+                TxMode::Ax25
+                    .encode(p, TncBaud::Afsk1200, LeadIn::Fixed)
+                    .unwrap()
+            };
+            h.tx.submit(audio(b"COP-319 keyed"));
+            h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            h.tx.submit(audio(b"COP-319 queued"));
+            tick_until_attempts(&mut h, 2);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx]);
+            assert!(h.tx.active.is_none());
+            assert_eq!(h.tx.frames.len(), 1, "the queued frame waits");
+            // The retry is accepted and the queued frame keys.
+            h.tick(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Tx]);
+            h.run_until_idle(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Tx, Rx]);
+            assert_eq!(
+                demodulate(&h.sink.captured),
+                vec![b"COP-319 keyed".to_vec(), b"COP-319 queued".to_vec()]
+            );
+        }
+        // After a cancel, the queued frame waits for the accepted release
+        // and for the cancelled audio to settle, then plays alone.
+        {
+            let mut h = Harness::new();
+            h.ptt.refuse(0, 1);
+            let next = coppa_codec::afsk::modulate(b"COP-319 after cancel");
+            h.tx.submit(frame(0xff));
+            h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            h.tx.submit(next.clone());
+            let stall_by = h.now + STALL_TIMEOUT + PROGRESS_TICK;
+            while h.ptt.attempts().len() < 2 {
+                assert!(h.now < stall_by, "the stalled frame was never cancelled");
+                h.now += PROGRESS_TICK;
+                h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            }
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx]);
+            assert!(matches!(h.tx.active, Some(TncPhase::Discarding { .. })));
+            // The retry is accepted while the discard is still unsettled.
+            h.now += PROGRESS_TICK;
+            h.tx.poll(h.now, &mut h.out, &mut h.ptt);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx]);
+            assert!(h.tx.is_busy());
+            assert!(matches!(h.tx.active, Some(TncPhase::Discarding { .. })));
+            assert_eq!(h.tx.frames.len(), 1, "the queued frame waits");
+            h.run_until_idle(1024);
+            assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Tx, Rx]);
+            assert_eq!(h.sink.captured, next, "only the next frame played");
+        }
+    }
+
+    /// Ticket scenario 2: shutdown with a keyed frame, or with only a
+    /// pending release, makes one release attempt and logs its refusal at
+    /// ERROR, even after the running TNC logged one. An idle TNC makes none.
+    #[test]
+    fn shutdown_logs_failed_ptt_release() {
+        use PttState::{Rx, Tx};
+        // A keyed frame.
+        {
+            let capture = LogCapture::default();
+            let _guard = capture.install();
+            let (mut out, _outer) = coppa_audio::audio_ring(65536);
+            let mut tx = TncTx::new(None, 48_000);
+            let mut ptt = RecordingPtt::default();
+            ptt.refuse(0, usize::MAX);
+            tx.submit(vec![0.5f32; 48_000]);
+            tx.poll(Instant::now(), &mut out, &mut ptt);
+            let shutdown = AtomicBool::new(false);
+            shut_down_tnc(&shutdown, &tx, &mut ptt);
+            assert!(shutdown.load(Ordering::Acquire));
+            assert_eq!(ptt.attempts(), vec![Tx, Rx], "one explicit attempt");
+            let errors = logged(&capture, "ERROR", RELEASE_FAILED);
+            assert_eq!(errors.len(), 1, "{}", capture.contents());
+            assert!(errors[0].contains("phase=\"shutdown\""), "{}", errors[0]);
+            assert!(errors[0].contains(REFUSAL), "{}", errors[0]);
+        }
+        // Only a pending release, already logged by the running TNC.
+        {
+            let capture = LogCapture::default();
+            let _guard = capture.install();
+            let (mut out, _outer) = coppa_audio::audio_ring(65536);
+            let mut tx = TncTx::new(None, 48_000);
+            let mut ptt = RecordingPtt::default();
+            ptt.refuse(0, usize::MAX);
+            let mut now = Instant::now();
+            tx.submit(vec![0.5f32; 480]);
+            tx.poll(now, &mut out, &mut ptt);
+            now += Duration::from_millis(10);
+            tx.poll(now, &mut out, &mut ptt);
+            now += TNC_TAIL;
+            tx.poll(now, &mut out, &mut ptt);
+            assert_eq!(ptt.attempts(), vec![Tx, Rx]);
+            assert!(tx.active.is_none() && tx.frames.is_empty() && tx.is_busy());
+            let shutdown = AtomicBool::new(false);
+            shut_down_tnc(&shutdown, &tx, &mut ptt);
+            assert!(shutdown.load(Ordering::Acquire));
+            assert_eq!(ptt.attempts(), vec![Tx, Rx, Rx]);
+            let errors = logged(&capture, "ERROR", RELEASE_FAILED);
+            assert_eq!(errors.len(), 2, "{}", capture.contents());
+            assert!(!errors[0].contains("shutdown"), "{}", errors[0]);
+            assert!(errors[1].contains("phase=\"shutdown\""), "{}", errors[1]);
+        }
+        // An accepted shutdown release logs nothing; an idle TNC sends none.
+        {
+            let capture = LogCapture::default();
+            let _guard = capture.install();
+            let (mut out, _outer) = coppa_audio::audio_ring(65536);
+            let mut tx = TncTx::new(None, 48_000);
+            let mut ptt = RecordingPtt::default();
+            let shutdown = AtomicBool::new(false);
+            shut_down_tnc(&shutdown, &tx, &mut ptt);
+            assert!(shutdown.load(Ordering::Acquire));
+            assert!(ptt.attempts().is_empty());
+            tx.submit(vec![0.5f32; 48_000]);
+            tx.poll(Instant::now(), &mut out, &mut ptt);
+            shut_down_tnc(&shutdown, &tx, &mut ptt);
+            assert_eq!(ptt.attempts(), vec![Tx, Rx]);
+            let contents = capture.contents();
+            assert!(contents.lines().all(|l| !l.contains("ERROR")), "{contents}");
+        }
+    }
+
+    /// Ticket scenario 3: a refused key-down drops the host frame before
+    /// any sample reaches the output, with one ERROR, and sends no release.
+    /// The next frame keys and plays once the backend accepts it.
+    #[test]
+    fn failed_key_down_drops_frame_before_playback() {
+        use PttState::{Rx, Tx};
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut h = Harness::new();
+        h.ptt.refuse(1, 0);
+        h.submit(b"COP-319 dropped");
+        assert_eq!(h.ptt.attempts(), vec![Tx]);
+        assert!(h.tx.is_idle(), "nothing is keyed, queued or pending");
+        assert!(h.tx.pending.is_empty());
+        assert_eq!(h.tx.pending.submitted(), 0, "no sample was queued");
+        assert_eq!(h.outer.available(), 0, "the output ring is empty");
+        assert_eq!(h.tx.pending_frames() + h.host.pending_frames(), 0);
+        assert!(h.host.has_room());
+        let errors = logged(
+            &capture,
+            "ERROR",
+            "PTT key-down failed. Frame dropped without playback",
+        );
+        assert_eq!(errors.len(), 1, "{}", capture.contents());
+        assert!(errors[0].contains(REFUSAL), "{}", errors[0]);
+        for _ in 0..20 {
+            h.tick(1024);
+        }
+        assert!(h.sink.captured.is_empty(), "the dropped frame never played");
+        assert_eq!(h.ptt.attempts(), vec![Tx], "no release follows");
+        // The next frame keys and plays.
+        h.submit(b"COP-319 next");
+        h.run_until_idle(1024);
+        assert_eq!(h.ptt.attempts(), vec![Tx, Tx, Rx]);
+        assert_eq!(demodulate(&h.sink.captured), vec![b"COP-319 next".to_vec()]);
+        let contents = capture.contents();
+        let errors = contents.lines().filter(|l| l.contains("ERROR")).count();
+        assert_eq!(errors, 1, "{contents}");
     }
 
     #[test]

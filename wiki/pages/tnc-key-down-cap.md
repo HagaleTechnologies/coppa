@@ -8,15 +8,16 @@ sources:
   - crates/coppa-daemon/src/tnc.rs
   - crates/coppa-daemon/src/audio_output.rs
   - docs/TNC.md
+  - docs/LIMITATIONS.md
 verified:
-  commit: 716ecdb
-  date: 2026-12-25
+  commit: c2b9fc9
+  date: 2026-12-26
 links:
   - overview
 ---
 COP-317 caps every TNC key-down at 30 s (`MAX_KEY_DOWN`) and drops host frames
 over 1024 bytes (`MAX_HOST_FRAME_LEN`) in `crates/coppa-daemon/src/tnc.rs`.
-Four things about how those caps are wired:
+Five things about how those caps are wired:
 
 - `PlayoutWatch::poll` checks `played >= target` **before** its watchdog, so a
   frame whose last sample lands exactly at the 30 s mark reports `Played` and
@@ -37,3 +38,10 @@ Four things about how those caps are wired:
   `coppa-host/src/kiss.rs` is a different limit shared with the OFDM datagram
   port, which has its own per-level size limit. Do not lower it to 1024 to
   "fix" the key-down problem.
+- Every release path (tail end, cancel, 30 s cut, zero-tail completion) goes
+  through `TncTx::release_ptt`. A refused release sets `release_pending`,
+  which `is_busy` reports, so the 5 ms tick keeps running and nothing keys
+  until a retry is accepted (COP-319). The 30 s ERROR no longer says "PTT
+  released"; the release ERROR follows it when rigctld refuses. See
+  `docs/TNC.md` ("PTT failures") and the COP-319 bullet in
+  `docs/LIMITATIONS.md`.
