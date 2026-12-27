@@ -10,8 +10,8 @@ sources:
   - .github/workflows/ci-full.yml
   - crates/coppa-host/src/vara/command.rs
 verified:
-  commit: 9498632
-  date: 2026-11-24
+  commit: ee3c515
+  date: 2026-12-27
 links:
   - paused-clock-timers
   - cpal-feature-gate
@@ -45,3 +45,9 @@ minted before a long wait expires after an hour; mint it after the wait. A
 ready or reopened PR re-runs ci.yml on the same SHA, so the fan-in must choose
 between same-named check-runs from two runs. See
 [the fast-tier wait](../../docs/testing/full-ci.md#fast-tier-wait).
+
+A push to main whose SHA already has a successful `CI` check-run from the
+github-actions app of another run skips the gated tier and the fast-tier wait
+(COP-311); the lookup job fails open, so a direct push still runs everything, and
+only `workflow_dispatch` runs still save gated-tier caches in main's scope. See
+[the push short-circuit](../../docs/testing/full-ci.md#push-short-circuit).

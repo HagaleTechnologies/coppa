@@ -939,3 +939,26 @@ every coppa MAC frame the station decodes or keys. The message is described in
   rebuild another pair's block, byte stream or files.
 - **A TX frame is reported when it is keyed.** If the transmission is cut short
   by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.
+
+## COP-311 push short-circuit
+
+- **Semgrep Cloud's default-branch view refreshes only on direct pushes and
+  manual dispatches.** Since COP-311, `semgrep.yml`'s push run skips when the
+  SHA was already scanned by the merge-queue run; that queue scan uploads under
+  the `gh-readonly-queue/*` ref, so the `refs/heads/main` findings view in
+  Semgrep Cloud no longer updates per merge (7.8% of the runner minutes the
+  ticket saved). A manual `workflow_dispatch` of `semgrep.yml` refreshes it.
+  Proven only by the offline harness `tests/semgrep_contract.rs`, because a
+  workflow that edits itself never runs its own change on `push`.
+- **Gated-tier main-scope caches are seeded only by `workflow_dispatch`.**
+  After COP-311, push runs skip the gated tier, so `clippy`/`msrv`/`ffi-abi`
+  keys under `refs/heads/main` are written only when a person or the Codex gate
+  dispatches `ci-full.yml`. COP-312's `save-if` rule must keep allowing
+  `workflow_dispatch`, or the gated tier loses its main-scope seeds entirely.
+  Restore still works from older entries via rust-cache's prefix fallback, so
+  the effect is slower builds, not failures.
+- **The short push run is proven offline, not live.** The contract tests run the
+  real probe and fan-in scripts against fake check-run pages. The two live gates
+  (one real merge showing the short push run; one dispatch/manual run of an
+  unproven commit still running fully) are recorded under the ticket and run
+  after the change merges.
