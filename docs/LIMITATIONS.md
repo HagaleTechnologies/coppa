@@ -320,7 +320,7 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
   or RF performance. At 9600 the `g` reply's baud code is 3, taken from Direwolf's
   `src/server.c` comment, and no AGWPE client has been run against a 9600 TNC (COP-164).
   See [TNC setup](TNC.md#optional-connectionless-agwpe).
-- **C ABI packaging shipped for Linux only (COP-139, 2026-11-03; COP-277, 2026-12-24).** Since COP-277, `tools/ffi/install.sh` builds the library with SONAME `libcoppa_ffi.so.1` and installs it with `coppa.pc`, and each Linux release carries a `coppa-dev-<version>-<target>.tar.gz` developer archive. The in-tree `target/` library still has no SONAME, so `-Ltarget/debug -lcoppa_ffi` keeps working. The remaining packaging gaps are in the COP-277 bullet at the end of this file. `coppa_config_t` has no `struct_size` until the next ABI major, because adding one is a semver major for the CI gate (`constructible_struct_adds_field`, measured) and a binary break for every C caller of `coppa_engine_new_with`; the new `coppa_link_config_t` starts with one. See `docs/DECISIONS/2026-11-03-c-abi-versioning.md`.
+- **C ABI packaging ships for Linux, iOS and Android only (COP-139, 2026-11-03; COP-277, 2026-12-24; COP-171, 2026-12-27).** Since COP-171 each release also carries the same library as an iOS XCFramework and an Android AAR; their gaps are in the COP-171 section at the end of this file. Since COP-277, `tools/ffi/install.sh` builds the library with SONAME `libcoppa_ffi.so.1` and installs it with `coppa.pc`, and each Linux release carries a `coppa-dev-<version>-<target>.tar.gz` developer archive. The in-tree `target/` library still has no SONAME, so `-Ltarget/debug -lcoppa_ffi` keeps working. The remaining packaging gaps are in the COP-277 bullet at the end of this file. `coppa_config_t` has no `struct_size` until the next ABI major, because adding one is a semver major for the CI gate (`constructible_struct_adds_field`, measured) and a binary break for every C caller of `coppa_engine_new_with`; the new `coppa_link_config_t` starts with one. See `docs/DECISIONS/2026-11-03-c-abi-versioning.md`.
 - **The SAFETY-comment lint does not reach the exported FFI function bodies (COP-265, 2026-12-12).** `coppa-ffi` denies `clippy::undocumented_unsafe_blocks` in its own `[lints]` table, so every explicit `unsafe {}` block in it needs a `// SAFETY:` comment. (`coppa-audio` has no unsafe code since COP-266 and inherits the workspace's `unsafe_code = "forbid"`.) In `coppa-ffi` all 196 explicit blocks are in the test module. The crate is Rust 2021, where the body of an `unsafe fn` is already an unsafe context, so the raw-pointer work inside the 25 `pub unsafe extern "C" fn`s and 3 private `unsafe fn`s needs no block and no comment: `cargo clippy -p coppa-ffi --lib -- -W unsafe_op_in_unsafe_fn` counts 65 such operations in 28 functions. Their contracts are the `# Safety` doc sections only. Enabling `unsafe_op_in_unsafe_fn` there is the separate G#54 item in `docs/reviews/2026-09-05-dim-G-rust-library.md`.
 - **The Python binding (`bindings/python`) is Linux-tested only and unpublished (COP-139, 2026-11-03).** It is a plain directory used through `PYTHONPATH`, with no `pyproject.toml` or PyPI package. CI runs its tests on Ubuntu only; the two-process test uses `subprocess.Popen(pass_fds=...)`, which Windows lacks. It wraps the link API only, not the engine API (`coppa_encode_bytes` and friends), and it is not the WebSocket/VARA Python client H-125 also asks for.
 - **`coppa_engine_new_with` now rejects a `sample_rate` other than 0 and 48000 (behaviour change, COP-139, 2026-11-03).** Before, a caller that passed 44100 got a handle that silently ran at 48 kHz. It now gets `NULL`, and `coppa_last_error()` reads `coppa_engine_new_with: sample_rate 44100 is not supported: coppa runs at 48000 Hz (pass 0 or 48000)`.
@@ -925,9 +925,12 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
 
 ## COP-277 C library packaging
 
-- **C library packaging covers Linux only (COP-277, 2026-12-24).**
+- **C library packaging covers Linux, plus iOS and Android as mobile
+  libraries (COP-277, 2026-12-24; COP-171, 2026-12-27).**
   `tools/ffi/install.sh` and the `coppa-dev-<version>-<target>.tar.gz`
-  archives cover x86-64, aarch64 and armv7 Linux. What is not covered:
+  archives cover x86-64, aarch64 and armv7 Linux. The iOS and Android
+  libraries and their gaps are in "COP-171 mobile libraries" below. What is
+  not covered:
   - There is no macOS or Windows install path and no macOS or Windows
     developer archive. The script exits 2 on any system other than Linux.
   - The aarch64 and armv7 libraries run only under qemu-user in the release
@@ -945,6 +948,36 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   - The Python binding is not tested against an installed library. Its
     `ctypes.util.find_library` fallback is untested.
   See `docs/DECISIONS/2026-12-24-c-library-install-and-developer-archives.md`.
+
+## COP-171 mobile libraries
+
+- **The release builds the iOS and Android libraries, but no sample host or
+  phone has run them yet (COP-171, 2026-12-27).** Each release carries
+  `coppa-ffi-<version>-ios.xcframework.zip` (static, arm64 device and arm64
+  simulator, iOS 15.0) and `coppa-ffi-<version>-android.aar` (shared,
+  arm64-v8a and x86_64, API 24, 16 KB pages). `tools/ffi/mobile.py` checks
+  their architecture, platform, minimum OS, SONAME, page alignment, linked
+  libraries and exports. What is not done yet:
+  - The Kotlin sample (`bindings/kotlin-sample/lib`) runs its link exercise,
+    `ModemPump` and the 2 KB audio-deadline bench on a desktop JVM only, and
+    ci.yml runs its tests (not the bench) on every pull request. Its Android
+    app, the Swift sample (`bindings/swift-sample`) and the CI jobs that would
+    run them on an Android emulator and an iOS simulator are not in the
+    repository yet.
+  - The Kotlin sample's Gradle build pins its plugin and JNA by version, not
+    by checksum, and there is no Gradle wrapper (clean-room policy decision
+    5). `tools/ffi/install-gradle.sh` pins Gradle itself by sha256.
+  - No phone has run the libraries (COP-340).
+  - The XCFramework has no x86_64 simulator slice and no macOS slice; the
+    AAR has no 32-bit ABIs and no Prefab package for NDK C/C++ builds.
+  - At speed levels 1-4, `coppa_next_frame` returns a frame only after 20 ms
+    more audio follows it (measured in the COP-171 plan phase). `coppa.h`
+    does not say so.
+  - `coppa_link_process` took up to 12.5 ms per call from C on a desktop
+    Ryzen 9 5950X (COP-171 plan phase). An app that calls it from a 20 ms
+    audio callback on a phone has little margin; call it from a worker
+    thread instead.
+  See `docs/DECISIONS/2026-12-27-mobile-libraries-and-sample-hosts.md`.
 
 ## COP-311 push short-circuit
 

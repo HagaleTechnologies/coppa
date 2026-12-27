@@ -12,6 +12,9 @@ Not on crates.io. Depend on it from git; see the
 API docs: `cargo doc -p coppa-ffi --open`.
 C and C++ programs on Linux can install the library with `tools/ffi/install.sh` (SONAME `libcoppa_ffi.so.1`, `coppa.pc` for pkg-config) or download a `coppa-dev-<version>-<target>.tar.gz` developer archive from a release; see
 [Use the C library from C or C++](https://github.com/HagaleTechnologies/coppa/blob/main/docs/tutorials/embedding.md#use-the-c-library-from-c-or-c).
+iOS and Android apps can take the same library from a release as `coppa-ffi-<version>-ios.xcframework.zip` or `coppa-ffi-<version>-android.aar`; see
+[Use the library on iOS and Android](https://github.com/HagaleTechnologies/coppa/blob/main/docs/tutorials/embedding.md#use-the-library-on-ios-and-android).
+The Kotlin sample in [`bindings/kotlin-sample`](https://github.com/HagaleTechnologies/coppa/tree/main/bindings/kotlin-sample) shows a JNA binding and keeps coppa off the audio thread.
 
 ## Versions
 
