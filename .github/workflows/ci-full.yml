@@ -336,9 +336,11 @@ jobs:
   # COPPA_* constant fails unless COPPA_ABI_VERSION_MAJOR went up. Tool, fetch and build
   # failures fail the job; nothing here passes by skipping. Linux x86_64 only.
   ffi-abi:
+    name: C ABI compatibility
+    # name: stays the first key here: tools/tests/test_check_ffi_abi.py pins the job header
+    # and its name line together. The COP-311 gate keys follow it.
     needs: probe-prior-ci
     if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
-    name: C ABI compatibility
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
