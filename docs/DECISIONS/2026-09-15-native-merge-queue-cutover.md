@@ -65,6 +65,17 @@ being a genuine live-fire test doesn't mean post-merge CI/Semgrep-on-main ran au
 for it — don't read this PR's own merge as verifying that. Provisioning a real-user PAT is a
 follow-up, not blocking this cutover.
 
+Update 2026-12-27 (COP-311): the gap described above no longer exists. The
+queue's merges are performed by `github-merge-queue[bot]`, not this
+repository's `GITHUB_TOKEN`, so `push: main` does fire for every
+queue-merged commit — all 241 `ci-full.yml` push runs since 2026-09-23
+carry that actor, each with a successful `merge_group` run on the same
+head SHA (research, 2026-12-26). Because the push run therefore repeated
+the queue run's tests on an identical SHA, COP-311 short-circuits it: a
+push whose SHA already has a successful `CI` check-run from its
+merge-queue run finishes in one lookup job, and everything else runs in
+full. See [the push short-circuit](../testing/full-ci.md#push-short-circuit).
+
 ## This PR: live-fire verification
 
 This PR is the first real merge-group completion against the native `merge_queue` rule and

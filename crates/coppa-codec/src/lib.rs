@@ -102,3 +102,7 @@ mod qam_oracle_tol;
 
 pub use bpsk::BpskModem;
 pub use traits::{ConstellationMapper, Modem};
+
+#[cfg(feature = "_fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;

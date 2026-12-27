@@ -338,7 +338,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:904fee87bf54c08c38d8604aacea4ac0c0d721e1af546335b4b54e00dd780aba",
+      "hash": "sha256:4b8ae8685196d0be9555f5801002238ab453e331c6fe1532cf34a15df0c1c73c",
       "id": "cli-output",
       "kind": "gotcha",
       "links": [],
@@ -581,7 +581,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:997e1b8e190ef4dfb5216ebcd3008500596532dfe5e07a392975014169d0090f",
+      "hash": "sha256:c302eaddd3de874a4bcb411ae06d3c239523a2b6b79625956f24d23bcf6488f5",
       "id": "full-ci-tests",
       "kind": "gotcha",
       "links": [
@@ -599,8 +599,8 @@
       ],
       "status": "current",
       "title": "What keeps full CI coverage intact when splitting optimized tests?",
-      "verified_commit": "9498632",
-      "verified_date": "2026-11-24",
+      "verified_commit": "ee3c515",
+      "verified_date": "2026-12-27",
       "visibility": "public"
     },
     {
@@ -743,7 +743,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa \u2014 what is this and where do things live?",
+      "title": "Coppa — what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"

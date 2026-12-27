@@ -211,6 +211,20 @@ fn decode(bytes: &[u8]) -> Option<Vec<u8>> {
     restore(&h, &payload)
 }
 
+#[cfg(feature = "_fuzzing")]
+pub(crate) fn fuzz_encode(frame: &[u8], max: bool) -> Option<Vec<u8>> {
+    encode(frame, max).ok()
+}
+#[cfg(feature = "_fuzzing")]
+pub(crate) fn fuzz_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+    decode(bytes)
+}
+#[cfg(feature = "_fuzzing")]
+pub(crate) fn fuzz_frames(bits: &[u8]) -> Vec<Vec<u8>> {
+    let mut slicer = Slicer::default();
+    bits.iter().flat_map(|&b| slicer.bit(b & 1)).collect()
+}
+
 /// Encode FCS-free AX.25 as maximum-FEC IL2P, returning mono 48 kHz audio.
 ///
 /// # Errors

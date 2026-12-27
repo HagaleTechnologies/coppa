@@ -45,6 +45,67 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 }}
 
 jobs:
+  # COP-311: every queue-merged commit is validated three times -- on the PR head, on the
+  # merge-queue commit (merge_group), and again on push to main -- but the queue
+  # fast-forwards main onto the exact commit its merge_group run already tested, so the
+  # push run re-tests an identical SHA. This probe is the one cheap job a proven push
+  # runs: it asks the Checks API whether a completed, successful "CI" check-run from the
+  # github-actions app already exists on github.sha from a DIFFERENT run (the
+  # details_url self-exclusion below keeps this run's own check-run, and a re-run of it,
+  # from counting, and keeps the hagale-agent "CI" a dispatch posts on a PR head out
+  # too), and every gated job below skips only when it says so. It fails open: a direct
+  # or admin push, an API error, a malformed page, or any not-yet-successful check
+  # leaves already_proven=false and the full gated tier runs exactly as before.
+  # merge_group and workflow_dispatch runs skip this job entirely (it is push-only);
+  # their job set is otherwise unchanged.
+  probe-prior-ci:
+    name: Probe for a prior successful CI on this SHA
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Job-level permissions replace the workflow-level contents: read; this job does no
+      # checkout and needs only the Checks API read.
+      checks: read
+    outputs:
+      already_proven: ${{ steps.probe.outputs.already_proven }}
+      proof_url: ${{ steps.probe.outputs.proof_url }}
+    steps:
+      - name: Look up a prior successful CI check-run on this SHA
+        id: probe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # COP-311: fail open. proven stays false through every error path below (a gh
+          # failure, a page without check_runs, a jq failure), so the worst outcome of a
+          # broken lookup is a full gated run, never a wrongly skipped one.
+          proven=false
+          proof=""
+          # --paginate + a separate jq -s for the same multi-page reason create-ci-check
+          # documents below (gh's --jq runs once per page; only jq's own slurp combines).
+          if raw=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs" 2>/dev/null) \
+            && hits=$(jq -se --arg run "/actions/runs/$RUN_ID/" '
+                if all(.[]; (.check_runs | type) == "array") then
+                  [.[].check_runs[]
+                   | select(.name == "CI" and .app.slug == "github-actions"
+                            and .status == "completed" and .conclusion == "success"
+                            and ((.details_url // "") | contains($run) | not))
+                   | .details_url]
+                else error("no check_runs in response") end' <<<"$raw" 2>/dev/null) \
+            && n=$(jq 'length' <<<"$hits" 2>/dev/null) \
+            && [ "$n" -gt 0 ] 2>/dev/null; then
+            proven=true
+            proof=$(jq -r '.[0] // empty' <<<"$hits" 2>/dev/null)
+          fi
+          echo "already_proven=$proven" >> "$GITHUB_OUTPUT"
+          if [ -n "$proof" ]; then
+            echo "proof_url=$proof" >> "$GITHUB_OUTPUT"
+          fi
+          echo "already_proven=$proven proof_url=${proof:-none} sha=$HEAD_SHA"
+
   # A workflow_dispatch run's own native check-runs always attach to the DISPATCHED REF's tip
   # (the default branch), never to an arbitrary head_sha input passed alongside it. Branch
   # protection needs a check literally named "CI" on the PR's OWN head commit, so this job (and
@@ -118,6 +179,12 @@ jobs:
           echo "check_run_id=$check_id" >> "$GITHUB_OUTPUT"
 
   test-full:
+    # COP-311: skipped entirely when probe-prior-ci proves this push SHA already passed
+    # (its merge-queue run). The !cancelled() status function is mandatory: a skipped
+    # probe (every merge_group and workflow_dispatch run) would otherwise skip this job
+    # too. The same two keys gate the nine job definitions below.
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Full test suite (${{ matrix.group }})
     timeout-minutes: 25
     strategy:
@@ -146,6 +213,8 @@ jobs:
       - run: bash tools/ci/run-full-tests.sh ${{ matrix.group }}
 
   bench-fuzz:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Bench & Fuzz Compilation
     runs-on: ubuntu-latest
     steps:
@@ -163,7 +232,39 @@ jobs:
       - name: Check fuzz targets compile
         run: cd fuzz && cargo check
 
+  # COP-310: every fuzz target runs a fixed seed and run count over its committed seeds
+  # (fuzz/seeds/), so a parser regression fails here and leaves its input as an artifact.
+  # Open-ended fuzzing is fuzz-deep.yml (workflow_dispatch only). Budget and measurements:
+  # docs/testing/full-ci.md, "COP-310 fuzz smoke".
+  fuzz-smoke:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.head_sha || github.sha) || github.sha }}
+      # Restore first, so the checksum-verified cargo-fuzz installed next is what runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz -> target
+          key: fuzz-smoke-nightly-2026-12-20
+          cache-bin: "false"
+      - name: Install nightly-2026-12-20 and cargo-fuzz 0.13.2 (pinned and checksum-verified)
+        run: bash tools/ci/run-fuzz.sh install
+      - name: Run every fuzz target (fixed seed and run count)
+        run: bash tools/ci/run-fuzz.sh smoke
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: ${{ runner.temp }}/fuzz-artifacts
+          if-no-files-found: warn
+
   clippy:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Clippy
     runs-on: ubuntu-latest
     steps:
@@ -180,10 +281,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy KISS TNC without audio backend
         run: cargo clippy -p coppa-daemon --features kiss-tnc -- -D warnings
+      - name: Clippy coppa-codec fuzzing seam
+        run: cargo clippy -p coppa-codec --features _fuzzing -- -D warnings
+
       - name: Clippy coppa-bench black-box harness
         run: cargo clippy -p coppa-bench --features cpal-backend --all-targets -- -D warnings
 
   msrv:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: MSRV Check
     runs-on: ubuntu-latest
     steps:
@@ -201,6 +307,8 @@ jobs:
       - run: cargo +1.85.0 check --workspace
 
   deny:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Supply-chain check (cargo-deny)
     runs-on: ubuntu-latest
     steps:
@@ -215,6 +323,8 @@ jobs:
   # revision's own changes. On a push to main the merge base is HEAD and there
   # is nothing to compare; the job still has to succeed for the `ci` fan-in.
   semver:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Semver check (cargo-semver-checks)
     runs-on: ubuntu-latest
     steps:
@@ -260,6 +370,10 @@ jobs:
   # failures fail the job; nothing here passes by skipping. Linux x86_64 only.
   ffi-abi:
     name: C ABI compatibility
+    # name: stays the first key here: tools/tests/test_check_ffi_abi.py pins the job header
+    # and its name line together. The COP-311 gate keys follow it.
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -310,6 +424,8 @@ jobs:
           if-no-files-found: warn
 
   audit:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Security Audit
     runs-on: ubuntu-latest
     permissions:
@@ -344,6 +460,8 @@ jobs:
   # comparison tool itself (sunto's wiki-lint) is fetched fresh via the token, not read from the
   # PR's own tree, so SUNTO_RO_TOKEN never shares a job with any PR-controlled command.
   wiki-lint:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Wiki lint
     runs-on: ubuntu-latest
     steps:
@@ -358,6 +476,8 @@ jobs:
         run: python3 /tmp/sunto/bin/wiki-lint wiki/
 
   checks-queue-watchdog:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     # Q-0068: the app key lives in the main-only codex-review environment. Only the
     # workflow_dispatch run (dispatched at main) reads it; merge_group/push runs declare no
     # environment (an empty name is none), since a merge_group ref would be rejected.
@@ -451,7 +571,7 @@ jobs:
             wait_for_all "Create CI check-run on the reviewed SHA"
           fi
           SECONDS=0
-          wait_for_all "Full test suite (workspace)" "Full test suite (daemon-unit)" "Full test suite (daemon-integration)" "Full test suite (no-audio)" "Bench & Fuzz Compilation" Clippy "MSRV Check" "Supply-chain check (cargo-deny)" "Semver check (cargo-semver-checks)" "C ABI compatibility" "Security Audit" "Wiki lint"
+          wait_for_all "Full test suite (workspace)" "Full test suite (daemon-unit)" "Full test suite (daemon-integration)" "Full test suite (no-audio)" "Bench & Fuzz Compilation" "Fuzz smoke" Clippy "MSRV Check" "Supply-chain check (cargo-deny)" "Semver check (cargo-semver-checks)" "C ABI compatibility" "Security Audit" "Wiki lint"
 
       - name: Mint a hagale-agent installation token for the CI check-run
         id: app-token
@@ -527,8 +647,10 @@ jobs:
     needs:
       [
         create-ci-check,
+        probe-prior-ci,
         test-full,
         bench-fuzz,
+        fuzz-smoke,
         clippy,
         msrv,
         deny,
@@ -556,8 +678,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ inputs.head_sha || github.sha }}
+          ALREADY_PROVEN: ${{ needs.probe-prior-ci.outputs.already_proven }}
+          PROOF_URL: ${{ needs.probe-prior-ci.outputs.proof_url }}
           TEST_FULL: ${{ needs.test-full.result }}
           BENCH_FUZZ: ${{ needs.bench-fuzz.result }}
+          FUZZ_SMOKE: ${{ needs.fuzz-smoke.result }}
           CLIPPY: ${{ needs.clippy.result }}
           MSRV: ${{ needs.msrv.result }}
           DENY: ${{ needs.deny.result }}
@@ -567,7 +692,7 @@ jobs:
           WIKI_LINT: ${{ needs.wiki-lint.result }}
           CHECKS_QUEUE_WATCHDOG: ${{ needs.checks-queue-watchdog.result }}
         run: |
-          echo "test-full=$TEST_FULL bench-fuzz=$BENCH_FUZZ clippy=$CLIPPY msrv=$MSRV deny=$DENY semver=$SEMVER ffi-abi=$FFI_ABI audit=$AUDIT wiki-lint=$WIKI_LINT checks-queue-watchdog=$CHECKS_QUEUE_WATCHDOG"
+          echo "test-full=$TEST_FULL bench-fuzz=$BENCH_FUZZ fuzz-smoke=$FUZZ_SMOKE clippy=$CLIPPY msrv=$MSRV deny=$DENY semver=$SEMVER ffi-abi=$FFI_ABI audit=$AUDIT wiki-lint=$WIKI_LINT checks-queue-watchdog=$CHECKS_QUEUE_WATCHDOG"
           # create-ci-check legitimately reports "skipped" on every event but workflow_dispatch
           # (its own `if:` only runs for workflow_dispatch) -- excluded from the generic loop
           # below via an explicit re-check instead, so a real create-ci-check FAILURE (which is
@@ -576,7 +701,26 @@ jobs:
             echo "outcome=failure" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          for r in "$TEST_FULL" "$BENCH_FUZZ" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
+          # COP-311: on a push to main whose SHA already carries a completed, successful
+          # "CI" check-run from the github-actions app of a different run (its merge-queue
+          # run; the queue fast-forwards main onto the exact commit it tested), every gated
+          # job above was skipped as already proven and this fan-in is the only job left.
+          # Accept exactly that skipped-or-success set, skip the fast-tier wait (the
+          # merge-group run's own CI success already cross-checked the fast tier on this
+          # same SHA), and report the required check successful without a re-test.
+          if [ "$ALREADY_PROVEN" = "true" ]; then
+            for g in "$TEST_FULL" "$BENCH_FUZZ" "$FUZZ_SMOKE" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
+              if [ "$g" != skipped ] && [ "$g" != success ]; then
+                echo "::error::already-proven push short-circuit refused: gated job result '$g' is neither skipped nor success"
+                echo "outcome=failure" >> "$GITHUB_OUTPUT"
+                exit 1
+              fi
+            done
+            echo "COP-311: $HEAD_SHA was already proven by a successful CI check-run from ${PROOF_URL:-an earlier run} -- reporting success without re-running the gated tier or waiting on the fast tier."
+            echo "outcome=success" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          for r in "$TEST_FULL" "$BENCH_FUZZ" "$FUZZ_SMOKE" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
             if [ "$r" != success ]; then
               echo "outcome=failure" >> "$GITHUB_OUTPUT"
               exit 1
