@@ -62,6 +62,15 @@ fuzz_target!(|data: &[u8]| {
     if let Some(out) = codec::fx25_decode(&block, index) {
         assert!(out.len() <= block.len());
     }
+    // Arbitrary received block: the AFSK receiver decodes whatever data + parity
+    // bytes follow a matched tag, so also decode the raw input, zero-padded or
+    // cut to this profile's block length. Unlike the codeword above, it can
+    // carry more errors than the code corrects.
+    let mut raw = rest.to_vec();
+    raw.resize(block.len(), 0);
+    if let Some(out) = codec::fx25_decode(&raw, index) {
+        assert!(out.len() <= raw.len());
+    }
     if let Some(mut packet) = codec::il2p_encode(payload, control & 0x80 != 0) {
         let n = packet.len() - 4;
         for (i, &x) in flips.iter().enumerate() {

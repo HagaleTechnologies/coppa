@@ -29,7 +29,7 @@ smoke_runs() {
     fuzz_decompress) echo 100000 ;;
     fuzz_ofdm_header) echo 50000 ;;
     fuzz_agw|fuzz_host_ports) echo 20000 ;;
-    fuzz_ax25_link) echo 10000 ;;
+    fuzz_ax25_link) echo 5000 ;;
     *) return 1 ;;
   esac
 }

@@ -290,4 +290,6 @@ Local COP-310 verification on 2026-12-27: `install` reported `channel-rust-night
 
 After reducing the committed corpus to one seed per target, the same injected MAC fault still failed on the first run: `fuzz_mac_stack seconds=0 exit=77`, runner exit 1, crash input `AwU=` and `fuzz.log`. The guard was restored afterward.
 
+PR #367 review: `fuzz_ax25_link` now also decodes the raw input as an FX.25 block, so the decoder sees blocks it cannot correct. That doubled its cost per run, so its smoke count went from 10,000 to 5,000 runs. Measured locally on 2026-12-27 with the CI build flags (`-O -a`) on a loaded host: the old target took 24 s for 10,000 runs (coverage 956), and the new one took 25 s for 5,000 runs (coverage 1,157).
+
 The implementation checks passed locally: `cargo build --all-targets`; `cargo test --test full_ci_contract` (36 passed); `cargo run --example write_fuzz_seeds -- --check`; `cd fuzz && cargo check && cargo check --locked`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo clippy -p coppa-codec --features _fuzzing -- -D warnings`; `cargo fmt --all -- --check`; and `cargo test --workspace`. The hosted `Fuzz smoke` duration will be available after the branch's gated CI run.
