@@ -13,7 +13,67 @@ on:
   # at merge time; PRs get Semgrep once, at merge-queue entry, not on every commit.
 
 jobs:
+  # COP-311: the queue fast-forwards main onto the exact commit its merge_group run
+  # scanned, so the push run re-scans an identical SHA. This probe (the same shape
+  # ci-full.yml's probe-prior-ci uses, keyed on this workflow's own check name
+  # "semgrep/ci") is the one cheap job a proven push runs. It fails open: a direct or
+  # admin push, an API error, a malformed page, a scan still running or failed on this
+  # SHA, or a check from any other app leaves already_proven=false and the scan below
+  # runs exactly as before. merge_group and workflow_dispatch runs skip this job
+  # entirely; their behavior is unchanged.
+  probe-prior-semgrep:
+    name: Probe for a prior successful semgrep/ci on this SHA
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # This job does no checkout and needs only the Checks API read.
+      checks: read
+    outputs:
+      already_proven: ${{ steps.probe.outputs.already_proven }}
+      proof_url: ${{ steps.probe.outputs.proof_url }}
+    steps:
+      - name: Look up a prior successful semgrep/ci check-run on this SHA
+        id: probe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # COP-311: fail open. proven stays false through every error path below (a gh
+          # failure, a page without check_runs, a jq failure), so the worst outcome of a
+          # broken lookup is a full scan, never a wrongly skipped one.
+          # --paginate + a separate jq -s: gh's --jq runs once per page; only jq's own
+          # slurp combines pages before filtering.
+          proven=false
+          proof=""
+          if raw=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs" 2>/dev/null) \
+            && hits=$(jq -se --arg run "/actions/runs/$RUN_ID/" '
+                if all(.[]; (.check_runs | type) == "array") then
+                  [.[].check_runs[]
+                   | select(.name == "semgrep/ci" and .app.slug == "github-actions"
+                            and .status == "completed" and .conclusion == "success"
+                            and ((.details_url // "") | contains($run) | not))
+                   | .details_url]
+                else error("no check_runs in response") end' <<<"$raw" 2>/dev/null) \
+            && n=$(jq 'length' <<<"$hits" 2>/dev/null) \
+            && [ "$n" -gt 0 ] 2>/dev/null; then
+            proven=true
+            proof=$(jq -r '.[0] // empty' <<<"$hits" 2>/dev/null)
+          fi
+          echo "already_proven=$proven" >> "$GITHUB_OUTPUT"
+          if [ -n "$proof" ]; then
+            echo "proof_url=$proof" >> "$GITHUB_OUTPUT"
+          fi
+          echo "already_proven=$proven proof_url=${proof:-none} sha=$HEAD_SHA"
+
   semgrep:
+    # COP-311: skipped when probe-prior-semgrep proves this push SHA was already scanned
+    # by its merge-queue run. The !cancelled() status function keeps a skipped probe (a
+    # merge_group or workflow_dispatch run) from skipping the scan too.
+    needs: probe-prior-semgrep
+    if: ${{ !cancelled() && needs.probe-prior-semgrep.outputs.already_proven != 'true' }}
     name: semgrep/ci
     runs-on: ubuntu-latest
     permissions:
