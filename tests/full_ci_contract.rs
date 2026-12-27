@@ -1000,7 +1000,13 @@ fn fan_in_proven(overrides: &[(&str, &str)]) -> FanIn {
 #[test]
 fn probe_proves_a_sha_with_a_prior_successful_ci_from_another_run() {
     const PROOF: &str = "https://github.com/test/repo/actions/runs/42/job/1";
-    let single = page(&proof_row("CI", "github-actions", "completed", "success", PROOF));
+    let single = page(&proof_row(
+        "CI",
+        "github-actions",
+        "completed",
+        "success",
+        PROOF,
+    ));
     let (out, output) = probe(&single, 0);
     assert!(
         out.status.success(),
@@ -1019,7 +1025,13 @@ fn probe_proves_a_sha_with_a_prior_successful_ci_from_another_run() {
             "success",
             "https://github.com/test/repo/actions/runs/7/job/1"
         )),
-        page(&proof_row("CI", "github-actions", "completed", "success", PROOF))
+        page(&proof_row(
+            "CI",
+            "github-actions",
+            "completed",
+            "success",
+            PROOF
+        ))
     );
     let (out, output) = probe(&two, 0);
     assert!(
@@ -1159,9 +1171,7 @@ fn gated_jobs_skip_only_when_the_push_sha_is_already_proven() {
     }
     let ci = job_body(WORKFLOW, "ci");
     assert!(ci.contains("probe-prior-ci"), "{ci}");
-    assert!(WORKFLOW.contains(
-        "ALREADY_PROVEN: ${{ needs.probe-prior-ci.outputs.already_proven }}"
-    ));
+    assert!(WORKFLOW.contains("ALREADY_PROVEN: ${{ needs.probe-prior-ci.outputs.already_proven }}"));
     assert!(
         WORKFLOW.contains("PROOF_URL: ${{ needs.probe-prior-ci.outputs.proof_url }}"),
         "{WORKFLOW}"
