@@ -591,8 +591,10 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
   the IL2P figures above are the codec's own limits.
 - PTT stays keyed for at most 30 s per frame, the PTT tail included. A frame still playing
   at 30 s is cut with
-  `TNC key-down reached the 30 s limit; rest of frame dropped, PTT released` at ERROR, and
-  one that finishes playing at the deadline releases PTT at the deadline.
+  `TNC key-down reached the 30 s limit; rest of frame dropped` at ERROR and a PTT release
+  attempted at the deadline, and one that finishes playing at the deadline attempts the
+  release then. A refused release is logged at ERROR and retried every 5 ms; frames wait
+  until it is accepted (COP-319, see [TNC.md](TNC.md#ptt-failures)).
 - Direwolf 1.7 IL2P has Reed-Solomon FEC but no trailing CRC. Beyond-bound
   corruption is not always detectable. See [the interop record](testing/tnc-direwolf-il2p.md).
 - Every client gets each decoded frame, unless it falls more than 64 frames behind: then it
