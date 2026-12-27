@@ -54,7 +54,7 @@ the next ABI major.
 
 ## An ABI minor bump touches more than the constant
 
-COP-308 took the C ABI from 1.1 to 1.2. Each of these changed with it:
+COP-308 (1.1 to 1.2) and COP-309 (1.2 to 1.3) each changed all of these:
 
 - `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs` and its four test
   pins (two in `test_abi_version_matches_constants`, the `#define` line in

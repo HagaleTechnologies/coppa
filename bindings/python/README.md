@@ -24,7 +24,7 @@ search path. Set `COPPA_LIB` to the library's full path to choose one.
 ```python
 import coppa
 
-print(coppa.version(), coppa.abi_version())   # '0.20.0' (1, 2)
+print(coppa.version(), coppa.abi_version())   # '0.21.0' (1, 3)
 print(coppa.air_protocol_version(), coppa.host_api_version())  # 1 1
 
 link = coppa.Link("N0AAA")                    # profile=None, speed_level=0, turnaround_ms=0
@@ -44,7 +44,7 @@ coppa.CoppaError: [-7] coppa_link_send: link is not connected (state IDLE)
 `Link` methods: `listen(on=True)`, `connect(remote, now_ms)`, `send(data)`,
 `disconnect(now_ms)`, `process(now_ms, rx, tx_len=None)`, `recv(max_bytes=65536)`,
 `poll_event()`, `close()`, and the context-manager protocol. Properties:
-`state`, `pending_bytes` and `stats`.
+`state`, `pending_bytes`, `stats` and `channel_busy`.
 
 `stats` (COP-308) returns a `coppa.LinkStats`. Its `last_frame` is a
 `coppa.FrameSignal` (`snr_db`, `cfo_hz`, `speed_level`) for the last frame the
@@ -52,6 +52,39 @@ link decoded, or `None` until it decodes one. Its `frames_retransmitted` and
 `frames_failed` count since the session started and stay readable after it
 ends. A new link reads
 `LinkStats(last_frame=None, frames_retransmitted=0, frames_failed=0)`.
+
+## Waiting for a clear channel
+
+`Link(callsign, profile=None, speed_level=0, turnaround_ms=0, *, busy_wait_ms=0)`
+(COP-309). `channel_busy` is `True` while the link's detector hears another
+station in the receive audio you pass to `process`. It starts `False`, needs
+about 250 ms of disagreeing audio to change, and keeps its last reading while
+the link transmits or gets no receive samples. It works with the wait off.
+
+`busy_wait_ms` is off (`0`) by default: a CONNECT request keys at the first
+`process` call the turnaround allows, busy or not. A positive bound, an int up
+to 4294967295, holds the opening CONNECT request and its retries while the
+channel reads busy, and after a busy-to-clear reading until it has read clear
+for the turnaround plus 500 ms (1 s at the default turnaround), so
+`channel_busy` can be `False` while the call still waits. A channel that never
+read busy adds no delay. The bound counts from the `now_ms` you pass to
+`connect`:
+
+```python
+link = coppa.Link("N0AAA", busy_wait_ms=60_000)
+# ... after process() has heard another station:
+print(link.channel_busy)                       # True
+link.connect("N0BBB", now_ms=dial_ms)          # state stays CONNECTING; nothing keys
+# If the first request is still held at dial_ms + 60_000:
+event = link.poll_event()
+print(event.kind.name, event.remote, event.reason.name)  # DISCONNECTED N0BBB CHANNEL_BUSY
+```
+
+If a retry (after the first request keyed) is held when the bound runs out,
+the reason is `HANDSHAKE_FAILED`. Replies to the peer never wait. A value
+outside 0..4294967295 raises `ValueError`; a non-int (including `bool`)
+raises `TypeError`. What the detector misses is in `docs/OPERATING.md`
+("BUSY lines on the command port").
 
 ## Two processes over a socketpair
 
@@ -74,9 +107,10 @@ the listener prints the bytes it received.
   `close()` only after every other thread is done with the link.
 - **Profiles.** Both ends must use the same profile (OFDM band and compression).
 - **ABI.** Loading checks `coppa_abi_version()`. The binding needs ABI 1.x
-  with minor 2 or newer (COP-308 added `coppa_link_stats`). An ABI 1.0 or 1.1
-  library is refused with a readable error before any symbol it lacks is
-  looked up. A library built before COP-139 has no `coppa_abi_version` and is
+  with minor 3 or newer (COP-309 added `coppa_link_set_busy_wait` and
+  `coppa_link_channel_busy`; COP-308 added `coppa_link_stats`). An ABI 1.0,
+  1.1 or 1.2 library is refused with a readable error before any symbol it
+  lacks is looked up. A library built before COP-139 has no `coppa_abi_version` and is
   refused as too old.
 - **Versions.** `version()` is the crate semver, `air_protocol_version()` the
   on-air protocol (docs/SPEC.md §0.3), `host_api_version()` the host-API

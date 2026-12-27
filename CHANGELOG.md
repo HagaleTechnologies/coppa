@@ -14,6 +14,49 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+## Unreleased: 0.21.0
+
+- COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) can hold a call while another station is on the air. The
+  link feeds the receive audio it already gets to the same busy detector
+  coppad uses, so an app can read the channel state and opt into a bounded
+  wait before its CONNECT request keys. The wait is off by default; an app
+  that sets nothing keys as before. A positive bound holds the opening
+  CONNECT_REQ and its retries while the channel reads busy, and, after a
+  busy-to-clear reading, until it has read clear for the turnaround plus
+  500 ms (1 s at the default turnaround). A channel that never read busy adds
+  no delay. The bound counts from the dial time. If it runs out while the
+  first request is still held, the call ends with one `Disconnected` event
+  with reason `ChannelBusy` and nothing is keyed; if a retry is held when it
+  runs out, the reason is `HandshakeFailed`. Replies (CONNECT_ACK, CFM and
+  ACKs) never wait. The handshake timeout of a held first request starts when
+  it keys. The detector needs about 250 ms of disagreeing audio to change
+  state and keeps its last reading while the link transmits; its limits are
+  in `docs/OPERATING.md` ("Busy lines on the command port"). See ADR-011.
+- **Rust API, source-breaking for struct literals:** new `LinkConfig::busy_wait:
+  Duration` field (`LinkConfig::new` sets `Duration::ZERO`, off); code that
+  builds `LinkConfig` with a struct literal adds `busy_wait: Duration::ZERO`
+  to keep its current behaviour. New `Link::channel_busy()`,
+  `Link::set_busy_wait(Duration)` (applies to the next successful `connect`)
+  and `DisconnectReason::ChannelBusy` (the enum is non-exhaustive).
+- **C:** `coppa_link_set_busy_wait(link, bound_ms)` (a `uint32_t` in ms;
+  0 = off) and `coppa_link_channel_busy(link)` (1 busy, 0 clear, or a
+  negative error), plus `COPPA_LINK_REASON_CHANNEL_BUSY` (6).
+  `coppa_link_config_t` keeps its layout; ABI 1 freezes it, so the wait is a
+  setter.
+- **Python:** `coppa.Link(..., *, busy_wait_ms=0)` takes an int from 0 to
+  4294967295 (`ValueError` outside it, `TypeError` for a non-int), the
+  read-only `Link.channel_busy` bool, and `DisconnectReason.CHANNEL_BUSY`.
+  The binding now needs ABI 1.3 and refuses an ABI 1.2 library.
+- **Crate version:** 0.21.0. Minor bump over 0.20.0 for the `LinkConfig`
+  field above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged.
+- **C ABI version:** 1.2 to 1.3 (COP-309), compatible additions only: the two
+  functions and reason 6. No existing function, struct layout or constant
+  changed, so binaries built against 1.2 keep working, and a link reports
+  reason 6 only after the app sets a positive wait.
+
 ## Unreleased: 0.20.0
 
 - COP-329: coppad now refuses the WebSocket example token once printed in
