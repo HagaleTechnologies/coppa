@@ -695,7 +695,6 @@ stall scenario does (`docs/testing/bpq-session.md`).
   work. The Pi 4 kernel-time bar (at most 1% of one core) is unmeasured; it
   belongs to COP-283's in-repo efficiency command.
 
-<<<<<<< HEAD
 - **COP-288 idle AFSK receive path.** The AX.25 demodulator
   (`afsk::Demodulator`) now evaluates its 417-tap band-pass only at every
   fourth 48 kHz sample, folded on its symmetry, and runs the mixer, one
@@ -732,7 +731,7 @@ stall scenario does (`docs/testing/bpq-session.md`).
   (COP-289) and process polling (COP-292) are outside this bar, and on a Pi 4
   whose governor holds the lowest clock step `top` reads roughly three times
   these figures.
-=======
+
 - **COP-289 idle busy detector.** `SpectrumSensor` keeps up to 8 FFT plans and
   Hann windows, most recently used first, plus its buffer and scratch, behind a
   `Mutex`; `BusyGate` transforms each segment once instead of twice; and the
@@ -757,7 +756,6 @@ stall scenario does (`docs/testing/bpq-session.md`).
   to be two per segment. The per-bin `log10` is now most of the remaining
   cost. A busy gate holds about 40-110 KB and the WebSocket sensor about
   130 KB of cached plans and buffers (planning measurement).
->>>>>>> 032992692eb76e000f387422199ff30ee09f84f4
 
 - **Full-CI hosted verdict budget (COP-200).** Local optimized groups pass below 25 minutes, but three same-revision hosted workflow verdicts below 30 minutes remain unverified. Other required jobs, runner queue time and cold caches can affect the complete result. See [full-CI measurements](testing/full-ci.md).
 - **Fast-tier duration (COP-203).** ci.yml's platform and feature jobs take 40-63.5 minutes, mostly `cargo test --workspace --lib`. The required `CI` verdict waits for them, so it cannot arrive under 30 minutes. The fan-in waits up to 75 minutes. Cutting that wall time is not done. See [the fast-tier wait](testing/full-ci.md#fast-tier-wait).
