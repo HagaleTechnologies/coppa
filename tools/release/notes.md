@@ -20,7 +20,7 @@ on one link. Known gaps are listed in docs/LIMITATIONS.md.
 | Android library (AAR: arm64-v8a and x86_64, Android 7.0, API 24, or later) | `coppa-ffi-{version}-android.aar` |
 
 The first five archives hold `coppa` (the CLI) and `coppad` (the daemon). `coppad` is built with
-cpal-backend, websocket, serial-ptt, gpio-ptt, kiss-tnc, ardop and mdns; `coppa`
+cpal-backend, websocket, serial-ptt, gpio-ptt, kiss-tnc, ardop, mdns and tci; `coppa`
 with cpal-backend and kiss-tnc. GPIO PTT works on Linux only. The Linux binaries
 need `libasound.so.2` (package `libasound2`, or `libasound2t64` on newer
 distributions). They do not run on ARMv6 boards (Raspberry Pi 1, Zero, Zero W).

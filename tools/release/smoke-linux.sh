@@ -32,7 +32,7 @@ ALLOWED_NEEDED=(
   ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 ld-linux-armhf.so.3
 )
 CLI_FEATURES="features: cpal-backend,file-backend,kiss-tnc"
-DAEMON_FEATURES="features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,websocket"
+DAEMON_FEATURES="features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,tci,websocket"
 
 die() {
   echo "::error::$*" >&2

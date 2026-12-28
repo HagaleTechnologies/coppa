@@ -202,7 +202,7 @@ jobs:
       # COP-222: the two paired-audio fade regressions take tens of minutes in
       # a debug build on hosted runners and pushed this job past its cap.
       # ci-full's daemon-unit group runs them, optimized (--profile ci).
-      - run: cargo test --workspace --features cpal-backend,websocket,kiss-tnc,serial-ptt,gpio-ptt,ardop,mdns --lib -- --skip floor_connect::cop222_
+      - run: cargo test --workspace --features cpal-backend,websocket,kiss-tnc,serial-ptt,gpio-ptt,ardop,mdns,tci --lib -- --skip floor_connect::cop222_
       - run: cargo check --workspace --no-default-features
 
   fmt:
@@ -246,7 +246,7 @@ jobs:
       # in .github/workflows/release.yml (COP-47).
       - name: Release build of coppad with the release feature set (COP-85, Windows)
         if: runner.os == 'Windows'
-        run: cargo build --release -p coppa-daemon --features cpal-backend,websocket,kiss-tnc,ardop,mdns,serial-ptt,gpio-ptt
+        run: cargo build --release -p coppa-daemon --features cpal-backend,websocket,kiss-tnc,ardop,mdns,serial-ptt,gpio-ptt,tci
       - name: Serial PTT unit tests (COP-85, Windows)
         if: runner.os == 'Windows'
         run: cargo test -p coppa-radio --lib --features serial-ptt

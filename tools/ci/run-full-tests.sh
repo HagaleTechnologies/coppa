@@ -2,7 +2,7 @@
 # Keep target selection explicit: --all-targets also selects benchmarks.
 set -euo pipefail
 export RUST_TEST_THREADS=${RUST_TEST_THREADS:-2}
-features=cpal-backend,websocket,ardop,mdns,kiss-tnc
+features=cpal-backend,websocket,ardop,mdns,kiss-tnc,tci
 timed() {
   local label=$1 start=$SECONDS rc=0
   shift

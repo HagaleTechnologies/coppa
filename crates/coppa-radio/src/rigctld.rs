@@ -413,6 +413,9 @@ impl RadioControl for RigctldClient {
 }
 
 impl PttControl for RigctldClient {
+    fn query_frequency(&mut self) -> Result<u64> {
+        RigctldClient::query_frequency(self)
+    }
     fn set_ptt(&mut self, state: PttState) -> Result<()> {
         RadioControl::set_ptt(self, state)
     }
