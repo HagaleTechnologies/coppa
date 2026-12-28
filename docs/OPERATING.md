@@ -1133,7 +1133,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `waiting_for_clear_channel` | True while a transmission is held by `[station_id] busy_hold_ms` for a clear channel |
 | `buffer` | Host bytes not yet sent or acknowledged (the VARA `BUFFER` count) |
 | `speed_level` | Speed level our next frame is encoded at |
-| `speed_level_mode` | `auto` (the rate loop chooses) or `manual` (pinned by `set_speed_level`) |
+| `speed_level_mode` | `auto` (no manual speed-level pin) or `manual` (pinned by `set_speed_level`) |
 | `speed_levels` | Levels `set_speed_level` accepts on this engine (HF 1-8, VHF 1-9) |
 | `phy_mode` | `{"tx":..,"rx":..}`: the waveform of the last session frame keyed (`tx`) and of the last session frame a session handler accepted (`rx`), each `null`, `"floor"` or `"ofdm:<level>"`. Both are `null` before session activity and after the session ends. Frames for other stations, stale ACKs and replayed handshakes do not change `rx` (0.17.0) |
 | `mycall` | Callsign in force; absent when none |
@@ -1189,8 +1189,12 @@ without `level` is an error, so a typo cannot silently mean `auto`:
 ```
 
 `set_speed_level` pins the level every new frame uses, sessionless or in a
-session, until `{"level":"auto"}` or a restart. While pinned, the rate loop
-keeps measuring but does not change the level and does not probe. COP-68
+session, until `{"level":"auto"}` or a restart. Setting `level` to `auto`
+clears the pin and applies the current rate-loop level. Sessionless ARQ
+acknowledgments can feed rate recommendations to the loop.
+[Connected-session acknowledgments do not feed the rate loop](adr/010-cop38-session-arq.md#limits).
+While pinned, sessionless feedback can still update the rate loop. The pin
+blocks rate-loop level changes and new probes. COP-68
 fade-hold retransmissions still use the fade-hold level. `level` (push and
 `status`) is the peer's level as decoded; `speed_level` is ours. The
 `speed_level` push is sent whenever the level our next frame uses or the mode

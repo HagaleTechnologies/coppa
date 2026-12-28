@@ -2,7 +2,7 @@
 
 - [Coppa — what is this and where do things live?](pages/overview.md) — Coppa is an open-source OFDM digital modem for amateur radio written in Rust,
 - [How does coppa-dsp work and what does it expose?](pages/coppa-dsp.md) — `coppa-dsp` is the pure-DSP foundation of the workspace — no audio I/O, no async,
-- [How does coppa-engine orchestrate the modem pipeline?](pages/coppa-engine.md) — `coppa-engine` is a thin ~210-line wrapper (`CoppaCore`) around `CoppaTransceiver`,
+- [How does coppa-engine orchestrate the modem pipeline?](pages/coppa-engine.md) — `CoppaCore` configures `CoppaTransceiver` and exposes batch encode/decode and streaming receive APIs.
 - [How does coppa-protocol handle framing, FEC, and ARQ?](pages/coppa-protocol.md) — `coppa-protocol` contains the full protocol stack above the physical layer:
 - [Why is coppa a 12-crate Cargo workspace?](pages/adr-001-workspace-layout.md) — The codebase was restructured from a single crate into 12 crates under `crates/`
 - [Why does coppa use both convolutional and LDPC codes?](pages/adr-002-fec-strategy.md) — Two FEC families cover the range of channel conditions: rate-1/2 K=7

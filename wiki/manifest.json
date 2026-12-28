@@ -424,7 +424,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:4c31453d42593b0ec08787c286d2e3866711275e4c10a7d45912f7932f524bb9",
+      "hash": "sha256:30fdb616b5f1cb8d4d142d3eb4ca122dd631c419d44900f6b3aaa804592163b6",
       "id": "coppa-engine",
       "kind": "subsystem",
       "links": [
@@ -441,8 +441,8 @@
       ],
       "status": "current",
       "title": "How does coppa-engine orchestrate the modem pipeline?",
-      "verified_commit": "d04f6f3",
-      "verified_date": "2026-11-11",
+      "verified_commit": "2bac012",
+      "verified_date": "2026-12-28",
       "visibility": "public"
     },
     {

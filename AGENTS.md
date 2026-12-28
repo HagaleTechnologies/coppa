@@ -43,7 +43,7 @@ cargo bench --workspace
 ## Key Architecture
 
 - **CoppaTransceiver** (in `coppa-protocol`) composes CoppaModem + LDPC + constellation mappers + block interleaver. This is the main encode/decode pipeline.
-- **CoppaCore** (in `coppa-engine`) is a thin ~210-line wrapper around CoppaTransceiver.
+- **CoppaCore** (in `coppa-engine`) configures `CoppaTransceiver` and exposes batch encode/decode and streaming receive APIs.
 - **9 speed levels, 1-9** (COP-24 renumber: old 9→8, old 10→9; HF engines carry 1-8) replace old mcs_index/fec_rate/modulation config. All profiles unified at 48kHz sample rate. Text written before COP-24 (`docs/LIMITATIONS.md`, `BENCHMARKS.md`, ADR-002 to ADR-008) uses the old numbers; ADR-009 has the mapping.
 - FFI uses pointer-to-pointer semantics in `coppa_engine_destroy` to prevent double-free.
 
