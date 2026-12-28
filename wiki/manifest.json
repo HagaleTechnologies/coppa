@@ -961,7 +961,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:8e18578e3d6859eb46c4707a69cd6f9a7d75d01f662c3fa5c60bcd6088817125",
+      "hash": "sha256:2502ecf49d99203242f4f8fbcb1b90bc7c23132f6c03ba57f14c8657c6c4cbb5",
       "id": "tnc-direwolf-benchmark",
       "kind": "gotcha",
       "links": [
@@ -980,8 +980,8 @@
       ],
       "status": "current",
       "title": "What will bite you when measuring coppa's TNC against Direwolf?",
-      "verified_commit": "0ca254e",
-      "verified_date": "2026-11-09",
+      "verified_commit": "eb48839",
+      "verified_date": "2026-12-28",
       "visibility": "public"
     },
     {
