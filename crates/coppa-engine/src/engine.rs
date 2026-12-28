@@ -91,9 +91,9 @@ pub struct StreamFrame {
     /// receiver was last built. Construction, `reconfigure`, `set_ofdm_band`,
     /// `set_cp_profile`, and a `set_speed_level` that rebuilds (see its doc) each
     /// build a fresh receiver and restart the count at 0. A `set_speed_level`
-    /// that stays on the same OFDM profile keeps the receiver and its count. A
-    /// chunk that squelch drops never reaches the receiver, so its samples are
-    /// not counted.
+    /// keeps the receiver and its count only when it stays on the same OFDM
+    /// profile and both engine halves are resident. A chunk that squelch drops
+    /// never reaches the receiver, so its samples are not counted.
     pub frame_start: u64,
     /// Speed level (1-9) the transmitting station encoded this frame at, from the
     /// decoded protected header (`DecodedFrame::header.speed_level`). Added for
@@ -1453,8 +1453,8 @@ mod tests {
         let mut mapped: Vec<(Vec<u8>, u64)> = Vec::new();
         for chunk in stream.chunks(960) {
             if !rebuilt && stream_pos >= rebuild_at {
-                // COP-287: a level change inside one profile no longer
-                // rebuilds, so rebuild through `reconfigure` directly.
+                // Both halves are resident here, so a level change inside
+                // one profile would keep the receiver. Rebuild directly.
                 core.reconfigure(core.config().clone());
                 rebuilt = true;
             }
@@ -1866,7 +1866,7 @@ mod tests {
 
     /// COP-287 (AC7): the floor detector keeps its history across a real
     /// rebuild, so the floor-stream move inside `reconfigure` stays covered
-    /// now that an in-profile level change no longer rebuilds.
+    /// when both halves are resident.
     #[test]
     fn floor_frame_survives_reconfigure() {
         use coppa_codec::floor::SAMPLE_RATE;

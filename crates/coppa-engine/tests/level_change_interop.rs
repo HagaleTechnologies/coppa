@@ -59,7 +59,10 @@ fn vhf_engines_decode_each_other_after_repeated_level_changes() {
     let mut b = CoppaCore::with_config(config(3, OfdmBand::Vhf));
     walk(&mut a, &[5, 1, 7]);
     walk(&mut b, &[9, 2]);
-    both_ways(&mut a, &mut b, "vhf");
+    both_ways(&mut a, &mut b, "vhf first");
+    walk(&mut a, &[9]);
+    walk(&mut b, &[5]);
+    both_ways(&mut a, &mut b, "vhf second");
 }
 
 #[test]
@@ -89,7 +92,12 @@ fn short_cp_engines_decode_each_other_after_repeated_level_changes() {
     walk(&mut b, &[2, 6]);
     assert_eq!(a.cp_mode(), CpMode::ShortCp);
     assert_eq!(b.cp_mode(), CpMode::ShortCp);
-    both_ways(&mut a, &mut b, "short cp");
+    both_ways(&mut a, &mut b, "short cp first");
+    walk(&mut a, &[4, 5]);
+    walk(&mut b, &[3]);
+    assert_eq!(a.cp_mode(), CpMode::ShortCp);
+    assert_eq!(b.cp_mode(), CpMode::ShortCp);
+    both_ways(&mut a, &mut b, "short cp second");
 }
 
 fn assert_same_samples(changed: &CoppaCore, fresh: &CoppaCore, payload: &[u8]) {

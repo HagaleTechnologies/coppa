@@ -93,11 +93,11 @@ fn config(level: u8, band: OfdmBand) -> EngineConfig {
 
 const CALLS: usize = 10;
 
-/// Print the mean of `CALLS` runs of `step(i)` after one warm-up run.
+/// Warm up with `step(0)`, then print the mean of `step(1)` through `step(CALLS)`.
 fn row(name: &str, mut step: impl FnMut(usize)) {
-    step(CALLS);
+    step(0);
     let (mut ms, mut events, mut bytes) = (0.0, 0, 0);
-    for i in 0..CALLS {
+    for i in 1..=CALLS {
         let ((), t, e, b) = measured(|| step(i));
         ms += t;
         events += e;
@@ -110,6 +110,19 @@ fn row(name: &str, mut step: impl FnMut(usize)) {
         events as f64 / n,
         bytes as f64 / n / 1024.0
     );
+}
+
+#[test]
+fn alternating_row_measures_only_transitions() {
+    let mut level = 4;
+    let mut calls = 0;
+    row("alternating levels", |i| {
+        let next = if i % 2 == 0 { 5 } else { 4 };
+        assert_ne!(level, next, "iteration {i} repeated the previous level");
+        level = next;
+        calls += 1;
+    });
+    assert_eq!(calls, CALLS + 1);
 }
 
 fn cold_child() {
