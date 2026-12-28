@@ -14,7 +14,7 @@ sources:
   - crates/coppa-daemon/src/web/index.html
   - crates/coppa-daemon/tests/dashboard_touch.rs
 verified:
-  commit: 4b84e10
+  commit: a79ebac
   date: 2026-12-28
 links:
   - coppa-protocol
@@ -72,7 +72,11 @@ request replies carry a generation number, so one begun before a reset
 changes nothing. `files_recovers_from_transfer_and_connection_errors` in
 `crates/coppa-daemon/tests/dashboard_touch.rs` pins this.
 
-The daemon echoes the request id on the originating client's offer (see
-[HOST-API](../../docs/HOST-API.md#files)). The page still matches by size
-and by name, as sent or as COP-280's rule renames it. Two clients offering
-files of the same name and size at once still look alike. `files_ignores_another_clients_offer_of_the_same_size` pins this.
+The page follows its own send by the `request_id` coppad echoes on the
+requesting client's `file_offer` push, for the offer and for a refusal after
+the `ack` (see [HOST-API](../../docs/HOST-API.md#files)). It never matches
+by name or size. `status.files` has no `request_id`, so a `status` that
+lists the page's offer before its push does not bind it. The push follows
+on the same socket, or the socket closes.
+`files_ignores_another_clients_offer_of_the_same_size` and
+`files_follows_its_own_offer_when_coppad_renames_it` pin this.
