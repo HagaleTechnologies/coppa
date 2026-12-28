@@ -2296,6 +2296,7 @@ fn startup_line_states_version_git_sha_and_features() {
         ("kiss-tnc", cfg!(feature = "kiss-tnc")),
         ("mdns", cfg!(feature = "mdns")),
         ("serial-ptt", cfg!(feature = "serial-ptt")),
+        ("tci", cfg!(feature = "tci")),
         ("websocket", cfg!(feature = "websocket")),
     ] {
         if on {

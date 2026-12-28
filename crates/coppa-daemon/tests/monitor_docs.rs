@@ -150,13 +150,10 @@ fn operating_guide_explains_the_monitor_tab() {
 #[test]
 fn limitations_and_changelog_record_the_monitor() {
     let limitations = read("docs/LIMITATIONS.md");
-    let heading = "\n## COP-275 channel monitor\n";
-    let at = limitations
-        .rfind(heading)
-        .expect("LIMITATIONS.md has a COP-275 channel monitor section");
+    let monitor = section(&limitations, "## COP-275 channel monitor");
     assert!(
-        !limitations[at + heading.len()..].contains("\n## "),
-        "the COP-275 channel monitor section is not the last section"
+        monitor.contains("Lossy delivery has no gap marker"),
+        "the COP-275 limitations section lacks its delivery limit"
     );
 
     let changelog = read("CHANGELOG.md");

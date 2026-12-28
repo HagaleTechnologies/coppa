@@ -44,6 +44,7 @@ pub enum PttActive {
     None,
     Vox,
     Rigctld,
+    Tci,
     Serial,
     Gpio,
     /// COP-52: CM108/CM119 HID GPIO PTT.
@@ -56,6 +57,7 @@ impl PttActive {
             PttActive::None => "none",
             PttActive::Vox => "vox",
             PttActive::Rigctld => "rigctld",
+            PttActive::Tci => "tci",
             PttActive::Serial => "serial",
             PttActive::Gpio => "gpio",
             PttActive::Cm108 => "cm108",
@@ -69,6 +71,7 @@ impl PttActive {
 pub struct PttStartup {
     pub configured: PttConfig,
     pub rigctld_address: String,
+    pub tci_address: String,
     pub active: PttActive,
     pub release: Result<(), String>,
     /// COP-52: `[radio] ptt_invert`, shown by [`PttStartup::method`] for the
@@ -83,12 +86,14 @@ impl PttStartup {
     pub fn new(
         configured: PttConfig,
         rigctld_address: &str,
+        tci_address: &str,
         backend_is_rigctld: bool,
         release: Result<(), String>,
         inverted: bool,
     ) -> Self {
         let active = match &configured {
             PttConfig::Rigctld if backend_is_rigctld => PttActive::Rigctld,
+            PttConfig::Tci => PttActive::Tci,
             PttConfig::None | PttConfig::Rigctld => PttActive::None,
             PttConfig::Vox => PttActive::Vox,
             PttConfig::Serial { .. } => PttActive::Serial,
@@ -98,6 +103,7 @@ impl PttStartup {
         Self {
             configured,
             rigctld_address: rigctld_address.to_string(),
+            tci_address: tci_address.to_string(),
             active,
             release,
             inverted,
@@ -121,6 +127,13 @@ impl PttStartup {
             PttConfig::None => "none".to_string(),
             PttConfig::Vox => "vox".to_string(),
             PttConfig::Rigctld => format!("rigctld {}", self.rigctld_address),
+            PttConfig::Tci => {
+                if self.tci_address.starts_with("ws://") {
+                    format!("tci {}", self.tci_address)
+                } else {
+                    format!("tci ws://{}", self.tci_address)
+                }
+            }
             PttConfig::Serial { port, line } => {
                 let line = match line {
                     PttSerialLine::Dtr => "dtr",
@@ -144,7 +157,11 @@ impl PttStartup {
     pub fn controls_a_line(&self) -> bool {
         matches!(
             self.active,
-            PttActive::Rigctld | PttActive::Serial | PttActive::Gpio | PttActive::Cm108
+            PttActive::Rigctld
+                | PttActive::Tci
+                | PttActive::Serial
+                | PttActive::Gpio
+                | PttActive::Cm108
         )
     }
 
@@ -235,6 +252,7 @@ mod tests {
         PttStartup {
             configured,
             rigctld_address: "127.0.0.1:4532".into(),
+            tci_address: String::new(),
             active,
             release,
             inverted: false,
@@ -268,13 +286,13 @@ mod tests {
 
     #[test]
     fn new_maps_an_unreachable_rigctld_to_no_active_backend() {
-        let fallback = PttStartup::new(PttConfig::Rigctld, "127.0.0.1:1", false, Ok(()), false);
+        let fallback = PttStartup::new(PttConfig::Rigctld, "127.0.0.1:1", "", false, Ok(()), false);
         assert_eq!(fallback.active, PttActive::None);
-        let connected = PttStartup::new(PttConfig::Rigctld, "127.0.0.1:1", true, Ok(()), false);
+        let connected = PttStartup::new(PttConfig::Rigctld, "127.0.0.1:1", "", true, Ok(()), false);
         assert_eq!(connected.active, PttActive::Rigctld);
-        let gpio = PttStartup::new(gpio_chardev(), "", false, Ok(()), false);
+        let gpio = PttStartup::new(gpio_chardev(), "", "", false, Ok(()), false);
         assert_eq!(gpio.active, PttActive::Gpio);
-        let cm108 = PttStartup::new(cm108_config(), "", false, Ok(()), true);
+        let cm108 = PttStartup::new(cm108_config(), "", "", false, Ok(()), true);
         assert_eq!(cm108.active, PttActive::Cm108);
         assert!(cm108.inverted);
     }
@@ -459,5 +477,39 @@ mod tests {
             assert!(!g.to_string().contains("PTT guardian started"), "{g}");
         }
         assert_eq!(Guardian::Running { pid: 42 }.to_string(), "running, pid 42");
+    }
+}
+
+#[cfg(test)]
+mod cop282_tci_tests {
+    use super::*;
+    #[test]
+    fn tci_ptt_reports_its_address_and_controls_a_line() {
+        let p = PttStartup::new(
+            PttConfig::Tci,
+            "",
+            "ws://127.0.0.1:40001",
+            false,
+            Ok(()),
+            false,
+        );
+        assert_eq!(p.method(), "tci ws://127.0.0.1:40001");
+        assert_eq!(p.active(), "tci");
+        assert!(p.controls_a_line());
+        assert_eq!(p.state(), "released");
+        assert!(p.problem().is_none());
+    }
+    #[test]
+    fn tci_ptt_has_no_guardian() {
+        let p = PttStartup::new(
+            PttConfig::Tci,
+            "",
+            "ws://127.0.0.1:40001",
+            false,
+            Ok(()),
+            false,
+        );
+        assert_eq!(p.guardian_not_started(true), Guardian::NotUsed);
+        assert_eq!(p.guardian_not_started(false), Guardian::NotUsed);
     }
 }

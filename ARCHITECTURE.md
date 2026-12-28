@@ -81,6 +81,7 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 
 #### Radio Control (`coppa-radio`)
 - **rigctld**: TCP client for hamlib CAT control (frequency, mode, PTT)
+- **TCI** (`tci`): one SDR WebSocket carries audio, PTT and frequency
 - **Serial PTT** (`serial-ptt`): DTR/RTS line control through the `serialport` crate
 - **GPIO PTT** (`gpio-ptt`): the GPIO character device (`/dev/gpiochipN`, via `gpiocdev`) for `gpio:<chip>:<line>`, and deprecated `/sys/class/gpio` writes for the old `gpio:<number>` form; real hardware access is Linux-only
 - **CM108 PTT** (no feature, `ptt_method = "cm108:<hidraw-path>[:<gpio>]"`): CM108/CM119 HID GPIO output reports written to a `/dev/hidraw` node with `std::fs`; real hardware access is Linux-only
@@ -288,9 +289,9 @@ Feature flags (`[features]` tables):
 |---|---|---|
 | `coppa-audio` | `cpal-backend`, `file-backend` | — |
 | `coppa-cli` | `file-backend` | `cpal-backend`, `kiss-tnc` |
-| `coppa-daemon` | none | `cpal-backend`, `websocket`, `kiss-tnc`, `serial-ptt`, `gpio-ptt`, `mdns` (implies `websocket`) |
+| `coppa-daemon` | none | `cpal-backend`, `websocket`, `kiss-tnc`, `serial-ptt`, `gpio-ptt`, `mdns`, `tci` (implies `websocket`) |
 | `coppa-host` | `vara-tcp` | `websocket`, `kiss-tnc` |
-| `coppa-radio` | none | `serial-ptt`, `gpio-ptt` |
+| `coppa-radio` | none | `serial-ptt`, `gpio-ptt`, `tci` |
 | `coppa-ml` | none (`default = []`) | — |
 
 The other crates declare no features. CI builds the full suite with `--features cpal-backend,websocket`. The `Cargo.toml` files win any conflict with these tables.

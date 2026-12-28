@@ -19,6 +19,7 @@
 - [What will bite you about the CP-switch negotiation handshake?](pages/cp-negotiation-gotchas.md) — Four things about `coppa_protocol::cp_negotiator` have each already cost real
 - [What will bite you about the cpal-backend feature flag?](pages/cpal-feature-gate.md) — The daemon (`coppad`) compiles and runs without the `cpal-backend` feature flag,
 - [What will bite you about LDPC at speed levels 9 and 10?](pages/ldpc-non-convergence.md) — The original gotcha this page described — levels 9/10 (64-QAM) failing to
+- [What will bite you when coppad uses a TCI radio link?](pages/tci-radio-link.md) — One WebSocket serves audio, PTT and frequency; reconnection must unkey first.
 - [What will bite you in the daemon's real-radio TX/RX path?](pages/phase4-field-readiness.md) — Phase 4 made the daemon field-ready: real serial (DTR/RTS) and Linux GPIO PTT,
 - [What will bite you about Watterson fading at speed level 4?](pages/watterson-level-4-gap.md) — Speed level 4 (QPSK 3/4 with sparse-pilot `hf_standard`/`hf_wide`/`hf_narrow`
 - [What will bite you about waveform compatibility with pre-Phase-1 code?](pages/waveform-wire-break.md) — The Phase 1 waveform is a hard wire-format break from all earlier coppa revisions.

@@ -1227,7 +1227,7 @@ esac
 FAKE_COPPAD = """#!/bin/sh
 if [ "$1" = --version ]; then echo 'coppad 0.11.0'; exit 0; fi
 echo 'INFO coppad: coppad - Coppa Daemon starting version="0.11.0" git_sha="0123456789ab" \
-features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,websocket'
+features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,tci,websocket'
 exit "$FAKE_COPPAD_STATUS"
 """
 

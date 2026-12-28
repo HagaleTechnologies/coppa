@@ -351,7 +351,7 @@ input_channel = 0 # zero-based
 output_channel = 0
 
 [radio]
-# "none" (default), "vox", "rigctld", or "serial:<port>:<dtr|rts>" /
+# "none" (default), "vox", "rigctld", "tci" (coppad only), or "serial:<port>:<dtr|rts>" /
 # "gpio:<pin>" (Linux only; requires coppad built with --features
 # serial-ptt / gpio-ptt respectively), or "cm108:<hidraw-path>[:<gpio>]"
 # (Linux only; no feature needed). An unrecognized value is a hard

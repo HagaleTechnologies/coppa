@@ -32,6 +32,8 @@ pub mod signals;
 #[cfg(feature = "websocket")]
 pub mod spectrum;
 pub mod startup_report;
+#[cfg(feature = "tci")]
+pub mod tci_audio;
 #[cfg(feature = "kiss-tnc")]
 pub mod tnc;
 pub mod tx_chunker;

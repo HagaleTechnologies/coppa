@@ -6,6 +6,9 @@
 //! Only `process_alive` and `send_signal` are Unix-only.
 #![allow(dead_code)]
 
+#[cfg(feature = "tci")]
+pub mod fake_tci;
+
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

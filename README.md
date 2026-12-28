@@ -31,6 +31,7 @@ follows the
 | iOS and Android libraries | Provided, not device-tested | Each release carries `coppa-ffi-<version>-ios.xcframework.zip` (arm64 device and simulator, iOS 15+) and `coppa-ffi-<version>-android.aar` (arm64-v8a and x86_64, API 24+); a Kotlin sample for the desktop JVM in [bindings/kotlin-sample](bindings/kotlin-sample/README.md); no phone measurement yet (COP-340); see [docs/tutorials/embedding.md](docs/tutorials/embedding.md#use-the-library-on-ios-and-android) |
 | Operating profiles | Implemented | 48 kHz OFDM profiles with runtime speed-level selection within the configured band |
 | Link adaptation | Implemented, limited calibration | Measurement-driven speed selection and ACK-driven RateLoop with ARQ enabled; no model inference; performance targets remain unmet, see [BENCHMARKS.md](BENCHMARKS.md) |
+| TCI SDR link | Implemented, feature-gated (`tci`), untested against a real station | One WebSocket carries receive and transmit audio, PTT and frequency |
 | Serial/GPIO PTT | Implemented, feature-gated | Daemon serial DTR/RTS uses `serial-ptt`; Linux GPIO (character device, `gpio:<chip>:<line>`; deprecated sysfs `gpio:<number>`) uses `gpio-ptt` |
 | CM108 PTT | Implemented, no feature flag | Daemon CM108/CM119 HID GPIO PTT (AIOC, Digirig Lite, DRA) through a Linux `/dev/hidraw` node (`ptt_method = "cm108:<hidraw-path>[:<gpio>]"`); tested only against a regular-file stand-in |
 | Release binaries | Provided, not hardware-verified | Linux x86-64/aarch64/armv7 (glibc 2.31+), Windows x86-64, macOS 11+ universal; see [Install](#install) |
@@ -70,7 +71,7 @@ validation yet (COP-20). Each archive holds both binaries, the licences,
 | Windows 10 or later, x86-64 | `coppa-0.13.0-x86_64-pc-windows-msvc.zip` |
 | macOS 11 or later, Apple silicon and Intel | `coppa-0.13.0-universal-apple-darwin.tar.gz` |
 
-`coppad` is built with `cpal-backend`, `websocket`, `serial-ptt`, `gpio-ptt`,
+`coppad` is built with `cpal-backend`, `websocket`, `serial-ptt`, `gpio-ptt`, `tci`,
 `kiss-tnc`, `ardop` and `mdns`; `coppa` with `cpal-backend` and `kiss-tnc`.
 GPIO PTT works on Linux only. The Linux binaries need `libasound.so.2`
 (package `libasound2`, or `libasound2t64` on newer distributions) and do not
@@ -213,7 +214,7 @@ Each crate has a README in `crates/<name>/`; to call the modem from your own Rus
 | `coppa-protocol` | OFDM transceiver, NR BG2 LDPC payload coding, framing, ARQ, compression and session management |
 | `coppa-channel` | Channel models for testing: AWGN, Watterson HF fading, SSB passband filter, frequency, timing and sample-clock offsets, sinusoidal fading |
 | `coppa-audio` | Audio backends: CPAL real-time I/O, WAV file read/write |
-| `coppa-radio` | Radio control: rigctld CAT, serial PTT (DTR/RTS, `serial-ptt` feature), GPIO PTT (Linux GPIO character device, plus deprecated sysfs, `gpio-ptt` feature), CM108 PTT (Linux hidraw, no feature) |
+| `coppa-radio` | Radio control: rigctld CAT, serial PTT (DTR/RTS, `serial-ptt` feature), GPIO PTT (Linux GPIO character device, plus deprecated sysfs, `gpio-ptt` feature), CM108 PTT (Linux hidraw, no feature), TCI client (`tci` feature) |
 | `coppa-ml` | Measurement-driven speed selection, RateLoop, CpGate, BusyGate and spectrum sensing |
 | `coppa-engine` | CoppaTransceiver wrapper with compression, squelch and streaming receive |
 | `coppa-host` | Host interfaces: VARA-style TCP control server, WebSocket JSON API, KISS datagram and AFSK TNC TCP servers (`kiss-tnc` feature) |

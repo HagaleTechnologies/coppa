@@ -1,6 +1,6 @@
 # coppa-radio
 
-Radio control: rigctld CAT, serial PTT (DTR/RTS, `serial-ptt` feature), GPIO PTT (Linux sysfs, `gpio-ptt` feature).
+Radio control: rigctld CAT, serial PTT (DTR/RTS, `serial-ptt` feature), GPIO PTT (Linux sysfs, `gpio-ptt` feature), and a TCI client (`tci` feature).
 
 Part of [coppa](https://github.com/HagaleTechnologies/coppa), an OFDM HF modem
 reference implementation. Depends on no other coppa crate; used by coppa-cli and coppa-daemon.

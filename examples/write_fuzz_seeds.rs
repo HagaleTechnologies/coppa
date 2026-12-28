@@ -157,6 +157,11 @@ fn main() {
     let compressed = coppa_protocol::compression::lz4_compress(&huffman);
     assert!(coppa_protocol::compression::lz4_decompress(&compressed).is_ok());
     seeds.push(("fuzz_decompress", "compressed.bin".into(), compressed));
+    let mut tci = vec![0u8; 64 + 512 * 4];
+    for (i, value) in [0u32, 48_000, 3, 0, 0, 512, 1, 1, 0].iter().enumerate() {
+        tci[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    seeds.push(("fuzz_tci", "rx_block.bin".into(), tci));
     // The committed smoke corpus keeps one representative per target to keep this
     // implementation slice at forty files. The other generated forms are checked
     // above and can be added as a separate corpus expansion.
@@ -171,6 +176,7 @@ fn main() {
         ("fuzz_agw", "record.bin"),
         ("fuzz_host_ports", "vara.bin"),
         ("fuzz_decompress", "compressed.bin"),
+        ("fuzz_tci", "rx_block.bin"),
     ];
     for (target, name, bytes) in seeds {
         if !selected.iter().any(|(t, n)| *t == target && *n == name) {

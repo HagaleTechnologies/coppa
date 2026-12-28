@@ -11,6 +11,7 @@ To replay a CI crash, download the `fuzz-crashes` artifact and run `fuzz/target/
 
 | Parser (path) | Target |
 |---|---|
+| `tci_protocol::parse_rx_block`, `parse_tx_chrono`, `StreamHeader::parse`, `parse_text` (`coppa-radio/src/tci_protocol.rs`) | `fuzz_tci` |
 | `Callsign::new`, `Callsign::decode` (`coppa-protocol/src/mac.rs:93`, `:148`) | `fuzz_callsign` (kept) |
 | `OuterPacket::from_bytes`, `OuterBlockRx::insert` (`outer_code.rs:59`, `:134`) | `fuzz_outer_packet` (kept) |
 | `MacPdu::from_bytes`, `MacPdu::from_floor_bytes` (`mac.rs:254`, `:259`) | `fuzz_mac_stack` |

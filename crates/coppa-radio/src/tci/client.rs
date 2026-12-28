@@ -1,0 +1,722 @@
+//! One socket task owns commands, PTT, frequency and both audio directions.
+use super::queue::{RxQueue, TxQueue};
+use crate::tci_protocol::{
+    encode_tx_block, format_command, parse_bool, parse_rx_block, parse_text, parse_tx_chrono,
+    StreamHeader,
+};
+use crate::{PttControl, PttState};
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
+use std::sync::{mpsc as std_mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+
+#[derive(Debug, Clone)]
+pub struct TciOptions {
+    pub audio: bool,
+    pub connect_timeout: Duration,
+    pub ready_timeout: Duration,
+    pub reply_timeout: Duration,
+    pub rx_queue_seconds: u32,
+    pub tx_queue_seconds: u32,
+}
+impl Default for TciOptions {
+    fn default() -> Self {
+        Self {
+            audio: true,
+            connect_timeout: Duration::from_secs(2),
+            ready_timeout: Duration::from_secs(5),
+            reply_timeout: Duration::from_secs(1),
+            rx_queue_seconds: 1,
+            tx_queue_seconds: 2,
+        }
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct TciLink {
+    pub connected: bool,
+    pub losses: u64,
+    pub last_error: Option<String>,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct TciTxProgress {
+    pub consumed: u64,
+    pub remaining: Duration,
+}
+
+enum Outbound {
+    Text(String),
+    Shutdown,
+}
+struct RadioState {
+    connected: bool,
+    ptt: Option<bool>,
+    ptt_epoch: u64,
+    may_be_keyed: bool,
+    want_tx: bool,
+    tx_enable: bool,
+    frequency: Option<u64>,
+    frequency_epoch: u64,
+    server: Option<String>,
+    stopped: bool,
+}
+struct Shared {
+    radio: Mutex<RadioState>,
+    changed: Condvar,
+    rx: Mutex<RxQueue>,
+    rx_changed: Condvar,
+    tx: Mutex<TxQueue>,
+    rate: u32,
+    address: String,
+    audio: bool,
+    reply_timeout: Duration,
+    link: watch::Sender<TciLink>,
+}
+struct Handle {
+    shared: Arc<Shared>,
+    send: mpsc::UnboundedSender<Outbound>,
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.send.send(Outbound::Shutdown);
+    }
+}
+#[derive(Clone)]
+pub struct TciClient {
+    handle: Arc<Handle>,
+    rx_taken: Arc<Mutex<bool>>,
+    tx_taken: Arc<Mutex<bool>>,
+}
+impl TciClient {
+    pub fn connect(address: &str, options: TciOptions) -> Result<Self> {
+        let address = if address.starts_with("ws://") {
+            address.to_owned()
+        } else {
+            format!("ws://{address}")
+        };
+        let (send, receive) = mpsc::unbounded_channel();
+        let (startup_tx, startup_rx) = std_mpsc::sync_channel(1);
+        let (link, _) = watch::channel(TciLink::default());
+        let thread_address = address.clone();
+        let thread_options = options.clone();
+        std::thread::Builder::new()
+            .name("coppa-tci".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match runtime {
+                    Ok(runtime) => runtime.block_on(run(
+                        thread_address,
+                        thread_options,
+                        send.clone(),
+                        receive,
+                        startup_tx,
+                        link,
+                    )),
+                    Err(error) => {
+                        let _ = startup_tx.send(Err(anyhow!("TCI runtime: {error}")));
+                    }
+                }
+            })?;
+        let (shared, send) = startup_rx
+            .recv_timeout(
+                options.connect_timeout
+                    + options.ready_timeout
+                    + options.reply_timeout * 3
+                    + Duration::from_secs(2),
+            )
+            .context("TCI startup timed out")??;
+        Ok(Self {
+            handle: Arc::new(Handle { shared, send }),
+            rx_taken: Arc::new(Mutex::new(false)),
+            tx_taken: Arc::new(Mutex::new(false)),
+        })
+    }
+    pub fn address(&self) -> &str {
+        &self.handle.shared.address
+    }
+    pub fn audio_rate(&self) -> Option<u32> {
+        self.handle.shared.audio.then_some(self.handle.shared.rate)
+    }
+    pub fn server(&self) -> Option<String> {
+        self.handle.shared.radio.lock().unwrap().server.clone()
+    }
+    pub fn ptt(&self) -> TciPtt {
+        TciPtt {
+            handle: self.handle.clone(),
+        }
+    }
+    pub fn rx_audio(&self) -> Option<TciRxAudio> {
+        if !self.handle.shared.audio {
+            return None;
+        }
+        let mut taken = self.rx_taken.lock().unwrap();
+        if *taken {
+            None
+        } else {
+            *taken = true;
+            Some(TciRxAudio {
+                handle: self.handle.clone(),
+            })
+        }
+    }
+    pub fn tx_audio(&self) -> Option<TciTxAudio> {
+        if !self.handle.shared.audio {
+            return None;
+        }
+        let mut taken = self.tx_taken.lock().unwrap();
+        if *taken {
+            None
+        } else {
+            *taken = true;
+            Some(TciTxAudio {
+                handle: self.handle.clone(),
+            })
+        }
+    }
+    pub fn link(&self) -> watch::Receiver<TciLink> {
+        self.handle.shared.link.subscribe()
+    }
+}
+
+pub struct TciPtt {
+    handle: Arc<Handle>,
+}
+impl TciPtt {
+    fn request(&self, text: &str) -> Result<()> {
+        if !self.handle.shared.radio.lock().unwrap().connected {
+            bail!(
+                "TCI connection to {} is down; transmit off goes first when it reconnects",
+                self.handle.shared.address
+            );
+        }
+        self.handle
+            .send
+            .send(Outbound::Text(text.into()))
+            .map_err(|_| anyhow!("TCI client stopped"))
+    }
+    fn wait_for_ptt(&self, expected: bool, epoch: u64) -> Result<()> {
+        let shared = &self.handle.shared;
+        let deadline = Instant::now() + shared.reply_timeout;
+        let mut state = shared.radio.lock().unwrap();
+        let mut resent = false;
+        loop {
+            if !state.connected {
+                bail!(
+                    "TCI connection to {} is down; transmit off goes first when it reconnects",
+                    shared.address
+                );
+            }
+            if state.ptt_epoch > epoch && state.ptt == Some(expected) {
+                if !expected {
+                    state.may_be_keyed = false;
+                }
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!("TCI server did not confirm TRX:0,{}", expected);
+            }
+            if !resent
+                && now.duration_since(deadline - shared.reply_timeout) >= Duration::from_millis(250)
+            {
+                let text = if expected && shared.audio {
+                    "TRX:0,true,tci;"
+                } else if expected {
+                    "TRX:0,true;"
+                } else {
+                    "TRX:0,false;"
+                };
+                let _ = self.handle.send.send(Outbound::Text(text.into()));
+                resent = true;
+            }
+            let (next, _) = shared
+                .changed
+                .wait_timeout(state, (deadline - now).min(Duration::from_millis(100)))
+                .unwrap();
+            state = next;
+            if state.ptt_epoch <= epoch {
+                let _ = self.handle.send.send(Outbound::Text("TRX:0;".into()));
+            }
+        }
+    }
+}
+impl PttControl for TciPtt {
+    fn set_ptt(&mut self, value: PttState) -> Result<()> {
+        let tx = value == PttState::Tx;
+        let epoch = {
+            let mut state = self.handle.shared.radio.lock().unwrap();
+            if !state.connected {
+                bail!(
+                    "TCI connection to {} is down; transmit off goes first when it reconnects",
+                    self.handle.shared.address
+                );
+            }
+            if tx && !state.tx_enable {
+                bail!("the radio does not allow transmit (TX_ENABLE:0,false)");
+            }
+            if tx {
+                state.may_be_keyed = true;
+                self.handle.shared.tx.lock().unwrap().on_key();
+            }
+            state.want_tx = tx;
+            state.ptt_epoch
+        };
+        let command = if tx && self.handle.shared.audio {
+            format_command("TRX", &["0", "true", "tci"])
+        } else if tx {
+            format_command("TRX", &["0", "true"])
+        } else {
+            format_command("TRX", &["0", "false"])
+        };
+        self.request(&command)?;
+        self.request(&format_command("TRX", &["0"]))?;
+        self.wait_for_ptt(tx, epoch)
+    }
+    fn get_ptt(&mut self) -> Result<PttState> {
+        let state = self.handle.shared.radio.lock().unwrap();
+        if !state.connected {
+            bail!("TCI connection is down");
+        }
+        match state.ptt {
+            Some(true) => Ok(PttState::Tx),
+            Some(false) => Ok(PttState::Rx),
+            None => bail!("TCI PTT state is unknown"),
+        }
+    }
+    fn query_frequency(&mut self) -> Result<u64> {
+        let epoch = self.handle.shared.radio.lock().unwrap().frequency_epoch;
+        self.request(&format_command("VFO", &["0", "0"]))?;
+        let deadline = Instant::now() + self.handle.shared.reply_timeout;
+        let mut state = self.handle.shared.radio.lock().unwrap();
+        loop {
+            if !state.connected {
+                bail!("TCI connection is down");
+            }
+            if state.frequency_epoch > epoch {
+                return state
+                    .frequency
+                    .ok_or_else(|| anyhow!("TCI frequency is unknown"));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!("TCI server did not answer VFO:0,0;");
+            }
+            let (next, _) = self
+                .handle
+                .shared
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap();
+            state = next;
+        }
+    }
+}
+
+pub struct TciRxAudio {
+    handle: Arc<Handle>,
+}
+impl TciRxAudio {
+    pub fn sample_rate(&self) -> u32 {
+        self.handle.shared.rate
+    }
+    pub fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+        let shared = &self.handle.shared;
+        let mut rx = shared.rx.lock().unwrap();
+        let n = rx.read(out);
+        if n > 0 {
+            return Ok(n);
+        }
+        let (mut rx, _) = shared
+            .rx_changed
+            .wait_timeout(rx, Duration::from_millis(20))
+            .unwrap();
+        let n = rx.read(out);
+        if n == 0 && shared.radio.lock().unwrap().stopped {
+            bail!("TCI client stopped");
+        }
+        Ok(n)
+    }
+}
+pub struct TciTxAudio {
+    handle: Arc<Handle>,
+}
+impl TciTxAudio {
+    pub fn sample_rate(&self) -> u32 {
+        self.handle.shared.rate
+    }
+    pub fn write(&mut self, samples: &[f32]) -> Result<usize> {
+        if self.handle.shared.radio.lock().unwrap().stopped {
+            bail!("TCI client stopped");
+        }
+        let connected = self.handle.shared.radio.lock().unwrap().connected;
+        Ok(self
+            .handle
+            .shared
+            .tx
+            .lock()
+            .unwrap()
+            .write(samples, connected))
+    }
+    pub fn progress(&self) -> Result<TciTxProgress> {
+        if self.handle.shared.radio.lock().unwrap().stopped {
+            bail!("TCI client stopped");
+        }
+        let tx = self.handle.shared.tx.lock().unwrap();
+        Ok(TciTxProgress {
+            consumed: tx.consumed,
+            remaining: tx.remaining(),
+        })
+    }
+    pub fn discard(&mut self) -> Result<u64> {
+        Ok(self.handle.shared.tx.lock().unwrap().discard())
+    }
+}
+
+fn update_text(shared: &Shared, text: &str) {
+    for command in parse_text(text) {
+        let mut state = shared.radio.lock().unwrap();
+        match command.name.as_str() {
+            "protocol" => state.server = Some(command.args.join(",")),
+            "tx_enable" if command.args.len() >= 2 => {
+                if let Some(value) = parse_bool(command.args[1]) {
+                    state.tx_enable = value;
+                }
+            }
+            "trx" if command.args.len() >= 2 => {
+                if let Some(value) = parse_bool(command.args[1]) {
+                    state.ptt = Some(value);
+                    state.ptt_epoch += 1;
+                    shared.changed.notify_all();
+                }
+            }
+            "vfo" if command.args.len() >= 3 => {
+                if let Ok(hz) = command.args[2].parse() {
+                    state.frequency = Some(hz);
+                    state.frequency_epoch += 1;
+                    shared.changed.notify_all();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn send_text<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, text: &str) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    ws.send(Message::Text(text.to_owned().into())).await?;
+    Ok(())
+}
+
+fn capture_initial(initial: &mut Vec<String>, text: &str) -> Result<()> {
+    if initial.len() >= 256
+        || initial.iter().map(String::len).sum::<usize>() + text.len() > 64 * 1024
+    {
+        bail!("TCI initialization exceeded 64 KiB or 256 messages");
+    }
+    initial.push(text.to_owned());
+    Ok(())
+}
+
+async fn negotiate(
+    address: &str,
+    options: &TciOptions,
+    may_be_keyed: bool,
+) -> Result<(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    u32,
+    Vec<String>,
+)> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024))
+        .max_frame_size(Some(64 * 1024));
+    let (mut ws, _) = tokio::time::timeout(
+        options.connect_timeout,
+        tokio_tungstenite::connect_async_with_config(address, Some(config), false),
+    )
+    .await
+    .context("TCI connect timed out")??;
+    if may_be_keyed {
+        send_text(&mut ws, "TRX:0,false;").await?;
+    }
+    let deadline = tokio::time::Instant::now() + options.ready_timeout;
+    let mut initial = Vec::new();
+    loop {
+        let message = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "the server sent no READY; within {} s",
+                    options.ready_timeout.as_secs()
+                )
+            })?
+            .ok_or_else(|| anyhow!("TCI server closed before READY;"))??;
+        if let Message::Text(text) = message {
+            let ready = parse_text(&text).iter().any(|c| c.name == "ready");
+            capture_initial(&mut initial, &text)?;
+            if ready {
+                break;
+            }
+        }
+    }
+    let mut rate = 48_000;
+    if options.audio {
+        for text in [
+            "AUDIO_SAMPLERATE:48000;",
+            "AUDIO_STREAM_SAMPLE_TYPE:float32;",
+            "AUDIO_STREAM_CHANNELS:1;",
+            "TX_STREAM_AUDIO_BUFFERING:50;",
+        ] {
+            send_text(&mut ws, text).await?;
+        }
+        for (name, expected) in [
+            ("AUDIO_SAMPLERATE", "48000"),
+            ("AUDIO_STREAM_SAMPLE_TYPE", "float32"),
+            ("AUDIO_STREAM_CHANNELS", "1"),
+        ] {
+            send_text(&mut ws, &format!("{name};")).await?;
+            let mut value = expected.to_owned();
+            let deadline = tokio::time::Instant::now() + options.reply_timeout;
+            loop {
+                match tokio::time::timeout_at(deadline, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if let Some(command) = parse_text(&text)
+                            .into_iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(name))
+                        {
+                            if let Some(last) = command.args.last() {
+                                value = (*last).to_owned();
+                            }
+                            capture_initial(&mut initial, &text)?;
+                            break;
+                        }
+                        capture_initial(&mut initial, &text)?;
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    Ok(Some(Err(error))) => return Err(error.into()),
+                    Ok(None) => bail!("TCI server closed during audio negotiation"),
+                    Err(_) => {
+                        tracing::warn!(
+                            setting = name,
+                            assumed = expected,
+                            "TCI server did not answer audio setting"
+                        );
+                        break;
+                    }
+                }
+            }
+            match name {
+                "AUDIO_SAMPLERATE" => {
+                    rate = value.parse().with_context(|| {
+                        format!("the server answered AUDIO_SAMPLERATE:{value};")
+                    })?;
+                    if ![8_000, 12_000, 24_000, 48_000].contains(&rate) {
+                        bail!("the server answered AUDIO_SAMPLERATE:{value}; unsupported rate");
+                    }
+                }
+                "AUDIO_STREAM_SAMPLE_TYPE" if !value.eq_ignore_ascii_case("float32") => bail!(
+                    "the server answered AUDIO_STREAM_SAMPLE_TYPE:{value}; coppad needs float32"
+                ),
+                "AUDIO_STREAM_CHANNELS" if value != "1" => {
+                    bail!("the server answered AUDIO_STREAM_CHANNELS:{value}; coppad needs 1")
+                }
+                _ => {}
+            }
+        }
+        send_text(&mut ws, "AUDIO_START:0;").await?;
+    }
+    send_text(&mut ws, "TRX:0;").await?;
+    // Frequency reads must be fresh. An unsolicited startup VFO read can
+    // produce a delayed reply after a host query, which TCI cannot correlate.
+    Ok((ws, rate, initial))
+}
+
+fn warn_limited(warnings: &mut HashMap<String, (Option<Instant>, u64)>, reason: &str) {
+    let (last, count) = warnings.entry(reason.to_owned()).or_insert((None, 0));
+    *count = count.saturating_add(1);
+    if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+        tracing::warn!(reason, count = *count, "TCI block dropped");
+        *count = 0;
+        *last = Some(Instant::now());
+    }
+}
+
+async fn run(
+    address: String,
+    options: TciOptions,
+    send: mpsc::UnboundedSender<Outbound>,
+    mut receive: mpsc::UnboundedReceiver<Outbound>,
+    startup: std_mpsc::SyncSender<Result<(Arc<Shared>, mpsc::UnboundedSender<Outbound>)>>,
+    link: watch::Sender<TciLink>,
+) {
+    let (mut ws, rate, initial) = match negotiate(&address, &options, false).await {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = startup.send(Err(error));
+            return;
+        }
+    };
+    let shared = Arc::new(Shared {
+        radio: Mutex::new(RadioState {
+            connected: true,
+            ptt: None,
+            ptt_epoch: 0,
+            may_be_keyed: false,
+            want_tx: false,
+            tx_enable: true,
+            frequency: None,
+            frequency_epoch: 0,
+            server: None,
+            stopped: false,
+        }),
+        changed: Condvar::new(),
+        rx: Mutex::new(RxQueue::new(rate, options.rx_queue_seconds)),
+        rx_changed: Condvar::new(),
+        tx: Mutex::new(TxQueue::new(rate, options.tx_queue_seconds)),
+        rate,
+        address: address.clone(),
+        audio: options.audio,
+        reply_timeout: options.reply_timeout,
+        link: link.clone(),
+    });
+    for text in &initial {
+        update_text(&shared, text);
+    }
+    tracing::info!(address = %address, server = ?shared.radio.lock().unwrap().server, audio_rate = ?options.audio.then_some(rate), "TCI connected");
+    link.send_replace(TciLink {
+        connected: true,
+        losses: 0,
+        last_error: None,
+    });
+    let _ = startup.send(Ok((shared.clone(), send)));
+    let mut losses = 0;
+    let mut count = 0u32;
+    let mut key_command_active = false;
+    let mut tx_samples = [0.0f32; 4096];
+    let mut encoded = Vec::with_capacity(64 + 16_384);
+    let mut backoff = Duration::from_millis(250);
+    let mut warnings = HashMap::new();
+    loop {
+        let reason: String = loop {
+            tokio::select! {
+                command = receive.recv() => match command {
+                    Some(Outbound::Text(text)) => {
+                        if text.starts_with("TRX:0,true") && !key_command_active {
+                            count = 0;
+                            key_command_active = true;
+                        } else if text == "TRX:0,false;" {
+                            key_command_active = false;
+                        }
+                        if let Err(error) = send_text(&mut ws, &text).await { break format!("{error:#}"); }
+                    },
+                    Some(Outbound::Shutdown) | None => {
+                        let keyed = shared.radio.lock().unwrap().may_be_keyed;
+                        if keyed { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "TRX:0,false;")).await; }
+                        if options.audio { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "AUDIO_STOP:0;")).await; }
+                        let _ = ws.close(None).await;
+                        let mut state = shared.radio.lock().unwrap(); state.stopped = true; state.connected = false; shared.changed.notify_all(); shared.rx_changed.notify_all(); return;
+                    }
+                },
+                message = ws.next() => match message {
+                    Some(Ok(Message::Text(text))) => update_text(&shared, &text),
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Ok(header) = StreamHeader::parse(&bytes) {
+                            if header.stream_type == 3 {
+                                if let Ok(len) = parse_tx_chrono(&bytes) {
+                                    let keyed = { let state = shared.radio.lock().unwrap(); state.ptt == Some(true) && state.want_tx };
+                                    shared.tx.lock().unwrap().pop_into(&mut tx_samples[..len as usize], keyed, rate);
+                                    if encode_tx_block(&mut encoded, rate, count, &tx_samples[..len as usize]).is_ok() {
+                                        count = count.wrapping_add(1);
+                                        if let Err(error) = ws.send(Message::Binary(encoded.clone().into())).await { break format!("{error:#}"); }
+                                    }
+                                } else { warn_limited(&mut warnings, "invalid TX_CHRONO"); }
+                            } else if header.stream_type == 1 && options.audio {
+                                match parse_rx_block(&bytes, rate) {
+                                    Ok(block) => { let dropped = shared.rx.lock().unwrap().push_iter(block.samples()); shared.rx_changed.notify_all(); if dropped > 0 { warn_limited(&mut warnings, "RX queue overflow"); } },
+                                    Err(error) => warn_limited(&mut warnings, &format!("invalid RX block: {error:?}")),
+                                }
+                            }
+                        }
+                    },
+                    Some(Ok(Message::Ping(data))) => { if let Err(error) = ws.send(Message::Pong(data)).await { break format!("{error:#}"); } },
+                    Some(Ok(Message::Close(_))) | None => break "server closed the TCI connection".into(),
+                    Some(Err(error)) => break format!("{error:#}"),
+                    _ => {}
+                }
+            }
+        };
+        losses += 1;
+        let keyed = {
+            let mut state = shared.radio.lock().unwrap();
+            state.connected = false;
+            state.ptt = None;
+            state.frequency = None;
+            state.tx_enable = false;
+            state.may_be_keyed
+        };
+        shared.changed.notify_all();
+        link.send_replace(TciLink {
+            connected: false,
+            losses,
+            last_error: Some(reason.clone()),
+        });
+        tracing::error!(address = %address, keyed, error = %reason, "TCI connection lost; reconnecting");
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {},
+                command = receive.recv() => {
+                    if matches!(command, Some(Outbound::Shutdown) | None) {
+                        let mut state = shared.radio.lock().unwrap(); state.stopped = true; shared.changed.notify_all(); shared.rx_changed.notify_all(); return;
+                    }
+                    continue;
+                }
+            }
+            match negotiate(&address, &options, keyed).await {
+                Ok((next_ws, next_rate, initial)) if next_rate == rate => {
+                    ws = next_ws;
+                    {
+                        let mut state = shared.radio.lock().unwrap();
+                        state.connected = true;
+                        state.ptt = None;
+                        state.frequency = None;
+                        state.tx_enable = true;
+                        state.want_tx = false;
+                    }
+                    for text in &initial {
+                        update_text(&shared, text);
+                    }
+                    shared.changed.notify_all();
+                    link.send_replace(TciLink {
+                        connected: true,
+                        losses,
+                        last_error: None,
+                    });
+                    if keyed {
+                        tracing::info!(address = %address, "TCI reconnected; sent transmit off first");
+                    } else {
+                        tracing::info!(address = %address, "TCI reconnected");
+                    }
+                    backoff = Duration::from_millis(250);
+                    count = 0;
+                    key_command_active = false;
+                    break;
+                }
+                Ok((_, next_rate, _)) => tracing::error!(
+                    old_rate = rate,
+                    new_rate = next_rate,
+                    "TCI reconnect changed audio rate"
+                ),
+                Err(error) => tracing::debug!(error = %error, "TCI reconnect failed"),
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            if receive.is_closed() {
+                return;
+            }
+        }
+    }
+}

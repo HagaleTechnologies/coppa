@@ -815,7 +815,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa — what is this and where do things live?",
+      "title": "Coppa \u2014 what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"
@@ -842,7 +842,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:b9aef013edc8ce96280482b374bf58e36a8956c3655510ab34b92cc98f69e706",
+      "hash": "sha256:cc422b3b649c4462c6c3f5b0d90407c8d3e3c2921489bfbf94fc573535ee6dfe",
       "id": "phase4-field-readiness",
       "kind": "gotcha",
       "links": [
@@ -958,6 +958,29 @@
       "title": "What will bite you changing SyncDetector's confirmation or streaming candidate reuse?",
       "verified_commit": "865296d",
       "verified_date": "2026-12-24",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:9256bc5a38033dce8c9f1d1bcccf9e69f28c2aef6203ce9a9d51541cabb6f7fc",
+      "id": "tci-radio-link",
+      "kind": "gotcha",
+      "links": [
+        "audio-device-loss",
+        "phase4-field-readiness"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/tci-radio-link.md",
+      "sources": [
+        "crates/coppa-radio/src/tci/client.rs",
+        "crates/coppa-radio/src/tci_protocol.rs",
+        "crates/coppa-daemon/src/tci_audio.rs",
+        "docs/OPERATING.md"
+      ],
+      "status": "current",
+      "title": "What will bite you when coppad uses a TCI radio link?",
+      "verified_commit": "9914d5e",
+      "verified_date": "2026-12-28",
       "visibility": "public"
     },
     {

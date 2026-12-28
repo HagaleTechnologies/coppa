@@ -6,6 +6,7 @@
 # docs/OPERATING.md lists the settings that need a restart (COP-85).
 
 # The coppa CLI reads this file too for [engine] callsign/profile, [audio]
+# backend = "tci"   # the radio's TCI audio stream; needs ptt_method = "tci"
 # input_device/output_device, and [radio] ptt_method/rigctld_address/
 # ptt_pre_delay_ms/ptt_tail_delay_ms/frequency_hz/band. Each has a COPPA_*
 # environment override and a CLI flag; flags win over environment, then file.
@@ -35,6 +36,8 @@ input_channel = 0
 output_channel = 0
 
 [radio]
+# Example TCI (ExpertSDR3, Thetis): ptt_method = "tci"
+# tci_address = "127.0.0.1:40001"
 # PTT method: "none", "vox", "rigctld", "serial:<port>:<dtr|rts>",
 # "gpio:<chip>:<line>", or "cm108:<hidraw-path>[:<gpio>]". A bare "serial",
 # "gpio" or "cm108" (missing the required arguments)

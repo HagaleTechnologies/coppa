@@ -202,7 +202,7 @@ jobs:
       # COP-222: the two paired-audio fade regressions take tens of minutes in
       # a debug build on hosted runners and pushed this job past its cap.
       # ci-full's daemon-unit group runs them, optimized (--profile ci).
-      - run: cargo test --workspace --features cpal-backend,websocket,kiss-tnc,serial-ptt,gpio-ptt,ardop,mdns --lib -- --skip floor_connect::cop222_
+      - run: cargo test --workspace --features cpal-backend,websocket,kiss-tnc,serial-ptt,gpio-ptt,ardop,mdns,tci --lib -- --skip floor_connect::cop222_
       - run: cargo check --workspace --no-default-features
 
   fmt:

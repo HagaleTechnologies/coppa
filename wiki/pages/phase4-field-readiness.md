@@ -138,3 +138,5 @@ CI's Clippy job runs `cargo clippy --workspace --all-targets -- -D warnings`
 with NO feature flags; feature-gated code referenced only from gated call
 sites will fail it as dead code. Verify clippy both bare and with
 `--features cpal-backend,websocket` before pushing.
+
+TCI radio links have separate audio and reconnect traps; see [TCI radio link](tci-radio-link.md).

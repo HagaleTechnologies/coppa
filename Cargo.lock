@@ -733,9 +733,11 @@ name = "coppa-radio"
 version = "0.21.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "gpiocdev",
  "serialport",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 
