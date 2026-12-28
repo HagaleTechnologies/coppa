@@ -232,6 +232,38 @@ jobs:
       - name: Check fuzz targets compile
         run: cd fuzz && cargo check
 
+  # COP-310: every fuzz target runs a fixed seed and run count over its committed seeds
+  # (fuzz/seeds/), so a parser regression fails here and leaves its input as an artifact.
+  # Open-ended fuzzing is fuzz-deep.yml (workflow_dispatch only). Budget and measurements:
+  # docs/testing/full-ci.md, "COP-310 fuzz smoke".
+  fuzz-smoke:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.head_sha || github.sha) || github.sha }}
+      # Restore first, so the checksum-verified cargo-fuzz installed next is what runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz -> target
+          key: fuzz-smoke-nightly-2026-12-20
+          cache-bin: "false"
+      - name: Install nightly-2026-12-20 and cargo-fuzz 0.13.2 (pinned and checksum-verified)
+        run: bash tools/ci/run-fuzz.sh install
+      - name: Run every fuzz target (fixed seed and run count)
+        run: bash tools/ci/run-fuzz.sh smoke
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: ${{ runner.temp }}/fuzz-artifacts
+          if-no-files-found: warn
+
   clippy:
     needs: probe-prior-ci
     if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
@@ -251,6 +283,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy KISS TNC without audio backend
         run: cargo clippy -p coppa-daemon --features kiss-tnc -- -D warnings
+      - name: Clippy coppa-codec fuzzing seam
+        run: cargo clippy -p coppa-codec --features _fuzzing -- -D warnings
+
       - name: Clippy coppa-bench black-box harness
         run: cargo clippy -p coppa-bench --features cpal-backend --all-targets -- -D warnings
 
@@ -538,7 +573,7 @@ jobs:
             wait_for_all "Create CI check-run on the reviewed SHA"
           fi
           SECONDS=0
-          wait_for_all "Full test suite (workspace)" "Full test suite (daemon-unit)" "Full test suite (daemon-integration)" "Full test suite (no-audio)" "Bench & Fuzz Compilation" Clippy "MSRV Check" "Supply-chain check (cargo-deny)" "Semver check (cargo-semver-checks)" "C ABI compatibility" "Security Audit" "Wiki lint"
+          wait_for_all "Full test suite (workspace)" "Full test suite (daemon-unit)" "Full test suite (daemon-integration)" "Full test suite (no-audio)" "Bench & Fuzz Compilation" "Fuzz smoke" Clippy "MSRV Check" "Supply-chain check (cargo-deny)" "Semver check (cargo-semver-checks)" "C ABI compatibility" "Security Audit" "Wiki lint"
 
       - name: Mint a hagale-agent installation token for the CI check-run
         id: app-token
@@ -617,6 +652,7 @@ jobs:
         probe-prior-ci,
         test-full,
         bench-fuzz,
+        fuzz-smoke,
         clippy,
         msrv,
         deny,
@@ -648,6 +684,7 @@ jobs:
           PROOF_URL: ${{ needs.probe-prior-ci.outputs.proof_url }}
           TEST_FULL: ${{ needs.test-full.result }}
           BENCH_FUZZ: ${{ needs.bench-fuzz.result }}
+          FUZZ_SMOKE: ${{ needs.fuzz-smoke.result }}
           CLIPPY: ${{ needs.clippy.result }}
           MSRV: ${{ needs.msrv.result }}
           DENY: ${{ needs.deny.result }}
@@ -657,7 +694,7 @@ jobs:
           WIKI_LINT: ${{ needs.wiki-lint.result }}
           CHECKS_QUEUE_WATCHDOG: ${{ needs.checks-queue-watchdog.result }}
         run: |
-          echo "test-full=$TEST_FULL bench-fuzz=$BENCH_FUZZ clippy=$CLIPPY msrv=$MSRV deny=$DENY semver=$SEMVER ffi-abi=$FFI_ABI audit=$AUDIT wiki-lint=$WIKI_LINT checks-queue-watchdog=$CHECKS_QUEUE_WATCHDOG"
+          echo "test-full=$TEST_FULL bench-fuzz=$BENCH_FUZZ fuzz-smoke=$FUZZ_SMOKE clippy=$CLIPPY msrv=$MSRV deny=$DENY semver=$SEMVER ffi-abi=$FFI_ABI audit=$AUDIT wiki-lint=$WIKI_LINT checks-queue-watchdog=$CHECKS_QUEUE_WATCHDOG"
           # create-ci-check legitimately reports "skipped" on every event but workflow_dispatch
           # (its own `if:` only runs for workflow_dispatch) -- excluded from the generic loop
           # below via an explicit re-check instead, so a real create-ci-check FAILURE (which is
@@ -674,7 +711,7 @@ jobs:
           # merge-group run's own CI success already cross-checked the fast tier on this
           # same SHA), and report the required check successful without a re-test.
           if [ "$ALREADY_PROVEN" = "true" ]; then
-            for g in "$TEST_FULL" "$BENCH_FUZZ" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
+            for g in "$TEST_FULL" "$BENCH_FUZZ" "$FUZZ_SMOKE" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
               if [ "$g" != skipped ] && [ "$g" != success ]; then
                 echo "::error::already-proven push short-circuit refused: gated job result '$g' is neither skipped nor success"
                 echo "outcome=failure" >> "$GITHUB_OUTPUT"
@@ -685,7 +722,7 @@ jobs:
             echo "outcome=success" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          for r in "$TEST_FULL" "$BENCH_FUZZ" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
+          for r in "$TEST_FULL" "$BENCH_FUZZ" "$FUZZ_SMOKE" "$CLIPPY" "$MSRV" "$DENY" "$SEMVER" "$FFI_ABI" "$AUDIT" "$WIKI_LINT" "$CHECKS_QUEUE_WATCHDOG"; do
             if [ "$r" != success ]; then
               echo "outcome=failure" >> "$GITHUB_OUTPUT"
               exit 1

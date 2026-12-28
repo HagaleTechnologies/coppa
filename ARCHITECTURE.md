@@ -217,9 +217,9 @@ The speed ladder has nine wire levels. HF tops out at level 8 (`HF_MAX_SPEED_LEV
 These components still compile and have tests, but no production TX or RX path calls them. Do not use them to understand how Coppa transmits.
 
 - **`coppa_codec::BpskModem`**: a single-carrier BPSK modem with AGC, RRC pulse shaping, a Costas-loop carrier recovery, Gardner timing recovery and a 1 kHz carrier. Its only caller outside its own file is `benches/throughput.rs`. The `coppa-dsp` carrier recovery (`CostasLoop`), timing recovery (`GardnerTimingRecovery`), `RrcFilter` and `AdaptiveAgc` are used only by `BpskModem` and that benchmark. `examples/bpsk_loopback.rs` does not use it: it runs `CoppaCore` at level 1, which is BPSK on OFDM carriers.
-- **`coppa_protocol::fec::convolutional`**: a rate-1/2 K=7 convolutional code with a soft Viterbi decoder. Callers: `benches/throughput.rs` and `fuzz/fuzz_targets/fuzz_viterbi.rs`.
+- **`coppa_protocol::fec::convolutional`**: a rate-1/2 K=7 convolutional code with a soft Viterbi decoder. Callers: `benches/throughput.rs`.
 - **`coppa_protocol::fec::ldpc::codes`**: the six-rate IEEE 802.11 QC-LDPC codes (Z = 81, N = 1944), with `LdpcCodec`, `LdpcEncoder` and `LdpcDecoder`. They are used only by `coppa-protocol` examples, `coppa-bench` examples and the harness's `transfer` module, and by unit tests. The module's `CodeRate` enum survives as a label returned by `speed_level_components`; `CoppaTransceiver` ignores it (SPEC §12).
-- **`coppa_protocol::frame`**: the pre-OFDM frame (`[Preamble][Sync][Length][MAC PDU][CRC-16]`), re-exported as `coppa_protocol::Frame`. Callers: its own tests, `tests/proptest_roundtrip.rs` and `fuzz/fuzz_targets/fuzz_frame_parse.rs`.
+- **`coppa_protocol::frame`**: the pre-OFDM frame (`[Preamble][Sync][Length][MAC PDU][CRC-16]`), re-exported as `coppa_protocol::Frame`. Callers: its own tests, `tests/proptest_roundtrip.rs`.
 - **The generic OFDM stack** in `coppa-codec/src/ofdm/mod.rs` (`OfdmProfile`, `OfdmModulator`, `OfdmDemodulator`, `equalizer::LinearInterpolationEstimator`): a single-symbol teaching example (SPEC §0.2). Outside `coppa-codec`, only `tests/integration_test.rs` uses it, and only `OfdmProfile`, `OfdmModulator` and `OfdmDemodulator`; `LinearInterpolationEstimator` is called only by `equalizer.rs`'s own tests. Its training symbols in `ofdm/frame.rs` (`SignalField`, `generate_sts`, `generate_lts`) are called only by that file's tests; the same file's `CoppaHeader` is on the production path.
 
 ## Current Status
@@ -232,8 +232,8 @@ These components still compile and have tests, but no production TX or RX path c
 - Huffman + LZ4 compression; binary payloads through `encode_bytes`/`decode_bytes`
 - Host interfaces: VARA-style TCP, a WebSocket JSON server, and KISS over TCP for OFDM datagrams and the AFSK 1200 TNC mode
 - Radio control: rigctld CAT, plus serial, GPIO, CM108 and VOX PTT
-- Tests: unit tests, workspace and per-crate integration tests, proptest round trips, 42 frozen golden WAV vectors (every speed level, multi-codeword frames and retransmissions; `testdata/golden/`, SPEC §14), cargo-fuzz targets, criterion benchmarks, and the `coppa-bench` harness. Simulated AWGN and Watterson results are in [BENCHMARKS.md](BENCHMARKS.md)
-- CI: `ci.yml` runs check, lib tests with features, fmt and the platform matrix (Linux, macOS, Windows); `ci-full.yml` runs the full test suite, clippy, MSRV (1.85.0), bench and fuzz builds, cargo-deny, the security audit and the wiki lint
+- Tests: unit tests, workspace and per-crate integration tests, proptest round trips, 42 frozen golden WAV vectors (every speed level, multi-codeword frames and retransmissions; `testdata/golden/`, SPEC §14), cargo-fuzz targets covering production over-the-air and host-port parsers ([inventory](fuzz/README.md)), criterion benchmarks, and the `coppa-bench` harness. Simulated AWGN and Watterson results are in [BENCHMARKS.md](BENCHMARKS.md)
+- CI: `ci.yml` runs check, lib tests with features, fmt and the platform matrix (Linux, macOS, Windows); `ci-full.yml` runs the full test suite, clippy, MSRV (1.85.0), bench and fuzz builds, a fixed-seed fuzz smoke run, cargo-deny, the security audit and the wiki lint
 
 ## Not implemented and known gaps
 
@@ -326,7 +326,7 @@ coppa/
 ├── tests/                        # Workspace integration tests
 ├── benches/                      # Criterion benchmark (throughput.rs)
 ├── examples/                     # bpsk_loopback.rs, ofdm_roundtrip.rs
-├── fuzz/                         # cargo-fuzz targets (outside the workspace)
+├── fuzz/                         # production parser cargo-fuzz targets (outside the workspace)
 ├── testdata/golden/              # Frozen golden WAV vectors + manifest.toml (SPEC §14)
 ├── results/                      # Committed benchmark-run outputs
 ├── docs/                         # SPEC.md (normative wire format), OPERATING.md, adr/, tutorials/, DECISIONS/

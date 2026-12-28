@@ -16,6 +16,10 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+- COP-310: gated CI now runs fixed-seed fuzz smoke across production
+  over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and
+  `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes
+  codec decoders to `fuzz/` without changing the default API.
 - COP-171: each release also carries coppa's C library for phone apps, built
   in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
   `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
