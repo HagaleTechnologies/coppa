@@ -20,6 +20,13 @@
   comes off the air from any station, so every part is set with textContent
   after monitorText() replaces control and bidirectional characters. The page
   keeps the newest MONITOR_CAP rows while it is open; a reload starts empty.
+
+  COP-281: a fourth tab, Files, offers a file of up to 64 KB to the session
+  peer and answers the peer's offers over COP-280's file_* requests and
+  pushes. The page keeps one outgoing and one incoming transfer, keyed by
+  direction and transfer_id. A received file is offered only as a download
+  (an application/octet-stream Blob URL) and only after Accept in this page;
+  its name is set with textContent and its bytes are never shown.
 -->
 <html lang="en">
 <head>
@@ -96,6 +103,15 @@
   .monitor-line > span { min-width: 0; overflow-wrap: anywhere; }
   .monitor-line.tx { color: var(--accent); }
   .monitor-content { flex: 1 1 12rem; }
+  #files-panel { margin: 0.75rem; }
+  .files-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.25rem 0; }
+  #files-input { flex: 1 1 12rem; min-width: 0; max-width: 100%; }
+  .files-transfer { margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--line); }
+  .files-name { font-size: 1rem; margin: 0 0 0.25rem; overflow-wrap: anywhere; }
+  .files-transfer > div { overflow-wrap: anywhere; }
+  #files-pick { color: var(--bad); overflow-wrap: anywhere; }
+  .link-button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding: 0.5rem 0.9rem; margin: 0.4rem 0; border: 1px solid var(--line); border-radius: 0.25rem; background: var(--lamp); color: var(--fg); }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
 </style>
 </head>
 <body>
@@ -117,6 +133,7 @@
 <nav class="tabs" role="tablist" aria-label="Views">
   <button id="tab-station" type="button" role="tab" aria-selected="true" aria-controls="station-panel">Station</button>
   <button id="tab-chat" type="button" role="tab" aria-selected="false" aria-controls="chat-panel">Chat</button>
+  <button id="tab-files" type="button" role="tab" aria-selected="false" aria-controls="files-panel">Files</button>
   <button id="tab-monitor" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel">Monitor</button>
 </nav>
 <main id="station-panel" role="tabpanel" aria-labelledby="tab-station">
@@ -208,12 +225,46 @@
   <div id="chat-count" class="muted">0 of 512 bytes</div>
   <div id="chat-result" class="muted"></div>
 </section>
+<section id="files-panel" role="tabpanel" aria-labelledby="tab-files" hidden>
+  <h2>Files</h2>
+  <div id="files-state">Not connected to coppad.</div>
+  <div id="files-controls" hidden>
+    <form id="files-form" class="files-row">
+      <label for="files-input">File to send</label>
+      <input id="files-input" type="file">
+      <button id="files-send" type="submit" disabled>Send file</button>
+    </form>
+    <div id="files-limit" class="muted">Limit 64 KB</div>
+    <div id="files-pick"></div>
+    <div id="files-empty" class="muted">No transfers yet.</div>
+    <div id="files-out" class="files-transfer" hidden>
+      <h3 id="files-out-name" class="files-name" tabindex="-1"></h3>
+      <div id="files-out-bytes"></div>
+      <div id="files-out-status"></div>
+    </div>
+    <div id="files-in" class="files-transfer" hidden>
+      <h3 id="files-in-name" class="files-name" tabindex="-1"></h3>
+      <div id="files-in-size"></div>
+      <div id="files-in-airtime"></div>
+      <div id="files-in-bytes"></div>
+      <div id="files-in-status"></div>
+      <div id="files-answer" class="buttons" hidden>
+        <button id="files-accept" type="button">Accept</button>
+        <button id="files-decline" type="button">Decline</button>
+      </div>
+      <a id="files-download" class="link-button" hidden>Download file</a>
+    </div>
+  </div>
+</section>
 <section id="monitor-panel" role="tabpanel" aria-labelledby="tab-monitor" hidden>
   <h2>Monitor</h2>
   <p class="muted">Every coppa frame this station decodes or sends, oldest first. The page keeps the newest 200 while it is open; a reload starts empty.</p>
   <div id="monitor-count">Not connected to coppad.</div>
   <div id="monitor-list"></div>
 </section>
+<!-- COP-281: Files progress for screen readers, at most once per 10 s. Outside
+     the tab panels, so it is heard whichever tab is open. -->
+<div id="files-live" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 <script>
 "use strict";
 
@@ -228,6 +279,21 @@ const CHAT_MAX_BYTES = 512;
 const MONITOR_CAP = 200;
 // Characters of a monitor row's text shown before the cut.
 const MONITOR_TEXT_CHARS = 80;
+// COP-281: the decoded-size limit of COP-280's file_offer request.
+const FILE_MAX_BYTES = 65536;
+// The reference link rate, in bytes per second, behind an offer's airtime:
+// the clean level-2 HF stop-and-wait rate for random payload
+// (docs/benchmarks/2026-10-27-cop-38-session-throughput.md). An offer carries
+// no observed rate.
+const FILE_REFERENCE_BPS = 11.1;
+// The send estimate says "estimating" until this percentage is delivered.
+const FILE_ESTIMATE_PERCENT = 5;
+// The Files live region publishes at most once per this many ms.
+const FILE_ANNOUNCE_MS = 10000;
+// Bytes per btoa call: a multiple of 3, so the chunks' base64 concatenates.
+const FILE_B64_CHUNK = 24576;
+// file_state values after which a transfer never changes again.
+const FILE_FINAL = ["delivered", "complete", "declined", "unanswered", "failed", "cancelled"];
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -282,6 +348,15 @@ const state = {
   // COP-275: `monitor` messages since the page opened. Kept across a socket
   // loss, like the rows.
   monitorTotal: 0,
+  // COP-281: at most one outgoing and one incoming transfer. `gen` bumps on
+  // every reset, so a file read or request reply begun before it is dropped.
+  // `key` names the session the slots belong to; `ended` holds the
+  // "direction:transfer_id" keys that reached a final state, so a stale
+  // status cannot bring one back; `pick` is the picker's message.
+  files: { gen: 0, key: "", out: null, in: null, ended: new Set(), pick: "" },
+  // The Files live region's ten-second gate: when it last published, the
+  // trailing timer, and the latest text waiting for it.
+  announce: { lastAt: -Infinity, timer: null, text: null },
 };
 
 function now() { return performance.now(); }
@@ -386,6 +461,10 @@ function resetLive() {
   state.chatAvailable = undefined;
   // A waveform change missed while the socket is down is unknowable.
   state.phyMode = null;
+  // COP-281: transfers, consent and downloads belong to this socket; the
+  // next status brings back the live ones.
+  resetFiles();
+  state.files.key = "";
 }
 
 function onHello(msg) {
@@ -453,8 +532,13 @@ function handle(msg) {
     case "spectrum": drawSpectrum(msg); break;
     case "audio_level": applyAudioLevel(msg); break;
     case "monitor": addMonitor(msg); break;
+    case "file_offer": applyFileOffer(msg); break;
+    case "file_state": applyFileState(msg); break;
+    case "file_progress": applyFileProgress(msg); break;
+    case "file_complete": applyFileComplete(msg); break;
     default: break;
   }
+  syncFilesSession();
   render();
 }
 
@@ -497,6 +581,10 @@ function applyStatus(msg) {
     applySession(msg.connected === true, call, false);
   }
   state.chatAvailable = typeof msg.chat === "boolean" ? msg.chat : undefined;
+  // COP-281: a new session drops the old one's transfers before this
+  // status's live ones are merged.
+  syncFilesSession();
+  if (Array.isArray(msg.files)) for (const entry of msg.files) applyFileEntry(entry);
   // COP-270: absent from a daemon older than 0.20.0, so unknown, not false.
   state.listening = typeof msg.listening === "boolean" ? msg.listening : null;
   if (typeof msg.max_tune_s === "number") $("tune-seconds").max = String(msg.max_tune_s);
@@ -515,11 +603,15 @@ function setPtt(on, keyedMs) {
 }
 
 function applySession(connected, call, fromPush) {
+  const before = state.session.connected ? state.session.call : null;
   if (connected) {
     state.session = { connected: true, call: call, since: fromPush ? now() : 0, calling: null };
   } else if (fromPush || !state.session.calling) {
     state.session = { connected: false, call: null, since: 0, calling: null };
   }
+  // COP-281: the old peer's `status.chat` says nothing about the new one.
+  const after = state.session.connected ? state.session.call : null;
+  if (after !== before) state.chatAvailable = undefined;
 }
 
 function applyChat(msg) {
@@ -620,6 +712,335 @@ function addMonitor(msg) {
   list.appendChild(row);
   while (list.childElementCount > MONITOR_CAP) list.firstElementChild.remove();
   if (stick) list.scrollTop = list.scrollHeight;
+}
+
+// ---- Files (COP-281) ---------------------------------------------------
+
+// 3000 -> "3,000", the same in every locale.
+function groupDigits(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+
+function fileSizeText(size) {
+  const exact = groupDigits(size) + (size === 1 ? " byte" : " bytes");
+  if (size < 1024) return exact;
+  const kb = size / 1024;
+  return (Number.isInteger(kb) ? String(kb) : kb.toFixed(1)) + " KB (" + exact + ")";
+}
+
+// Elapsed link time at the reference rate, in whole minutes, at least one.
+function fileAirtimeText(size) {
+  const minutes = Math.max(1, Math.ceil(size / FILE_REFERENCE_BPS / 60));
+  return "Estimated airtime: about " + minutes + " min at a reference link rate.";
+}
+
+// A file name off the air, safe to show and to save under: control,
+// bidirectional-override and line-separator characters become "_", so a
+// name cannot reorder itself ("invoice\u202efdp.exe") or break a line.
+function fileName(name) {
+  return String(name)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g, "_");
+}
+
+function fileId(id) { return Number.isSafeInteger(id) && id >= 0; }
+function fileSize(size) { return Number.isSafeInteger(size) && size >= 1 && size <= FILE_MAX_BYTES; }
+function fileKey(direction, id) { return direction + ":" + id; }
+
+// Sends, answers and downloads need a session whose peer accepts
+// application messages, by the current session's own `status.chat`.
+function filesUsable() {
+  return isOpen() && state.session.connected && state.chatAvailable === true;
+}
+
+// The picked file, or the reason it cannot be sent. Only `File.size` is
+// read here: the bytes are read on Send, after this check.
+function checkPick() {
+  const input = $("files-input");
+  const file = input.files && input.files.length > 0 ? input.files[0] : null;
+  if (file === null) return { file: null, error: "" };
+  if (file.size > FILE_MAX_BYTES) return { file: null, error: "File exceeds the 64 KB limit." };
+  if (file.size < 1) return { file: null, error: "Choose a file with at least 1 byte." };
+  return { file: file, error: "" };
+}
+
+function toBase64(bytes) {
+  let out = "";
+  for (let at = 0; at < bytes.length; at += FILE_B64_CHUNK) {
+    out += btoa(String.fromCharCode.apply(null, bytes.subarray(at, at + FILE_B64_CHUNK)));
+  }
+  return out;
+}
+
+// A `file_complete` message's bytes, or null unless it is base64 of exactly
+// `size` bytes. The length is bounded before anything is decoded.
+function decodeFile(msg, size) {
+  if (msg.encoding !== "base64" || typeof msg.data !== "string" || msg.size !== size) return null;
+  if (msg.data.length > Math.ceil(size / 3) * 4) return null;
+  let binary;
+  try { binary = atob(msg.data); } catch (_) { return null; }
+  if (binary.length !== size) return null;
+  const bytes = new Uint8Array(size);
+  for (let i = 0; i < size; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function hideDownload() {
+  const link = $("files-download");
+  link.removeAttribute("href");
+  link.removeAttribute("download");
+  link.hidden = true;
+}
+
+// Forget every transfer, consent, rate clock and download, and any progress
+// text still waiting for the live region. The ten-second gate itself stays.
+function resetFiles() {
+  const f = state.files;
+  f.gen += 1;
+  if (f.in !== null && f.in.url !== null) URL.revokeObjectURL(f.in.url);
+  hideDownload();
+  f.out = null;
+  f.in = null;
+  f.ended.clear();
+  f.pick = "";
+  const a = state.announce;
+  if (a.timer !== null) { clearTimeout(a.timer); a.timer = null; }
+  a.text = null;
+}
+
+// A disconnect, a new peer or a socket loss ends this page's transfers.
+function syncFilesSession() {
+  const key = isOpen() && state.session.connected ? "s:" + state.session.call : "";
+  if (key === state.files.key) return;
+  resetFiles();
+  state.files.key = key;
+}
+
+function newOut(name, size, id) {
+  return { dir: "out", state: "reading", final: false, name: fileName(name), size: size, id: id,
+           bytes: 0, reason: "", startAt: null, startBytes: 0, eta: "Time left: estimating" };
+}
+
+// Starts a replacement incoming transfer; the old one's download goes.
+function newIn(entry) {
+  const f = state.files;
+  if (f.in !== null && f.in.url !== null) URL.revokeObjectURL(f.in.url);
+  hideDownload();
+  f.in = { dir: "in", state: "offered", final: false, name: fileName(entry.name), size: entry.size,
+           id: entry.transfer_id, bytes: 0, reason: "", consent: false, declined: false,
+           answering: false, error: "", url: null };
+  return f.in;
+}
+
+// The send estimate, from acknowledged bytes since the rate clock started.
+function fileEta(out) {
+  if (out.startAt === null) return "Time left: estimating";
+  const elapsed = (now() - out.startAt) / 1000;
+  const gained = out.bytes - out.startBytes;
+  if (out.bytes * 100 < out.size * FILE_ESTIMATE_PERCENT || !(elapsed > 0) || !(gained > 0)) {
+    return "Time left: estimating";
+  }
+  const left = Math.max(1, Math.ceil((out.size - out.bytes) / (gained / elapsed)));
+  return left < 120 ? "Time left: about " + left + " s" : "Time left: about " + Math.ceil(left / 60) + " min";
+}
+
+// Starts the sending rate clock at the current byte count: at the peer's
+// accept, or when a transfer is first seen midstream.
+function startRateClock(out) {
+  out.startAt = now();
+  out.startBytes = out.bytes;
+  out.eta = fileEta(out);
+}
+
+function endFile(slot, finalState, reason) {
+  slot.state = finalState;
+  slot.final = true;
+  slot.reason = reason ? String(reason) : "";
+  if (slot.id !== null) state.files.ended.add(fileKey(slot.dir, slot.id));
+}
+
+// The visible lines of a transfer: [bytes line, status line].
+function outLines(out) {
+  const count = groupDigits(out.bytes) + " of " + groupDigits(out.size) + " bytes delivered";
+  switch (out.state) {
+    case "reading": case "requesting": case "waiting": return ["", "Preparing file…"];
+    case "offered": return [count, "Waiting for the peer to accept…"];
+    case "accepted": return [count, out.eta];
+    case "delivered": return [count, "Delivered"];
+    case "refused": return ["", "Not sent: " + (out.reason || "no reason given")];
+    default: return [count, "Not delivered: " + (out.reason || "no reason given")];
+  }
+}
+
+function inLines(entry) {
+  const count = groupDigits(entry.bytes) + " of " + groupDigits(entry.size) + " bytes received";
+  if (entry.final) {
+    if (entry.state === "declined") return ["", "Declined."];
+    if (entry.state !== "complete") return ["", "Transfer ended: " + (entry.reason || "no reason given")];
+    if (entry.url !== null) return ["", "Ready to download."];
+    return ["", entry.consent ? "The received file could not be read." : "Accepted in another client."];
+  }
+  if (entry.answering) return ["", "Answering offer…"];
+  if (entry.declined) return ["", "Declined."];
+  if (entry.consent) {
+    if (entry.url !== null) return ["", "Ready to download."];
+    if (entry.error) return ["", entry.error];
+    return [count, "Receiving file…"];
+  }
+  if (entry.state === "accepted") return ["", "Accepted in another client."];
+  return ["", entry.error];
+}
+
+// The live region's text for a changed transfer.
+function fileUpdated(slot) {
+  const lines = slot.dir === "out" ? outLines(slot) : inLines(slot);
+  announceFiles(slot.name + ": " + lines.filter((line) => line !== "").join(". "));
+}
+
+// Publishes `text` now if the last publication is 10 s old; otherwise keeps
+// only the latest text for one trailing timer at the 10 s mark.
+function announceFiles(text) {
+  state.announce.text = text;
+  if (state.announce.timer === null) publishFiles();
+}
+
+function publishFiles() {
+  const a = state.announce;
+  const wait = a.lastAt + FILE_ANNOUNCE_MS - now();
+  if (wait > 0) {
+    a.timer = setTimeout(() => { a.timer = null; publishFiles(); }, wait);
+    return;
+  }
+  if (a.text === null) return;
+  a.lastAt = now();
+  $("files-live").textContent = a.text;
+  a.text = null;
+}
+
+function applyFileOffer(msg) {
+  const f = state.files;
+  const id = msg.transfer_id;
+  if (!fileId(id) || f.ended.has(fileKey(msg.direction, id))) return;
+  if (msg.direction === "out") {
+    const out = f.out;
+    if (out !== null && out.id === id) return;
+    // This page's request: its refusal after the ack, or the daemon's offer.
+    // A push for a file of another size is another client's.
+    const mine = out !== null && out.id === null && (out.state === "requesting" || out.state === "waiting")
+      && (msg.size === undefined || msg.size === out.size);
+    if (mine) {
+      if (msg.state === "failed") {
+        out.id = id;
+        endFile(out, "refused", msg.reason);
+      } else if (msg.state === "offered") {
+        out.id = id;
+        out.name = fileName(msg.name);
+        out.state = "offered";
+      } else return;
+      fileUpdated(out);
+      return;
+    }
+    if (!fileSize(msg.size)) return;
+    // Another client's offer from this station.
+    if (msg.state !== "offered" || (out !== null && !out.final)) return;
+    f.out = newOut(msg.name, msg.size, id);
+    f.out.state = "offered";
+    fileUpdated(f.out);
+  } else if (msg.direction === "in" && msg.state === "offered" && fileSize(msg.size)) {
+    if (f.in !== null && f.in.id === id) return;
+    fileUpdated(newIn(msg));
+  }
+}
+
+// One live entry of `status.files`, for a page that opens or reconnects
+// mid-session. Final states come only from pushes.
+function applyFileEntry(entry) {
+  if (entry === null || typeof entry !== "object") return;
+  const f = state.files;
+  const id = entry.transfer_id;
+  if (!fileId(id) || !fileSize(entry.size) || f.ended.has(fileKey(entry.direction, id))) return;
+  if (entry.state !== "offered" && entry.state !== "accepted") return;
+  const bytes = Number.isSafeInteger(entry.bytes) && entry.bytes >= 0 && entry.bytes <= entry.size ? entry.bytes : 0;
+  if (entry.direction === "out") {
+    let out = f.out;
+    // This page's acknowledged offer, if its push has not arrived yet.
+    if (out !== null && out.id === null && out.state === "waiting" && entry.size === out.size) {
+      out.id = id;
+      out.state = "offered";
+    }
+    if (out === null || (out.final && out.id !== id)) {
+      out = newOut(entry.name, entry.size, id);
+      out.state = "offered";
+      f.out = out;
+    } else if (out.id !== id) return;
+    if (bytes > out.bytes) out.bytes = bytes;
+    if (entry.state === "accepted" && out.state === "offered") out.state = "accepted";
+    if (out.state === "accepted" && out.startAt === null) startRateClock(out);
+    else if (out.state === "accepted") out.eta = fileEta(out);
+  } else if (entry.direction === "in") {
+    let slot = f.in;
+    if (slot === null || slot.id !== id) slot = newIn(entry);
+    if (slot.final) return;
+    if (bytes > slot.bytes) slot.bytes = bytes;
+    if (entry.state === "accepted") slot.state = "accepted";
+  }
+}
+
+function fileSlot(msg) {
+  const slot = msg.direction === "out" ? state.files.out : msg.direction === "in" ? state.files.in : null;
+  return slot !== null && slot.id === msg.transfer_id && !slot.final ? slot : null;
+}
+
+function applyFileState(msg) {
+  const slot = fileSlot(msg);
+  if (slot === null) return;
+  const next = String(msg.state);
+  if (next === "accepted") {
+    if (slot.state !== "offered") return;
+    slot.state = "accepted";
+    if (slot.dir === "out") startRateClock(slot);
+  } else if (FILE_FINAL.includes(next)) {
+    // `delivered` ends only a send, `complete` only a receive.
+    if ((next === "delivered" && slot.dir !== "out") || (next === "complete" && slot.dir !== "in")) return;
+    if (next === "delivered") slot.bytes = slot.size;
+    endFile(slot, next, msg.reason);
+  } else return;
+  fileUpdated(slot);
+}
+
+function applyFileProgress(msg) {
+  const slot = fileSlot(msg);
+  const bytes = msg.bytes;
+  if (slot === null || !Number.isSafeInteger(bytes) || bytes <= slot.bytes || bytes > slot.size) return;
+  if (slot.dir === "out") {
+    // Progress means the peer accepted, even if that push was missed.
+    if (slot.state === "offered") slot.state = "accepted";
+    if (slot.state !== "accepted") return;
+    if (slot.startAt === null) startRateClock(slot);
+    slot.bytes = bytes;
+    slot.eta = fileEta(slot);
+  } else {
+    slot.bytes = bytes;
+  }
+  fileUpdated(slot);
+}
+
+// Only the current incoming transfer, accepted in this page and confirmed by
+// coppad, becomes a download, once.
+function applyFileComplete(msg) {
+  const slot = state.files.in;
+  if (slot === null || slot.id !== msg.transfer_id || !slot.consent || slot.url !== null) return;
+  // `file_complete` precedes `file_state` `complete`, but either order works.
+  if (slot.final && slot.state !== "complete") return;
+  const bytes = decodeFile(msg, slot.size);
+  if (bytes === null) {
+    slot.error = "The received file could not be read.";
+  } else {
+    slot.error = "";
+    slot.bytes = slot.size;
+    slot.url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    const link = $("files-download");
+    link.href = slot.url;
+    link.download = slot.name;
+  }
+  fileUpdated(slot);
 }
 
 // ---- Renderers ---------------------------------------------------------
@@ -891,6 +1312,70 @@ function renderMonitor() {
   $("monitor-count").textContent = line;
 }
 
+function renderFiles() {
+  const f = state.files;
+  const incoming = f.in;
+  const asking = incoming !== null && !incoming.final && incoming.state === "offered"
+    && !incoming.consent && !incoming.declined;
+  $("tab-files").textContent = asking ? "Files (1 offer)" : "Files";
+  const s = state.session;
+  let line;
+  if (!isOpen()) line = "Not connected to coppad.";
+  else if (!s.connected) line = "No session. Call a station on the Station tab to send files.";
+  else if (state.chatAvailable === undefined) line = "Checking whether the peer accepts files…";
+  else if (state.chatAvailable === false) {
+    line = "This peer does not accept application messages. Files are unavailable.";
+  } else line = "Connected to " + (s.call || "—");
+  $("files-state").textContent = line;
+  const usable = filesUsable();
+  $("files-controls").hidden = !usable;
+
+  const active = document.activeElement;
+  const busy = f.out !== null && !f.out.final;
+  const pick = checkPick();
+  const input = $("files-input");
+  const send = $("files-send");
+  input.disabled = !usable || busy;
+  send.disabled = !usable || busy || pick.file === null;
+  $("files-pick").textContent = f.pick;
+  $("files-empty").hidden = f.out !== null || incoming !== null;
+
+  const out = f.out;
+  $("files-out").hidden = out === null;
+  if (out !== null) {
+    const lines = outLines(out);
+    $("files-out-name").textContent = out.name;
+    $("files-out-bytes").textContent = lines[0];
+    $("files-out-bytes").hidden = lines[0] === "";
+    $("files-out-status").textContent = lines[1];
+  }
+
+  $("files-in").hidden = incoming === null;
+  const answer = $("files-answer");
+  if (incoming !== null) {
+    const lines = inLines(incoming);
+    $("files-in-name").textContent = incoming.name;
+    $("files-in-size").textContent = fileSizeText(incoming.size);
+    $("files-in-airtime").textContent = fileAirtimeText(incoming.size);
+    $("files-in-airtime").hidden = !asking;
+    $("files-in-bytes").textContent = lines[0];
+    $("files-in-bytes").hidden = lines[0] === "";
+    $("files-in-status").textContent = lines[1];
+    $("files-in-status").hidden = lines[1] === "";
+  }
+  answer.hidden = !asking || incoming.answering;
+  $("files-accept").disabled = !usable;
+  $("files-decline").disabled = !usable;
+  $("files-download").hidden = incoming === null || incoming.url === null;
+
+  // A choice that removes the focused control leaves focus on its transfer.
+  if ((active === $("files-accept") || active === $("files-decline")) && answer.hidden && incoming !== null) {
+    $("files-in-name").focus();
+  } else if (active === send && send.disabled && out !== null) {
+    $("files-out-name").focus();
+  }
+}
+
 function render() {
   renderHeader();
   renderLevels();
@@ -899,6 +1384,7 @@ function render() {
   renderSession();
   renderTune();
   renderChat();
+  renderFiles();
   renderMonitor();
 }
 
@@ -956,9 +1442,11 @@ function showTab(name) {
   state.tab = name;
   $("station-panel").hidden = name !== "station";
   $("chat-panel").hidden = name !== "chat";
+  $("files-panel").hidden = name !== "files";
   $("monitor-panel").hidden = name !== "monitor";
   $("tab-station").setAttribute("aria-selected", name === "station" ? "true" : "false");
   $("tab-chat").setAttribute("aria-selected", name === "chat" ? "true" : "false");
+  $("tab-files").setAttribute("aria-selected", name === "files" ? "true" : "false");
   $("tab-monitor").setAttribute("aria-selected", name === "monitor" ? "true" : "false");
   if (name === "chat") state.chatUnread = 0;
   render();
@@ -969,6 +1457,7 @@ function showTab(name) {
 
 $("tab-station").addEventListener("click", () => showTab("station"));
 $("tab-chat").addEventListener("click", () => showTab("chat"));
+$("tab-files").addEventListener("click", () => showTab("files"));
 $("tab-monitor").addEventListener("click", () => showTab("monitor"));
 
 $("chat-text").addEventListener("input", () => renderChat());
@@ -988,6 +1477,82 @@ $("chat-form").addEventListener("submit", (event) => {
     }
     render();
   });
+});
+
+// COP-281: the size is checked on every choice and again on Send, before
+// the file is read; the read is dropped if the choice, the session or the
+// socket changed meanwhile.
+$("files-input").addEventListener("change", () => {
+  state.files.pick = checkPick().error;
+  renderFiles();
+});
+
+$("files-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const f = state.files;
+  const pick = checkPick();
+  f.pick = pick.error;
+  if (pick.file === null || !filesUsable() || (f.out !== null && !f.out.final)) { renderFiles(); return; }
+  const file = pick.file;
+  const gen = f.gen;
+  const out = newOut(file.name, file.size, null);
+  f.out = out;
+  renderFiles();
+  const current = () => gen === state.files.gen && state.files.out === out;
+  file.arrayBuffer().then((buffer) => {
+    if (!current() || out.state !== "reading") return;
+    const input = $("files-input");
+    if (!filesUsable() || !input.files || input.files[0] !== file) {
+      state.files.out = null;
+      render();
+      return;
+    }
+    out.state = "requesting";
+    request("file_offer", { name: file.name, data: toBase64(new Uint8Array(buffer)) }, (error) => {
+      if (!current()) return;
+      if (error != null) endFile(out, "refused", error);
+      else if (out.state === "requesting") out.state = "waiting";
+      else return;
+      fileUpdated(out);
+      render();
+    });
+    render();
+  }, () => {
+    if (!current()) return;
+    state.files.out = null;
+    state.files.pick = "Could not read the selected file.";
+    render();
+  });
+});
+
+// One answer per offer: the buttons go while it is in flight, and come back
+// after a refusal only if the offer is still waiting.
+function answerFile(accept) {
+  const slot = state.files.in;
+  if (slot === null || slot.final || slot.state !== "offered" || slot.answering
+      || slot.consent || slot.declined || !filesUsable()) return;
+  const gen = state.files.gen;
+  slot.answering = true;
+  slot.error = "";
+  const done = (error) => {
+    if (gen !== state.files.gen || state.files.in !== slot) return;
+    slot.answering = false;
+    if (error != null) slot.error = "Could not answer the offer: " + error;
+    else if (accept) slot.consent = true;
+    else slot.declined = true;
+    fileUpdated(slot);
+    render();
+  };
+  if (accept) request("file_accept", { transfer_id: slot.id }, done);
+  else request("file_decline", { transfer_id: slot.id }, done);
+  renderFiles();
+}
+
+$("files-accept").addEventListener("click", () => answerFile(true));
+$("files-decline").addEventListener("click", () => answerFile(false));
+
+window.addEventListener("pagehide", () => {
+  if (state.files.in !== null && state.files.in.url !== null) URL.revokeObjectURL(state.files.in.url);
 });
 
 // ---- Canvas drawing ----------------------------------------------------

@@ -67,27 +67,27 @@ struct Expected {
 
 /// The states `MEASURE` returns, in order. Before the first `status` the
 /// page shows the token form (input and Connect), the Station, Chat
-/// (COP-121) and Monitor (COP-275) tabs, `Auto`, the Session card's
+/// (COP-121), Files (COP-281) and Monitor (COP-275) tabs, `Auto`, the Session card's
 /// `Listen` switch (COP-270), TUNE (Seconds, Two-tone, Single tone) and the
 /// command box (MYCALL, Set, Call station, Call, Disconnect, Send input,
-/// Send). The Chat and Monitor tabs' panels are hidden, so their contents
+/// Send). The Chat, Files and Monitor tabs' panels are hidden, so their contents
 /// render no box; the Monitor panel has no controls of its own. `hello` hides
 /// the token form and each `status` adds one button per speed level: 8 on
 /// HF, 9 on VHF (`coppa-engine`'s `engine.rs`).
 const STATES: [Expected; 3] = [
     Expected {
         label: "before the first status",
-        controls: 17,
+        controls: 18,
         token_form_hidden: false,
     },
     Expected {
         label: "after hello and an HF status (levels 1 to 8)",
-        controls: 23,
+        controls: 24,
         token_form_hidden: true,
     },
     Expected {
         label: "after a VHF status (levels 1 to 9)",
-        controls: 24,
+        controls: 25,
         token_form_hidden: true,
     },
 ];
@@ -627,6 +627,1119 @@ async fn monitor_rows_show_untrusted_text_as_text() {
     assert_eq!(rows[1][7], json!("binary"));
 }
 
+/// COP-281: helpers the Files tests install in the page. A fake socket
+/// captures every frame `request()` sends, parsed; `inSession` plays `hello`
+/// and a connected `status`; `pickFile` sets the real file input through a
+/// `DataTransfer`; `shown` is an element's text, or null when it renders no
+/// box; `socketLoss` does what the real socket's `onclose` does.
+const FILES_PRELUDE: &str = r##"(() => {
+  window.sent = [];
+  window.realSetTimeout = window.setTimeout.bind(window);
+  window.fakeSocket = () => {
+    state.socket = { readyState: WebSocket.OPEN, send: (s) => window.sent.push(JSON.parse(s)) };
+  };
+  window.sentOf = (type) => window.sent.filter((f) => f.type === type);
+  window.statusOf = (call, chat, extra) => {
+    const s = { type: "status", speed_levels: [1, 2, 3, 4, 5, 6, 7, 8], max_tx_s: 30, mycall: "VK3ABC",
+                connected: call !== null, remote_call: call };
+    if (chat !== undefined) s.chat = chat;
+    return Object.assign(s, extra || {});
+  };
+  window.inSession = (call, chat) => {
+    fakeSocket();
+    handle({ type: "hello", version: 1 });
+    handle(statusOf(call, chat));
+  };
+  window.bytesOf = (n) => {
+    const b = new Uint8Array(n);
+    for (let i = 0; i < n; i += 1) b[i] = (i * 31 + 7) & 255;
+    return b;
+  };
+  window.pickFile = (bytes, name) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], name));
+    const input = document.getElementById("files-input");
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  window.shown = (id) => {
+    const el = document.getElementById(id);
+    return el.getClientRects().length > 0 ? el.textContent : null;
+  };
+  window.outView = () => [shown("files-out-name"), shown("files-out-bytes"), shown("files-out-status")];
+  window.inView = () => [shown("files-in-name"), shown("files-in-size"), shown("files-in-airtime"),
+    shown("files-in-bytes"), shown("files-in-status"), shown("files-accept") !== null,
+    shown("files-decline") !== null, shown("files-download") !== null];
+  window.offerIn = (id, name, size) => handle({ type: "file_offer", transfer_id: id, direction: "in",
+    name: name, size: size, sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
+  window.completeIn = (id, data, size) => handle({ type: "file_complete", transfer_id: id, name: "photo.jpg",
+    size: size, sha256: "0".repeat(64), data: data, encoding: "base64", remote_call: "W1AW", timestamp_ms: 5 });
+  window.b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  window.toB64 = (bytes) => btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+  window.same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  window.tick = () => new Promise((resolve) => window.realSetTimeout(resolve, 30));
+  window.until = (test) => new Promise((resolve, reject) => {
+    const started = performance.now();
+    const poll = () => {
+      if (test()) resolve(true);
+      else if (performance.now() - started > 20000) reject(new Error("timed out waiting"));
+      else window.realSetTimeout(poll, 10);
+    };
+    poll();
+  });
+  window.measureIds = (ids) => ids.map((id) => {
+    const el = document.getElementById(id);
+    el.scrollIntoView({ block: "center", inline: "nearest" });
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return { id: id, width: r.width, height: r.height, left: r.left, right: r.right,
+             hit: hit !== null && (hit === el || el.contains(hit)) };
+  });
+  window.socketLoss = () => {
+    state.socket = null;
+    for (const settle of state.pending.values()) settle("connection closed");
+    state.pending.clear();
+    resetLive();
+    state.phase = "lost";
+    render();
+  };
+  return true;
+})()"##;
+
+/// Opens the dashboard and installs `FILES_PRELUDE`.
+async fn open_files_page(binary: &Path) -> (Browser, Cdp, String) {
+    let (browser, mut cdp, session) = open_dashboard(binary).await;
+    let installed = cdp.evaluate(Some(session.as_str()), FILES_PRELUDE).await;
+    assert_eq!(installed, json!(true), "the Files test helpers install");
+    (browser, cdp, session)
+}
+
+/// COP-281 AC1: the Files tab's line and controls with no socket, no
+/// session, an unknown capability, a peer that declines application
+/// messages, an eligible peer, and a peer change; then every other tab.
+const FILES_AVAILABILITY: &str = r##"(() => {
+  const look = () => [document.getElementById("tab-files").textContent, shown("files-state"),
+    shown("files-controls") !== null, shown("files-input") !== null, shown("files-send") !== null];
+  document.getElementById("tab-files").click();
+  const steps = [look()];
+  fakeSocket();
+  handle({ type: "hello", version: 1 });
+  handle(statusOf(null));
+  steps.push(look());
+  handle(statusOf("W1AW"));
+  steps.push(look());
+  handle(statusOf("W1AW", false));
+  steps.push(look());
+  handle(statusOf("W1AW", true));
+  steps.push(look());
+  handle({ type: "session", state: "connected", remote_call: "K1ABC" });
+  steps.push(look());
+  handle(statusOf("K1ABC", true));
+  steps.push(look());
+  handle({ type: "session", state: "disconnected" });
+  steps.push(look());
+  const others = ["station", "chat", "monitor", "files"].map((name) => {
+    document.getElementById("tab-" + name).click();
+    return ["station", "chat", "files", "monitor"].map((panel) => document.getElementById(panel + "-panel").hidden);
+  });
+  return { steps: steps, others: others };
+})()"##;
+
+#[tokio::test]
+async fn files_panel_requires_a_session_with_app_messages() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp
+        .evaluate(Some(session.as_str()), FILES_AVAILABILITY)
+        .await;
+    drop(browser);
+    let hidden = |line: &str| json!(["Files", line, false, false, false]);
+    assert_eq!(
+        result["steps"],
+        json!([
+            hidden("Not connected to coppad."),
+            hidden("No session. Call a station on the Station tab to send files."),
+            hidden("Checking whether the peer accepts files…"),
+            hidden("This peer does not accept application messages. Files are unavailable."),
+            ["Files", "Connected to W1AW", true, true, true],
+            hidden("Checking whether the peer accepts files…"),
+            ["Files", "Connected to K1ABC", true, true, true],
+            hidden("No session. Call a station on the Station tab to send files."),
+        ]),
+        "the Files tab after each step: {result}"
+    );
+    assert_eq!(
+        result["others"],
+        json!([
+            [false, true, true, true],
+            [true, false, true, true],
+            [true, true, true, false],
+            [true, true, false, true],
+        ]),
+        "each tab shows only its own panel (station, chat, files, monitor): {result}"
+    );
+}
+
+/// COP-281 AC2: picks 100 KB, 65,537 and 0 bytes, forcing a submit after
+/// each, then exactly 65,536 bytes and Send. Counts every file read.
+const FILES_SIZE_CHECKS: &str = r##"(async () => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  let reads = 0;
+  const realRead = Blob.prototype.arrayBuffer;
+  Blob.prototype.arrayBuffer = function () { reads += 1; return realRead.call(this); };
+  const form = document.getElementById("files-form");
+  const send = document.getElementById("files-send");
+  const look = () => [shown("files-pick"), send.disabled, shown("files-limit")];
+  const steps = [];
+  for (const [size, name] of [[102400, "big.jpg"], [65537, "over.bin"], [0, "empty.txt"]]) {
+    pickFile(new Uint8Array(size), name);
+    steps.push(look());
+    form.requestSubmit();
+    await tick();
+  }
+  const readsBefore = reads;
+  const offersBefore = sentOf("file_offer").length;
+  const max = bytesOf(65536);
+  pickFile(max, "max.bin");
+  steps.push(look());
+  send.click();
+  await until(() => sentOf("file_offer").length === 1);
+  Blob.prototype.arrayBuffer = realRead;
+  const offer = sentOf("file_offer")[0];
+  return { steps: steps, readsBefore: readsBefore, offersBefore: offersBefore, reads: reads,
+           name: offer.name, dataLength: offer.data.length, same: same(b64(offer.data), max),
+           keys: Object.keys(offer).sort() };
+})()"##;
+
+#[tokio::test]
+async fn files_checks_size_before_read_or_offer() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp
+        .evaluate_async(Some(session.as_str()), FILES_SIZE_CHECKS)
+        .await;
+    drop(browser);
+    assert_eq!(
+        result["steps"],
+        json!([
+            ["File exceeds the 64 KB limit.", true, "Limit 64 KB"],
+            ["File exceeds the 64 KB limit.", true, "Limit 64 KB"],
+            ["Choose a file with at least 1 byte.", true, "Limit 64 KB"],
+            ["", false, "Limit 64 KB"],
+        ]),
+        "the picker message and Send after each choice: {result}"
+    );
+    assert_eq!(
+        result["readsBefore"], 0,
+        "a refused file is never read: {result}"
+    );
+    assert_eq!(
+        result["offersBefore"], 0,
+        "a refused file is never offered: {result}"
+    );
+    assert_eq!(result["reads"], 1, "the 65,536-byte file is read once");
+    assert_eq!(result["name"], "max.bin");
+    assert_eq!(result["dataLength"], 87_384, "65,536 bytes as base64");
+    assert_eq!(result["same"], true, "the offer carries the file's bytes");
+    assert_eq!(result["keys"], json!(["data", "id", "name", "type"]));
+}
+
+/// COP-281 AC3 and AC4: sends a 3,000-byte file and plays the daemon's
+/// ack, offer, accept and progress on a controlled clock, with an ack, 100%
+/// progress and events for other transfers that must not show `Delivered`.
+const FILES_SEND: &str = r##"(async () => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  const bytes = bytesOf(3000);
+  pickFile(bytes, "portrait.jpg");
+  const steps = [];
+  document.getElementById("files-send").click();
+  steps.push(outView());
+  await until(() => sentOf("file_offer").length === 1);
+  const offer = sentOf("file_offer")[0];
+  handle({ type: "ack", id: offer.id });
+  steps.push(outView());
+  handle({ type: "file_offer", transfer_id: 1, direction: "out", name: "portrait.jpg", size: 3000,
+           sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
+  steps.push(outView());
+  const realNow = now;
+  let clock = 50000;
+  now = () => clock;
+  handle({ type: "file_state", transfer_id: 1, direction: "out", state: "accepted", timestamp_ms: 2 });
+  clock += 1000;
+  handle({ type: "file_progress", transfer_id: 1, direction: "out", bytes: 149, size: 3000 });
+  steps.push(outView());
+  clock += 2000;
+  handle({ type: "file_progress", transfer_id: 1, direction: "out", bytes: 150, size: 3000 });
+  steps.push(outView());
+  handle({ type: "file_progress", transfer_id: 2, direction: "out", bytes: 3000, size: 3000 });
+  handle({ type: "file_state", transfer_id: 2, direction: "out", state: "delivered", timestamp_ms: 3 });
+  handle({ type: "file_state", transfer_id: 1, direction: "in", state: "delivered", timestamp_ms: 3 });
+  handle({ type: "file_progress", transfer_id: 1, direction: "out", bytes: 100, size: 3000 });
+  steps.push(outView());
+  handle({ type: "file_progress", transfer_id: 1, direction: "out", bytes: 3000, size: 3000 });
+  steps.push(outView());
+  handle({ type: "file_state", transfer_id: 1, direction: "out", state: "delivered", timestamp_ms: 4 });
+  steps.push(outView());
+  handle(statusOf("W1AW", true, { files: [{ transfer_id: 1, direction: "out", name: "portrait.jpg",
+    size: 3000, sha256: "0".repeat(64), remote_call: "W1AW", state: "accepted", bytes: 1500 }] }));
+  steps.push(outView());
+  now = realNow;
+  return { steps: steps, keys: Object.keys(offer).sort(), name: offer.name,
+           same: same(b64(offer.data), bytes),
+           sendEnabled: !document.getElementById("files-send").disabled };
+})()"##;
+
+#[tokio::test]
+async fn files_sends_and_tracks_peer_delivery() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp.evaluate_async(Some(session.as_str()), FILES_SEND).await;
+    drop(browser);
+    let name = "portrait.jpg";
+    assert_eq!(
+        result["steps"],
+        json!([
+            [name, null, "Preparing file…"],
+            [name, null, "Preparing file…"],
+            [
+                name,
+                "0 of 3,000 bytes delivered",
+                "Waiting for the peer to accept…"
+            ],
+            [
+                name,
+                "149 of 3,000 bytes delivered",
+                "Time left: estimating"
+            ],
+            [
+                name,
+                "150 of 3,000 bytes delivered",
+                "Time left: about 57 s"
+            ],
+            [
+                name,
+                "150 of 3,000 bytes delivered",
+                "Time left: about 57 s"
+            ],
+            [
+                name,
+                "3,000 of 3,000 bytes delivered",
+                "Time left: about 1 s"
+            ],
+            [name, "3,000 of 3,000 bytes delivered", "Delivered"],
+            [name, "3,000 of 3,000 bytes delivered", "Delivered"],
+        ]),
+        "the outgoing transfer after each step: {result}"
+    );
+    assert_eq!(result["keys"], json!(["data", "id", "name", "type"]));
+    assert_eq!(result["name"], name);
+    assert_eq!(result["same"], true, "the offer carries the original bytes");
+    assert_eq!(
+        result["sendEnabled"], true,
+        "another file can be sent once this one is delivered"
+    );
+}
+
+/// COP-281 AC5: a 20 KB offer arrives while the Station tab is open; then
+/// Accept (pressed three times across both buttons) is refused, Decline is
+/// acknowledged, a completion for the declined offer arrives, and a second
+/// offer goes unanswered.
+const FILES_OFFER: &str = r##"(() => {
+  inSession("W1AW", true);
+  let urls = 0;
+  const realCreate = URL.createObjectURL;
+  URL.createObjectURL = (b) => { urls += 1; return realCreate.call(URL, b); };
+  const focusBefore = document.activeElement;
+  offerIn(4, "photo.jpg", 20480);
+  const arrival = { tab: document.getElementById("tab-files").textContent, open: state.tab,
+                    focusKept: document.activeElement === focusBefore };
+  document.getElementById("tab-files").click();
+  const steps = [inView()];
+  offerIn(4, "photo.jpg", 20480);
+  const accept = document.getElementById("files-accept");
+  const decline = document.getElementById("files-decline");
+  accept.click();
+  accept.click();
+  decline.click();
+  steps.push(inView());
+  const accepts = sentOf("file_accept");
+  const declinesWhileAnswering = sentOf("file_decline").length;
+  handle({ type: "error", id: accepts[0].id, message: "No file offer with transfer_id 4 is waiting" });
+  steps.push(inView());
+  decline.click();
+  const declines = sentOf("file_decline");
+  handle({ type: "ack", id: declines[0].id });
+  steps.push(inView());
+  handle({ type: "file_state", transfer_id: 4, direction: "in", state: "declined",
+           reason: "Declined on this station", timestamp_ms: 2 });
+  steps.push(inView());
+  completeIn(4, toB64(bytesOf(20480)), 20480);
+  offerIn(5, "form.txt", 900);
+  handle({ type: "file_state", transfer_id: 5, direction: "in", state: "unanswered",
+           reason: "Nobody answered the offer within 120 seconds", timestamp_ms: 4 });
+  steps.push(inView());
+  URL.createObjectURL = realCreate;
+  return { arrival: arrival, steps: steps, accepts: accepts.map((f) => f.transfer_id),
+           declinesWhileAnswering: declinesWhileAnswering, declines: declines.map((f) => f.transfer_id),
+           urls: urls, links: document.querySelectorAll("a[href]").length,
+           tabAfter: document.getElementById("tab-files").textContent };
+})()"##;
+
+#[tokio::test]
+async fn files_shows_an_offer_before_answering_it() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp.evaluate(Some(session.as_str()), FILES_OFFER).await;
+    drop(browser);
+    assert_eq!(
+        result["arrival"],
+        json!({ "tab": "Files (1 offer)", "open": "station", "focusKept": true }),
+        "an offer marks the tab and leaves the open tab and focus alone: {result}"
+    );
+    let name = "photo.jpg";
+    let size = "20 KB (20,480 bytes)";
+    let airtime = "Estimated airtime: about 31 min at a reference link rate.";
+    assert_eq!(
+        result["steps"],
+        json!([
+            [name, size, airtime, null, null, true, true, false],
+            [
+                name,
+                size,
+                airtime,
+                null,
+                "Answering offer…",
+                false,
+                false,
+                false
+            ],
+            [
+                name,
+                size,
+                airtime,
+                null,
+                "Could not answer the offer: No file offer with transfer_id 4 is waiting",
+                true,
+                true,
+                false
+            ],
+            [name, size, null, null, "Declined.", false, false, false],
+            [name, size, null, null, "Declined.", false, false, false],
+            [
+                "form.txt",
+                "900 bytes",
+                null,
+                null,
+                "Transfer ended: Nobody answered the offer within 120 seconds",
+                false,
+                false,
+                false
+            ],
+        ]),
+        "the incoming transfer after each step: {result}"
+    );
+    assert_eq!(result["accepts"], json!([4]), "one file_accept: {result}");
+    assert_eq!(result["declinesWhileAnswering"], 0, "{result}");
+    assert_eq!(result["declines"], json!([4]), "one file_decline: {result}");
+    assert_eq!(result["urls"], 0, "no download without Accept: {result}");
+    assert_eq!(result["links"], 0, "no download link: {result}");
+    assert_eq!(result["tabAfter"], "Files");
+}
+
+/// COP-281 AC6: a hostile file name, then an accepted 600-byte transfer
+/// with a completion before Accept, one for another transfer, malformed and
+/// short data, the good one twice, and the final state.
+const FILES_DOWNLOAD: &str = r##"(async () => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  const blobs = [];
+  const realCreate = URL.createObjectURL;
+  URL.createObjectURL = (b) => { blobs.push(b); return realCreate.call(URL, b); };
+  offerIn(5, "invoice\u202efdp.exe\u0007", 10);
+  const reordering = document.getElementById("files-in-name").textContent;
+  const hostile = "<img src=x onerror=\"window.pwned=1\">photo<b>.jpg";
+  offerIn(6, hostile, 10);
+  const heading = document.getElementById("files-in-name");
+  const hostileView = { same: heading.textContent === hostile, children: heading.children.length,
+                        injected: document.querySelectorAll("#files-panel img, #files-panel b").length };
+  document.getElementById("files-decline").click();
+  handle({ type: "ack", id: sentOf("file_decline")[0].id });
+  handle({ type: "file_state", transfer_id: 6, direction: "in", state: "declined", timestamp_ms: 2 });
+  const bytes = bytesOf(600);
+  const good = toB64(bytes);
+  offerIn(7, "photo.jpg", 600);
+  completeIn(7, good, 600);
+  const beforeAccept = blobs.length;
+  document.getElementById("files-accept").click();
+  handle({ type: "ack", id: sentOf("file_accept")[0].id });
+  handle({ type: "file_state", transfer_id: 7, direction: "in", state: "accepted", timestamp_ms: 6 });
+  handle({ type: "file_progress", transfer_id: 7, direction: "in", bytes: 300, size: 600 });
+  const receiving = inView();
+  completeIn(8, good, 600);
+  completeIn(7, "!!!not base64!!!", 600);
+  const malformed = inView();
+  completeIn(7, toB64(bytes.subarray(0, 599)), 600);
+  const afterBad = blobs.length;
+  completeIn(7, good, 600);
+  completeIn(7, good, 600);
+  handle({ type: "file_state", transfer_id: 7, direction: "in", state: "complete", timestamp_ms: 7 });
+  const ready = inView();
+  URL.createObjectURL = realCreate;
+  const link = document.getElementById("files-download");
+  const content = new Uint8Array(await blobs[0].arrayBuffer());
+  return { reordering: reordering, hostileView: hostileView, pwned: window.pwned === 1, beforeAccept: beforeAccept,
+           afterBad: afterBad, receiving: receiving, malformed: malformed, ready: ready,
+           blobs: blobs.length, type: blobs[0].type, same: same(content, bytes),
+           download: link.getAttribute("download"), blobHref: link.href.startsWith("blob:"),
+           inline: document.querySelectorAll("img, iframe, embed, object, video, audio").length };
+})()"##;
+
+#[tokio::test]
+async fn files_downloads_only_an_accepted_completed_file() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let session = Some(session.as_str());
+    let result = cdp.evaluate_async(session, FILES_DOWNLOAD).await;
+    assert_eq!(
+        result["hostileView"],
+        json!({ "same": true, "children": 0, "injected": 0 }),
+        "a file name is plain text: {result}"
+    );
+    assert_eq!(result["pwned"], false, "{result}");
+    assert_eq!(
+        result["reordering"], "invoice_fdp.exe_",
+        "control and bidi-override characters in a name are replaced: {result}"
+    );
+    assert_eq!(
+        result["beforeAccept"], 0,
+        "no download before Accept: {result}"
+    );
+    assert_eq!(result["afterBad"], 0, "no download from bad data: {result}");
+    let name = "photo.jpg";
+    assert_eq!(
+        result["receiving"],
+        json!([
+            name,
+            "600 bytes",
+            null,
+            "300 of 600 bytes received",
+            "Receiving file…",
+            false,
+            false,
+            false
+        ]),
+        "{result}"
+    );
+    assert_eq!(
+        result["malformed"],
+        json!([
+            name,
+            "600 bytes",
+            null,
+            null,
+            "The received file could not be read.",
+            false,
+            false,
+            false
+        ]),
+        "{result}"
+    );
+    assert_eq!(
+        result["ready"],
+        json!([
+            name,
+            "600 bytes",
+            null,
+            null,
+            "Ready to download.",
+            false,
+            false,
+            true
+        ]),
+        "{result}"
+    );
+    assert_eq!(result["blobs"], 1, "one Blob URL: {result}");
+    assert_eq!(result["type"], "application/octet-stream");
+    assert_eq!(result["same"], true, "the Blob holds the original bytes");
+    assert_eq!(result["download"], name);
+    assert_eq!(result["blobHref"], true);
+    assert_eq!(result["inline"], 0, "nothing received is rendered inline");
+
+    // Save it the way an operator would, into a directory inside the
+    // browser's profile, which `Browser`'s drop removes.
+    let downloads = browser.profile.join("downloads");
+    std::fs::create_dir(&downloads).expect("create the download directory");
+    cdp.call(
+        None,
+        "Browser.setDownloadBehavior",
+        json!({ "behavior": "allow", "downloadPath": downloads.display().to_string() }),
+    )
+    .await;
+    cdp.evaluate(
+        session,
+        "document.getElementById(\"files-download\").click(), true",
+    )
+    .await;
+    let saved = downloads.join(name);
+    let expected: Vec<u8> = (0..600_u32).map(|i| ((i * 31 + 7) & 255) as u8).collect();
+    let started = Instant::now();
+    let content = loop {
+        if let Ok(content) = std::fs::read(&saved) {
+            if content.len() == expected.len() {
+                break content;
+            }
+        }
+        assert!(
+            started.elapsed() < STEP,
+            "{} was not saved within {STEP:?}",
+            saved.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    drop(browser);
+    assert_eq!(content, expected, "the saved file holds the original bytes");
+}
+
+/// COP-281 AC7: a refused request, a refusal after the ack, a read that
+/// finishes after the session ended, a reply that arrives after it, a
+/// download whose session ends, and an offer recovered from `status` after
+/// a socket loss.
+const FILES_RECOVERY: &str = r##"(async () => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  const send = document.getElementById("files-send");
+  pickFile(bytesOf(3000), "portrait.jpg");
+  const out = {};
+  send.click();
+  await until(() => sentOf("file_offer").length === 1);
+  handle({ type: "error", id: sentOf("file_offer")[0].id, message: "boom" });
+  out.refused = [outView(), send.disabled];
+  send.click();
+  await until(() => sentOf("file_offer").length === 2);
+  handle({ type: "ack", id: sentOf("file_offer")[1].id });
+  handle({ type: "file_offer", transfer_id: 2, direction: "out", name: "other.bin", size: 10,
+           remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
+  out.otherClient = outView();
+  handle({ type: "file_offer", transfer_id: 3, direction: "out", name: "portrait.jpg", size: 3000,
+           remote_call: "W1AW", timestamp_ms: 1, state: "failed",
+           reason: "A file transfer to the peer is already in progress" });
+  out.refusedAfterAck = [outView(), send.disabled];
+
+  const realRead = Blob.prototype.arrayBuffer;
+  let release = null;
+  Blob.prototype.arrayBuffer = function () {
+    const self = this;
+    return new Promise((resolve) => { release = () => resolve(realRead.call(self)); });
+  };
+  send.click();
+  out.reading = outView();
+  handle({ type: "session", state: "disconnected" });
+  out.ended = [shown("files-state"), shown("files-controls") !== null];
+  release();
+  await tick();
+  Blob.prototype.arrayBuffer = realRead;
+  out.lateReadOffers = sentOf("file_offer").length;
+
+  handle(statusOf("W1AW", true));
+  out.back = [shown("files-controls") !== null, send.disabled, shown("files-empty")];
+  send.click();
+  await until(() => sentOf("file_offer").length === 3);
+  const stale = sentOf("file_offer")[2];
+  handle({ type: "session", state: "disconnected" });
+  handle(statusOf("W1AW", true));
+  handle({ type: "ack", id: stale.id });
+  handle({ type: "file_offer", transfer_id: 4, direction: "out", name: "portrait.jpg", size: 3000,
+           remote_call: "W1AW", timestamp_ms: 1, state: "failed", reason: "late" });
+  out.staleReply = [outView(), shown("files-empty"), send.disabled];
+
+  const revoked = [];
+  const realRevoke = URL.revokeObjectURL;
+  URL.revokeObjectURL = (u) => { revoked.push(u); realRevoke.call(URL, u); };
+  offerIn(9, "photo.jpg", 6);
+  document.getElementById("files-accept").click();
+  handle({ type: "ack", id: sentOf("file_accept")[0].id });
+  handle({ type: "file_state", transfer_id: 9, direction: "in", state: "complete", timestamp_ms: 8 });
+  completeIn(9, toB64(bytesOf(6)), 6);
+  const link = document.getElementById("files-download");
+  const url = link.href;
+  out.downloadBefore = [shown("files-download") !== null, url.startsWith("blob:")];
+  handle({ type: "session", state: "connected", remote_call: "K1ABC" });
+  out.downloadAfter = [revoked.length === 1 && revoked[0] === url, link.hasAttribute("href"),
+                       shown("files-download") !== null, shown("files-in") !== null];
+  URL.revokeObjectURL = realRevoke;
+
+  handle(statusOf("K1ABC", true));
+  offerIn(10, "late.txt", 40);
+  socketLoss();
+  out.lost = [shown("files-state"), shown("files-in") !== null, document.getElementById("tab-files").textContent];
+  fakeSocket();
+  handle({ type: "hello", version: 1 });
+  handle(statusOf("K1ABC", true, { files: [{ transfer_id: 10, direction: "in", name: "late.txt", size: 40,
+    sha256: "0".repeat(64), remote_call: "K1ABC", state: "offered", bytes: 0 }] }));
+  out.recovered = [inView(), document.getElementById("tab-files").textContent];
+  document.getElementById("files-accept").click();
+  out.recoveredAccepts = sentOf("file_accept").map((f) => f.transfer_id);
+  return out;
+})()"##;
+
+#[tokio::test]
+async fn files_recovers_from_transfer_and_connection_errors() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp
+        .evaluate_async(Some(session.as_str()), FILES_RECOVERY)
+        .await;
+    drop(browser);
+    let name = "portrait.jpg";
+    assert_eq!(
+        result["refused"],
+        json!([[name, null, "Not sent: boom"], false]),
+        "a refused request frees Send: {result}"
+    );
+    assert_eq!(
+        result["refusedAfterAck"],
+        json!([
+            [
+                name,
+                null,
+                "Not sent: A file transfer to the peer is already in progress"
+            ],
+            false
+        ]),
+        "a refusal after the ack frees Send: {result}"
+    );
+    assert_eq!(
+        result["otherClient"],
+        json!([name, null, "Preparing file…"]),
+        "another client's offer of another size is not this page's: {result}"
+    );
+    assert_eq!(result["reading"], json!([name, null, "Preparing file…"]));
+    assert_eq!(
+        result["ended"],
+        json!([
+            "No session. Call a station on the Station tab to send files.",
+            false
+        ]),
+        "{result}"
+    );
+    assert_eq!(
+        result["lateReadOffers"], 2,
+        "a read that finishes after the session ended sends nothing: {result}"
+    );
+    assert_eq!(
+        result["back"],
+        json!([true, false, "No transfers yet."]),
+        "{result}"
+    );
+    assert_eq!(
+        result["staleReply"],
+        json!([[null, null, null], "No transfers yet.", false]),
+        "a reply to a request from an ended session changes nothing: {result}"
+    );
+    assert_eq!(result["downloadBefore"], json!([true, true]), "{result}");
+    assert_eq!(
+        result["downloadAfter"],
+        json!([true, false, false, false]),
+        "a peer change revokes and hides the download: {result}"
+    );
+    assert_eq!(
+        result["lost"],
+        json!(["Not connected to coppad.", false, "Files"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["recovered"],
+        json!([
+            [
+                "late.txt",
+                "40 bytes",
+                "Estimated airtime: about 1 min at a reference link rate.",
+                null,
+                null,
+                true,
+                true,
+                false
+            ],
+            "Files (1 offer)"
+        ]),
+        "a reconnect brings the waiting offer back from status: {result}"
+    );
+    assert_eq!(
+        result["recoveredAccepts"],
+        json!([9, 10]),
+        "the recovered offer can be accepted: {result}"
+    );
+}
+
+/// Presses and releases `key` on the page's focused element.
+async fn press(cdp: &mut Cdp, session: Option<&str>, key: &str) {
+    let (code, virtual_key, text) = match key {
+        "Enter" => ("Enter", 13, "\r"),
+        " " => ("Space", 32, " "),
+        "Tab" => ("Tab", 9, ""),
+        other => panic!("no key mapping for {other:?}"),
+    };
+    let mut down = json!({
+        "type": if text.is_empty() { "rawKeyDown" } else { "keyDown" },
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": virtual_key,
+    });
+    if !text.is_empty() {
+        down["text"] = json!(text);
+    }
+    cdp.call(session, "Input.dispatchKeyEvent", down).await;
+    cdp.call(
+        session,
+        "Input.dispatchKeyEvent",
+        json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": virtual_key }),
+    )
+    .await;
+}
+
+/// The id of the page's focused element, or "" for none.
+async fn focused(cdp: &mut Cdp, session: Option<&str>) -> String {
+    cdp.evaluate(
+        session,
+        "document.activeElement ? document.activeElement.id : \"\"",
+    )
+    .await
+    .as_str()
+    .unwrap_or_default()
+    .to_string()
+}
+
+/// The accessible name Chromium's accessibility tree gives element `id`.
+async fn accessible_name(cdp: &mut Cdp, session: Option<&str>, id: &str) -> String {
+    let object = cdp
+        .call(
+            session,
+            "Runtime.evaluate",
+            json!({ "expression": format!("document.getElementById({})", json!(id)) }),
+        )
+        .await;
+    let object_id = object["result"]["objectId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("#{id} exists: {object}"))
+        .to_string();
+    let tree = cdp
+        .call(
+            session,
+            "Accessibility.getPartialAXTree",
+            json!({ "objectId": object_id, "fetchRelatives": false }),
+        )
+        .await;
+    tree["nodes"][0]["name"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Checks each measured control against the 44 px touch bar at 390 px.
+fn check_targets(measured: &Value, problems: &mut Vec<String>) {
+    for control in measured.as_array().expect("measureIds returns an array") {
+        let id = control["id"].as_str().unwrap_or("?");
+        let (width, height) = (number(control, "width"), number(control, "height"));
+        if width < MIN_TARGET || height < MIN_TARGET {
+            problems.push(format!("#{id} is {width} x {height} CSS px"));
+        }
+        if number(control, "left") < 0.0 || number(control, "right") > WIDTH {
+            problems.push(format!("#{id} leaves the viewport: {control}"));
+        }
+        if control["hit"] != json!(true) {
+            problems.push(format!("a tap at the centre of #{id} misses it"));
+        }
+    }
+}
+
+/// COP-281 AC8: opens Files with Enter on its tab, walks the controls with
+/// Tab, sends with Enter, accepts with Space and downloads with Enter, and
+/// measures every Files control and its accessible name at 390 px.
+#[tokio::test]
+async fn files_controls_are_labelled_and_touch_sized() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let session = Some(session.as_str());
+    cdp.call(
+        session,
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )
+    .await;
+    cdp.call(session, "Accessibility.enable", json!({})).await;
+    let mut problems = Vec::new();
+
+    cdp.evaluate(
+        session,
+        "inSession(\"W1AW\", true); offerIn(4, \"photo.jpg\", 20480); \
+         document.getElementById(\"tab-files\").focus(); true",
+    )
+    .await;
+    press(&mut cdp, session, "Enter").await;
+    assert_eq!(
+        cdp.evaluate(session, "state.tab").await,
+        "files",
+        "Enter on the Files tab opens it"
+    );
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        press(&mut cdp, session, "Tab").await;
+        order.push(focused(&mut cdp, session).await);
+    }
+    assert_eq!(
+        order,
+        [
+            "tab-monitor",
+            "files-input",
+            "files-accept",
+            "files-decline"
+        ],
+        "Tab reaches the picker and both answers (Send waits for a file)"
+    );
+    let offer_controls = cdp
+        .evaluate(
+            session,
+            "measureIds([\"tab-files\", \"files-input\", \"files-send\", \"files-accept\", \"files-decline\"])",
+        )
+        .await;
+    check_targets(&offer_controls, &mut problems);
+    let mut names = Vec::new();
+    for id in [
+        "tab-files",
+        "files-input",
+        "files-send",
+        "files-accept",
+        "files-decline",
+    ] {
+        names.push((id, accessible_name(&mut cdp, session, id).await));
+    }
+
+    cdp.evaluate(
+        session,
+        "pickFile(bytesOf(3000), \"portrait.jpg\"); document.getElementById(\"files-input\").focus(); true",
+    )
+    .await;
+    press(&mut cdp, session, "Tab").await;
+    assert_eq!(focused(&mut cdp, session).await, "files-send");
+    press(&mut cdp, session, "Enter").await;
+    cdp.wait_until(session, "sentOf(\"file_offer\").length === 1")
+        .await;
+
+    cdp.evaluate(
+        session,
+        "document.getElementById(\"files-accept\").focus(); true",
+    )
+    .await;
+    press(&mut cdp, session, " ").await;
+    assert_eq!(
+        cdp.evaluate(session, "sentOf(\"file_accept\").map((f) => f.transfer_id)")
+            .await,
+        json!([4]),
+        "Space on Accept answers the offer"
+    );
+    assert_eq!(
+        focused(&mut cdp, session).await,
+        "files-in-name",
+        "focus moves to the transfer when its buttons go"
+    );
+    cdp.evaluate(
+        session,
+        "handle({ type: \"ack\", id: sentOf(\"file_accept\")[0].id }); \
+         completeIn(4, toB64(bytesOf(20480)), 20480); \
+         window.downloads = 0; \
+         document.getElementById(\"files-download\").addEventListener(\"click\", (e) => { \
+           window.downloads += 1; e.preventDefault(); }); true",
+    )
+    .await;
+    press(&mut cdp, session, "Tab").await;
+    assert_eq!(focused(&mut cdp, session).await, "files-download");
+    press(&mut cdp, session, "Enter").await;
+    assert_eq!(
+        cdp.evaluate(session, "window.downloads").await,
+        1,
+        "Enter on Download file activates it"
+    );
+    let download = cdp
+        .evaluate(session, "measureIds([\"files-download\"])")
+        .await;
+    check_targets(&download, &mut problems);
+    names.push((
+        "files-download",
+        accessible_name(&mut cdp, session, "files-download").await,
+    ));
+    let width = cdp
+        .evaluate(
+            session,
+            "[window.innerWidth, document.documentElement.scrollWidth]",
+        )
+        .await;
+    drop(browser);
+
+    for (id, name) in &names {
+        let wanted = match *id {
+            "tab-files" => "Files (1 offer)",
+            "files-input" => "File to send",
+            "files-send" => "Send file",
+            "files-accept" => "Accept",
+            "files-decline" => "Decline",
+            _ => "Download file",
+        };
+        if !name.starts_with(wanted) {
+            problems.push(format!(
+                "#{id}'s accessible name is {name:?}, not {wanted:?}"
+            ));
+        }
+    }
+    if width[1].as_f64() > width[0].as_f64() {
+        problems.push(format!("the page scrolls sideways: {width}"));
+    }
+    assert!(
+        problems.is_empty(),
+        "the Files tab at {WIDTH} px:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+/// COP-281 AC9: plays a transfer and the start of a second one on a
+/// controlled clock and timer queue, and records every publication in the
+/// Files live region with a MutationObserver.
+const FILES_ANNOUNCE: &str = r##"(() => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  const live = document.getElementById("files-live");
+  const realNow = now;
+  const realSet = window.setTimeout;
+  const realClear = window.clearTimeout;
+  let clock = 100000;
+  let timers = [];
+  let nextTimer = 1;
+  now = () => clock;
+  window.setTimeout = (fn, ms) => { const id = nextTimer++; timers.push({ id: id, fn: fn, at: clock + ms }); return id; };
+  window.clearTimeout = (id) => { timers = timers.filter((t) => t.id !== id); };
+  const pubs = [];
+  const observer = new MutationObserver(() => {});
+  observer.observe(live, { childList: true, characterData: true, subtree: true });
+  const take = () => { if (observer.takeRecords().length > 0) pubs.push([clock - 100000, live.textContent]); };
+  const advance = (to) => {
+    for (;;) {
+      const due = timers.filter((t) => t.at <= 100000 + to).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      timers = timers.filter((t) => t !== due);
+      clock = due.at;
+      due.fn();
+      take();
+    }
+    clock = 100000 + to;
+    take();
+  };
+  const play = (msg) => { handle(msg); take(); };
+  const out = (id, extra) => Object.assign({ transfer_id: id, direction: "out" }, extra);
+  const visible = () => document.getElementById("files-out-bytes").textContent + " | " +
+    document.getElementById("files-out-status").textContent;
+  play(Object.assign({ type: "file_offer", name: "portrait.jpg", size: 3000, remote_call: "W1AW",
+    timestamp_ms: 1, state: "offered" }, out(1)));
+  play(Object.assign({ type: "file_state", state: "accepted", timestamp_ms: 2 }, out(1)));
+  advance(1000);
+  play(Object.assign({ type: "file_progress", bytes: 150, size: 3000 }, out(1)));
+  advance(5000);
+  play(Object.assign({ type: "file_progress", bytes: 600, size: 3000 }, out(1)));
+  advance(9999);
+  play(Object.assign({ type: "file_progress", bytes: 900, size: 3000 }, out(1)));
+  const at9999 = [pubs.length, visible()];
+  advance(10000);
+  advance(10001);
+  play(Object.assign({ type: "file_progress", bytes: 3000, size: 3000 }, out(1)));
+  play(Object.assign({ type: "file_state", state: "delivered", timestamp_ms: 3 }, out(1)));
+  const delivered = [pubs.length, visible()];
+  advance(19999);
+  const before20000 = pubs.length;
+  advance(20000);
+  advance(21000);
+  play(Object.assign({ type: "file_offer", name: "report.txt", size: 1000, remote_call: "W1AW",
+    timestamp_ms: 4, state: "offered" }, out(2)));
+  advance(25000);
+  play(Object.assign({ type: "file_progress", bytes: 100, size: 1000 }, out(2)));
+  advance(29999);
+  const before30000 = pubs.length;
+  advance(30000);
+  now = realNow;
+  window.setTimeout = realSet;
+  window.clearTimeout = realClear;
+  observer.disconnect();
+  return { pubs: pubs, at9999: at9999, delivered: delivered, before20000: before20000,
+           before30000: before30000, pending: timers.length,
+           attrs: [live.getAttribute("aria-live"), live.getAttribute("aria-atomic")],
+           inPanel: live.closest("[role=tabpanel]") !== null,
+           holdsVisible: live.contains(document.getElementById("files-out")) };
+})()"##;
+
+#[tokio::test]
+async fn files_announces_progress_at_most_once_every_ten_seconds() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp.evaluate(Some(session.as_str()), FILES_ANNOUNCE).await;
+    drop(browser);
+    assert_eq!(
+        result["pubs"],
+        json!([
+            [
+                0,
+                "portrait.jpg: 0 of 3,000 bytes delivered. Waiting for the peer to accept…"
+            ],
+            [
+                10000,
+                "portrait.jpg: 900 of 3,000 bytes delivered. Time left: about 24 s"
+            ],
+            [
+                20000,
+                "portrait.jpg: 3,000 of 3,000 bytes delivered. Delivered"
+            ],
+            [
+                30000,
+                "report.txt: 100 of 1,000 bytes delivered. Time left: estimating"
+            ],
+        ]),
+        "one publication per 10 s, each the latest text: {result}"
+    );
+    assert_eq!(
+        result["at9999"],
+        json!([1, "900 of 3,000 bytes delivered | Time left: about 24 s"]),
+        "visible progress updates at once while the live region waits: {result}"
+    );
+    assert_eq!(
+        result["delivered"],
+        json!([2, "3,000 of 3,000 bytes delivered | Delivered"]),
+        "Delivered shows at once and is announced at the 10 s mark: {result}"
+    );
+    assert_eq!(result["before20000"], 2, "{result}");
+    assert_eq!(
+        result["before30000"], 3,
+        "the gate holds across transfers: {result}"
+    );
+    assert_eq!(result["pending"], 0, "{result}");
+    assert_eq!(result["attrs"], json!(["polite", "true"]), "{result}");
+    assert_eq!(result["inPanel"], false, "heard from every tab: {result}");
+    assert_eq!(result["holdsVisible"], false, "{result}");
+}
+
 /// Adds one line to `problems` for every way `state` misses the bar.
 fn check_state(expected: &Expected, state: &Value, problems: &mut Vec<String>) {
     let label = expected.label;
@@ -1026,6 +2139,24 @@ impl Cdp {
                 session,
                 "Runtime.evaluate",
                 json!({ "expression": expression, "returnByValue": true }),
+            )
+            .await;
+        let exception = result.get("exceptionDetails");
+        assert!(
+            exception.is_none(),
+            "the page threw evaluating {expression}: {result}"
+        );
+        result["result"]["value"].clone()
+    }
+
+    /// Evaluates `expression`, waits for the promise it returns to settle,
+    /// and returns its value as JSON (COP-281: file reads are asynchronous).
+    async fn evaluate_async(&mut self, session: Option<&str>, expression: &str) -> Value {
+        let result = self
+            .call(
+                session,
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
             )
             .await;
         let exception = result.get("exceptionDetails");

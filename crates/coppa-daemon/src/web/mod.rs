@@ -29,6 +29,12 @@ mod tests {
         "monitor",
     ];
 
+    /// COP-281: the Files tab's requests, sent through `request()` like
+    /// every other. COP-280 adds them to the WebSocket protocol; until its
+    /// schema lists them, `page_sends_every_request_through_one_function`
+    /// requires that it lists none, and from then on that it lists all.
+    const FILE_REQUEST_TYPES: &[&str] = &["file_offer", "file_accept", "file_decline"];
+
     const WORDING: &[&str] = &[
         "Coppa operator dashboard",
         "Access token:",
@@ -120,6 +126,38 @@ mod tests {
         " → ",
         "all",
         "level ",
+        // COP-281: the Files tab.
+        "Files",
+        "Files (1 offer)",
+        "File to send",
+        "Send file",
+        "Limit 64 KB",
+        "No transfers yet.",
+        "No session. Call a station on the Station tab to send files.",
+        "Checking whether the peer accepts files…",
+        "This peer does not accept application messages. Files are unavailable.",
+        "Preparing file…",
+        "Waiting for the peer to accept…",
+        " bytes delivered",
+        "Time left: estimating",
+        "Time left: about ",
+        "Estimated airtime: about ",
+        " min at a reference link rate.",
+        "Accept",
+        "Decline",
+        "Answering offer…",
+        "Receiving file…",
+        " bytes received",
+        "Ready to download.",
+        "Download file",
+        "Accepted in another client.",
+        "File exceeds the 64 KB limit.",
+        "Choose a file with at least 1 byte.",
+        "Could not read the selected file.",
+        "Could not answer the offer: ",
+        "Declined.",
+        "Transfer ended: ",
+        "The received file could not be read.",
     ];
 
     #[test]
@@ -199,7 +237,7 @@ mod tests {
             1,
             "only request() may call .send("
         );
-        for request_type in REQUEST_TYPES {
+        for request_type in REQUEST_TYPES.iter().chain(FILE_REQUEST_TYPES) {
             let call = format!("request(\"{request_type}\"");
             assert!(INDEX_HTML.contains(&call), "page never sends {call}");
         }
@@ -216,6 +254,46 @@ mod tests {
                 "schema has no {request_type:?} message type"
             );
         }
+        let file_types_in_schema = FILE_REQUEST_TYPES
+            .iter()
+            .filter(|request_type| literals.iter().any(|l| l == *request_type))
+            .count();
+        assert!(
+            file_types_in_schema == 0 || file_types_in_schema == FILE_REQUEST_TYPES.len(),
+            "the schema lists some but not all of {FILE_REQUEST_TYPES:?}"
+        );
+    }
+
+    /// COP-281: a received file reaches the operator only as a generic
+    /// download made after Accept, and the size limit is checked before the
+    /// bytes are read.
+    #[test]
+    fn page_downloads_received_files_as_generic_blobs_only() {
+        let complete = page_function("applyFileComplete");
+        for line in [
+            "!slot.consent",
+            "slot.url !== null",
+            "new Blob([bytes], { type: \"application/octet-stream\" })",
+            "link.download = slot.name;",
+        ] {
+            assert!(complete.contains(line), "applyFileComplete lacks {line:?}");
+        }
+        let decode = page_function("decodeFile");
+        let bound = decode
+            .find("Math.ceil(size / 3) * 4")
+            .expect("decodeFile bounds the base64 length");
+        let atob = decode.find("atob(").expect("decodeFile decodes base64");
+        assert!(
+            bound < atob,
+            "decodeFile decodes before it bounds the length"
+        );
+        assert!(INDEX_HTML.contains("const FILE_MAX_BYTES = 65536;"));
+        let pick = page_function("checkPick");
+        assert!(pick.contains("file.size > FILE_MAX_BYTES"));
+        assert!(!pick.contains("arrayBuffer"), "checkPick reads the file");
+        let reset = page_function("resetFiles");
+        assert!(reset.contains("URL.revokeObjectURL(f.in.url)"));
+        assert!(page_function("resetLive").contains("resetFiles();"));
     }
 
     /// The code of the page's top-level `function {name}(`, up to the next
@@ -350,7 +428,7 @@ mod tests {
                 &INDEX_HTML[open..=close]
             })
             .collect();
-        assert_eq!(tabs.len(), 3, "page must have exactly three tabs");
+        assert_eq!(tabs.len(), 4, "page must have exactly four tabs");
         for tag in tabs {
             assert!(tag.starts_with("<button"), "tab is not a button: {tag}");
             assert!(
@@ -359,7 +437,7 @@ mod tests {
             );
         }
         let body = &INDEX_HTML[INDEX_HTML.find("</style>").expect("stylesheet ends")..];
-        assert_eq!(body.matches("role=\"tabpanel\"").count(), 3);
+        assert_eq!(body.matches("role=\"tabpanel\"").count(), 4);
     }
 
     /// A socket loss keeps the messages on screen and waits for the next
