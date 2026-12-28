@@ -15,6 +15,11 @@ use coppa_bench::compare::runner::{csv_path, pending_trials, run_plan, Plan};
 use coppa_bench::compare::trial::read_csv;
 
 use coppa_bench::report::{to_csv, to_markdown};
+
+// COP-283: `efficiency` counts allocations per window through this allocator.
+#[global_allocator]
+static GLOBAL: coppa_bench::efficiency::alloc::ScopedCounting =
+    coppa_bench::efficiency::alloc::ScopedCounting;
 use coppa_bench::runner::run_scenario;
 use coppa_bench::scenario::{mode_for_level, ChannelSpec, ModeInfo, Scenario, MODES};
 
@@ -65,11 +70,84 @@ struct Args {
     ssb: bool,
 }
 
+// Parsed once per process, so the size gap between `Compare`'s many flags
+// and `Efficiency`'s two costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Cmd {
     /// Run coppa through the WGN/MPG/MPP grid of the 2020 Winlink comparison
     /// and print one Markdown table per channel and transfer size.
     Compare(CompareArgs),
+    /// Measure CPU per second of audio, allocations per frame and peak
+    /// transient heap for every in-process workload (COP-283).
+    Efficiency(EfficiencyArgs),
+}
+
+#[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct EfficiencyArgs {
+    #[command(subcommand)]
+    sub: Option<EfficiencyCmd>,
+    /// Measure one workload (for example hf-decode-l4); omitted measures all.
+    #[arg(long)]
+    workload: Option<String>,
+    /// Measured repetitions of each per-frame workload, after one warm call.
+    #[arg(long, default_value_t = coppa_bench::efficiency::DEFAULT_REPS, value_parser = parse_reps)]
+    reps: usize,
+}
+
+#[derive(Debug, Subcommand)]
+enum EfficiencyCmd {
+    /// Measure release daemon and TNC processes on the Linux ALSA cable.
+    Process {
+        /// Release coppad binary, required for the HF cases.
+        #[arg(long)]
+        coppad: Option<std::path::PathBuf>,
+        /// Release coppa binary, required for the TNC case.
+        #[arg(long)]
+        coppa: Option<std::path::PathBuf>,
+        /// One case: coppad-idle, coppad-session or tnc-idle.
+        #[arg(long)]
+        workload: Option<String>,
+    },
+}
+
+fn run_efficiency(args: &EfficiencyArgs) -> anyhow::Result<()> {
+    match &args.sub {
+        None => coppa_bench::efficiency::run_report(
+            args.workload.as_deref(),
+            args.reps,
+            std::io::stdout().lock(),
+        )
+        .map_err(anyhow::Error::msg),
+        Some(EfficiencyCmd::Process {
+            coppad,
+            coppa,
+            workload,
+        }) => {
+            #[cfg(all(target_os = "linux", feature = "cpal-backend"))]
+            {
+                coppa_bench::compare::blackbox::efficiency::run(
+                    workload.as_deref(),
+                    coppad.as_deref(),
+                    coppa.as_deref(),
+                    std::io::stdout().lock(),
+                )
+            }
+            #[cfg(not(all(target_os = "linux", feature = "cpal-backend")))]
+            {
+                let _ = (coppad, coppa, workload);
+                anyhow::bail!("efficiency process requires Linux and a coppa-bench build with --features cpal-backend");
+            }
+        }
+    }
+}
+
+fn parse_reps(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if (1..=1000).contains(&n) => Ok(n),
+        _ => Err(format!("{s} is not a repetition count from 1 to 1000")),
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -376,6 +454,15 @@ fn selected_modes(level: Option<u8>) -> impl Iterator<Item = &'static ModeInfo> 
 
 fn main() {
     let args = Args::parse();
+    if let Some(Cmd::Efficiency(eff)) = &args.cmd {
+        match run_efficiency(eff) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(Cmd::Compare(compare)) = &args.cmd {
         let result = if let Some(sub) = &compare.sub {
             match sub {

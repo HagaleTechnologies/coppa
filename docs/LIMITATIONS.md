@@ -652,7 +652,12 @@ stall scenario does (`docs/testing/bpq-session.md`).
   audio second, that bar divided by the 4.33x Pi 4 to x86 ratio measured on
   the old receiver. No Pi 4, Pi 5 or other aarch64 host has run the new
   receiver, so its Pi figure (about 0.4 to 0.9% of a core by that ratio) is an
-  estimate until COP-283's in-repo harness runs on hardware. Whether the
+  estimate until COP-283's in-repo harness runs on hardware. That harness now
+  exists: `cargo run --release -p coppa-bench -- efficiency --workload floor-idle`
+  reports thread CPU per audio second with the CPU's clock and the load, and
+  on the x86-64 container it measured 0 allocations per 10 s and about 1.6 ms
+  per audio second (`docs/benchmarks/2026-12-28-cop-283-efficiency.md`). A
+  board run of that command is what remains. Whether the
   armv7 release build vectorizes the block loop is unverified. The CPU test
   reads a 10 ms tick clock, so its value is quantized to 0.5 ms per audio
   second. Each `FloorStream` now holds about 2.1 MB of cached bank state.
@@ -669,7 +674,10 @@ stall scenario does (`docs/testing/bpq-session.md`).
   conditioning chain, and the turbo-retry path. A level 6 frame with 8
   codewords still makes 121 encode and 489 decode events. The idle streaming
   receiver's per-chunk allocations are COP-347, and FX.25 receive is COP-348
-  (`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`).
+  (`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`). COP-283's
+  `coppa-bench efficiency` now records every frame row's count with CPU time,
+  and `efficiency_allocations_within_ceilings` fails at twice a recorded count;
+  aarch64 counts and Pi CPU figures are still unmeasured.
 
 - **COP-292 idle daemon wakeups.** Audio rings notify sleeping readers;
   the output worker, TNC demodulator and capture reader wait for input instead
@@ -692,8 +700,12 @@ stall scenario does (`docs/testing/bpq-session.md`).
   wakes every 100 ms while idle, which is how it notices a lost output device
   without a transmission. Meeting 150/s needs one receive thread that reads
   the capture source and decodes, waking the event loop only when there is
-  work. The Pi 4 kernel-time bar (at most 1% of one core) is unmeasured; it
-  belongs to COP-283's in-repo efficiency command.
+  work. The Pi 4 kernel-time bar (at most 1% of one core) is unmeasured.
+  COP-283's `coppa-bench efficiency process` measures process and per-thread
+  CPU, kernel time and voluntary switches over the ALSA cable. The reproduction
+  commands and x86-64 results are in
+  [the efficiency log](benchmarks/2026-12-28-cop-283-efficiency.md).
+  The Pi 4 kernel-time bar still needs a board run.
 
 - **COP-288 idle AFSK receive path.** The AX.25 demodulator
   (`afsk::Demodulator`) now evaluates its 417-tap band-pass only at every
@@ -751,7 +763,9 @@ stall scenario does (`docs/testing/bpq-session.md`).
   other aarch64 host has run the new detector, so its Pi 4 figure (about
   0.21% of a core, 1.36% divided by the measured speed-up) is a projection
   that assumes the ratio carries over, until COP-283's in-repo harness runs
-  on hardware. A source that cycles through more than 8 block lengths plans
+  on hardware (`cargo run --release -p coppa-bench -- efficiency --workload
+  busy-idle`; 0 allocations and about 0.5 ms per audio second on the x86-64
+  container). A source that cycles through more than 8 block lengths plans
   again on each call, which is still one plan per transform where there used
   to be two per segment. The per-bin `log10` is now most of the remaining
   cost. A busy gate holds about 40-110 KB and the WebSocket sensor about

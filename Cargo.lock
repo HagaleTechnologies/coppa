@@ -550,6 +550,7 @@ dependencies = [
  "coppa-audio",
  "coppa-channel",
  "coppa-codec",
+ "coppa-daemon",
  "coppa-dsp",
  "coppa-engine",
  "coppa-host",
