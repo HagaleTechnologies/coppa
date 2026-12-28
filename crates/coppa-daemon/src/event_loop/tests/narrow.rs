@@ -141,7 +141,12 @@ async fn narrow_split_id_drops_data_on_shutdown() {
         id_len,
         "the data frame was not submitted"
     );
-    assert!(event.last_id_time.is_none(), "the aborted ID remains due");
+    // The shutdown is handled only after the ID has finished on air, so that
+    // ID counts and is not owed again.
+    assert!(
+        event.last_id_time.is_some(),
+        "the ID that aired is not owed again"
+    );
     assert!(matches!(
         event.deferred_events.front(),
         Some(DaemonEvent::Shutdown)
@@ -203,4 +208,219 @@ fn wide_profile_timers_are_unchanged() {
             Duration::from_secs(10)
         );
     }
+}
+
+/// One PTT cycle on `event`'s radio settings, in seconds.
+fn ptt_cycle_s(event: &EventLoop) -> f64 {
+    let radio = &event.config.radio;
+    (radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms) as f64 / 1000.0
+}
+
+#[test]
+fn narrow_rto_covers_the_slowest_peer_reply_and_a_split_peer_id() {
+    // Validation finding: the ACK was budgeted at the sender's level, but the
+    // peer answers at its own (possibly level 1) and may key its ID apart.
+    let event = station();
+    let profile = event.engine.ofdm_profile();
+    let slowest_ack = coppa_protocol::modem::frame_airtime_s(1, profile).unwrap();
+    let id = coppa_protocol::modem::frame_airtime_s(1, profile).unwrap();
+    for level in 1..=4 {
+        let cap = if level <= 2 { 1 } else { 2 };
+        let data =
+            coppa_protocol::modem::airtime::multi_frame_airtime_s(level, cap, profile).unwrap();
+        let floor = event.narrow_rto_floor(level, cap).as_secs_f64();
+        let needed = data + slowest_ack + id + 3.0 * ptt_cycle_s(&event) + 1.0;
+        assert!(floor + 1e-6 >= needed, "level {level}: {floor} < {needed}");
+    }
+}
+
+#[tokio::test]
+async fn narrow_dial_interval_outlasts_the_longest_answer() {
+    let mut event = station();
+    let profile = event.engine.ofdm_profile().clone();
+    let longest_answer = coppa_protocol::modem::frame_airtime_s(1, &profile).unwrap();
+    let peer_id = event.station_id_allowance().await.as_secs_f64();
+    let radio = event.config.radio.clone();
+    let turnaround = radio.turnaround_ms as f64 / 1000.0;
+    let pre_tail = (radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms) as f64 / 1000.0;
+    for level in 1..=4 {
+        let request = event
+            .engine
+            .encode_bytes_at_level(&[0x55; 24], level)
+            .unwrap();
+        let request_s = request.len() as f64 / 48_000.0;
+        let interval = event
+            .narrow_dial_interval(request.len(), request.len())
+            .await
+            .as_secs_f64();
+        // Request, two turnarounds, our ID and the peer's, the slowest
+        // answer, PTT delays, and a separate key-up for the peer's ID.
+        let needed = request_s
+            + 2.0 * turnaround
+            + 2.0 * peer_id
+            + longest_answer
+            + pre_tail
+            + ptt_cycle_s(&event);
+        assert!(
+            interval + 1e-6 >= needed,
+            "level {level}: {interval} < {needed}"
+        );
+    }
+}
+
+#[test]
+fn narrow_disconnect_timeout_covers_split_ids_on_both_sides() {
+    let mut event = station();
+    let local = Callsign::new("N1CALL").unwrap();
+    let remote = Callsign::new("N0CALL").unwrap();
+    let caps = event.advertised_link_caps(false);
+    let id = event
+        .session_mgr
+        .create(local, remote, 0, caps, clock_now())
+        .unwrap();
+    event.apply_narrow_session_timers(id);
+    let timeout = event.session_mgr.get(id).unwrap().disconnect_timeout;
+    let frame = coppa_protocol::modem::frame_airtime_s(1, event.engine.ofdm_profile()).unwrap();
+    // Our ID, the DISCONNECT with any closing CW ID (kept within the key-up
+    // limit), the peer's ID and its ACK, each in its own key-up.
+    let disconnect = frame.max(event.config.radio.max_tx_duration_s as f64);
+    let needed = 3.0 * frame + disconnect + 4.0 * ptt_cycle_s(&event) + 1.0;
+    assert!(
+        timeout.as_secs_f64() + 1e-6 >= needed,
+        "{timeout:?} < {needed}"
+    );
+}
+
+#[test]
+fn narrow_retry_level_keeps_a_two_codeword_segment_within_one_level_1_frame() {
+    // Validation finding: a two-codeword level 3 segment retried at level 2
+    // took 13.3 s, past a 10 s key-up limit.
+    let event = station();
+    let profile = event.engine.ofdm_profile().clone();
+    let limit = coppa_protocol::modem::frame_airtime_s(1, &profile).unwrap();
+    let frame = vec![0xA5; 150];
+    for wanted in 1..=4 {
+        let level = event.narrow_retry_level(&frame, wanted, 2);
+        assert!(level >= wanted, "never slower than asked");
+        let airtime =
+            coppa_protocol::modem::airtime::multi_frame_airtime_s(level, 2, &profile).unwrap();
+        assert!(
+            airtime <= limit + 1e-9,
+            "wanted {wanted} -> level {level}: {airtime} s"
+        );
+        let samples = event
+            .engine
+            .encode_bytes_with_level_and_codewords(&frame, level, 2)
+            .unwrap();
+        assert!(samples.len() as f64 / 48_000.0 <= limit + 1e-3);
+    }
+    // A single-codeword segment keeps the asked-for level.
+    assert_eq!(event.narrow_retry_level(&[0x11; 20], 1, 1), 1);
+    assert_eq!(event.narrow_retry_level(&[0x11; 20], 2, 1), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn narrow_split_id_sends_the_waiting_frame_with_a_short_id_interval() {
+    // Validation finding: with `id_interval_secs = 1` the ID became due again
+    // during its own key-up, and every pass sent another ID instead of the frame.
+    let mut event = station();
+    event.config.radio.max_tx_duration_s = 10;
+    event.config.station_id.id_interval_secs = 1;
+    event.running = true;
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    let data = event.engine.encode_bytes(b"connect request").unwrap();
+    let id_len = event.encode_id_beacon_frame().await.unwrap().0.len();
+    let keyed = tokio::time::timeout(
+        Duration::from_secs(60),
+        event.transmit_frames_keyed(&data, Vec::new()),
+    )
+    .await
+    .expect("the waiting frame keys after one ID");
+    assert_eq!(keyed, data.len());
+    assert_eq!(event.tx_generation, 2, "one ID, then the frame");
+    assert_eq!(event.tx_output().submitted() as usize, id_len + data.len());
+    event.force_release_ptt().await;
+}
+
+/// PTT backend that refuses every release.
+struct StuckPtt;
+
+impl PttControl for StuckPtt {
+    fn set_ptt(&mut self, state: PttState) -> Result<()> {
+        if state == PttState::Rx {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stuck").into());
+        }
+        Ok(())
+    }
+
+    fn get_ptt(&mut self) -> Result<PttState> {
+        Ok(PttState::Tx)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn narrow_split_id_does_not_rekey_while_the_id_release_is_pending() {
+    let mut event = station();
+    event.config.radio.max_tx_duration_s = 10;
+    event.running = true;
+    event.ptt = PttBackend::Other(Box::new(StuckPtt));
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    let data = event.engine.encode_bytes(b"session frame").unwrap();
+    let id_len = event.encode_id_beacon_frame().await.unwrap().0.len();
+    assert_eq!(event.transmit_frames_keyed(&data, Vec::new()).await, 0);
+    assert_eq!(
+        event.tx_output().submitted() as usize,
+        id_len,
+        "the data frame was not keyed over the unreleased ID"
+    );
+    assert!(
+        event.ptt_release_retry_at.is_some(),
+        "release still pending"
+    );
+    assert!(
+        event.last_id_time.is_some(),
+        "the ID finished on air, so it is not owed again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn narrow_split_id_refusal_keeps_the_session_backlog() {
+    // Validation finding: the ID alone advanced `tx_generation`, so the
+    // session drain took the refused frame's bytes into ARQ as if sent.
+    let mut event = station();
+    event.config.radio.max_tx_duration_s = 10;
+    event.running = true;
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    let local = Callsign::new("N1CALL").unwrap();
+    let remote = Callsign::new("N0CALL").unwrap();
+    let caps = event.advertised_link_caps(false);
+    let id = event
+        .session_mgr
+        .create(local, remote, 0, caps, clock_now())
+        .unwrap();
+    event.ensure_session_link(id);
+    event
+        .session_link
+        .as_mut()
+        .unwrap()
+        .stream_backlog_mut(HOST_STREAM)
+        .extend([0x42; 40]);
+    let sender = event.event_sender();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        sender.send(DaemonEvent::Shutdown).await.unwrap();
+    });
+    let generation = event.tx_generation;
+    event.drain_session_link().await;
+    assert!(event.tx_generation > generation, "the ID keyed");
+    let link = event.session_link.as_ref().unwrap();
+    assert_eq!(
+        link.stream_backlog(HOST_STREAM).len(),
+        40,
+        "nothing consumed"
+    );
+    assert_eq!(link.tx.in_flight(), 0, "no ARQ segment for unsent bytes");
 }

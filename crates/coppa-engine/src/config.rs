@@ -30,10 +30,13 @@ pub enum OfdmBand {
     LevelDerived,
     /// Stay on HF profiles at every speed level.
     Hf,
-    /// Stay on the 450 Hz HF waveform at every speed level.
-    HfNarrow,
     /// Stay on VHF profiles at every speed level.
     Vhf,
+    /// Stay on the 450 Hz HF waveform at every speed level.
+    ///
+    /// Declared last so the existing variants keep their discriminants
+    /// (`Vhf as u8 == 2`); inserting it earlier is a semver break.
+    HfNarrow,
 }
 
 /// Runtime configuration for [`CoppaCore`](crate::CoppaCore).
@@ -190,6 +193,15 @@ mod tests {
             OfdmBand::LevelDerived,
             "an engine with no operator band preference keeps the level-only rule"
         );
+    }
+
+    #[test]
+    fn ofdm_band_keeps_the_released_discriminants() {
+        // COP-279: `HfNarrow` was appended, so released variants keep their values.
+        assert_eq!(OfdmBand::LevelDerived as u8, 0);
+        assert_eq!(OfdmBand::Hf as u8, 1);
+        assert_eq!(OfdmBand::Vhf as u8, 2);
+        assert_eq!(OfdmBand::HfNarrow as u8, 3);
     }
 
     #[test]

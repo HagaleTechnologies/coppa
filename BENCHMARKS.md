@@ -842,10 +842,11 @@ with 350–800 Hz carriers and a 601-tap 300–850 Hz transmit filter. Its offer
 levels are 1–4. The two-station VARA integration test sends 1,024 bytes at
 +15 dB AWGN and checks that clean key-ups put at least 99% of their power in
 325–825 Hz. Run `cargo test -p coppa-daemon --test narrow_vara_session` and
-`cargo run -p coppa-bench --example narrow_segment` to repeat those checks.
-The latter reported 325–825 Hz power fractions 0.993844, 0.994738,
-0.994404 and 0.994263 at levels 1–4, respectively, with a 32-byte
-payload on each level.
+`cargo run --release -p coppa-bench --example narrow_segment` to repeat those checks.
+The power fraction is taken over every sample of the frame, tail included
+(one zero-padded FFT). The diagnostic reported 325–825 Hz power fractions
+0.993634, 0.994304, 0.993833 and 0.993893 at levels 1–4, respectively, with a
+32-byte payload on each level.
 
 ### Post-filter +15 dB frame errors
 
@@ -900,9 +901,29 @@ qualification.
 
 On that baseline, Moderate levels 3–4 and all Poor levels miss 10% FER.
 Levels 5–8 are withheld because the earlier Good and Moderate measurements
-show substantial fading loss despite passing +15 dB AWGN. Streaming-receiver losses on the new filter remain to be measured.
+show substantial fading loss despite passing +15 dB AWGN. Streaming-receiver
+losses on the new filter are below.
 
 The pre-filter streaming-receiver probe at `0667b61` used 100 frames with
 1-second gaps at +15 dB in 3 kHz. Losses were AWGN 0/0/0/0%, Watterson Good
 6/5/9/15% and Watterson Moderate 16/15/24/70% at levels 1–4, respectively.
-This streaming probe has not yet been repeated with the narrow transmit filter.
+The repeat with the narrow transmit filter follows.
+
+### Post-filter streaming-receiver loss
+
+`cargo run --release -p coppa-bench --example narrow_segment` sends 100
+frames of 32 random bytes per level through one continuous channel at +15 dB
+in 3 kHz, with 1-second gaps, so fading carries across frames. Frames go
+through the 300–850 Hz transmit filter, and a fresh `StreamingReceiver` takes
+the capture in 100 ms chunks. Seeds are 279 plus the level. Each cell is
+frames not delivered out of 100.
+
+| Channel, +15 dB in 3 kHz | Level 1 | Level 2 | Level 3 | Level 4 |
+|---|---:|---:|---:|---:|
+| AWGN | 0 | 0 | 0 | 0 |
+| Watterson Good | 5 | 5 | 3 | 5 |
+| Watterson Moderate | 3 | 6 | 11 | 22 |
+
+Moderate levels 3 and 4 lose more than 10% of frames on the streaming path,
+as on the batch path. One 100-frame run per cell gives a wide interval, so
+treat these as a spot check, not a qualification.

@@ -4,36 +4,28 @@ use coppa_dsp::fft::FftProcessor;
 use num_complex::Complex32;
 
 /// Fraction of positive-frequency power between `lo_hz` and `hi_hz`.
-/// Uses one-second Hann windows and 50% overlap. Short inputs are zero padded.
+///
+/// Takes one zero-padded FFT over every sample of the input, so the whole
+/// waveform counts, frame tail included. By Parseval's theorem the result is the
+/// share of the signal's energy inside the band. COP-279 validation found the
+/// earlier one-second Welch windows skipped the last partial second of a frame.
 pub fn band_power_fraction(samples: &[f32], sample_rate: u32, lo_hz: f32, hi_hz: f32) -> f64 {
     if samples.is_empty() || sample_rate == 0 || lo_hz >= hi_hz {
         return 0.0;
     }
-    let n = sample_rate as usize;
-    let hop = (n / 2).max(1);
+    let n = samples.len().max(2).next_power_of_two();
     let fft = FftProcessor::new(n);
+    let input: Vec<Complex32> = (0..n)
+        .map(|i| Complex32::new(samples.get(i).copied().unwrap_or(0.0), 0.0))
+        .collect();
     let mut inside = 0.0_f64;
     let mut total = 0.0_f64;
-    let starts: Vec<usize> = if samples.len() < n {
-        vec![0]
-    } else {
-        (0..=samples.len() - n).step_by(hop).collect()
-    };
-    for start in starts {
-        let window: Vec<Complex32> = (0..n)
-            .map(|i| {
-                let v = samples.get(start + i).copied().unwrap_or(0.0);
-                let hann = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
-                Complex32::new(v * hann, 0.0)
-            })
-            .collect();
-        for (bin, value) in fft.forward(&window).iter().take(n / 2 + 1).enumerate() {
-            let power = value.norm_sqr() as f64;
-            total += power;
-            let hz = bin as f32 * sample_rate as f32 / n as f32;
-            if hz >= lo_hz && hz <= hi_hz {
-                inside += power;
-            }
+    for (bin, value) in fft.forward(&input).iter().take(n / 2 + 1).enumerate() {
+        let power = value.norm_sqr() as f64;
+        total += power;
+        let hz = bin as f64 * sample_rate as f64 / n as f64;
+        if hz >= lo_hz as f64 && hz <= hi_hz as f64 {
+            inside += power;
         }
     }
     if total > 0.0 {
@@ -63,8 +55,23 @@ mod tests {
         let tone: Vec<f32> = (0..48_000)
             .map(|i| (std::f32::consts::TAU * 575.0 * i as f32 / 48_000.0).sin())
             .collect();
-        assert!(band_power_fraction(&tone, 48_000, 325.0, 825.0) > 0.9999);
+        // The whole hard-keyed second counts, so its keying splatter (about
+        // 0.035% outside the band) does too; Hann windows used to hide it.
+        assert!(band_power_fraction(&tone, 48_000, 325.0, 825.0) > 0.999);
         assert!(band_power_fraction(&tone, 48_000, 1000.0, 2000.0) < 0.0001);
         assert!(band_power_fraction(&tone[..4_800], 48_000, 325.0, 825.0) > 0.9);
+    }
+
+    #[test]
+    fn the_frame_tail_is_measured() {
+        // 1.0 s in band, then 0.4 s at 2 kHz: the tail holds 2/7 of the energy.
+        let mut samples: Vec<f32> = (0..48_000)
+            .map(|i| (std::f32::consts::TAU * 575.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        samples.extend(
+            (0..19_200).map(|i| (std::f32::consts::TAU * 2_000.0 * i as f32 / 48_000.0).sin()),
+        );
+        let fraction = band_power_fraction(&samples, 48_000, 325.0, 825.0);
+        assert!((fraction - 5.0 / 7.0).abs() < 0.01, "{fraction}");
     }
 }

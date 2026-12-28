@@ -1056,6 +1056,10 @@ pub struct EventLoop {
     /// Generation of the newest keyed transmission; only its completion may
     /// release PTT automatically.
     tx_generation: u64,
+    /// COP-279: set by a narrow split station ID just before it re-enters
+    /// `transmit_frames_keyed` for the waiting frame, so that pass runs every
+    /// gate but does not prepend another ID. Taken at that function's entry.
+    skip_id_prepend: bool,
     /// When automatic TX keyed the radio for the current continuous keyed
     /// interval. `max_tx_duration_s` is measured from here rather than from
     /// each job's start, so transmissions queued behind an active one cannot
@@ -1529,6 +1533,7 @@ impl EventLoop {
             response_tx: None,
             output_feedback: None,
             tx_generation: 0,
+            skip_id_prepend: false,
             tx_keyed_since: None,
             ptt_release_retry_at: None,
             tx_stall_clock: None,
@@ -2102,12 +2107,52 @@ impl EventLoop {
         }
     }
 
-    /// Narrow retransmission floor includes both key-ups and a possible peer ID.
+    /// COP-279: the level a narrow retransmission of `frame` at `codewords`
+    /// codewords goes out at. It is the slowest offered level at or above
+    /// `wanted` whose `codewords`-codeword frame both holds `frame` and plays
+    /// within one level 1 single-codeword frame, the bound the first send's
+    /// cap used. Returns `wanted` when no offered level satisfies both.
+    fn narrow_retry_level(&self, frame: &[u8], wanted: u8, codewords: u8) -> u8 {
+        let profile = self.engine.ofdm_profile();
+        let Some(limit) = coppa_protocol::modem::frame_airtime_s(1, profile) else {
+            return wanted;
+        };
+        let codewords = codewords.max(1);
+        let encoded = self
+            .engine
+            .encoded_payload_len_with_codewords(frame, codewords);
+        self.engine
+            .available_speed_levels()
+            .into_iter()
+            .filter(|&l| l >= wanted)
+            .find(|&l| {
+                coppa_protocol::modem::airtime::max_codewords_within(l, profile, limit) >= codewords
+                    && max_multi_payload_for_level(l, codewords).is_some_and(|b| b >= encoded)
+            })
+            .unwrap_or(wanted)
+    }
+
+    /// COP-279: airtime of the longest single-codeword reply a narrow peer
+    /// may send. The peer answers at its own or its pinned level, which can
+    /// be slower than ours, so this is the slowest offered level's frame.
+    fn narrow_longest_reply_s(&self) -> f64 {
+        let profile = self.engine.ofdm_profile();
+        self.engine
+            .available_speed_levels()
+            .into_iter()
+            .filter_map(|l| coppa_protocol::modem::frame_airtime_s(l, profile))
+            .fold(0.0, f64::max)
+    }
+
+    /// Narrow retransmission floor: the data frame, the longest ACK the peer
+    /// may send ([`Self::narrow_longest_reply_s`]), a possible peer ID, and
+    /// three PTT cycles. The third covers a peer ID that goes out in its own
+    /// key-up because ID and ACK together exceed `max_tx_duration_s`.
     fn narrow_rto_floor(&self, level: u8, codewords: u8) -> Duration {
         let profile = self.engine.ofdm_profile();
         let data = coppa_protocol::modem::airtime::multi_frame_airtime_s(level, codewords, profile)
             .unwrap_or(0.0);
-        let ack = coppa_protocol::modem::frame_airtime_s(level, profile).unwrap_or(0.0);
+        let ack = self.narrow_longest_reply_s();
         let radio = &self.config.radio;
         let turn = (radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms) as f64
             / 1000.0;
@@ -2116,7 +2161,7 @@ impl EventLoop {
         } else {
             0.0
         };
-        Duration::from_secs_f64(data + ack + 2.0 * turn + id + 1.0)
+        Duration::from_secs_f64(data + ack + 3.0 * turn + id + 1.0)
     }
 
     /// COP-83: raise the session link's RTO floor for frames at `level`
@@ -3555,10 +3600,12 @@ impl EventLoop {
             }
             return false;
         }
-        let generation = self.tx_generation;
         let frames = self.monitor_tx_burst(&addresses.0, &addresses.1, addresses.2, level);
         let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
-        if self.tx_generation == generation {
+        // COP-279: `keyed`, not `tx_generation`, says whether this burst went
+        // out; a narrow station ID split into its own key-up advances the
+        // generation without this burst.
+        if keyed == 0 {
             self.session_tx_held_by_frequency_gate = true;
             return true;
         }
@@ -3612,14 +3659,14 @@ impl EventLoop {
         match self.tx_encode_bytes(&ack).await {
             Ok(samples) => {
                 let doubled = [samples.as_slice(), samples.as_slice()].concat();
-                let generation = self.tx_generation;
                 // COP-275: two ACK copies on the air, two monitor records.
                 let mut frames = self.monitor_tx(&ack, LinkPhyMode::Ofdm { level });
                 frames.extend(self.monitor_tx(&ack, LinkPhyMode::Ofdm { level }));
-                if Box::pin(self.transmit_frames_keyed(&doubled, frames)).await > 0 {
+                // COP-279: `keyed`, not `tx_generation`, says whether the ACK
+                // went out; a split narrow station ID advances the generation alone.
+                let keyed = Box::pin(self.transmit_frames_keyed(&doubled, frames)).await;
+                if keyed > 0 {
                     self.phy_tx = Some(LinkPhyMode::Ofdm { level });
-                }
-                if self.tx_generation != generation {
                     if let Some(link) = self.session_link.as_mut() {
                         link.block_ack_at = None;
                         link.block_ack_ready = false;
@@ -3898,7 +3945,6 @@ impl EventLoop {
         // release) `drain_session_link` forms the same 3-way async call
         // cycle `try_drain_tx_queue` documents; one edge needs indirection
         // to give the compiler a finite-sized future.
-        let generation = self.tx_generation;
         let frames = self.monitor_tx(&frame, mode);
         let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         if keyed > 0 {
@@ -3909,11 +3955,12 @@ impl EventLoop {
         }
         self.set_session_segment_floor(keyed, samples.len(), codewords, mode)
             .await;
-        if self.tx_generation == generation {
-            // The gate passed above but refused after the courtesy wait (the
-            // one `transmit_samples` path that keys nothing and leaves
-            // `tx_generation` alone). Nothing was consumed, so the retry
-            // poll resumes the stream without a hole.
+        if keyed == 0 {
+            // The gate passed above but refused after the courtesy wait, or
+            // (COP-279) a narrow station ID keyed on its own and this frame
+            // then did not. `keyed` counts only this frame's submission;
+            // `tx_generation` also advances for that separate ID. Nothing was
+            // consumed, so the retry poll resumes the stream without a hole.
             self.session_tx_held_by_frequency_gate = true;
             return;
         }
@@ -4457,11 +4504,41 @@ impl EventLoop {
         let radio = &self.config.radio;
         let turn = (radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms) as f64
             / 1000.0;
-        let timeout =
-            Duration::from_secs_f64(3.0 * frame + 2.0 * turn + 1.0).max(Duration::from_secs(10));
+        // Our own ID in its own key-up, the DISCONNECT (with any closing CW
+        // ID, which `with_closing_cw_id` appends only within
+        // `max_tx_duration_s`), a peer ID in its own key-up, and the peer's ACK.
+        let disconnect_key_up = frame.max(radio.max_tx_duration_s as f64);
+        let timeout = Duration::from_secs_f64(3.0 * frame + disconnect_key_up + 4.0 * turn + 1.0)
+            .max(Duration::from_secs(10));
         if let Some(session) = self.session_mgr.get_mut(session_id) {
             session.disconnect_timeout = timeout;
         }
+    }
+
+    /// COP-279: how long a narrow dial waits after keying a CONNECT_REQ of
+    /// `request_len` samples (`sent` includes any ID keyed with it) before
+    /// repeating it. It covers the request, two turnarounds, our ID and the
+    /// peer's, the longest answer the peer may send at its own level
+    /// ([`Self::narrow_longest_reply_s`]), PTT pre- and tail delays, one more
+    /// PTT cycle for a peer ID keyed on its own, and a 1 s allowance.
+    async fn narrow_dial_interval(&mut self, request_len: usize, sent: usize) -> Duration {
+        let sr = self.engine.config().sample_rate as f64;
+        let request = Duration::from_secs_f64(request_len as f64 / sr);
+        let own_id = Duration::from_secs_f64(sent.saturating_sub(request_len) as f64 / sr);
+        let radio = &self.config.radio;
+        let turnaround = Duration::from_millis(radio.turnaround_ms);
+        let pre_tail = Duration::from_millis(radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms);
+        let longest_answer = Duration::from_secs_f64(self.narrow_longest_reply_s());
+        let id = self.station_id_allowance().await;
+        coppa_protocol::session::connect_req_retry_interval(request, turnaround)
+            + own_id
+            + id
+            + id
+            + pre_tail
+            + longest_answer.saturating_sub(request)
+            + turnaround
+            + pre_tail
+            + Duration::from_secs(1)
     }
 
     /// COP-202 Decision 8: airtime of the level-1 station-ID frame a peer
@@ -4583,6 +4660,11 @@ impl EventLoop {
                     tracing::info!(attempt = dial.total-dial.left+2, of = dial.total+1,
                                    %destination, ?mode, "Connect request repeated");
                     dial.left -= 1;
+                    if self.engine.on_narrow_profile() {
+                        // COP-279: size each narrow window from the request
+                        // that just keyed, which can differ from the first.
+                        dial.interval = self.narrow_dial_interval(samples.len(), sent).await;
+                    }
                     if mode == LinkPhyMode::Floor {
                         // The floor reply cannot arrive before the floor
                         // response window, plus the peer's station ID and
@@ -4862,6 +4944,17 @@ impl EventLoop {
                     .as_ref()
                     .and_then(|l| l.fallback.as_ref())
                     .map(|fallback| fallback.level);
+                // COP-279: a retry keeps the segment's codeword count, so on
+                // HF_NARROW a slower level could stretch it past one level 1
+                // frame and the key-up limit. Raise the retry to the slowest
+                // level that still fits both.
+                let fallback = if self.engine.on_narrow_profile() {
+                    let fitted =
+                        self.narrow_retry_level(&frame, fallback.unwrap_or(level), codewords);
+                    (fallback.is_some() || fitted != level).then_some(fitted)
+                } else {
+                    fallback
+                };
                 match fallback {
                     Some(fallback_level) => self
                         .tx_encode_bytes_with_level_and_codewords(&frame, fallback_level, codewords)
@@ -6464,26 +6557,17 @@ impl EventLoop {
                                                 // peer's, so a clean-channel ACK lands
                                                 // before the first repeat. A pinned dial
                                                 // keeps COP-172's schedule.
-                                                if floor || self.engine.on_narrow_profile() {
+                                                if self.engine.on_narrow_profile() {
+                                                    interval = self
+                                                        .narrow_dial_interval(samples.len(), sent)
+                                                        .await;
+                                                } else if floor {
                                                     interval += Duration::from_secs_f64(
                                                         sent.saturating_sub(samples.len()) as f64
                                                             / sr,
                                                     ) + self
                                                         .station_id_allowance()
                                                         .await;
-                                                    if self.engine.on_narrow_profile() {
-                                                        interval += self
-                                                            .station_id_allowance()
-                                                            .await
-                                                            + Duration::from_millis(
-                                                                self.config.radio.ptt_pre_delay_ms
-                                                                    + self
-                                                                        .config
-                                                                        .radio
-                                                                        .ptt_tail_delay_ms,
-                                                            )
-                                                            + Duration::from_secs(1);
-                                                    }
                                                 }
                                                 // COP-210: the lexically higher
                                                 // floor-enabled caller listens
@@ -8088,6 +8172,7 @@ impl EventLoop {
         samples: &[f32],
         frames: Vec<monitor::AirFrame>,
     ) -> usize {
+        let skip_id_prepend = std::mem::take(&mut self.skip_id_prepend);
         if self
             .session_link
             .as_ref()
@@ -8191,7 +8276,7 @@ impl EventLoop {
         // placement for free rather than needing separate bookkeeping.
         let combined;
         let mut id_frame = None;
-        let samples: &[f32] = if self.id_due() {
+        let samples: &[f32] = if !skip_id_prepend && self.id_due() {
             match self.encode_id_beacon_frame().await {
                 Some((id_samples, id_pdu)) => {
                     let previous_id_time = self.last_id_time.replace(clock_now());
@@ -8253,24 +8338,39 @@ impl EventLoop {
                             self.force_release_ptt().await;
                         }
                         self.deferred_events.extend(deferred);
+                        // COP-279: `set_ptt(false)` clears the software TX state
+                        // even when the backend refused the release. A pending
+                        // release retry means the rig may still be keyed, so the
+                        // payload must not start a new key-up (and a new
+                        // watchdog deadline) on top of it.
                         if !id_complete
                             || self.is_transmitting
+                            || self.ptt_release_retry_at.is_some()
                             || !self.running
                             || self.abort_waiting().is_some()
                         {
                             self.force_release_ptt().await;
-                            self.last_id_time = previous_id_time;
+                            if !id_complete {
+                                // The ID did not finish on air, so it stays owed.
+                                self.last_id_time = previous_id_time;
+                            }
                             return 0;
                         }
                         tokio::time::sleep(Duration::from_millis(self.config.radio.turnaround_ms))
                             .await;
+                        // COP-279: the waiting frame takes every gate again in
+                        // its own pass, but must not prepend another ID: with a
+                        // short `id_interval_secs` the ID is due again by now,
+                        // and every pass would send an ID instead of this frame.
+                        self.skip_id_prepend = true;
                         return Box::pin(self.transmit_frames_keyed(samples, frames)).await;
+                    } else {
+                        id_frame = Some(id_pdu);
+                        let mut buf = id_samples;
+                        buf.extend_from_slice(samples);
+                        combined = buf;
+                        &combined
                     }
-                    id_frame = Some(id_pdu);
-                    let mut buf = id_samples;
-                    buf.extend_from_slice(samples);
-                    combined = buf;
-                    &combined
                 }
                 None => samples,
             }

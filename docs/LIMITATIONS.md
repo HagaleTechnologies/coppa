@@ -1209,6 +1209,8 @@ every coppa MAC frame the station decodes or keys. The message is described in
   signal levels. At +15 dB in 3 kHz, the post-filter batch FER on
   Watterson Moderate is 16.7% at level 3 and 53.5% at level 4; all four
   levels exceed 10% on Watterson Poor (BENCHMARKS.md, "COP-279 HF_NARROW").
+  A 100-frame streaming-receiver spot check on Watterson Moderate lost 11
+  frames at level 3 and 22 at level 4.
   The streaming receiver's sync prefilter still passes 250–2850 Hz, so narrow reception collects extra noise. The profile disables the
   low-rate floor, short CP and RS fade protection; the library `Link` refuses
   it because its timers assume wide HF. Operator TUNE tones are still wide

@@ -258,6 +258,12 @@ would exceed `[radio] max_tx_duration_s`; set that limit to at least 8 seconds
 on HF_NARROW with default delays. A due station ID is sent in its own key-up
 when combining it with another narrow frame would exceed the limit.
 
+A retransmission keeps its codeword count. If the speed level has dropped
+since the first send, the retry goes out at the slowest offered level that
+still fits the frame inside the level 1 frame airtime above. Retry, dial and
+disconnect timers allow for the peer answering at level 1 and for its station
+ID going out in a separate key-up.
+
 ## Active-low PTT lines (`ptt_invert`)
 
 Some interfaces key the rig when the PTT line is low. Set this for them:
