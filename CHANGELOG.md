@@ -16,7 +16,6 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
-<<<<<<< HEAD
 - COP-176: two image packages and one new daemon key. `contrib/digipi/`
   holds a DigiPi launcher, systemd unit, config template and installer; the
   three Linux release archives now carry it, and
@@ -32,7 +31,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   (`docs/tutorials/upstream-packages.md`). Host-API version: the WebSocket
   handshake accepts one more origin form when the key is on; nothing else
   changes.
-=======
 - COP-171: each release also carries coppa's C library for phone apps, built
   in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
   `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
@@ -49,7 +47,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   desktop JVM; ci.yml runs its tests on every pull request. Its Android app
   and the Swift sample are not in this release yet, and no phone has run the
   libraries (COP-340).
->>>>>>> 122ee298fce71c05161621ab5126afebd38ea094
 - COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) can hold a call while another station is on the air. The
   link feeds the receive audio it already gets to the same busy detector

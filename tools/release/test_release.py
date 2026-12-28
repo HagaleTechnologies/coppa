@@ -594,7 +594,6 @@ class DevPackaging(unittest.TestCase):
         self._assert_no_archive(out)
 
 
-<<<<<<< HEAD
 # COP-176: the X6100 Buildroot package installs the armv7 release archive.
 BUILDROOT_PKG = REPO_ROOT / "contrib" / "buildroot" / "package" / "coppa"
 ARMV7 = "armv7-unknown-linux-gnueabihf"
@@ -746,7 +745,8 @@ class BuildrootPackage(unittest.TestCase):
                 "the X6100 package uses that one",
                 r.stderr,
             )
-=======
+
+
 # The Design section 3 listing of the COP-171 plan: every AAR entry.
 AAR_LAYOUT = [
     "AndroidManifest.xml",
@@ -928,7 +928,6 @@ class MobilePackaging(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(message, r.stderr)
                 self.assertFalse(out.exists() and any(out.iterdir()))
->>>>>>> 122ee298fce71c05161621ab5126afebd38ea094
 
 
 class Checksums(unittest.TestCase):

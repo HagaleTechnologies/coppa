@@ -154,13 +154,10 @@ jobs:
         run: |
           command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
           shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh \
-<<<<<<< HEAD
+            tools/ffi/install-android-ndk.sh tools/ffi/install-gradle.sh tools/ffi/package-android.sh \
+            tools/ffi/package-ios.sh \
             contrib/digipi/coppa.sh contrib/digipi/install.sh \
             contrib/buildroot/package/coppa/S97coppad
-=======
-            tools/ffi/install-android-ndk.sh tools/ffi/install-gradle.sh tools/ffi/package-android.sh \
-            tools/ffi/package-ios.sh
->>>>>>> 122ee298fce71c05161621ab5126afebd38ea094
       # COP-73: run the tutorial's loopback/tx/rx shell blocks and require
       # every stdout line to appear verbatim in the doc, so the tutorial
       # cannot drift from the CLI again (this class has recurred 3 times).
