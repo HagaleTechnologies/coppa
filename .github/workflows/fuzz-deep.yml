@@ -1,0 +1,48 @@
+name: fuzz-deep
+
+# COP-310: open-ended fuzzing, started by hand. The required gate is ci-full.yml's
+# fixed-seed "Fuzz smoke" job; this one uses random seeds and longer runs, so it never
+# gates a pull request. Inputs reach the script through env only, and it validates them.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Space-separated fuzz targets (fuzz/Cargo.toml [[bin]] names). Empty runs all."
+        type: string
+        required: false
+        default: ""
+      seconds:
+        description: "Seconds per target, 1-3600."
+        type: string
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (open-ended)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz -> target
+          key: fuzz-deep-nightly-2026-12-20
+          cache-bin: "false"
+      - name: Install nightly-2026-12-20 and cargo-fuzz 0.13.2 (pinned and checksum-verified)
+        run: bash tools/ci/run-fuzz.sh install
+      - name: Fuzz
+        env:
+          FUZZ_TARGETS: ${{ inputs.targets }}
+          FUZZ_SECONDS: ${{ inputs.seconds }}
+        run: bash tools/ci/run-fuzz.sh deep
+      - name: Upload crashing inputs and the grown corpus
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-deep
+          path: ${{ runner.temp }}/fuzz-artifacts
+          if-no-files-found: warn

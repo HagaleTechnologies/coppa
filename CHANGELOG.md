@@ -16,6 +16,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+<<<<<<< HEAD
 - COP-176: two image packages and one new daemon key. `contrib/digipi/`
   holds a DigiPi launcher, systemd unit, config template and installer; the
   three Linux release archives now carry it, and
@@ -31,6 +32,12 @@ Older releases have no entry here. Their on-air breaks are listed in
   (`docs/tutorials/upstream-packages.md`). Host-API version: the WebSocket
   handshake accepts one more origin form when the key is on; nothing else
   changes.
+=======
+- COP-310: gated CI now runs fixed-seed fuzz smoke across production
+  over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and
+  `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes
+  codec decoders to `fuzz/` without changing the default API.
+>>>>>>> 8b6db6eb11bff07b5500a9e2d38ef03ea5213855
 - COP-171: each release also carries coppa's C library for phone apps, built
   in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
   `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
