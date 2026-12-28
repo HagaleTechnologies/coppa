@@ -891,7 +891,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:f9915e7fd0700e2e8f4607366ad634b8b940a17619bcc3c58b2bf6dbd70ebd2a",
+      "hash": "sha256:1803a263f7232ed31e5fae4711c9572fc7e8c145631597b8638b47ae7d513105",
       "id": "session-chat-streams",
       "kind": "gotcha",
       "links": [
@@ -914,7 +914,7 @@
       ],
       "status": "current",
       "title": "What will bite you about session chat streams?",
-      "verified_commit": "4b84e10",
+      "verified_commit": "a79ebac",
       "verified_date": "2026-12-28",
       "visibility": "public"
     },

@@ -864,8 +864,8 @@ const FILES_SEND: &str = r##"(async () => {
   const offer = sentOf("file_offer")[0];
   handle({ type: "ack", id: offer.id });
   steps.push(outView());
-  handle({ type: "file_offer", transfer_id: 1, direction: "out", name: "portrait.jpg", size: 3000,
-           sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
+  handle({ type: "file_offer", request_id: offer.id, transfer_id: 1, direction: "out", name: "portrait.jpg",
+           size: 3000, sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
   steps.push(outView());
   const realNow = now;
   let clock = 50000;
@@ -1232,8 +1232,8 @@ const FILES_RECOVERY: &str = r##"(async () => {
   handle({ type: "file_offer", transfer_id: 2, direction: "out", name: "other.bin", size: 10,
            remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
   out.otherClient = outView();
-  handle({ type: "file_offer", transfer_id: 3, direction: "out", name: "portrait.jpg", size: 3000,
-           remote_call: "W1AW", timestamp_ms: 1, state: "failed",
+  handle({ type: "file_offer", request_id: sentOf("file_offer")[1].id, transfer_id: 3, direction: "out",
+           name: "portrait.jpg", size: 3000, remote_call: "W1AW", timestamp_ms: 1, state: "failed",
            reason: "A file transfer to the peer is already in progress" });
   out.refusedAfterAck = [outView(), send.disabled];
 
@@ -1260,8 +1260,8 @@ const FILES_RECOVERY: &str = r##"(async () => {
   handle({ type: "session", state: "disconnected" });
   handle(statusOf("W1AW", true));
   handle({ type: "ack", id: stale.id });
-  handle({ type: "file_offer", transfer_id: 4, direction: "out", name: "portrait.jpg", size: 3000,
-           remote_call: "W1AW", timestamp_ms: 1, state: "failed", reason: "late" });
+  handle({ type: "file_offer", request_id: stale.id, transfer_id: 4, direction: "out", name: "portrait.jpg",
+           size: 3000, remote_call: "W1AW", timestamp_ms: 1, state: "failed", reason: "late" });
   out.staleReply = [outView(), shown("files-empty"), send.disabled];
 
   const revoked = [];
@@ -1385,13 +1385,16 @@ async fn files_recovers_from_transfer_and_connection_errors() {
     );
 }
 
-/// COP-281 AC3/AC4: another client's offer of the same size is not this
-/// page's. A push sequence replayed in validation: this page's 3,000-byte
-/// send is acknowledged, another client's 3,000-byte offer arrives as
-/// transfer 2, this page's request is refused as transfer 3, and transfer 2
-/// is delivered. Then the `status.files` path, with another client's
-/// same-size offer listed before this page's own; then a refusal push that
-/// leaves out the size.
+/// COP-281 AC3/AC4, COP-353: another client's offer of the same name and
+/// size is not this page's; only a push carrying this send's `request_id`
+/// binds it. A push sequence replayed in validation: this page's 3,000-byte
+/// `portrait.jpg` send is acknowledged, another client's 3,000-byte
+/// `portrait.jpg` offer arrives as transfer 2 with no `request_id`, this
+/// page's request is refused as transfer 3 with its `request_id`, and
+/// transfer 2 is delivered. Then the `status.files` path, which never binds:
+/// another client's same-name, same-size offer is listed, then this page's
+/// own before its push; the push carrying `request_id` binds transfer 6.
+/// Last, a refusal push that leaves out the size.
 const FILES_SAME_SIZE: &str = r##"(async () => {
   inSession("W1AW", true);
   document.getElementById("tab-files").click();
@@ -1399,13 +1402,14 @@ const FILES_SAME_SIZE: &str = r##"(async () => {
   const send = document.getElementById("files-send");
   send.click();
   await until(() => sentOf("file_offer").length === 1);
-  handle({ type: "ack", id: sentOf("file_offer")[0].id });
+  const first = sentOf("file_offer")[0].id;
+  handle({ type: "ack", id: first });
   const steps = [];
-  handle({ type: "file_offer", transfer_id: 2, direction: "out", name: "other-client.jpg", size: 3000,
+  handle({ type: "file_offer", transfer_id: 2, direction: "out", name: "portrait.jpg", size: 3000,
            sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
   steps.push(outView());
-  handle({ type: "file_offer", transfer_id: 3, direction: "out", name: "portrait.jpg", size: 3000,
-           sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 2, state: "failed",
+  handle({ type: "file_offer", request_id: first, transfer_id: 3, direction: "out", name: "portrait.jpg",
+           size: 3000, sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 2, state: "failed",
            reason: "A file transfer to the peer is already in progress" });
   steps.push(outView());
   handle({ type: "file_state", transfer_id: 2, direction: "out", state: "accepted", timestamp_ms: 3 });
@@ -1415,12 +1419,16 @@ const FILES_SAME_SIZE: &str = r##"(async () => {
 
   send.click();
   await until(() => sentOf("file_offer").length === 2);
-  handle({ type: "ack", id: sentOf("file_offer")[1].id });
-  const entry = (id, name) => ({ transfer_id: id, direction: "out", name: name, size: 3000,
+  const second = sentOf("file_offer")[1].id;
+  handle({ type: "ack", id: second });
+  const entry = (id) => ({ transfer_id: id, direction: "out", name: "portrait.jpg", size: 3000,
     sha256: "0".repeat(64), remote_call: "W1AW", state: "offered", bytes: 0 });
-  handle(statusOf("W1AW", true, { files: [entry(5, "other-client.jpg")] }));
+  handle(statusOf("W1AW", true, { files: [entry(5)] }));
   steps.push(outView());
-  handle(statusOf("W1AW", true, { files: [entry(6, "portrait.jpg")] }));
+  handle(statusOf("W1AW", true, { files: [entry(6)] }));
+  steps.push(outView());
+  handle({ type: "file_offer", request_id: second, transfer_id: 6, direction: "out", name: "portrait.jpg",
+           size: 3000, sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 5, state: "offered" });
   steps.push(outView());
   handle({ type: "file_state", transfer_id: 5, direction: "out", state: "delivered", timestamp_ms: 5 });
   steps.push(outView());
@@ -1430,13 +1438,12 @@ const FILES_SAME_SIZE: &str = r##"(async () => {
            reason: "The peer declined the file", timestamp_ms: 6 });
   send.click();
   await until(() => sentOf("file_offer").length === 3);
-  handle({ type: "ack", id: sentOf("file_offer")[2].id });
-  handle({ type: "file_offer", transfer_id: 7, direction: "out", name: "portrait.jpg",
+  const third = sentOf("file_offer")[2].id;
+  handle({ type: "ack", id: third });
+  handle({ type: "file_offer", request_id: third, transfer_id: 7, direction: "out", name: "portrait.jpg",
            remote_call: "W1AW", timestamp_ms: 7, state: "failed", reason: "The session is closing" });
   steps.push(outView());
-  const renamed = ["..\\..\\boot.ini", "  .profile ", "evil\u202etxt.exe", "..", "a".repeat(70),
-    "..  notes.txt", "a".repeat(63) + " b", "x\u2060y\u061c", "\u200bmemo.txt\u0007"].map(offeredName);
-  return { steps: steps, boundTo: boundTo, renamed: renamed };
+  return { steps: steps, boundTo: boundTo };
 })()"##;
 
 #[tokio::test]
@@ -1463,30 +1470,72 @@ async fn files_ignores_another_clients_offer_of_the_same_size() {
             [name, null, refused],
             [name, null, refused],
             [name, null, "Preparing file…"],
+            [name, null, "Preparing file…"],
             waiting,
             waiting,
             [name, null, "Not sent: The session is closing"],
         ]),
-        "another client's same-size offer never becomes this page's send: {result}"
+        "another client's same-name, same-size offer never becomes this page's send: {result}"
     );
     assert_eq!(
         result["boundTo"], 6,
-        "the page follows its own transfer: {result}"
+        "the page follows its own transfer by request_id: {result}"
+    );
+}
+
+/// COP-353: coppad renames an offered file (here it strips U+2060, U+061C
+/// and U+206A). The page follows its own offer by the `request_id` coppad
+/// echoes, whatever name coppad gives it: it shows coppad's name, reaches
+/// `Delivered` and frees Send.
+const FILES_RENAMED: &str = r##"(async () => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  pickFile(bytesOf(3000), "re\u2060po\u061Crt\u206A.txt");
+  const send = document.getElementById("files-send");
+  send.click();
+  await until(() => sentOf("file_offer").length === 1);
+  const offer = sentOf("file_offer")[0];
+  handle({ type: "ack", id: offer.id });
+  const steps = [];
+  handle({ type: "file_offer", request_id: offer.id, transfer_id: 1, direction: "out", name: "report.txt",
+           size: 3000, sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
+  steps.push(outView());
+  handle({ type: "file_state", transfer_id: 1, direction: "out", state: "accepted", timestamp_ms: 2 });
+  handle({ type: "file_progress", transfer_id: 1, direction: "out", bytes: 3000, size: 3000 });
+  handle({ type: "file_state", transfer_id: 1, direction: "out", state: "delivered", timestamp_ms: 3 });
+  steps.push(outView());
+  return { steps: steps, sent: offer.name, sendEnabled: !send.disabled };
+})()"##;
+
+#[tokio::test]
+async fn files_follows_its_own_offer_when_coppad_renames_it() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp
+        .evaluate_async(Some(session.as_str()), FILES_RENAMED)
+        .await;
+    drop(browser);
+    assert_eq!(
+        result["sent"], "re\u{2060}po\u{61c}rt\u{206a}.txt",
+        "the page offers the name the operator picked: {result}"
     );
     assert_eq!(
-        result["renamed"],
+        result["steps"],
         json!([
-            "boot.ini",
-            "profile",
-            "eviltxt.exe",
-            "file",
-            "a".repeat(64),
-            "notes.txt",
-            "a".repeat(63),
-            "x\u{2060}y\u{61c}",
-            "memo.txt"
+            [
+                "report.txt",
+                "0 of 3,000 bytes delivered",
+                "Waiting for the peer to accept…"
+            ],
+            ["report.txt", "3,000 of 3,000 bytes delivered", "Delivered"],
         ]),
-        "the page predicts coppad's names by rule D9 of COP-280's plan: {result}"
+        "the page follows its renamed offer to delivery: {result}"
+    );
+    assert_eq!(
+        result["sendEnabled"], true,
+        "another file can be sent once the renamed one is delivered: {result}"
     );
 }
 

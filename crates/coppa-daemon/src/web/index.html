@@ -376,17 +376,19 @@ function css(name) { return getComputedStyle(document.documentElement).getProper
 // ---- Socket and request ------------------------------------------------
 
 // The one place a frame leaves the page. `onResult(error)` gets null on
-// `ack`, or the `error` message text.
+// `ack`, or the `error` message text. Returns the request id, or null when
+// no frame was sent.
 function request(type, fields, onResult) {
   const ws = state.socket;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     if (onResult) onResult("not connected");
-    return;
+    return null;
   }
   state.nextId += 1;
   const id = state.nextId;
   if (onResult) state.pending.set(id, onResult);
   ws.send(JSON.stringify(Object.assign({}, fields || {}, { type: type, id: id })));
+  return id;
 }
 
 function outcome(element, label) {
@@ -815,37 +817,7 @@ function syncFilesSession() {
 
 function newOut(name, size, id) {
   return { dir: "out", state: "reading", final: false, name: fileName(name), size: size, id: id,
-           names: [], bytes: 0, reason: "", startAt: null, startBytes: 0, eta: "Time left: estimating" };
-}
-
-// The name coppad gives a file offered as `name`, by rule D9 of COP-280's
-// plan: the text after the last "/" or "\", without control characters or
-// U+200B-U+200F, U+202A-U+202E, U+2066-U+2069 and U+FEFF; trimmed, then
-// stripped of leading dots and spaces; cut to 64 UTF-8 bytes on a character
-// boundary and trimmed at the end; or "file" if nothing is left.
-function offeredName(name) {
-  let s = String(name);
-  s = s.slice(Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\")) + 1);
-  s = s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
-  s = s.trim().replace(/^[.\s]+/, "");
-  const encoder = new TextEncoder();
-  let cut = "";
-  let used = 0;
-  for (const ch of s) {
-    used += encoder.encode(ch).length;
-    if (used > 64) break;
-    cut += ch;
-  }
-  cut = cut.trimEnd();
-  return cut === "" ? "file" : cut;
-}
-
-// Whether a daemon push or `status.files` entry describes the file this
-// page offered. Neither carries the request id, so the size and the name
-// (as sent, or as coppad renames it) must both match. Two clients offering
-// files of the same name and size at once still cannot be told apart.
-function sameOffer(out, msg) {
-  return msg.size === out.size && typeof msg.name === "string" && out.names.includes(msg.name);
+           requestId: null, bytes: 0, reason: "", startAt: null, startBytes: 0, eta: "Time left: estimating" };
 }
 
 // Starts a replacement incoming transfer; the old one's download goes.
@@ -952,12 +924,11 @@ function applyFileOffer(msg) {
     const out = f.out;
     if (out !== null && out.id === id) return;
     // This page's request: its refusal after the ack, or the daemon's offer.
-    // A push for a file of another name or size is another client's; a
-    // refusal may leave either out.
+    // The push is this page's when it carries this send's request id, which
+    // coppad echoes only to the requesting client; name and size never
+    // decide it.
     const mine = out !== null && out.id === null && (out.state === "requesting" || out.state === "waiting")
-      && (msg.state === "failed"
-        ? (msg.size === undefined || msg.size === out.size) && (msg.name === undefined || out.names.includes(msg.name))
-        : sameOffer(out, msg));
+      && out.requestId !== null && msg.request_id === out.requestId;
     if (mine) {
       if (msg.state === "failed") {
         out.id = id;
@@ -993,11 +964,7 @@ function applyFileEntry(entry) {
   const bytes = Number.isSafeInteger(entry.bytes) && entry.bytes >= 0 && entry.bytes <= entry.size ? entry.bytes : 0;
   if (entry.direction === "out") {
     let out = f.out;
-    // This page's acknowledged offer, if its push has not arrived yet.
-    if (out !== null && out.id === null && out.state === "waiting" && sameOffer(out, entry)) {
-      out.id = id;
-      out.state = "offered";
-    }
+    // A waiting send never binds here: entries carry no request_id, and its own push follows.
     if (out === null || (out.final && out.id !== id)) {
       out = newOut(entry.name, entry.size, id);
       out.state = "offered";
@@ -1529,7 +1496,6 @@ $("files-form").addEventListener("submit", (event) => {
   const file = pick.file;
   const gen = f.gen;
   const out = newOut(file.name, file.size, null);
-  out.names = [file.name, offeredName(file.name)];
   f.out = out;
   renderFiles();
   const current = () => gen === state.files.gen && state.files.out === out;
@@ -1542,7 +1508,7 @@ $("files-form").addEventListener("submit", (event) => {
       return;
     }
     out.state = "requesting";
-    request("file_offer", { name: file.name, data: toBase64(new Uint8Array(buffer)) }, (error) => {
+    out.requestId = request("file_offer", { name: file.name, data: toBase64(new Uint8Array(buffer)) }, (error) => {
       if (!current()) return;
       if (error != null) endFile(out, "refused", error);
       else if (out.state === "requesting") out.state = "waiting";
