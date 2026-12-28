@@ -1,0 +1,251 @@
+# COP-283: recorded baselines and limits for `coppa-bench efficiency`.
+#
+# One table per in-process workload (crates/coppa-bench/src/efficiency/workloads.rs).
+# Recorded 2026-12-28 at 0329926 on a shared cloud Linux x86-64 container
+# (AMD Ryzen 9 5950X, 32 threads, shared; see docs/benchmarks/2026-12-28-cop-283-efficiency.md).
+#
+# - *_alloc_baseline: the largest allocation event count over a workload's
+#   measured windows, from `efficiency_record_baselines` under the default test
+#   profile, `--profile ci` and `--release`.
+# - debug_alloc_limit = 2 x max(test, ci) - 1 (0 for a zero baseline);
+#   release_alloc_limit = 2 x release - 1. Both caps are inclusive.
+# - linux_x86_64_cpu_ratio_baseline: median of three release runs of
+#   (thread CPU ms per audio second, or per construction) / (CPU ms of the
+#   fixed calibration loop); the limit is twice that, inclusive.
+#
+# Re-record with the commands in crates/coppa-bench/README.md and keep the
+# benchmark log in step.
+
+[workload.hf-encode-l1]
+test_alloc_baseline = 25
+ci_alloc_baseline = 25
+release_alloc_baseline = 25
+debug_alloc_limit = 49
+release_alloc_limit = 49
+linux_x86_64_cpu_ratio_baseline = 0.3079
+linux_x86_64_cpu_ratio_limit = 0.6158
+
+[workload.hf-encode-l4]
+test_alloc_baseline = 25
+ci_alloc_baseline = 25
+release_alloc_baseline = 25
+debug_alloc_limit = 49
+release_alloc_limit = 49
+linux_x86_64_cpu_ratio_baseline = 0.2791
+linux_x86_64_cpu_ratio_limit = 0.5582
+
+[workload.hf-encode-l8]
+test_alloc_baseline = 25
+ci_alloc_baseline = 25
+release_alloc_baseline = 25
+debug_alloc_limit = 49
+release_alloc_limit = 49
+linux_x86_64_cpu_ratio_baseline = 0.4063
+linux_x86_64_cpu_ratio_limit = 0.8126
+
+[workload.hf-decode-l1]
+test_alloc_baseline = 301
+ci_alloc_baseline = 301
+release_alloc_baseline = 245
+debug_alloc_limit = 601
+release_alloc_limit = 489
+linux_x86_64_cpu_ratio_baseline = 0.7383
+linux_x86_64_cpu_ratio_limit = 1.4766
+
+[workload.hf-decode-l4]
+test_alloc_baseline = 253
+ci_alloc_baseline = 253
+release_alloc_baseline = 197
+debug_alloc_limit = 505
+release_alloc_limit = 393
+linux_x86_64_cpu_ratio_baseline = 1.2378
+linux_x86_64_cpu_ratio_limit = 2.4756
+
+[workload.hf-decode-l8]
+test_alloc_baseline = 217
+ci_alloc_baseline = 217
+release_alloc_baseline = 161
+debug_alloc_limit = 433
+release_alloc_limit = 321
+linux_x86_64_cpu_ratio_baseline = 2.4671
+linux_x86_64_cpu_ratio_limit = 4.9342
+
+[workload.hf-encode-l6-8cw]
+test_alloc_baseline = 121
+ci_alloc_baseline = 121
+release_alloc_baseline = 121
+debug_alloc_limit = 241
+release_alloc_limit = 241
+linux_x86_64_cpu_ratio_baseline = 0.6031
+linux_x86_64_cpu_ratio_limit = 1.2062
+
+[workload.hf-decode-l6-8cw]
+test_alloc_baseline = 489
+ci_alloc_baseline = 489
+release_alloc_baseline = 433
+debug_alloc_limit = 977
+release_alloc_limit = 865
+linux_x86_64_cpu_ratio_baseline = 0.6229
+linux_x86_64_cpu_ratio_limit = 1.2458
+
+[workload.vhf-encode-l5]
+test_alloc_baseline = 22
+ci_alloc_baseline = 22
+release_alloc_baseline = 22
+debug_alloc_limit = 43
+release_alloc_limit = 43
+linux_x86_64_cpu_ratio_baseline = 0.5036
+linux_x86_64_cpu_ratio_limit = 1.0072
+
+[workload.vhf-encode-l9]
+test_alloc_baseline = 22
+ci_alloc_baseline = 22
+release_alloc_baseline = 22
+debug_alloc_limit = 43
+release_alloc_limit = 43
+linux_x86_64_cpu_ratio_baseline = 0.6457
+linux_x86_64_cpu_ratio_limit = 1.2914
+
+[workload.vhf-decode-l5]
+test_alloc_baseline = 216
+ci_alloc_baseline = 216
+release_alloc_baseline = 166
+debug_alloc_limit = 431
+release_alloc_limit = 331
+linux_x86_64_cpu_ratio_baseline = 3.2584
+linux_x86_64_cpu_ratio_limit = 6.5168
+
+[workload.vhf-decode-l9]
+test_alloc_baseline = 204
+ci_alloc_baseline = 204
+release_alloc_baseline = 154
+debug_alloc_limit = 407
+release_alloc_limit = 307
+linux_x86_64_cpu_ratio_baseline = 5.4291
+linux_x86_64_cpu_ratio_limit = 10.8582
+
+[workload.vhf-decode-l9-8cw]
+test_alloc_baseline = 374
+ci_alloc_baseline = 374
+release_alloc_baseline = 324
+debug_alloc_limit = 747
+release_alloc_limit = 647
+linux_x86_64_cpu_ratio_baseline = 1.8142
+linux_x86_64_cpu_ratio_limit = 3.6284
+
+[workload.hf-encode-l4-short-cp]
+test_alloc_baseline = 25
+ci_alloc_baseline = 25
+release_alloc_baseline = 25
+debug_alloc_limit = 49
+release_alloc_limit = 49
+linux_x86_64_cpu_ratio_baseline = 0.2952
+linux_x86_64_cpu_ratio_limit = 0.5904
+
+[workload.hf-decode-l4-short-cp]
+test_alloc_baseline = 253
+ci_alloc_baseline = 253
+release_alloc_baseline = 197
+debug_alloc_limit = 505
+release_alloc_limit = 393
+linux_x86_64_cpu_ratio_baseline = 1.3461
+linux_x86_64_cpu_ratio_limit = 2.6922
+
+[workload.hf-stream-idle]
+test_alloc_baseline = 3000
+ci_alloc_baseline = 3000
+release_alloc_baseline = 3000
+debug_alloc_limit = 5999
+release_alloc_limit = 5999
+linux_x86_64_cpu_ratio_baseline = 0.293
+linux_x86_64_cpu_ratio_limit = 0.586
+
+[workload.vhf-stream-idle]
+test_alloc_baseline = 1500
+ci_alloc_baseline = 1500
+release_alloc_baseline = 1500
+debug_alloc_limit = 2999
+release_alloc_limit = 2999
+linux_x86_64_cpu_ratio_baseline = 0.495
+linux_x86_64_cpu_ratio_limit = 0.99
+
+[workload.hf-stream-l4]
+test_alloc_baseline = 2086
+ci_alloc_baseline = 2086
+release_alloc_baseline = 1919
+debug_alloc_limit = 4171
+release_alloc_limit = 3837
+linux_x86_64_cpu_ratio_baseline = 0.8731
+linux_x86_64_cpu_ratio_limit = 1.7462
+
+[workload.vhf-stream-l9]
+test_alloc_baseline = 1209
+ci_alloc_baseline = 1209
+release_alloc_baseline = 1060
+debug_alloc_limit = 2417
+release_alloc_limit = 2119
+linux_x86_64_cpu_ratio_baseline = 1.1722
+linux_x86_64_cpu_ratio_limit = 2.3444
+
+[workload.floor-idle]
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.5511
+linux_x86_64_cpu_ratio_limit = 1.1022
+
+[workload.busy-idle]
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.1614
+linux_x86_64_cpu_ratio_limit = 0.3228
+
+[workload.afsk-rx-idle]
+test_alloc_baseline = 13
+ci_alloc_baseline = 13
+release_alloc_baseline = 13
+debug_alloc_limit = 25
+release_alloc_limit = 25
+linux_x86_64_cpu_ratio_baseline = 3.5049
+linux_x86_64_cpu_ratio_limit = 7.0098
+
+[workload.afsk-rx-gaps]
+test_alloc_baseline = 273
+ci_alloc_baseline = 273
+release_alloc_baseline = 273
+debug_alloc_limit = 545
+release_alloc_limit = 545
+linux_x86_64_cpu_ratio_baseline = 3.3235
+linux_x86_64_cpu_ratio_limit = 6.647
+
+[workload.afsk-rx-back-to-back]
+test_alloc_baseline = 277
+ci_alloc_baseline = 277
+release_alloc_baseline = 277
+debug_alloc_limit = 553
+release_alloc_limit = 553
+linux_x86_64_cpu_ratio_baseline = 3.4369
+linux_x86_64_cpu_ratio_limit = 6.8738
+
+[workload.afsk-tx]
+test_alloc_baseline = 14
+ci_alloc_baseline = 14
+release_alloc_baseline = 14
+debug_alloc_limit = 27
+release_alloc_limit = 27
+linux_x86_64_cpu_ratio_baseline = 0.0772
+linux_x86_64_cpu_ratio_limit = 0.1544
+
+[workload.engine-construction]
+test_alloc_baseline = 802
+ci_alloc_baseline = 802
+release_alloc_baseline = 690
+debug_alloc_limit = 1603
+release_alloc_limit = 1379
+linux_x86_64_cpu_ratio_baseline = 2.9034
+linux_x86_64_cpu_ratio_limit = 5.8068

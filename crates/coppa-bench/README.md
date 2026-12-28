@@ -65,6 +65,71 @@ Not on crates.io and not a product crate. From a clone of the repository:
   `--setup` names a file like `tools/compare/hardware-setup.example.toml`. The
   run book is [docs/testing/hardware-matrix.md](../../docs/testing/hardware-matrix.md).
 
+## Efficiency (COP-283)
+
+`cargo run --release -p coppa-bench -- efficiency` measures CPU and heap for
+every always-on and per-frame path in process: HF encode and clean decode at
+levels 1, 4 and 8, level 6 with eight codewords, VHF levels 5 and 9, short-CP
+level 4, the streaming receiver idle and with one frame, the floor receiver
+idle, the busy detector idle, AFSK 1200 receive (idle, eight frames with
+200 ms gaps, eight back to back) and transmit, and `CoppaCore::new()`.
+`--workload <id>` measures one row; `--reps <n>` sets the measured
+repetitions of a per-frame row (default 15). Build in release: the `cargo
+test` profile runs the sync detector's debug-only reference comparator and
+costs about 15x more CPU per decode.
+
+The first line names the build profile, architecture, clock and the CPU time
+of a fixed calibration loop. Each row then gives:
+
+- `audio_s`, `cpu_ms`, `cpu_ms_per_audio_s`, `wall_ms`: audio processed or
+  produced per window, Linux thread CPU time and CPU per second of audio
+  (10 ms per audio second is 1% of one core in real time);
+- `decoded=got/expected` for a receiver, `frames` per window;
+- `allocs`, `bytes` and their per-frame and per-audio-second rates: successful
+  `alloc`, `alloc_zeroed` and `realloc` calls and the bytes they requested;
+- `peak_bytes`: highest live heap above the window's start (peak transient),
+  and `live_delta_bytes`: what the window left allocated;
+- `alloc_limit`, `cpu_ratio`, `cpu_ratio_limit`: the recorded ceilings and
+  this run's CPU ratio (CPU per audio second over the calibration time);
+- `cpu_start`, `cpu_end`, `freq_*_khz`, `governor`, `load1_*`,
+  `cgroup_throttled_delta`: the measuring CPU, its `scaling_cur_freq` and
+  governor, the load average and new cgroup throttles at both ends.
+
+A field that cannot be read is `na`, never 0. Per-frame rows run one warm
+call and report the fastest of the measured repetitions; idle and streaming
+rows push 960-sample blocks of seeded -26 dBFS noise for a 10 s warm-up, then
+measure 10 s. Every receive row checks its count and payload and exits 1
+with, for example, `efficiency: afsk-rx-gaps decoded 0/8 frames`.
+
+Two lib tests hold the recorded figures in
+[`efficiency-ceilings.toml`](efficiency-ceilings.toml):
+
+- `cargo test -p coppa-bench --lib efficiency_allocations_within_ceilings`
+  (every profile and platform, part of the ordinary lib suite) fails when a
+  workload's allocation events exceed `2 x baseline - 1` and names it, for
+  example `hf-decode-l4: allocation events 506 exceed limit 505 (debug, linux x86_64)`.
+  A workload over its limit is measured once more before the test fails,
+  because a process-wide codec cache shared with other test threads can make
+  one run rebuild a plan; a real regression repeats. The baselines were
+  recorded on Linux x86-64; other platforms run the same limits.
+- `cargo test --release -p coppa-bench --lib efficiency_cpu_within_ceilings`
+  (Linux x86-64, release only; ignored with debug assertions) fails when a
+  CPU ratio exceeds twice the recorded median.
+
+To re-record after an intended change, run
+`cargo test -p coppa-bench --lib efficiency_record_baselines -- --ignored --nocapture`
+under the default profile, `--profile ci` and `--release` (three release
+runs; record the median ratio), update every column of the changed rows, and
+add the new figures to the benchmark log.
+
+For line-level attribution (the fading decode), build with symbols and
+profile one row:
+`CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p coppa-bench`,
+then `perf record -g -- target/release/coppa-bench efficiency --workload hf-decode-l6-8cw`
+and `perf report --sort srcline`. Keep baselines on the standard release
+profile. The figures and their provenance are in
+[docs/benchmarks/2026-12-28-cop-283-efficiency.md](../../docs/benchmarks/2026-12-28-cop-283-efficiency.md).
+
 Results are logged in [BENCHMARKS.md](https://github.com/HagaleTechnologies/coppa/blob/main/BENCHMARKS.md).
 Read its [Conventions](../../BENCHMARKS.md) section and the
 [conventions-correction log](../../docs/benchmarks/2026-07-measurement-conventions-rebaseline.md) first: entries older than that section

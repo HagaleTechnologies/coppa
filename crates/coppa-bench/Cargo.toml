@@ -43,7 +43,8 @@ socket2 = "0.6"
 # 20 ms ticks of lead as the f32le 48000 Hz one (rustix is already locked).
 # 1.1.6 is the first release outside RUSTSEC-2026-0486, which cargo-deny denies.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe"] }
+# COP-283: `time` reads the thread CPU clock for `coppa-bench efficiency`.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe", "time"] }
 
 [dev-dependencies]
 # COP-136: a unit test runs the real VARA-style server to prove that the
@@ -56,7 +57,9 @@ tokio = { workspace = true }
 # Cargo rejects `workspace = true` plus a local override. The per-frame
 # allocation guard (`tests/alloc_per_frame.rs`) installs a counting global
 # allocator, which needs `unsafe`, so this table denies `unsafe_code` and
-# that one file opts in with an inner `allow` attribute. Keep the shared
+# that one file opts in with an inner `allow` attribute. COP-283: the
+# `efficiency` command's scoped counting allocator
+# (`src/efficiency/alloc.rs`) opts in the same way. Keep the shared
 # entries here in step with `[workspace.lints]`.
 [lints.rust]
 unsafe_code = "deny"
