@@ -4361,7 +4361,6 @@ mod fade_protection_tests {
 }
 
 #[cfg(test)]
-<<<<<<< HEAD
 mod cop279_narrow_tests {
     use super::*;
     #[test]
@@ -4390,7 +4389,10 @@ mod cop279_narrow_tests {
                 assert!(c.check_profile_airtime().is_ok());
             }
         }
-=======
+    }
+}
+
+#[cfg(test)]
 mod cop282_tci_tests {
     use super::*;
 
@@ -4523,6 +4525,5 @@ mod cop282_tci_tests {
     fn tci_keys_are_restart_only() {
         assert!(!RELOADABLE_KEYS.contains(&("audio", "backend")));
         assert!(!RELOADABLE_KEYS.contains(&("radio", "tci_address")));
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
     }
 }
