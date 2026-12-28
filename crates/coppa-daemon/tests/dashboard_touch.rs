@@ -1385,6 +1385,111 @@ async fn files_recovers_from_transfer_and_connection_errors() {
     );
 }
 
+/// COP-281 AC3/AC4: another client's offer of the same size is not this
+/// page's. A push sequence replayed in validation: this page's 3,000-byte
+/// send is acknowledged, another client's 3,000-byte offer arrives as
+/// transfer 2, this page's request is refused as transfer 3, and transfer 2
+/// is delivered. Then the `status.files` path, with another client's
+/// same-size offer listed before this page's own; then a refusal push that
+/// leaves out the size.
+const FILES_SAME_SIZE: &str = r##"(async () => {
+  inSession("W1AW", true);
+  document.getElementById("tab-files").click();
+  pickFile(bytesOf(3000), "portrait.jpg");
+  const send = document.getElementById("files-send");
+  send.click();
+  await until(() => sentOf("file_offer").length === 1);
+  handle({ type: "ack", id: sentOf("file_offer")[0].id });
+  const steps = [];
+  handle({ type: "file_offer", transfer_id: 2, direction: "out", name: "other-client.jpg", size: 3000,
+           sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 1, state: "offered" });
+  steps.push(outView());
+  handle({ type: "file_offer", transfer_id: 3, direction: "out", name: "portrait.jpg", size: 3000,
+           sha256: "0".repeat(64), remote_call: "W1AW", timestamp_ms: 2, state: "failed",
+           reason: "A file transfer to the peer is already in progress" });
+  steps.push(outView());
+  handle({ type: "file_state", transfer_id: 2, direction: "out", state: "accepted", timestamp_ms: 3 });
+  handle({ type: "file_progress", transfer_id: 2, direction: "out", bytes: 3000, size: 3000 });
+  handle({ type: "file_state", transfer_id: 2, direction: "out", state: "delivered", timestamp_ms: 4 });
+  steps.push(outView());
+
+  send.click();
+  await until(() => sentOf("file_offer").length === 2);
+  handle({ type: "ack", id: sentOf("file_offer")[1].id });
+  const entry = (id, name) => ({ transfer_id: id, direction: "out", name: name, size: 3000,
+    sha256: "0".repeat(64), remote_call: "W1AW", state: "offered", bytes: 0 });
+  handle(statusOf("W1AW", true, { files: [entry(5, "other-client.jpg")] }));
+  steps.push(outView());
+  handle(statusOf("W1AW", true, { files: [entry(6, "portrait.jpg")] }));
+  steps.push(outView());
+  handle({ type: "file_state", transfer_id: 5, direction: "out", state: "delivered", timestamp_ms: 5 });
+  steps.push(outView());
+  const boundTo = state.files.out.id;
+
+  handle({ type: "file_state", transfer_id: 6, direction: "out", state: "declined",
+           reason: "The peer declined the file", timestamp_ms: 6 });
+  send.click();
+  await until(() => sentOf("file_offer").length === 3);
+  handle({ type: "ack", id: sentOf("file_offer")[2].id });
+  handle({ type: "file_offer", transfer_id: 7, direction: "out", name: "portrait.jpg",
+           remote_call: "W1AW", timestamp_ms: 7, state: "failed", reason: "The session is closing" });
+  steps.push(outView());
+  const renamed = ["..\\..\\boot.ini", "  .profile ", "evil\u202etxt.exe", "..", "a".repeat(70),
+    "..  notes.txt", "a".repeat(63) + " b", "x\u2060y\u061c", "\u200bmemo.txt\u0007"].map(offeredName);
+  return { steps: steps, boundTo: boundTo, renamed: renamed };
+})()"##;
+
+#[tokio::test]
+async fn files_ignores_another_clients_offer_of_the_same_size() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_files_page(&binary).await;
+    let result = cdp
+        .evaluate_async(Some(session.as_str()), FILES_SAME_SIZE)
+        .await;
+    drop(browser);
+    let name = "portrait.jpg";
+    let refused = "Not sent: A file transfer to the peer is already in progress";
+    let waiting = json!([
+        name,
+        "0 of 3,000 bytes delivered",
+        "Waiting for the peer to accept…"
+    ]);
+    assert_eq!(
+        result["steps"],
+        json!([
+            [name, null, "Preparing file…"],
+            [name, null, refused],
+            [name, null, refused],
+            [name, null, "Preparing file…"],
+            waiting,
+            waiting,
+            [name, null, "Not sent: The session is closing"],
+        ]),
+        "another client's same-size offer never becomes this page's send: {result}"
+    );
+    assert_eq!(
+        result["boundTo"], 6,
+        "the page follows its own transfer: {result}"
+    );
+    assert_eq!(
+        result["renamed"],
+        json!([
+            "boot.ini",
+            "profile",
+            "eviltxt.exe",
+            "file",
+            "a".repeat(64),
+            "notes.txt",
+            "a".repeat(63),
+            "x\u{2060}y\u{61c}",
+            "memo.txt"
+        ]),
+        "the page predicts coppad's names by rule D9 of COP-280's plan: {result}"
+    );
+}
+
 /// Presses and releases `key` on the page's focused element.
 async fn press(cdp: &mut Cdp, session: Option<&str>, key: &str) {
     let (code, virtual_key, text) = match key {
