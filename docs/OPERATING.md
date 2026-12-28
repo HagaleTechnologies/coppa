@@ -108,7 +108,10 @@ asks with `TX_CHRONO`; PTT lead, tail and `max_tx_duration_s` still apply.
 the radio uses its configured microphone input. The sound-card device selectors
 are refused with TCI audio; `sample_rate` and channel selectors are ignored.
 A host `FREQ` read asks the TCI server for a fresh VFO reading. Frequency sets
-and `MODE` remain rigctld only.
+and `MODE` remain rigctld only. A read the server does not answer within 1 s
+gives `WRONG`, and coppad sends `TRX:0,false;` if it may have keyed, then drops
+and reconnects the connection, which fails a transmission in progress. TCI
+replies carry no request ID, so a late answer could not be told from a fresh one.
 
 Startup fails if the TCI server is unavailable or does not send `READY;`.
 If a running connection drops, coppad logs `TCI connection lost; reconnecting`,

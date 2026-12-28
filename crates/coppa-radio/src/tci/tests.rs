@@ -468,6 +468,133 @@ fn query_frequency_reads_vfo_fresh_and_errors_while_down() {
 }
 
 #[test]
+fn timed_out_vfo_reply_cannot_answer_the_next_query() {
+    use std::net::TcpStream;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    use tokio_tungstenite::tungstenite::{Error, WebSocket};
+
+    fn read_vfo(ws: &mut WebSocket<TcpStream>) -> Result<(), Error> {
+        loop {
+            if matches!(ws.read()?, Message::Text(text) if text == "VFO:0,0;") {
+                return Ok(());
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (done, done_rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let open = || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws = accept(stream).unwrap();
+            ws.send(Message::Text("VFO:0,0,14105000;READY;".into()))
+                .unwrap();
+            ws
+        };
+        let mut ws = open();
+        read_vfo(&mut ws).unwrap();
+        // Withhold the first answer until another VFO query or a disconnect.
+        let reply = if read_vfo(&mut ws).is_ok() {
+            "VFO:0,0,14105000;"
+        } else {
+            ws = open();
+            read_vfo(&mut ws).unwrap();
+            "VFO:0,0,7074000;"
+        };
+        ws.send(Message::Text(reply.into())).unwrap();
+        // Keep the connection up until the caller has consumed the answer.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            reply_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    let error = ptt.query_frequency().unwrap_err();
+    assert!(error.to_string().contains("did not answer VFO"));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let hz = loop {
+        match ptt.query_frequency() {
+            Ok(hz) => break hz,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => panic!("frequency query failed after reconnect: {error}"),
+        }
+    };
+    // Read the count before the fake closes its second connection.
+    let losses = client.link().borrow().losses;
+    done.send(()).unwrap();
+    thread.join().unwrap();
+    assert_eq!(hz, 7_074_000, "a timed-out VFO reply is stale");
+    assert_eq!(losses, 1);
+}
+
+#[test]
+fn a_vfo_timeout_while_keyed_unkeys_before_dropping_the_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        ws.send(Message::Text("TX_ENABLE:0,true;READY;".into()))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut keyed = false;
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    let text = text.to_string();
+                    seen.push(text.clone());
+                    match text.as_str() {
+                        "TRX:0,true;" => keyed = true,
+                        "TRX:0,false;" => keyed = false,
+                        "TRX:0;" => {
+                            let _ = ws.send(Message::Text(format!("TRX:0,{keyed};").into()));
+                        }
+                        // Never answer VFO:0,0; so the read times out.
+                        _ => {}
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        seen
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            reply_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    assert!(ptt.query_frequency().is_err());
+    let seen = thread.join().unwrap();
+    drop(client);
+    let vfo = seen.iter().position(|t| t == "VFO:0,0;").unwrap();
+    assert!(
+        seen[vfo..].contains(&"TRX:0,false;".to_string()),
+        "the old socket closed without transmit off: {seen:?}"
+    );
+}
+
+#[test]
 fn dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio() {
     let (address, thread) = control_session("TX_ENABLE:0,true;READY;", |ws| {
         let mut keyed = false;
