@@ -211,23 +211,49 @@ fn decode(bytes: &[u8]) -> Option<Vec<u8>> {
     restore(&h, &payload)
 }
 
+#[cfg(feature = "_fuzzing")]
+pub(crate) fn fuzz_encode(frame: &[u8], max: bool) -> Option<Vec<u8>> {
+    encode(frame, max).ok()
+}
+#[cfg(feature = "_fuzzing")]
+pub(crate) fn fuzz_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+    decode(bytes)
+}
+#[cfg(feature = "_fuzzing")]
+pub(crate) fn fuzz_frames(bits: &[u8]) -> Vec<Vec<u8>> {
+    let mut slicer = Slicer::default();
+    bits.iter().flat_map(|&b| slicer.bit(b & 1)).collect()
+}
+
 /// Encode FCS-free AX.25 as maximum-FEC IL2P, returning mono 48 kHz audio.
 ///
 /// # Errors
 /// Returns [`Il2pError::InvalidFrame`] for malformed AX.25 or
 /// [`Il2pError::FrameTooLong`] when its IL2P payload exceeds 1023 bytes.
 pub fn modulate(frame_bytes: &[u8]) -> Result<Vec<f32>, Il2pError> {
-    Ok(audio(&encode(frame_bytes, true)?, false))
+    modulate_with_lead_in(frame_bytes, LEAD_IN_BYTES)
+}
+
+/// [`modulate`] with `lead_in_bytes` `0x55` bytes before the packet's own
+/// preamble byte. Each byte is 6.67 ms or 320 samples at 48 kHz.
+///
+/// # Errors
+/// As [`modulate`].
+pub fn modulate_with_lead_in(
+    frame_bytes: &[u8],
+    lead_in_bytes: usize,
+) -> Result<Vec<f32>, Il2pError> {
+    Ok(audio(&encode(frame_bytes, true)?, false, lead_in_bytes))
 }
 /// Audible 0x55 lead-in before the packet's own preamble byte: 29 bytes is
 /// about 193 ms at 1200 baud, so VOX keys and the receiver settles before the
 /// sync word (the AX.25 path sends a comparable flag preamble).
 const LEAD_IN_BYTES: usize = 29;
 
-fn audio(packet: &[u8], inverted: bool) -> Vec<f32> {
-    let mut out = Vec::with_capacity((LEAD_IN_BYTES + packet.len()) * 320 + 4800);
+fn audio(packet: &[u8], inverted: bool, lead_in_bytes: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity((lead_in_bytes + packet.len()) * 320 + 4800);
     let mut phase: f32 = 0.0;
-    for &byte in std::iter::repeat_n(&0x55, LEAD_IN_BYTES).chain(packet) {
+    for &byte in std::iter::repeat_n(&0x55, lead_in_bytes).chain(packet) {
         for bit in (0..8).rev() {
             let mark = ((byte >> bit) & 1 != 0) ^ inverted;
             let step = TAU * if mark { 1200.0 } else { 2200.0 } / 48000.0;
@@ -308,6 +334,28 @@ impl Slicer {
     }
 }
 
+/// Entries in the receive oscillator table. 240 samples at 48 kHz hold a
+/// whole number of cycles of both tones (6 of 1200 Hz, 11 of 2200 Hz), so a
+/// 240-entry table is an exact oscillator.
+const OSCILLATOR_PERIOD: usize = 240;
+
+/// The receive oscillator: entry `k` is `[sin 1200 Hz, cos 1200 Hz,
+/// sin 2200 Hz, cos 2200 Hz]` at sample `k` of 48 kHz, computed in `f64`.
+fn oscillator_table() -> Vec<[f32; 4]> {
+    (0..OSCILLATOR_PERIOD)
+        .map(|k| {
+            let at = |hz: f64| std::f64::consts::TAU * hz * k as f64 / 48_000.0;
+            let (mark, space) = (at(1200.0), at(2200.0));
+            [
+                mark.sin() as f32,
+                mark.cos() as f32,
+                space.sin() as f32,
+                space.cos() as f32,
+            ]
+        })
+        .collect()
+}
+
 /// Streaming IL2P receiver. Input is mono 48 kHz audio; output excludes FCS.
 /// Four staggered timing loops follow tone transitions throughout each packet.
 #[derive(Debug)]
@@ -316,7 +364,8 @@ pub struct Demodulator {
     window: [f32; 4],
     timing: [f32; 4],
     previous_bit: u8,
-    phase: [f32; 2],
+    oscillator: Vec<[f32; 4]>,
+    osc_index: usize,
     samples: usize,
     slicers: [Slicer; 4],
     frames: Vec<Vec<u8>>,
@@ -335,7 +384,8 @@ impl Demodulator {
             window: [0.0; 4],
             timing: [0.0, 10.0, 20.0, 30.0],
             previous_bit: 0,
-            phase: [0.0; 2],
+            oscillator: oscillator_table(),
+            osc_index: 0,
             samples: 0,
             slicers: std::array::from_fn(|_| Slicer::default()),
             frames: Vec::new(),
@@ -345,14 +395,13 @@ impl Demodulator {
     /// Consume an arbitrary chunk, retaining bounded partial-frame state.
     pub fn process(&mut self, samples: &[f32]) {
         for &s in samples {
-            let products = [
-                s * self.phase[0].sin(),
-                s * self.phase[0].cos(),
-                s * self.phase[1].sin(),
-                s * self.phase[1].cos(),
-            ];
-            self.phase[0] = (self.phase[0] + TAU * 1200.0 / 48000.0) % TAU;
-            self.phase[1] = (self.phase[1] + TAU * 2200.0 / 48000.0) % TAU;
+            let o = self.oscillator[self.osc_index];
+            self.osc_index = if self.osc_index + 1 == OSCILLATOR_PERIOD {
+                0
+            } else {
+                self.osc_index + 1
+            };
+            let products = [s * o[0], s * o[1], s * o[2], s * o[3]];
             // A sliding one-symbol correlator supplies a tone decision every
             // sample. Its delay is half a symbol, shared by both the transition
             // detector and the bit sampler below.
@@ -423,6 +472,23 @@ mod tests {
         f
     }
     #[test]
+    fn oscillator_table_matches_direct_trig() {
+        let table = oscillator_table();
+        assert_eq!(table.len(), OSCILLATOR_PERIOD);
+        for k in 0..480 {
+            let o = table[k % OSCILLATOR_PERIOD];
+            let at = |hz: f64| std::f64::consts::TAU * hz * k as f64 / 48_000.0;
+            for (got, want) in [
+                (o[0], at(1200.0).sin()),
+                (o[1], at(1200.0).cos()),
+                (o[2], at(2200.0).sin()),
+                (o[3], at(2200.0).cos()),
+            ] {
+                assert!((got as f64 - want).abs() <= 1e-6, "k {k}: {got} vs {want}");
+            }
+        }
+    }
+    #[test]
     fn boundary_matrix_both_fec_modes() {
         for n in [
             0, 1, 61, 62, 123, 124, 185, 186, 239, 240, 247, 248, 477, 478, 1023,
@@ -482,7 +548,7 @@ mod tests {
         for inverted in [false, true] {
             for offset in [0, 7, 19, 35] {
                 let mut samples = vec![0.0; offset];
-                samples.extend(audio(&packet, inverted));
+                samples.extend(audio(&packet, inverted, LEAD_IN_BYTES));
                 let mut d = Demodulator::new();
                 for chunk in samples.chunks(71) {
                     d.process(chunk);
@@ -495,6 +561,21 @@ mod tests {
             slicer.bit((i % 2) as u8);
         }
         assert!(slicer.candidates.iter().all(|c| c.bytes.len() <= 1118));
+    }
+    #[test]
+    fn modulate_with_lead_in_29_matches_modulate_and_decodes_at_45() {
+        let f = frame(20);
+        let base = modulate(&f).unwrap();
+        assert_eq!(modulate_with_lead_in(&f, 29).unwrap(), base);
+        let long = modulate_with_lead_in(&f, 45).unwrap();
+        assert_eq!(long.len(), base.len() + 16 * 320);
+        assert_eq!(
+            modulate_with_lead_in(&f, 30).unwrap().len(),
+            base.len() + 320
+        );
+        let mut rx = Demodulator::new();
+        rx.process(&long);
+        assert_eq!(rx.take_frames(), vec![f]);
     }
     #[test]
     fn transmission_starts_with_audible_lead_in() {

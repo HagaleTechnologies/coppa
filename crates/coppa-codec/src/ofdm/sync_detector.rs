@@ -37,12 +37,15 @@
 //! (`docs/adr/011-cop126-decimated-sync-prefilter.md`).
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use coppa_dsp::fft::FftProcessor;
 use num_complex::Complex32;
 
 use coppa_dsp::fir::{design_bandpass, design_hilbert, DecimatingFir, StreamingFir};
 
-use super::sync::generate_coppa_preamble;
+use super::sync::shared_preamble;
 use super::CoppaProfile;
 
 /// Hilbert FIR tap count (odd; group delay = (HILBERT_TAPS-1)/2 = 64 samples).
@@ -78,6 +81,32 @@ const CFO_HYPOTHESIS_STEPS: i32 = 4;
 
 /// Confirmation threshold, rejecting tones and non-preamble self-similar signals.
 const CONFIRM_THRESHOLD: f32 = 0.25;
+/// Chunk size `SyncDetector::detect_first` feeds its internal detector
+/// (COP-285). Any fixed size preserves equivalence; 4096 keeps per-chunk
+/// bookkeeping negligible while stopping the scan soon after a frame's
+/// confirm window.
+const DETECT_FIRST_CHUNK: usize = 4096;
+/// COP-285: maximum allowed disagreement between the FFT confirmation's
+/// normalized score and the retained time-domain reference's, on windows
+/// above the energy floor (scores are 0..1). The plan derived 2.5e-6 from
+/// the research prototype's measurements, but that number sits exactly at
+/// the reference's own arithmetic noise floor: its 2520-term f32 dot
+/// products accumulate ~sqrt(2520)·eps ≈ 3e-6 of relative rounding, and one
+/// noisy rate-test seed measured a 3.0e-6 disagreement with no decision
+/// difference (same j, frame start and accept). 1e-5 keeps the comparator
+/// far above that floor while still an order of magnitude below the
+/// smallest real defect (a wrong timing position moves the score by
+/// >1e-3; a wrong hypothesis is pinned separately by the CFO equality).
+const CONFIRM_SCORE_TOLERANCE: f32 = 1e-5;
+/// COP-285: a correlation position whose derotated window energy is at or
+/// below this fraction of the hypothesis's largest window energy scores 0.
+/// The FFT correlation over near-silence carries rounding noise of about
+/// 1e-7 of the window's total energy; dividing it by a near-zero window
+/// energy produces a false high score the direct-sum reference cannot
+/// produce (measured: one 0.66-scoring false candidate in a -80 dB tail).
+/// Direct-sum arithmetic bottoms out at exact zeros instead, so on real
+/// signal windows this floor never engages.
+const CONFIRM_ENERGY_FLOOR: f64 = 1e-9;
 /// First-path local-peak acceptance fraction of the window's global xcorr max.
 /// Only used to compute the FALLBACK anchor when the strongest tap is too far
 /// from the earliest one to trust (see `docs/adr/004-strongest-path-timing.md`);
@@ -85,6 +114,11 @@ const CONFIRM_THRESHOLD: f32 = 0.25;
 const FIRST_PATH_FRACTION: f32 = 0.5;
 /// Backoff (samples) from the detected timing anchor into the cyclic
 /// prefix, giving the downstream FFT window margin against timing jitter.
+///
+/// `pub` since COP-285: `coppa-protocol`'s `StreamingReceiver` needs it for
+/// its candidate-reuse guard (a confirmed `frame_start` below this value may
+/// have come from a saturated `saturating_sub` and cannot be trusted as a
+/// decode anchor; see the `SYNC_LEAD_MARGIN` doc in `coppa_modem.rs`).
 ///
 /// DEVIATION FROM THE TASK 5 SPEC (documented per its "not to be changed
 /// without a very good reason" rule): the plan's value was 60 (matching VHF
@@ -128,7 +162,7 @@ const FIRST_PATH_FRACTION: f32 = 0.5;
 /// frame and `demodulate_frame_impl`'s real per-frame decode), making the
 /// saturation outcome buffer-framing-invariant, rather than by changing this
 /// constant.
-pub(super) const TIMING_BACKOFF: u64 = 30;
+pub const TIMING_BACKOFF: u64 = 30;
 
 /// A confirmed synchronization candidate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,6 +176,10 @@ pub struct SyncCandidate {
     /// buffer once (only when `|cfo_hz| > 0.5` Hz) before symbol demod.
     pub cfo_hz: f32,
     /// Normalized confirmation cross-correlation (0..1) — quality metric.
+    /// COP-294: when the real-part and magnitude scores pick the same CFO
+    /// hypothesis this is the real-part score, bit-identical to the
+    /// pre-COP-294 detector; when they disagree it is the magnitude winner's
+    /// complex-correlation magnitude score (see `SyncDetector::try_resolve_one`).
     pub confirm_xcorr: f32,
 }
 
@@ -156,9 +194,10 @@ pub struct SyncDetector {
     /// identity stage (full rate, no filter); `new_prefiltered` may install a
     /// band-pass decimated stage.
     coarse: CoarseStage,
-    /// Cached clean 2-symbol preamble (length `2*symbol_len`), used for confirm
-    /// + first-path cross-correlation.
-    reference: Vec<f32>,
+    /// Cached clean 2-symbol preamble (length `2*symbol_len`), used for the
+    /// confirm and first-path cross-correlations. Shared process-wide per
+    /// profile and version (`sync::shared_preamble`).
+    reference: Arc<[f32]>,
     ref_energy: f32,
 
     /// Pure O(1) delay line producing x[n - GROUP_DELAY], kept exactly
@@ -172,7 +211,9 @@ pub struct SyncDetector {
     hilbert: StreamingFir,
 
     /// Ring of up to `2*coarse.lag + 1` most recent analytic samples, used to
-    /// maintain the O(1) sliding Schmidl-Cox sums.
+    /// maintain the O(1) sliding Schmidl-Cox sums. Created with capacity
+    /// `2*coarse.lag + 2`, so neither `push_back` nor `make_contiguous` (in
+    /// `estimate_fine_from_ring`) ever reallocates it.
     ring: VecDeque<Complex32>,
     bootstrapped: bool,
     p: Complex32,
@@ -197,6 +238,11 @@ pub struct SyncDetector {
     /// How many trailing samples of raw history to retain.
     retain_samples: u64,
 
+    /// COP-285: lazily-planned FFT confirmation scratch (transform pair,
+    /// reference spectrum, packing buffer), reused across this detector's
+    /// confirmations so no per-confirmation FFT planning happens.
+    confirm_scratch: Option<ConfirmScratch>,
+
     /// Coarse peak estimates (raw-domain) awaiting enough future samples to
     /// run the confirm + first-path refinement steps, paired with the
     /// fine CFO estimate captured when each peak was recorded.
@@ -204,6 +250,12 @@ pub struct SyncDetector {
 
     /// Total raw samples ever pushed.
     total_pushed: u64,
+
+    /// Test-only (COP-294 AC4): when set, confirmation uses
+    /// `pre_cop294_hypothesis_search`, a copy of the pre-COP-294 real-part
+    /// selection, so a test can compare both on the same platform.
+    #[cfg(test)]
+    pre_cop294_reference: bool,
 }
 
 impl SyncDetector {
@@ -213,7 +265,7 @@ impl SyncDetector {
     pub fn new(profile: CoppaProfile, version: u8) -> Self {
         let symbol_len = profile.fft_size + profile.cp_samples;
         let two_l = 2 * symbol_len;
-        let reference = generate_coppa_preamble(&profile, version);
+        let reference = shared_preamble(&profile, version);
         let ref_energy: f32 = reference.iter().map(|x| x * x).sum();
 
         let hilbert_coeffs = design_hilbert(HILBERT_TAPS);
@@ -250,8 +302,11 @@ impl SyncDetector {
             history: VecDeque::with_capacity(retain_samples as usize + 64),
             history_base: 0,
             retain_samples,
+            confirm_scratch: None,
             pending: VecDeque::new(),
             total_pushed: 0,
+            #[cfg(test)]
+            pre_cop294_reference: false,
         }
     }
 
@@ -360,8 +415,98 @@ impl SyncDetector {
     /// samples to cover the confirm/first-path search), matching the
     /// requirement the old batch `detect_coppa_sync` also had.
     pub fn detect_all(profile: &CoppaProfile, version: u8, samples: &[f32]) -> Vec<SyncCandidate> {
+        #[cfg(debug_assertions)]
+        debug::note_detect_call();
+        #[cfg(feature = "perf-instrument")]
+        crate::perf::note_detect_call();
         let mut detector = Self::new(profile.clone(), version);
         detector.push(samples)
+    }
+
+    /// COP-285: batch entry that stops at the FIRST confirmed candidate
+    /// instead of scanning the whole buffer. Equivalent to
+    /// `detect_all(samples).into_iter().next()` for every caller that only
+    /// consumes the first candidate: `push` resolves plateaus in
+    /// plateau-close order, a plateau that closes always resolves as soon as
+    /// enough history exists (`resolve_pending` runs at the top of the next
+    /// push, before that push's own plateaus close), and a candidate that
+    /// cannot resolve within the buffer is dropped in both schemes — so the
+    /// first candidate of a chunked scan is exactly `detect_all`'s first
+    /// (pinned bit-exactly by `detect_first_returns_detect_alls_first_candidate`).
+    ///
+    /// The whole-buffer plateau/Hilbert scan is the dominant remaining
+    /// `detect_all` cost once the confirmation itself is an FFT (the scan
+    /// pushes every sample through the 129-tap Hilbert FIR and the
+    /// Schmidl-Cox sums although only the first candidate is used), so the
+    /// batch decode path (`CoppaModem::demodulate_frame_impl`) and
+    /// `diagnose_drift_tracking` use this instead.
+    pub fn detect_first(
+        profile: &CoppaProfile,
+        version: u8,
+        samples: &[f32],
+    ) -> Option<SyncCandidate> {
+        #[cfg(debug_assertions)]
+        debug::note_detect_call();
+        #[cfg(feature = "perf-instrument")]
+        crate::perf::note_detect_call();
+        let mut detector = Self::new(profile.clone(), version);
+        // 4096 samples: large enough that the per-chunk bookkeeping is
+        // noise, small enough that the scan stops shortly after the frame's
+        // own confirm window rather than paying the whole tail.
+        for chunk in samples.chunks(DETECT_FIRST_CHUNK) {
+            if let Some(candidate) = detector.push(chunk).into_iter().next() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// COP-285 narrow re-confirmation (the candidate-reuse fallback): instead
+    /// of trusting a caller-supplied anchor verbatim — or re-running a full
+    /// plateau search over the frame — correlate the reference preamble over
+    /// a ±cp window around `frame_start`, at `cfo_hz` and its two
+    /// neighbouring hypotheses, with the same FFT confirmation, anchor rule
+    /// and threshold the search's own confirm step uses. Returns the
+    /// re-confirmed `(frame_start, cfo_hz)` (what a full search's confirm
+    /// would have produced on this window, to within FFT-vs-direct rounding),
+    /// or `None` when the window does not fit in `samples` or nothing above
+    /// `CONFIRM_THRESHOLD` confirms there — in which case the caller keeps
+    /// its trusted anchor. A few hundred thousand multiply-adds: no plateau
+    /// scan, no Hilbert pass, no second search over the frame.
+    ///
+    /// `samples` must be in the frame the anchor is expressed in — after any
+    /// RX band-pass and after the VHF `SYNC_LEAD_MARGIN` pad the modem's
+    /// trusted-sync entry applies.
+    pub fn refine_anchor(
+        &mut self,
+        samples: &[f32],
+        frame_start: u64,
+        cfo_hz: f32,
+    ) -> Option<(u64, f32)> {
+        let cp = self.profile.cp_samples as u64;
+        let ref_len = self.reference.len() as u64;
+        let lo = frame_start.saturating_sub(cp);
+        let hi = frame_start + cp;
+        let needed_end = hi + ref_len;
+        if needed_end > samples.len() as u64 {
+            return None;
+        }
+        let window_len = (needed_end - lo) as usize;
+        let raw_window: Vec<f32> = samples[lo as usize..needed_end as usize].to_vec();
+        let confirm_size = self.reference.len() + 2 * self.profile.cp_samples;
+        // Same analytic-signal/transform reuse as the streaming confirm.
+        let analytic = if window_len == confirm_size {
+            let scratch = self
+                .confirm_scratch
+                .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference[..]));
+            super::sync::analytic_signal_with(&scratch.plan.analytic_fft, &raw_window)
+        } else {
+            super::sync::analytic_signal(&raw_window)
+        };
+        // The trusted candidate's own hypothesis and its two neighbours.
+        let js: [i32; 3] = [-1, 0, 1];
+        let search = self.confirm_hypotheses_fft_at(&analytic, lo, hi, cfo_hz, &js, window_len);
+        confirm_candidate(search, lo, cp).map(|c| (c.frame_start, c.cfo_hz))
     }
 
     fn ingest_analytic_sample(&mut self, z: Complex32, out: &mut Vec<SyncCandidate>) {
@@ -450,14 +595,14 @@ impl SyncDetector {
     /// coarse stage's FFT size, cyclic prefix and sample rate all scale by the
     /// same decimation factor, so the bin spacing and the estimate's ambiguity
     /// step are the same as at the full rate.
-    fn estimate_fine_from_ring(&self) -> f32 {
-        let window: Vec<Complex32> = self.ring.iter().copied().collect();
-        super::sync::estimate_cfo_fine(
-            &window,
-            0,
-            self.coarse.fft_size + self.coarse.cp_samples,
-            self.coarse.sample_rate,
-        )
+    ///
+    /// Reads the ring in place: `make_contiguous` rotates the storage without
+    /// allocating (the ring never outgrows its capacity) and leaves the
+    /// logical order, which every other ring access uses, unchanged.
+    fn estimate_fine_from_ring(&mut self) -> f32 {
+        let symbol_len = self.coarse.fft_size + self.coarse.cp_samples;
+        let sample_rate = self.coarse.sample_rate;
+        super::sync::estimate_cfo_fine(self.ring.make_contiguous(), 0, symbol_len, sample_rate)
     }
 
     /// Try to resolve any pending candidates now that more history may have
@@ -484,7 +629,159 @@ impl SyncDetector {
     /// estimate -> derotate -> confirm/refine), the confirmation window is
     /// derotated by each integer-step hypothesis BEFORE correlating against the cached
     /// reference preamble, so a real mistune doesn't rot the confirm xcorr.
+    ///
+    /// COP-294: each hypothesis gets two scores from one fused loop. The
+    /// real-part score `|corr| / sqrt(ref_energy * sig_e)` is the pre-COP-294
+    /// one, and it depends on the residual carrier phase at the window's
+    /// absolute stream position. The magnitude score
+    /// `|corr + j*corr_im| / sqrt(ref_energy * H)`, with `H` the window's
+    /// `0.5 * |z|^2` energy, does not. Both scores pick a winner over the
+    /// hypotheses with the same tie rule. When the winners agree, the
+    /// real-part winner is used unchanged; otherwise the magnitude winner's
+    /// score, timing and CFO are used. Without this, on `vhf_wide` the
+    /// j = +/-2 hypotheses (94.1 Hz away, near one period of the even-bin
+    /// preamble comb) out-scored the truth for about half of all frames on a
+    /// long-lived receiver (`docs/adr/012-cop128-cfo-hypothesis-search.md`).
+    ///
+    /// Fast path (COP-285): the hypothesis search runs as an FFT
+    /// cross-correlation (see `confirm_hypotheses_fft`); in debug builds a
+    /// dual-run comparator re-checks every decision against the retained
+    /// time-domain reference implementation below. The FFT path computes
+    /// both COP-294 scores per hypothesis from one complex correlation and
+    /// applies the same agreement rule.
     fn try_resolve_one(
+        &mut self,
+        coarse_peak: u64,
+        fine_hz: f32,
+        out: &mut Vec<SyncCandidate>,
+    ) -> bool {
+        let cp = self.profile.cp_samples as u64;
+        let ref_len = self.reference.len() as u64;
+        let lo = coarse_peak.saturating_sub(cp);
+        let hi = coarse_peak + cp;
+        let needed_end = hi + ref_len;
+
+        if needed_end > self.total_pushed {
+            return false;
+        }
+        let lo = lo.max(self.history_base);
+        if lo > hi {
+            // Already evicted the data we would have needed (shouldn't happen
+            // given `retain_samples`'s margin) — drop rather than search a
+            // backwards/empty range.
+            return true;
+        }
+
+        // `perf-instrument`: time the WHOLE confirmation (window copy,
+        // first-use scratch planning, analytic-signal pass, hypothesis
+        // search and candidate selection), not only the hypothesis search.
+        // The batch path builds a fresh detector per decode, so the scratch
+        // planning is a per-decode cost and belongs in the measured share.
+        #[cfg(feature = "perf-instrument")]
+        let confirm_started = std::time::Instant::now();
+
+        let window_start = (lo - self.history_base) as usize;
+        let window_len = (needed_end - lo) as usize;
+        let raw_window: Vec<f32> = self
+            .history
+            .iter()
+            .skip(window_start)
+            .take(window_len)
+            .copied()
+            .collect();
+        // Absolute (not window-local) sample index as the phase origin: this must match
+        // the convention `remove_cfo` uses when the modem later de-rotates the WHOLE
+        // buffer once with this same `cfo_hz` — a window-local origin would leave an
+        // arbitrary residual phase that a constant per-window offset can't correct.
+        //
+        // COP-285: a full-length confirm window reuses the lazily-planned
+        // confirmation transform for the analytic-signal pass too (same size:
+        // `ref_len + 2*cp`); a clamped-short window (rare, only when history
+        // eviction ate the front of the search range) falls back to planning
+        // one of its own, as before.
+        let confirm_size = self.reference.len() + 2 * self.profile.cp_samples;
+        let analytic = if window_len == confirm_size {
+            let scratch = self
+                .confirm_scratch
+                .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference[..]));
+            super::sync::analytic_signal_with(&scratch.plan.analytic_fft, &raw_window)
+        } else {
+            super::sync::analytic_signal(&raw_window)
+        };
+        let search = self.confirm_hypotheses_fft(&analytic, lo, hi, fine_hz, window_len);
+
+        let candidate = confirm_candidate(search, lo, cp);
+        #[cfg(feature = "perf-instrument")]
+        crate::perf::note_confirmation(confirm_started.elapsed());
+
+        #[cfg(debug_assertions)]
+        self.debug_compare_with_reference(coarse_peak, fine_hz, candidate.as_ref());
+
+        if let Some(candidate) = candidate {
+            out.push(candidate);
+        }
+        true
+    }
+
+    /// Debug-only dual-run comparator (COP-285, AC2): after the FFT fast path
+    /// has decided, re-run the retained time-domain reference implementation
+    /// on the same coarse peak and verify it makes the same decision —
+    /// identical accept/reject, frame start, CFO (which pins the selected
+    /// hypothesis `j`, since `cfo_hz = fine_hz + j*delta`) and best score
+    /// (within `CONFIRM_SCORE_TOLERANCE`; floored positions are only
+    /// reachable on a rejected window, where accept/reject is still
+    /// compared). Panics with a detailed mismatch message otherwise. Active
+    /// in every debug-profile test run; zero cost in release.
+    #[cfg(debug_assertions)]
+    fn debug_compare_with_reference(
+        &mut self,
+        coarse_peak: u64,
+        fine_hz: f32,
+        fast: Option<&SyncCandidate>,
+    ) {
+        let mut reference_out = Vec::new();
+        let _ = self.try_resolve_one_reference(coarse_peak, fine_hz, &mut reference_out);
+        match (fast, reference_out.first()) {
+            (None, None) => {}
+            (Some(fast), Some(reference)) => {
+                assert_eq!(
+                    fast.frame_start, reference.frame_start,
+                    "COP-285 comparator: FFT confirmation frame start {} != reference {} \
+                     (coarse_peak {coarse_peak}, fine {fine_hz})",
+                    fast.frame_start, reference.frame_start
+                );
+                assert_eq!(
+                    fast.cfo_hz, reference.cfo_hz,
+                    "COP-285 comparator: FFT confirmation CFO {} != reference {} (implies a \
+                     different selected hypothesis j; coarse_peak {coarse_peak}, fine {fine_hz})",
+                    fast.cfo_hz, reference.cfo_hz
+                );
+                assert!(
+                    (fast.confirm_xcorr - reference.confirm_xcorr).abs()
+                        <= CONFIRM_SCORE_TOLERANCE,
+                    "COP-285 comparator: FFT confirmation score {} vs reference {} exceeds \
+                     tolerance {CONFIRM_SCORE_TOLERANCE} (coarse_peak {coarse_peak}, fine {fine_hz})",
+                    fast.confirm_xcorr, reference.confirm_xcorr
+                );
+            }
+            (fast, reference) => {
+                panic!(
+                    "COP-285 comparator: accept/reject mismatch — fast candidate {fast:?}, \
+                     reference candidate {reference:?} (coarse_peak {coarse_peak}, fine {fine_hz})"
+                );
+            }
+        }
+    }
+
+    /// The retained time-domain reference confirmation (COP-285). This is the
+    /// original `try_resolve_one` loop, moved here verbatim when the FFT fast
+    /// path replaced it, and kept as the scenario-2 oracle: the debug
+    /// comparator above and the `fast_confirmation_matches_reference` test
+    /// both check the fast path against it. Compiled in release too (so the
+    /// release test run can still exercise it), but outside tests and debug
+    /// builds nothing calls it.
+    #[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
+    fn try_resolve_one_reference(
         &mut self,
         coarse_peak: u64,
         fine_hz: f32,
@@ -521,79 +818,216 @@ impl SyncDetector {
         // buffer once with this same `cfo_hz` — a window-local origin would leave an
         // arbitrary residual phase that a constant per-window offset can't correct.
         let analytic = super::sync::analytic_signal(&raw_window);
+        let search = self.confirm_hypotheses_reference(&analytic, lo, hi, fine_hz);
+        let candidate = confirm_candidate(search, lo, cp);
+        if let Some(candidate) = candidate {
+            out.push(candidate);
+        }
+        true
+    }
+
+    /// The retained time-domain hypothesis search (COP-285): for each of the
+    /// nine CFO hypotheses, derotate the analytic window and correlate the
+    /// reference preamble at every timing position by direct summation,
+    /// recomputing the window energy at every position. This is main's
+    /// COP-294 dual-score loop verbatim (real-part and magnitude winners,
+    /// agreement rule), so it is the oracle the FFT fast path is checked
+    /// against; ~27 million multiply-adds per call on `hf_standard`.
+    #[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
+    fn confirm_hypotheses_reference(
+        &self,
+        analytic: &[Complex32],
+        lo: u64,
+        hi: u64,
+        fine_hz: f32,
+    ) -> HypothesisWinner {
         let delta =
             self.coarse.sample_rate / (self.coarse.fft_size + self.coarse.cp_samples) as f32;
         let n_positions = (hi - lo + 1) as usize;
-        let mut best = 0.0f32;
-        let mut best_idx = 0usize;
-        let mut best_j = 0i32;
-        let mut cfo_hz = fine_hz;
-        let mut xcorr = Vec::new();
+        let span = self.reference.len();
+        // `H(start)`: the analytic window's `0.5 * |z|^2` energy over one
+        // reference span. Derotation does not change `|z|`, so one prefix sum
+        // serves every hypothesis.
+        let mut half_energy_prefix = Vec::with_capacity(analytic.len() + 1);
+        let mut acc = 0.0f64;
+        half_energy_prefix.push(acc);
+        for z in analytic {
+            acc += 0.5 * f64::from(z.norm_sqr());
+            half_energy_prefix.push(acc);
+        }
+        let half_energy =
+            |start: usize| (half_energy_prefix[start + span] - half_energy_prefix[start]) as f32;
+        let mut real_winner = HypothesisWinner::new(fine_hz);
+        let mut mag_winner = HypothesisWinner::new(fine_hz);
         for j in -CFO_HYPOTHESIS_STEPS..=CFO_HYPOTHESIS_STEPS {
             let hypothesis = fine_hz + j as f32 * delta;
             let derotated =
-                derotate_window(&analytic, lo, hypothesis, self.profile.sample_rate as f32);
-            let mut scores = Vec::with_capacity(n_positions);
-            let mut peak = 0.0f32;
-            let mut peak_idx = 0;
+                derotate_window(analytic, lo, hypothesis, self.profile.sample_rate as f32);
+            let mut real_scores = Vec::with_capacity(n_positions);
+            let mut mag_scores = Vec::with_capacity(n_positions);
             for start in 0..n_positions {
                 let mut corr = 0.0f32;
                 let mut sig_e = 0.0f32;
+                let mut corr_im = 0.0f32;
                 for (i, &r) in self.reference.iter().enumerate() {
-                    let s = derotated[start + i];
+                    let z = derotated[start + i];
+                    let s = z.re;
+                    // The pre-COP-294 accumulations, in the same order, so the
+                    // real-part score stays bit-identical.
                     corr += s * r;
                     sig_e += s * s;
+                    corr_im += z.im * r;
                 }
-                let nc = corr.abs() / (self.ref_energy * sig_e).sqrt().max(1e-20);
-                scores.push(nc);
-                if nc > peak {
-                    peak = nc;
-                    peak_idx = start;
-                }
+                real_scores.push(corr.abs() / (self.ref_energy * sig_e).sqrt().max(1e-20));
+                mag_scores.push(
+                    (corr * corr + corr_im * corr_im).sqrt()
+                        / (self.ref_energy * half_energy(start)).sqrt().max(1e-20),
+                );
             }
-            if peak > best + 1e-6 || ((peak - best).abs() <= 1e-6 && j.abs() < best_j.abs()) {
-                best = peak;
-                best_idx = peak_idx;
-                best_j = j;
-                cfo_hz = hypothesis;
-                xcorr = scores;
-            }
+            real_winner.track(j, hypothesis, real_scores);
+            mag_winner.track(j, hypothesis, mag_scores);
         }
-
-        if best < CONFIRM_THRESHOLD {
-            return true;
-        }
-
-        let strongest_abs = lo + best_idx as u64;
-        let first_path_abs = find_first_path(&xcorr, lo, best);
-        // Prefer the STRONGEST tap as the timing anchor (the composite channel's
-        // energy-weighted arrival point) over the earliest-arriving one, UNLESS the two
-        // are separated by more than half the cyclic prefix — see
-        // `docs/adr/004-strongest-path-timing.md` for the full evidence trail. Anchoring
-        // at the strongest tap keeps the 2D-pooled, sparse-pilot header estimator's
-        // linear interpolation tracking a much better-conditioned per-carrier response
-        // than anchoring at a possibly-much-weaker first arrival does — measured directly
-        // to cut Watterson-Moderate/Poor header decode failures on `hf_standard` levels
-        // 1-2 from a hard ~30% FER floor back to matching (or beating) pre-Phase-1
-        // levels, with real but smaller/partial gains for levels 3-4,
-        // and zero AWGN cost (a single dominant path, where the two anchors coincide).
-        // The `cp/2` bound preserves the original first-path SAFETY intent
-        // (never anchor on a late, dominant echo that could carry the FFT window
-        // dangerously close to running out of cyclic-prefix margin) for delay spreads
-        // beyond anything this codebase's own HF channel models produce (Watterson
-        // Poor's modeled delay is 96 samples on this profile's 300-sample CP).
-        let local_peak_abs = if strongest_abs.abs_diff(first_path_abs) > cp / 2 {
-            first_path_abs
+        let chosen = if real_winner.j == mag_winner.j {
+            real_winner
         } else {
-            strongest_abs
+            mag_winner
         };
-        let frame_start = local_peak_abs.saturating_sub(TIMING_BACKOFF);
-        out.push(SyncCandidate {
-            frame_start,
-            cfo_hz,
-            confirm_xcorr: best,
-        });
-        true
+        #[cfg(test)]
+        let chosen = if self.pre_cop294_reference {
+            self.pre_cop294_hypothesis_search(analytic, lo, fine_hz, delta, n_positions)
+        } else {
+            chosen
+        };
+        chosen
+    }
+
+    /// COP-285 fast path: FFT cross-correlation of the reference preamble
+    /// against every CFO hypothesis's derotated analytic window. The
+    /// reference is real, so one complex correlation per hypothesis gives
+    /// both COP-294 inputs at every timing position: its real part is the
+    /// real-part correlation and its magnitude is the complex-correlation
+    /// magnitude. Nine hypotheses cost nine forward+inverse transform pairs
+    /// instead of nine 2520-sample direct sums at every timing position.
+    /// Window energies come from f64 prefix sums (one subtraction per
+    /// position) and near-silent positions are floored to a zero score (see
+    /// `CONFIRM_ENERGY_FLOOR`).
+    ///
+    /// The transform length `N` is the full confirm window `ref_len + 2*cp`
+    /// rounded up to a 5-smooth size: `start + i < window_len <= N` for
+    /// every scored position, so the circular correlation never wraps onto
+    /// the zero padding. A clamped-short window (rare: only when history
+    /// eviction ate the front of the search range) is zero-padded to the
+    /// same length. Derotation is `derotate_window_fast`: an `f64` phasor
+    /// recurrence near the start of a stream, the reference's own
+    /// `derotate_window` beyond it.
+    fn confirm_hypotheses_fft(
+        &mut self,
+        analytic: &[Complex32],
+        lo: u64,
+        hi: u64,
+        fine_hz: f32,
+        window_len: usize,
+    ) -> HypothesisWinner {
+        let js: Vec<i32> = (-CFO_HYPOTHESIS_STEPS..=CFO_HYPOTHESIS_STEPS).collect();
+        let chosen = self.confirm_hypotheses_fft_at(analytic, lo, hi, fine_hz, &js, window_len);
+        #[cfg(test)]
+        let chosen = if self.pre_cop294_reference {
+            let delta =
+                self.coarse.sample_rate / (self.coarse.fft_size + self.coarse.cp_samples) as f32;
+            let n_positions = (hi - lo + 1) as usize;
+            self.pre_cop294_hypothesis_search(analytic, lo, fine_hz, delta, n_positions)
+        } else {
+            chosen
+        };
+        chosen
+    }
+
+    /// The FFT confirmation over a caller-chosen hypothesis set: `js` are
+    /// integer steps around `base_cfo` (`base_cfo + j*delta` each). The
+    /// standard confirmation passes the full ±4 set; the narrow
+    /// re-confirmation passes the trusted candidate's step and its two
+    /// neighbours. Selection follows COP-294: a real-part winner and a
+    /// magnitude winner, the real-part one when they agree on `j`.
+    fn confirm_hypotheses_fft_at(
+        &mut self,
+        analytic: &[Complex32],
+        lo: u64,
+        hi: u64,
+        base_cfo: f32,
+        js: &[i32],
+        window_len: usize,
+    ) -> HypothesisWinner {
+        let confirm_size = self.reference.len() + 2 * self.profile.cp_samples;
+        debug_assert!(
+            window_len <= confirm_size,
+            "confirm window longer than the transform"
+        );
+        let delta =
+            self.coarse.sample_rate / (self.coarse.fft_size + self.coarse.cp_samples) as f32;
+        let n_positions = (hi - lo + 1) as usize;
+        let sample_rate = self.profile.sample_rate as f32;
+        let ref_len = self.reference.len();
+        let ref_energy = self.ref_energy;
+
+        // `H(start)` for the magnitude score (COP-294): the analytic
+        // window's `0.5 * |z|^2` energy over one reference span. Derotation
+        // does not change `|z|`, so it is shared by every hypothesis.
+        let mut half_prefix = Vec::with_capacity(analytic.len() + 1);
+        let mut acc = 0.0f64;
+        half_prefix.push(acc);
+        for z in analytic {
+            acc += 0.5 * f64::from(z.norm_sqr());
+            half_prefix.push(acc);
+        }
+        let half_energies: Vec<f64> = (0..n_positions)
+            .map(|start| half_prefix[start + ref_len] - half_prefix[start])
+            .collect();
+        let half_floor = CONFIRM_ENERGY_FLOOR * half_energies.iter().fold(0.0f64, |m, &e| m.max(e));
+
+        let scratch = self
+            .confirm_scratch
+            .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference[..]));
+        let mut real_winner = HypothesisWinner::new(base_cfo);
+        let mut mag_winner = HypothesisWinner::new(base_cfo);
+        for &j in js {
+            let hypothesis = base_cfo + j as f32 * delta;
+            let derotated = derotate_window_fast(analytic, lo, hypothesis, sample_rate);
+
+            // q[n] = sum_i z_j[i+n] * r[i]: correlate the derotated window
+            // against the zero-padded reference spectrum.
+            let packed = &mut scratch.packed;
+            packed.fill(Complex32::new(0.0, 0.0));
+            packed[..window_len].copy_from_slice(&derotated[..window_len]);
+            let mut product = scratch.plan.fft.forward(packed);
+            for (p, r) in product
+                .iter_mut()
+                .zip(scratch.plan.reference_spectrum.iter())
+            {
+                *p *= r.conj();
+            }
+            let corr = scratch.plan.fft.inverse(&product);
+
+            let real_scores = score_positions(&corr, &derotated, ref_len, n_positions, ref_energy);
+            let mag_scores: Vec<f32> = half_energies
+                .iter()
+                .enumerate()
+                .map(|(start, &h)| {
+                    if h <= half_floor {
+                        0.0
+                    } else {
+                        let denom = (f64::from(ref_energy) * h).sqrt().max(1e-20);
+                        corr[start].norm() / denom as f32
+                    }
+                })
+                .collect();
+            real_winner.track(j, hypothesis, real_scores);
+            mag_winner.track(j, hypothesis, mag_scores);
+        }
+        if real_winner.j == mag_winner.j {
+            real_winner
+        } else {
+            mag_winner
+        }
     }
 
     fn evict_history(&mut self) {
@@ -611,6 +1045,211 @@ impl SyncDetector {
             self.history_base += 1;
         }
     }
+}
+
+/// Most distinct confirmation plans the process-wide cache keeps (COP-285).
+/// One plan exists per (profile, protocol version) preamble actually
+/// confirmed against; a process uses one or two. The cap only bounds a
+/// pathological caller cycling through many synthetic profiles: past it the
+/// oldest plan is dropped and replanned on next use.
+const CONFIRM_PLAN_CACHE_CAP: usize = 16;
+
+/// The immutable half of the FFT confirmation (COP-285): the fixed-size
+/// forward+inverse transform pair shared by the hypothesis
+/// cross-correlations (and by the analytic-signal pass when the confirm
+/// window is full-length), and the zero-padded reference preamble's
+/// spectrum. Built once per distinct reference preamble and shared by every
+/// detector through `shared_confirm_plan`: the batch decode path builds a
+/// fresh `SyncDetector` per decode, so planning these per detector was a
+/// per-decode cost (COP-296 decision, option B).
+#[derive(Debug)]
+struct ConfirmPlan {
+    /// The reference preamble this plan's spectrum was computed from, the
+    /// cache key together with the confirm window size.
+    reference: Vec<f32>,
+    /// Transform of exactly the confirm window's length (`ref_len + 2*cp`),
+    /// for the analytic-signal pass, whose output must match the
+    /// reference implementation's `analytic_signal` on the same window.
+    analytic_fft: FftProcessor,
+    /// Correlation transform: the confirm window length rounded up to the
+    /// next 5-smooth size (`fast_transform_size`). `hf_standard`'s 3120
+    /// carries a factor of 13 and transforms about twice as slowly as 3200.
+    fft: FftProcessor,
+    /// The reference preamble's spectrum, zero-padded to `fft`'s size.
+    reference_spectrum: Vec<Complex32>,
+}
+
+impl ConfirmPlan {
+    fn new(window_size: usize, reference: &[f32]) -> Self {
+        let analytic_fft = FftProcessor::new(window_size);
+        let size = fast_transform_size(window_size);
+        let fft = FftProcessor::new(size);
+        let mut padded = vec![Complex32::new(0.0, 0.0); size];
+        for (k, &r) in reference.iter().enumerate() {
+            padded[k] = Complex32::new(r, 0.0);
+        }
+        let reference_spectrum = fft.forward(&padded);
+        Self {
+            reference: reference.to_vec(),
+            analytic_fft,
+            fft,
+            reference_spectrum,
+        }
+    }
+}
+
+/// The smallest multiple of 64 at or above `min` whose factors are all 2, 3
+/// and 5 (COP-285): a size the FFT splits into small, mostly radix-2 stages.
+/// Measured in release on x86-64: 3200 points transform in about 5 us,
+/// against 12 us for `hf_standard`'s exact 3120 (a factor of 13) and 10 us
+/// for 3125 (5^5). Correlating at a size above the confirm window only adds
+/// zero padding: every scored position reads samples below the window
+/// length, so the circular correlation never wraps.
+fn fast_transform_size(min: usize) -> usize {
+    let is_5_smooth = |mut n: usize| {
+        for p in [2, 3, 5] {
+            while n % p == 0 {
+                n /= p;
+            }
+        }
+        n == 1
+    };
+    (min.max(1).div_ceil(64)..)
+        .map(|m| 64 * m)
+        .find(|&n| is_5_smooth(n))
+        .expect("5-smooth multiples of 64 are unbounded")
+}
+
+/// The process-wide confirmation plan for a `size`-point transform against
+/// `reference`, planned on first use and shared afterwards. A plan is
+/// immutable once built, so a poisoned lock (a panic in another thread while
+/// it held the list) leaves nothing half-written and is recovered.
+fn shared_confirm_plan(size: usize, reference: &[f32]) -> Arc<ConfirmPlan> {
+    static PLANS: OnceLock<Mutex<Vec<Arc<ConfirmPlan>>>> = OnceLock::new();
+    let plans = PLANS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut plans = plans.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(plan) = plans
+        .iter()
+        .find(|p| p.analytic_fft.size() == size && p.reference == reference)
+    {
+        return Arc::clone(plan);
+    }
+    let plan = Arc::new(ConfirmPlan::new(size, reference));
+    if plans.len() >= CONFIRM_PLAN_CACHE_CAP {
+        plans.remove(0);
+    }
+    plans.push(Arc::clone(&plan));
+    plan
+}
+
+/// Per-detector FFT confirmation scratch (COP-285): the shared plan and this
+/// detector's packing buffer. Held on the detector so no per-confirmation
+/// work beyond the correlations themselves happens.
+#[derive(Debug)]
+struct ConfirmScratch {
+    /// rustfft's `Arc<dyn Fft<f32>>` plans are not `UnwindSafe` or
+    /// `RefUnwindSafe`, and holding them bare would strip both traits from
+    /// the public `SyncDetector` (a semver break). The assertion holds
+    /// because a panic cannot leave this scratch in a state a later call
+    /// reads: the plan is immutable once built and only used through `&`,
+    /// and `packed` is zero-filled before every use.
+    plan: AssertUnwindSafe<Arc<ConfirmPlan>>,
+    /// Packing buffer for one derotated hypothesis window, zero-padded.
+    packed: Vec<Complex32>,
+}
+
+impl ConfirmScratch {
+    fn new(size: usize, reference: &[f32]) -> Self {
+        let plan = shared_confirm_plan(size, reference);
+        let packed = vec![Complex32::new(0.0, 0.0); plan.fft.size()];
+        Self {
+            plan: AssertUnwindSafe(plan),
+            packed,
+        }
+    }
+}
+
+/// Score every timing position of one hypothesis's FFT correlation by its
+/// real part (the pre-COP-294 real-part score), using a prefix-sum window
+/// energy of the derotated window's real part and the near-silence floor.
+/// Returns the per-position scores; `HypothesisWinner::track` picks the peak.
+fn score_positions(
+    corr: &[Complex32],
+    derotated: &[Complex32],
+    ref_len: usize,
+    n_positions: usize,
+    ref_energy: f32,
+) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(derotated.len() + 1);
+    let mut acc = 0.0f64;
+    prefix.push(acc);
+    for z in derotated {
+        acc += f64::from(z.re) * f64::from(z.re);
+        prefix.push(acc);
+    }
+    let mut max_energy = 0.0f64;
+    for start in 0..n_positions {
+        let e = prefix[start + ref_len] - prefix[start];
+        max_energy = max_energy.max(e);
+    }
+    let floor = CONFIRM_ENERGY_FLOOR * max_energy;
+
+    (0..n_positions)
+        .map(|start| {
+            let energy = prefix[start + ref_len] - prefix[start];
+            if energy <= floor {
+                0.0
+            } else {
+                let denom = f64::from(ref_energy) * energy;
+                corr[start].re.abs() / (denom.sqrt().max(1e-20) as f32)
+            }
+        })
+        .collect()
+}
+
+/// Apply the (unchanged) threshold and timing-anchor rules to a hypothesis
+/// search's outcome: reject below `CONFIRM_THRESHOLD`, then prefer the
+/// STRONGEST tap as the timing anchor (the composite channel's
+/// energy-weighted arrival point) over the earliest-arriving one, UNLESS the
+/// two are separated by more than half the cyclic prefix — see
+/// `docs/adr/004-strongest-path-timing.md` for the full evidence trail.
+/// Anchoring at the strongest tap keeps the 2D-pooled, sparse-pilot header
+/// estimator's linear interpolation tracking a much better-conditioned
+/// per-carrier response than anchoring at a possibly-much-weaker first
+/// arrival does — measured directly to cut Watterson-Moderate/Poor header
+/// decode failures on `hf_standard` levels 1-2 from a hard ~30% FER floor
+/// back to matching (or beating) pre-Phase-1 levels, with real but
+/// smaller/partial gains for levels 3-4, and zero AWGN cost (a single
+/// dominant path, where the two anchors coincide). The `cp/2` bound
+/// preserves the original first-path SAFETY intent (never anchor on a late,
+/// dominant echo that could carry the FFT window dangerously close to
+/// running out of cyclic-prefix margin) for delay spreads beyond anything
+/// this codebase's own HF channel models produce (Watterson Poor's modeled
+/// delay is 96 samples on this profile's 300-sample CP).
+fn confirm_candidate(search: HypothesisWinner, lo: u64, cp: u64) -> Option<SyncCandidate> {
+    let HypothesisWinner {
+        score: best,
+        idx: best_idx,
+        j: _,
+        cfo_hz,
+        scores: xcorr,
+    } = search;
+    if best < CONFIRM_THRESHOLD {
+        return None;
+    }
+    let strongest_abs = lo + best_idx as u64;
+    let first_path_abs = find_first_path(&xcorr, lo, best);
+    let local_peak_abs = if strongest_abs.abs_diff(first_path_abs) > cp / 2 {
+        first_path_abs
+    } else {
+        strongest_abs
+    };
+    let frame_start = local_peak_abs.saturating_sub(TIMING_BACKOFF);
+    Some(SyncCandidate {
+        frame_start,
+        cfo_hz,
+        confirm_xcorr: best,
+    })
 }
 
 /// Parameters of the coarse (Schmidl-Cox plateau) stage. `SyncDetector::new`
@@ -640,7 +1279,195 @@ struct CoarseStage {
 /// De-rotate an analytic window by `e^{-j*2*pi*cfo_hz*t/sample_rate}` (as `sync::remove_cfo` does), using `t = abs_start + i` — the ABSOLUTE
 /// sample index — as the phase origin, not a window-local `i` starting at 0. `analytic[0]`
 /// is sample `abs_start` of the overall stream.
+///
+/// Returns the full complex product (COP-294). Its real part is exactly the
+/// value the pre-COP-294 real-only version returned; the confirm step's
+/// magnitude score also needs the imaginary part. The `f32` phase origin is
+/// kept for that bit-identity; its precision loss over long uptimes is
+/// recorded in `docs/LIMITATIONS.md` (COP-295).
 fn derotate_window(
+    analytic: &[Complex32],
+    abs_start: u64,
+    cfo_hz: f32,
+    sample_rate: f32,
+) -> Vec<Complex32> {
+    use std::f32::consts::TAU;
+    analytic
+        .iter()
+        .enumerate()
+        .map(|(i, &z)| {
+            let t = abs_start as f32 + i as f32;
+            let ph = -TAU * cfo_hz * t / sample_rate;
+            z * Complex32::new(ph.cos(), ph.sin())
+        })
+        .collect()
+}
+
+/// Largest phase magnitude, in radians, at which `derotate_window_fast`
+/// replaces per-sample `sin`/`cos` with a phasor recurrence (COP-285).
+/// `derotate_window` rounds each sample's `f32` phase to within half an ULP;
+/// below 1024 rad that ULP is at most 1.2e-4 rad, and the zero-mean
+/// per-sample rounding moves a 2520-sample normalized correlation by about
+/// 1e-6, an order of magnitude inside `CONFIRM_SCORE_TOLERANCE`. Larger
+/// phases (a receiver about half a second or more into its stream at the
+/// widest hypotheses) take the reference's own `derotate_window`.
+const FAST_DEROTATE_MAX_PHASE: f32 = 1024.0;
+
+/// `derotate_window` for the FFT fast path (COP-285). The per-sample
+/// `sin`/`cos` of `derotate_window` costs more than the correlations
+/// themselves, so while every phase in the window stays below
+/// `FAST_DEROTATE_MAX_PHASE` the phasor is advanced by one `f64` complex
+/// multiply per sample instead. It keeps `derotate_window`'s own `f32`
+/// constant `-TAU * cfo_hz` and absolute-sample phase origin, so the only
+/// difference is `derotate_window`'s per-sample phase rounding. Beyond the
+/// bound, or past 2^24 samples where the `f32` sample index itself rounds,
+/// it is `derotate_window`.
+fn derotate_window_fast(
+    analytic: &[Complex32],
+    abs_start: u64,
+    cfo_hz: f32,
+    sample_rate: f32,
+) -> Vec<Complex32> {
+    use num_complex::Complex64;
+    use std::f32::consts::TAU;
+    let omega = -TAU * cfo_hz;
+    let end = abs_start as f32 + analytic.len() as f32;
+    let in_bound = abs_start + (analytic.len() as u64) < (1 << 24)
+        && (omega * end / sample_rate).abs() <= FAST_DEROTATE_MAX_PHASE;
+    if !in_bound {
+        return derotate_window(analytic, abs_start, cfo_hz, sample_rate);
+    }
+    let step = f64::from(omega) / f64::from(sample_rate);
+    let mut phasor = Complex64::from_polar(1.0, step * abs_start as f64);
+    let advance = Complex64::from_polar(1.0, step);
+    analytic
+        .iter()
+        .map(|&z| {
+            let p = Complex32::new(phasor.re as f32, phasor.im as f32);
+            phasor *= advance;
+            z * p
+        })
+        .collect()
+}
+
+/// The best CFO hypothesis under one confirm score (COP-294): its peak
+/// score, the peak's index in the window, its step `j`, its CFO and the score
+/// at every timing position.
+#[derive(Debug)]
+struct HypothesisWinner {
+    score: f32,
+    idx: usize,
+    j: i32,
+    cfo_hz: f32,
+    scores: Vec<f32>,
+}
+
+impl HypothesisWinner {
+    /// No hypothesis tracked yet: score 0 at `j = 0` and the fine estimate.
+    fn new(fine_hz: f32) -> Self {
+        Self {
+            score: 0.0,
+            idx: 0,
+            j: 0,
+            cfo_hz: fine_hz,
+            scores: Vec::new(),
+        }
+    }
+
+    /// Offer hypothesis `j` (CFO `hypothesis`) with its per-position
+    /// `scores`. Its peak is the first strict maximum above 0. It wins when
+    /// the peak beats the current one by more than 1e-6, or ties within 1e-6
+    /// with a smaller `|j|`, which is the pre-COP-294 rule.
+    fn track(&mut self, j: i32, hypothesis: f32, scores: Vec<f32>) {
+        let mut peak = 0.0f32;
+        let mut peak_idx = 0;
+        for (start, &nc) in scores.iter().enumerate() {
+            if nc > peak {
+                peak = nc;
+                peak_idx = start;
+            }
+        }
+        if peak > self.score + 1e-6 || ((peak - self.score).abs() <= 1e-6 && j.abs() < self.j.abs())
+        {
+            self.score = peak;
+            self.idx = peak_idx;
+            self.j = j;
+            self.cfo_hz = hypothesis;
+            self.scores = scores;
+        }
+    }
+}
+
+/// The pre-COP-294 confirm selection, copied from `origin/main` at `d713756`
+/// with only its inputs and return value adapted. The COP-294 AC4 test runs
+/// it on the same platform as the current rule and compares the two bit for
+/// bit, because `f32` results from `sin`, `cos` and the FFT differ by a few
+/// ULP between platforms, so bits recorded on one host cannot be compared on
+/// another.
+#[cfg(test)]
+impl SyncDetector {
+    /// The pre-COP-294 hypothesis loop: real-part score only, same peak and
+    /// tie rule. Returns its winner as a `HypothesisWinner`.
+    fn pre_cop294_hypothesis_search(
+        &self,
+        analytic: &[Complex32],
+        lo: u64,
+        fine_hz: f32,
+        delta: f32,
+        n_positions: usize,
+    ) -> HypothesisWinner {
+        let mut best = 0.0f32;
+        let mut best_idx = 0usize;
+        let mut best_j = 0i32;
+        let mut cfo_hz = fine_hz;
+        let mut xcorr = Vec::new();
+        for j in -CFO_HYPOTHESIS_STEPS..=CFO_HYPOTHESIS_STEPS {
+            let hypothesis = fine_hz + j as f32 * delta;
+            let derotated = pre_cop294_derotate_window(
+                analytic,
+                lo,
+                hypothesis,
+                self.profile.sample_rate as f32,
+            );
+            let mut scores = Vec::with_capacity(n_positions);
+            let mut peak = 0.0f32;
+            let mut peak_idx = 0;
+            for start in 0..n_positions {
+                let mut corr = 0.0f32;
+                let mut sig_e = 0.0f32;
+                for (i, &r) in self.reference.iter().enumerate() {
+                    let s = derotated[start + i];
+                    corr += s * r;
+                    sig_e += s * s;
+                }
+                let nc = corr.abs() / (self.ref_energy * sig_e).sqrt().max(1e-20);
+                scores.push(nc);
+                if nc > peak {
+                    peak = nc;
+                    peak_idx = start;
+                }
+            }
+            if peak > best + 1e-6 || ((peak - best).abs() <= 1e-6 && j.abs() < best_j.abs()) {
+                best = peak;
+                best_idx = peak_idx;
+                best_j = j;
+                cfo_hz = hypothesis;
+                xcorr = scores;
+            }
+        }
+        HypothesisWinner {
+            score: best,
+            idx: best_idx,
+            j: best_j,
+            cfo_hz,
+            scores: xcorr,
+        }
+    }
+}
+
+/// The pre-COP-294 `derotate_window`, which kept only the real part.
+#[cfg(test)]
+fn pre_cop294_derotate_window(
     analytic: &[Complex32],
     abs_start: u64,
     cfo_hz: f32,
@@ -710,12 +1537,61 @@ fn find_first_path(xcorr: &[f32], lo_abs: u64, global_max: f32) -> u64 {
     lo_abs + best_idx as u64
 }
 
+/// Test/diagnostic hooks (COP-285): a detect-call counter incremented by
+/// both `detect_all` and `detect_first`, so a test can prove that decoding a
+/// frame the streaming receiver already located runs no second preamble
+/// search (the ticket's third scenario). Debug builds only: zero cost in
+/// release. `CoppaTransceiver::new` runs one `detect_all`
+/// (`measure_bulk_bias`), so reset after constructing the receiver under
+/// test. Thread-local: the Rust test harness runs tests concurrently on
+/// separate threads, and a process-global counter would count other tests'
+/// searches as well.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod debug {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DETECT_CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Number of `detect_all`/`detect_first` calls on this thread since the
+    /// last reset.
+    pub fn detect_calls() -> u64 {
+        DETECT_CALLS.with(|c| c.get())
+    }
+
+    /// Reset this thread's detect-call counter.
+    pub fn reset_detect_calls() {
+        DETECT_CALLS.with(|c| c.set(0));
+    }
+
+    pub(super) fn note_detect_call() {
+        DETECT_CALLS.with(|c| c.set(c.get() + 1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ofdm::coppa_modem::CoppaModem;
+    use crate::ofdm::coppa_modem::SPEED_LEVELS;
     use crate::ofdm::frame::{CoppaFrameType, CoppaHeader};
+    use crate::ofdm::sync::generate_coppa_preamble;
     use num_complex::Complex32;
+
+    /// `SyncDetector` is public API: dropping one of these auto traits is a
+    /// semver break that cargo-semver-checks reports. COP-285's lazily-built
+    /// confirmation scratch holds rustfft's `Arc<dyn Fft<f32>>` plans,
+    /// which are neither `UnwindSafe` nor `RefUnwindSafe`.
+    #[test]
+    fn sync_detector_keeps_its_auto_traits() {
+        fn assert_auto<
+            T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_auto::<SyncDetector>();
+    }
 
     /// The TX bandpass filter's group delay for HF profiles (`phy_mode == 0`).
     /// `CoppaModem::modulate_mapped` runs the WHOLE frame — including the
@@ -1246,6 +2122,756 @@ mod tests {
             let detector = SyncDetector::new_prefiltered(profile, 1);
             assert!(detector.coarse.prefilter.is_none());
             assert_eq!(detector.coarse.decimation, 1);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // COP-285: golden pins (AC1), hazard cases (AC3), the FFT-vs-reference
+    // equivalence test (AC2) and the first-candidate early stop (AC4).
+    // -----------------------------------------------------------------------
+
+    /// One (frame_start, cfo_hz, confirm_xcorr) triple, for the golden pins.
+    fn golden_triple(candidates: &[SyncCandidate]) -> (u64, f32, f32) {
+        assert_eq!(
+            candidates.len(),
+            1,
+            "expected exactly one candidate, got {candidates:?}"
+        );
+        let c = &candidates[0];
+        (c.frame_start, c.cfo_hz, c.confirm_xcorr)
+    }
+
+    /// Golden pins for the multipath scenario of
+    /// `detector_prefers_strongest_path_at_realistic_hf_delay` (weaker direct
+    /// path + stronger +96-sample echo, raw front end): recorded from the
+    /// retained reference implementation before the FFT confirmation landed.
+    #[test]
+    fn golden_multipath_timing_and_cfo() {
+        let profile = CoppaProfile::hf_standard();
+        let (lead, clean) = leading_clean_frame(&profile);
+        let delay = 96usize;
+        let rx = two_tap(&clean, 0.6, 1.0, delay);
+        let candidates = SyncDetector::detect_all(&profile, 1, &rx);
+        let (frame_start, cfo_hz, confirm_xcorr) = golden_triple(&candidates);
+        // Recorded from the retained reference implementation at 551d02c
+        // (COP-285 Phase 1) before the FFT confirmation landed.
+        assert_eq!(
+            frame_start, 5406,
+            "multipath frame start must be bit-stable (lead {lead}, delay {delay})"
+        );
+        assert!(
+            (cfo_hz - 0.012_254_914).abs() <= 0.1,
+            "multipath CFO {cfo_hz} moved from the recorded 0.012254914"
+        );
+        assert!(
+            (confirm_xcorr - 0.857_377).abs() <= 1e-4,
+            "multipath score {confirm_xcorr} moved from the recorded 0.857377"
+        );
+    }
+
+    /// Golden pins for the distant-CFO scenarios of
+    /// `detector_resolves_distant_cfo_estimates` (clean frame shifted by each
+    /// offset, 20 dB AWGN, raw front end).
+    #[test]
+    fn golden_distant_cfo_timing_and_cfo() {
+        let profile = CoppaProfile::hf_standard();
+        let offsets = [-150.0f32, -100.0, -60.0, 60.0, 100.0, 150.0];
+        // (frame_start, cfo_hz, confirm_xcorr) per offset, recorded from the
+        // retained reference implementation at 551d02c (COP-285 Phase 1).
+        let recorded: Vec<(u64, f32, f32)> = vec![
+            (5310, -149.990_2, 0.991_021_16),
+            (5310, -99.984_89, 0.990_655_24),
+            (5310, -59.974_167, 0.990_923_94),
+            (5310, 60.033_2, 0.990_235_3),
+            (5310, 100.002_32, 0.991_263_33),
+            (5310, 149.995_44, 0.991_463_07),
+        ];
+        for (i, &off) in offsets.iter().enumerate() {
+            let (_, clean) = leading_clean_frame(&profile);
+            let shifted = coppa_channel::frequency_shift(&clean, off, 48_000.0);
+            let noisy = coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF);
+            let candidates = SyncDetector::detect_all(&profile, 1, &noisy);
+            let (frame_start, cfo_hz, confirm_xcorr) = golden_triple(&candidates);
+            let (want_start, want_cfo, want_xcorr) = recorded[i];
+            assert_eq!(
+                frame_start, want_start,
+                "CFO {off}: frame start must be bit-stable"
+            );
+            assert!(
+                (cfo_hz - want_cfo).abs() <= 0.1,
+                "CFO {off}: estimate {cfo_hz} moved from the recorded {want_cfo}"
+            );
+            assert!(
+                (confirm_xcorr - want_xcorr).abs() <= 1e-4,
+                "CFO {off}: score {confirm_xcorr} moved from the recorded {want_xcorr}"
+            );
+        }
+    }
+
+    /// Golden pins for the prefiltered multipath scenario of
+    /// `prefiltered_detector_prefers_strongest_path_at_realistic_hf_delay`
+    /// (same two-tap channel through `new_prefiltered`'s decimated front
+    /// end).
+    #[test]
+    fn golden_prefiltered_timing_and_cfo() {
+        let profile = CoppaProfile::hf_standard();
+        let (lead, clean) = leading_clean_frame(&profile);
+        let delay = 96usize;
+        let rx = two_tap(&clean, 0.6, 1.0, delay);
+        let candidates = SyncDetector::new_prefiltered(profile, 1).push(&rx);
+        let (frame_start, cfo_hz, confirm_xcorr) = golden_triple(&candidates);
+        // Recorded from the retained reference implementation at 551d02c
+        // (COP-285 Phase 1) before the FFT confirmation landed.
+        assert_eq!(
+            frame_start, 5406,
+            "prefiltered multipath frame start must be bit-stable (lead {lead}, delay {delay})"
+        );
+        assert!(
+            (cfo_hz - 0.026_538_828).abs() <= 0.1,
+            "prefiltered multipath CFO {cfo_hz} moved from the recorded 0.026538828"
+        );
+        assert!(
+            (confirm_xcorr - 0.857_238_3).abs() <= 1e-4,
+            "prefiltered multipath score {confirm_xcorr} moved from the recorded 0.8572383"
+        );
+    }
+
+    /// AC3: a clean frame followed by exact zeros confirms no candidate
+    /// inside the zeros. The FFT confirmation's rounding noise over the
+    /// zeros is divided by a near-zero window energy without the energy
+    /// floor; with it those positions score 0, exactly like the direct-sum
+    /// reference (which bottoms out at 0/1e-20 = 0 there).
+    #[test]
+    fn confirm_rejects_frame_followed_by_exact_zeros() {
+        let profile = CoppaProfile::hf_standard();
+        let (_, clean) = leading_clean_frame(&profile);
+        let sym = profile.fft_size + profile.cp_samples;
+        let mut stream = clean.clone();
+        stream.extend(std::iter::repeat_n(0.0f32, 8 * sym));
+
+        let candidates = SyncDetector::detect_all(&profile, 1, &stream);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "the frame, and nothing inside the exact zeros: {candidates:?}"
+        );
+
+        // And the confirm step itself, aimed deep inside the zeros.
+        let mut detector = SyncDetector::new(profile, 1);
+        detector.push(&stream);
+        let peak_in_zeros = stream.len() as u64 - 4000;
+        let mut out = Vec::new();
+        assert!(detector.try_resolve_one(peak_in_zeros, 0.0, &mut out));
+        assert!(
+            out.is_empty(),
+            "a confirm window inside exact zeros must not confirm: {out:?}"
+        );
+    }
+
+    /// AC3: a frame whose tail is near-silent (-80 dB of the frame's power)
+    /// confirms nothing there. Same guard, exercised on non-zero content:
+    /// the floor must not zero real-signal positions (the frame itself still
+    /// confirms) while still pinning the near-silence to zero.
+    #[test]
+    fn confirm_rejects_near_silent_tail() {
+        let profile = CoppaProfile::hf_standard();
+        let (_, clean) = leading_clean_frame(&profile);
+        let sym = profile.fft_size + profile.cp_samples;
+        let frame_rms = (coppa_channel::mean_power(&clean)).sqrt();
+        let tail_amp = frame_rms * 10.0f32.powf(-80.0 / 20.0);
+        // Deterministic tiny "noise", not a tone: a steady tone opens a
+        // Schmidl-Cox plateau on its own and would test the tone rejection
+        // instead of the near-silence floor.
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0xC0F5);
+        let mut stream = clean.clone();
+        stream.extend((0..8 * sym).map(|_| rng.random_range(-tail_amp..tail_amp)));
+
+        let candidates = SyncDetector::detect_all(&profile, 1, &stream);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "the frame, and nothing inside the near-silent tail: {candidates:?}"
+        );
+
+        let mut detector = SyncDetector::new(profile, 1);
+        detector.push(&stream);
+        let peak_in_tail = stream.len() as u64 - 4000;
+        let mut out = Vec::new();
+        assert!(detector.try_resolve_one(peak_in_tail, 0.0, &mut out));
+        assert!(
+            out.is_empty(),
+            "a confirm window inside a near-silent tail must not confirm: {out:?}"
+        );
+    }
+
+    /// AC2: the FFT confirmation makes the same decisions as the retained
+    /// time-domain reference on in-line confirmation windows: identical
+    /// selected hypothesis `j`, peak position and CFO, and per-position
+    /// scores within `CONFIRM_SCORE_TOLERANCE` on every position the energy
+    /// floor did not zero.
+    #[test]
+    fn fast_confirmation_matches_reference() {
+        let profile = CoppaProfile::hf_standard();
+        let reference = generate_coppa_preamble(&profile, 1);
+        let cp = profile.cp_samples;
+        let window_len = reference.len() + 2 * cp;
+
+        // Each case: (name, window, fine_hz). The preamble sits at the
+        // position the search is expected to lock; tails exercise the floor.
+        let mut cases: Vec<(&str, Vec<f32>, f32)> = Vec::new();
+
+        // Clean: preamble centered.
+        let mut clean = vec![0.0f32; cp];
+        clean.extend_from_slice(&reference);
+        clean.resize(window_len, 0.0);
+        cases.push(("clean", clean, 0.0));
+
+        // Two-tap multipath: weaker direct + stronger echo +96 samples.
+        let delayed = {
+            let mut base = vec![0.0f32; cp];
+            base.extend_from_slice(&reference);
+            base.resize(window_len, 0.0);
+            two_tap(&base, 0.6, 1.0, 96)
+        };
+        cases.push(("multipath", delayed, 0.0));
+
+        // Distant CFO: the window shifted by +100 Hz (remove -100).
+        let shifted =
+            super::super::sync::remove_cfo(&cases[0].1.clone(), -100.0, profile.sample_rate as f32);
+        cases.push(("distant_cfo", shifted, 0.0));
+
+        // Exact-zero tail: preamble at the very start, zeros after.
+        let mut zero_tail = reference.clone();
+        zero_tail.resize(window_len, 0.0);
+        cases.push(("zero_tail", zero_tail, 0.0));
+
+        // Near-silent tail: preamble, then -80 dB noise.
+        let frame_rms =
+            (reference.iter().map(|x| x * x).sum::<f32>() / reference.len() as f32).sqrt();
+        let tail_amp = frame_rms * 10.0f32.powf(-80.0 / 20.0);
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0xF10C);
+        let mut quiet_tail = reference.clone();
+        quiet_tail.resize(window_len, 0.0);
+        for s in quiet_tail.iter_mut().skip(reference.len()) {
+            *s = rng.random_range(-tail_amp..tail_amp);
+        }
+        cases.push(("quiet_tail", quiet_tail, 0.0));
+
+        let mut detector = SyncDetector::new(profile, 1);
+        let lo = 10_000u64;
+        let hi = lo + 2 * cp as u64;
+        for (name, window, fine_hz) in &cases {
+            let analytic = super::super::sync::analytic_signal(window);
+            let fast = detector.confirm_hypotheses_fft(&analytic, lo, hi, *fine_hz, window.len());
+            let reference_out = detector.confirm_hypotheses_reference(&analytic, lo, hi, *fine_hz);
+            assert_eq!(fast.j, reference_out.j, "{name}: hypothesis j");
+            assert_eq!(fast.idx, reference_out.idx, "{name}: peak position");
+            assert_eq!(fast.cfo_hz, reference_out.cfo_hz, "{name}: cfo_hz");
+            assert_eq!(
+                fast.scores.len(),
+                reference_out.scores.len(),
+                "{name}: score length"
+            );
+            for (pos, (f, r)) in fast.scores.iter().zip(&reference_out.scores).enumerate() {
+                if *f == 0.0 {
+                    // Floored (near-silent) position: the reference may read
+                    // a small non-zero noise score there; the floor pins it
+                    // to zero. Only the accept/reject consequence is pinned
+                    // (by the comparator across the lib suites).
+                    continue;
+                }
+                assert!(
+                    (f - r).abs() <= CONFIRM_SCORE_TOLERANCE,
+                    "{name}: score at position {pos}: fft {f} vs reference {r}"
+                );
+            }
+        }
+    }
+
+    /// COP-285: `derotate_window_fast` stays within the reference's own
+    /// phase rounding of `derotate_window` inside its bound, and is
+    /// `derotate_window` bit for bit beyond it.
+    #[test]
+    fn fast_derotation_matches_reference_derotation() {
+        let window: Vec<Complex32> = (0..3120)
+            .map(|i| Complex32::from_polar(1.0, i as f32 * 0.37))
+            .collect();
+        // Inside the bound: 190 Hz (the widest HF hypothesis) near stream
+        // start, the largest phase about 81 rad.
+        for (abs_start, cfo_hz) in [(0u64, 190.0f32), (2_000, -152.4), (10_000, 38.1)] {
+            let fast = derotate_window_fast(&window, abs_start, cfo_hz, 48_000.0);
+            let reference = derotate_window(&window, abs_start, cfo_hz, 48_000.0);
+            let worst = fast
+                .iter()
+                .zip(&reference)
+                .map(|(f, r)| (f - r).norm())
+                .fold(0.0f32, f32::max);
+            assert!(worst <= 1e-4, "{abs_start}, {cfo_hz} Hz: worst {worst}");
+        }
+        // Beyond the bound: the reference's own derotation, bit for bit.
+        for (abs_start, cfo_hz) in [(1_000_000u64, 150.0f32), (20_000_000, 1.0)] {
+            assert_eq!(
+                derotate_window_fast(&window, abs_start, cfo_hz, 48_000.0),
+                derotate_window(&window, abs_start, cfo_hz, 48_000.0),
+                "{abs_start}, {cfo_hz} Hz"
+            );
+        }
+    }
+
+    /// COP-285: the correlation transform size is the next 5-smooth multiple
+    /// of 64 at or above the confirm window.
+    #[test]
+    fn fast_transform_size_is_next_5_smooth_multiple_of_64() {
+        assert_eq!(fast_transform_size(3120), 3200);
+        assert_eq!(fast_transform_size(3200), 3200);
+        assert_eq!(fast_transform_size(1), 64);
+        assert_eq!(fast_transform_size(65), 128);
+        assert_eq!(fast_transform_size(4097), 4608);
+    }
+
+    /// COP-285 (COP-296 decision, option B): the confirmation's FFT plan and
+    /// reference spectrum are planned once per preamble and shared, so a
+    /// fresh detector per batch decode does not replan them. Two detectors
+    /// that each confirm a frame hold the same plan.
+    #[test]
+    fn confirm_plan_is_shared_across_detectors() {
+        let profile = CoppaProfile::hf_standard();
+        let (_, clean) = leading_clean_frame(&profile);
+        let plan_of = |detector: &SyncDetector| {
+            Arc::clone(
+                &detector
+                    .confirm_scratch
+                    .as_ref()
+                    .expect("a confirmed frame plans the confirmation")
+                    .plan,
+            )
+        };
+        let mut first = SyncDetector::new(profile.clone(), 1);
+        assert_eq!(first.push(&clean).len(), 1);
+        let mut second = SyncDetector::new(profile, 1);
+        assert_eq!(second.push(&clean).len(), 1);
+        assert!(
+            Arc::ptr_eq(&plan_of(&first), &plan_of(&second)),
+            "each detector planned its own confirmation transform"
+        );
+    }
+
+    /// AC4: `detect_first` returns exactly `detect_all`'s first candidate,
+    /// bit-identically, across levels, channels and seeds.
+    #[test]
+    fn detect_first_returns_detect_alls_first_candidate() {
+        let profile = CoppaProfile::hf_standard();
+        let cp = profile.cp_samples;
+        let sym = profile.fft_size + profile.cp_samples;
+        for level in [1u8, 4, 8, 9] {
+            let bits = SPEED_LEVELS
+                .iter()
+                .find(|s| s.level == level)
+                .expect("level on the ladder")
+                .bits_per_symbol as usize;
+            let symbols: Vec<Complex32> = (0..1944usize.div_ceil(bits))
+                .map(|i| {
+                    let a = (i as f32 * 0.7).fract() * std::f32::consts::TAU;
+                    Complex32::new(a.cos(), a.sin()) * std::f32::consts::FRAC_1_SQRT_2
+                })
+                .collect();
+            let modem = CoppaModem::new(profile.clone(), 1);
+            let header = CoppaHeader {
+                version: 1,
+                phy_mode: 0,
+                frame_type: CoppaFrameType::Data,
+                bandwidth: 1,
+                fec_type: 0,
+                speed_level: level,
+                seq_num: 0,
+                payload_len: 60,
+                codewords: 1,
+            };
+            let frame = modem.modulate_mapped(&header, &symbols, 6.0);
+            let frame_power = coppa_channel::mean_power(&frame);
+            for seed in 0..3u64 {
+                let mut clean = vec![0.0f32; 4 * sym];
+                clean.extend_from_slice(&frame);
+                clean.extend(std::iter::repeat_n(0.0f32, 4 * sym));
+                for (channel, x) in [
+                    ("clean", clean.clone()),
+                    (
+                        "awgn6",
+                        coppa_channel::awgn_ref_seeded(
+                            &clean,
+                            6.0,
+                            frame_power,
+                            profile.sample_rate as f32,
+                            0xA11CE + seed,
+                        ),
+                    ),
+                    ("multipath", two_tap(&clean, 0.6, 1.0, 96)),
+                ] {
+                    let _ = cp;
+                    let all = SyncDetector::detect_all(&profile, 1, &x);
+                    let first = SyncDetector::detect_first(&profile, 1, &x);
+                    assert_eq!(
+                        first,
+                        all.into_iter().next(),
+                        "level {level}, {channel}, seed {seed}: detect_first must return \
+                         detect_all's first candidate bit-identically"
+                    );
+                }
+            }
+        }
+    }
+
+    /// COP-294 AC4: where the real-part and magnitude scores pick the same CFO
+    /// hypothesis, the detector's output matches the pre-COP-294 detector.
+    /// Each fixture sits near stream position zero, where the two scores
+    /// agree.
+    ///
+    /// Two checks per fixture:
+    /// - Against `pre_cop294_hypothesis_search`, the pre-COP-294 selection
+    ///   copied into this module, run on the same platform: `frame_start` and
+    ///   `cfo_hz` bit for bit, `confirm_xcorr` within
+    ///   `CONFIRM_SCORE_TOLERANCE`. The detector confirms by FFT
+    ///   cross-correlation (COP-285), whose score differs from the direct
+    ///   sum by rounding only; the debug comparator checks the FFT path
+    ///   against the retained direct-sum dual-score search on every
+    ///   confirmation.
+    /// - Against the values recorded on the pre-fix base, `origin/main` at
+    ///   `d713756`: `frame_start` exactly, `cfo_hz` within 1e-3 Hz and
+    ///   `confirm_xcorr` within 1e-4. Exact bits are not portable: `f32`
+    ///   `sin`, `cos` and FFT results differ by a few ULP between platforms.
+    ///   On PR #345's CI, macOS drifted by up to 8.8e-8 Hz and 5.4e-7, and a
+    ///   Linux runner by 1.1e-8 Hz. A different hypothesis would move
+    ///   `cfo_hz` by a whole step: 38.1 Hz on `hf_standard`, 47.1 Hz on
+    ///   `vhf_wide`.
+    #[test]
+    fn confirm_matches_pre_cop294_pins_when_choices_agree() {
+        /// Tolerances against the recorded `d713756` values (see above).
+        const CFO_TOL_HZ: f32 = 1e-3;
+        const XCORR_TOL: f32 = 1e-4;
+        // (profile, fixture, frame_start, cfo_hz bits, confirm_xcorr bits)
+        const PINS: [(&str, &str, u64, u32, u32); 20] = [
+            ("hf_standard", "clean raw", 5310, 0x3c9b_d2c5, 0x3f7e_60b3),
+            (
+                "hf_standard",
+                "clean prefiltered",
+                5310,
+                0x3cda_8909,
+                0x3f7e_5701,
+            ),
+            ("hf_standard", "two-tap raw", 5406, 0x3c48_c908, 0x3f5b_7cf7),
+            (
+                "hf_standard",
+                "two-tap prefiltered",
+                5406,
+                0x3cd9_67e1,
+                0x3f5b_73f4,
+            ),
+            (
+                "hf_standard",
+                "cfo -150 raw",
+                5310,
+                0xc315_fd7e,
+                0x3f7d_b38b,
+            ),
+            (
+                "hf_standard",
+                "cfo -100 raw",
+                5310,
+                0xc2c7_f844,
+                0x3f7d_9b95,
+            ),
+            ("hf_standard", "cfo -60 raw", 5310, 0xc26f_e58c, 0x3f7d_ad1c),
+            ("hf_standard", "cfo +60 raw", 5310, 0x4270_21ff, 0x3f7d_8017),
+            (
+                "hf_standard",
+                "cfo +100 raw",
+                5310,
+                0x42c8_0130,
+                0x3f7d_c367,
+            ),
+            (
+                "hf_standard",
+                "cfo +150 raw",
+                5310,
+                0x4315_fed5,
+                0x3f7d_d07d,
+            ),
+            ("vhf_wide", "clean raw", 4050, 0xbdb0_eed5, 0x3f7d_4fe0),
+            (
+                "vhf_wide",
+                "clean prefiltered",
+                4050,
+                0xbdb0_eed5,
+                0x3f7d_4fe0,
+            ),
+            ("vhf_wide", "two-tap raw", 4146, 0xbd79_5406, 0x3f59_7092),
+            (
+                "vhf_wide",
+                "two-tap prefiltered",
+                4146,
+                0xbd79_5406,
+                0x3f59_7092,
+            ),
+            ("vhf_wide", "cfo -150 raw", 4050, 0xc316_0c28, 0x3f7c_862a),
+            ("vhf_wide", "cfo -100 raw", 4050, 0xc2c8_260c, 0x3f7c_d97b),
+            ("vhf_wide", "cfo -60 raw", 4050, 0xc270_5617, 0x3f7c_bca7),
+            ("vhf_wide", "cfo +60 raw", 4050, 0x426f_a838, 0x3f7c_a7d5),
+            ("vhf_wide", "cfo +100 raw", 4050, 0x42c7_cec3, 0x3f7c_a9b4),
+            ("vhf_wide", "cfo +150 raw", 4050, 0x4315_e0e6, 0x3f7c_65cf),
+        ];
+        /// Run one fixture through the current rule, or with `reference` set
+        /// through the pre-COP-294 selection.
+        fn run_fixture(
+            profile: &CoppaProfile,
+            fixture: &str,
+            clean: &[f32],
+            reference: bool,
+        ) -> Vec<SyncCandidate> {
+            let detector = |prefiltered: bool| {
+                let mut d = if prefiltered {
+                    SyncDetector::new_prefiltered(profile.clone(), 1)
+                } else {
+                    SyncDetector::new(profile.clone(), 1)
+                };
+                d.pre_cop294_reference = reference;
+                d
+            };
+            match fixture {
+                "clean raw" => push_chunked(&mut detector(false), clean, 512),
+                "clean prefiltered" => push_chunked(&mut detector(true), clean, 512),
+                "two-tap raw" => {
+                    let x = two_tap(clean, 0.6, 1.0, 96);
+                    if reference {
+                        // `detect_all` is `new` plus one `push`.
+                        detector(false).push(&x)
+                    } else {
+                        SyncDetector::detect_all(profile, 1, &x)
+                    }
+                }
+                "two-tap prefiltered" => {
+                    push_chunked(&mut detector(true), &two_tap(clean, 0.6, 1.0, 96), 512)
+                }
+                cfo => {
+                    let off: f32 = cfo
+                        .strip_prefix("cfo ")
+                        .and_then(|r| r.strip_suffix(" raw"))
+                        .and_then(|v| v.trim_start_matches('+').parse().ok())
+                        .unwrap_or_else(|| panic!("unknown fixture {cfo}"));
+                    let shifted = coppa_channel::frequency_shift(clean, off, 48_000.0);
+                    let noisy = coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF);
+                    push_chunked(&mut detector(false), &noisy, 512)
+                }
+            }
+        }
+
+        let bits =
+            |c: &SyncCandidate| (c.frame_start, c.cfo_hz.to_bits(), c.confirm_xcorr.to_bits());
+        let show = |c: &SyncCandidate| {
+            let (start, cfo, xcorr) = bits(c);
+            format!(
+                "({start}, {cfo:#010x}, {xcorr:#010x}) = ({start}, {} Hz, {})",
+                c.cfo_hz, c.confirm_xcorr
+            )
+        };
+        let mut mismatches = Vec::new();
+        for &(name, fixture, frame_start, cfo_bits, xcorr_bits) in &PINS {
+            let profile = match name {
+                "hf_standard" => CoppaProfile::hf_standard(),
+                "vhf_wide" => CoppaProfile::vhf_wide(),
+                other => panic!("unknown profile {other}"),
+            };
+            let (_, clean) = leading_clean_frame(&profile);
+            let candidates = run_fixture(&profile, fixture, &clean, false);
+            let reference = run_fixture(&profile, fixture, &clean, true);
+            assert_eq!(candidates.len(), 1, "{name} {fixture}: {candidates:?}");
+            assert_eq!(
+                reference.len(),
+                1,
+                "{name} {fixture} reference: {reference:?}"
+            );
+            let (c, r) = (candidates[0], reference[0]);
+            if c.frame_start != r.frame_start
+                || c.cfo_hz.to_bits() != r.cfo_hz.to_bits()
+                || (c.confirm_xcorr - r.confirm_xcorr).abs() > CONFIRM_SCORE_TOLERANCE
+            {
+                mismatches.push(format!(
+                    "{name} {fixture}: got {}, pre-COP-294 selection on this platform {}",
+                    show(&c),
+                    show(&r)
+                ));
+            }
+            let (pin_cfo, pin_xcorr) = (f32::from_bits(cfo_bits), f32::from_bits(xcorr_bits));
+            if c.frame_start != frame_start
+                || (c.cfo_hz - pin_cfo).abs() > CFO_TOL_HZ
+                || (c.confirm_xcorr - pin_xcorr).abs() > XCORR_TOL
+            {
+                mismatches.push(format!(
+                    "{name} {fixture}: got ({}, {} Hz, {}), recorded on d713756 \
+                     ({frame_start}, {pin_cfo} Hz, {pin_xcorr}), tolerance \
+                     {CFO_TOL_HZ} Hz and {XCORR_TOL}",
+                    c.frame_start, c.cfo_hz, c.confirm_xcorr
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// COP-294 stream for the AC3 tests: 24 copies of the `vhf_wide` test
+    /// frame, 0.37 s apart, so the copies land at varied stream positions.
+    /// Returns the clean stream, the frame's mean power and each copy's
+    /// expected `frame_start`.
+    fn vhf_frame_train() -> (Vec<f32>, f32, Vec<i64>) {
+        let profile = CoppaProfile::vhf_wide();
+        let frame = test_frame(&profile);
+        let gap = 17_760usize; // 0.37 s
+        let frames = 24usize;
+        let mut clean = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..frames {
+            clean.extend(std::iter::repeat_n(0.0f32, gap));
+            expected.push(clean.len() as i64 - TIMING_BACKOFF as i64);
+            clean.extend_from_slice(&frame);
+        }
+        clean.extend(std::iter::repeat_n(0.0f32, gap));
+        (clean, coppa_channel::mean_power(&frame), expected)
+    }
+
+    /// Run one long-lived `vhf_wide` detector over `stream` and return every
+    /// expected frame that does not get exactly one candidate within 8
+    /// samples of its expected `frame_start` and within 2 Hz of `want_cfo`.
+    fn vhf_wrong_frames(
+        stream: &[f32],
+        expected: &[i64],
+        want_cfo: f32,
+    ) -> Vec<(usize, i64, Vec<SyncCandidate>)> {
+        let candidates = push_chunked(
+            &mut SyncDetector::new(CoppaProfile::vhf_wide(), 1),
+            stream,
+            960,
+        );
+        let mut wrong = Vec::new();
+        for (k, &want) in expected.iter().enumerate() {
+            let near: Vec<SyncCandidate> = candidates
+                .iter()
+                .filter(|c| (c.frame_start as i64 - want).abs() <= 1_000)
+                .copied()
+                .collect();
+            let ok = near.len() == 1
+                && (near[0].cfo_hz - want_cfo).abs() < 2.0
+                && (near[0].frame_start as i64 - want).abs() <= 8;
+            if !ok {
+                wrong.push((k, want, near));
+            }
+        }
+        wrong
+    }
+
+    /// COP-294 AC3: on `vhf_wide` the even-bin comb preamble makes the
+    /// j = +/-2 hypotheses (94.1 Hz away) near-aliases of the true one. One
+    /// long-lived detector must pick the true hypothesis for a frame at every
+    /// stream position, not only near position zero.
+    #[test]
+    fn vhf_detector_picks_the_true_cfo_hypothesis_at_every_stream_position() {
+        let (clean, power, expected) = vhf_frame_train();
+        let noisy = coppa_channel::awgn_ref_seeded(&clean, 40.0, power, 48_000.0, 294);
+        let wrong = vhf_wrong_frames(&noisy, &expected, 0.0);
+        assert!(
+            wrong.is_empty(),
+            "{} of {} frames wrong: {wrong:?}",
+            wrong.len(),
+            expected.len()
+        );
+    }
+
+    /// COP-294 AC3: the same long-lived `vhf_wide` stream, shifted by an
+    /// injected carrier offset, resolves that offset for every frame.
+    #[test]
+    fn vhf_detector_resolves_injected_cfo_at_every_stream_position() {
+        let (clean, power, expected) = vhf_frame_train();
+        let mut counts = Vec::new();
+        for off in [-150.0f32, -80.0, 30.0, 120.0] {
+            let shifted = coppa_channel::frequency_shift(&clean, off, 48_000.0);
+            let noisy = coppa_channel::awgn_ref_seeded(&shifted, 40.0, power, 48_000.0, 294);
+            let wrong = vhf_wrong_frames(&noisy, &expected, off);
+            counts.push((off, wrong.len()));
+        }
+        assert!(
+            counts.iter().all(|&(_, n)| n == 0),
+            "wrong frames per injected offset (of {}): {counts:?}",
+            expected.len()
+        );
+    }
+
+    /// AC10: the fine CFO estimate read from the ring in place
+    /// (`make_contiguous`) equals the estimate from a collected copy of the
+    /// same window, bit for bit, once the ring's storage has wrapped. Covers
+    /// the full-rate detector and the decimated prefiltered one.
+    #[test]
+    fn fine_estimate_from_contiguous_ring_matches_collected_window() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        let profile = CoppaProfile::hf_standard();
+        let fs = profile.sample_rate as f32;
+        let preamble = generate_coppa_preamble(&profile, 1);
+        let shifted = super::super::sync::remove_cfo(&preamble, -7.0, fs);
+        let mut rng = StdRng::seed_from_u64(10);
+        let noise: Vec<f32> = (0..7_000)
+            .map(|_| 0.05 * rng.random_range(-1.0f32..1.0))
+            .collect();
+        let mut stream = noise.clone();
+        stream.extend(&shifted);
+        stream.extend(&noise);
+
+        for prefiltered in [false, true] {
+            let mut det = if prefiltered {
+                SyncDetector::new_prefiltered(profile.clone(), 1)
+            } else {
+                SyncDetector::new(profile.clone(), 1)
+            };
+            let max_len = 2 * det.coarse.lag + 1;
+            assert!(
+                det.ring.capacity() >= max_len,
+                "ring capacity {} below its maximum length {max_len}",
+                det.ring.capacity()
+            );
+            let symbol_len = det.coarse.fft_size + det.coarse.cp_samples;
+            let sample_rate = det.coarse.sample_rate;
+            let mut wrapped_checks = 0usize;
+            let mut nonzero_checks = 0usize;
+            for chunk in stream.chunks(97) {
+                det.push(chunk);
+                if !det.bootstrapped || det.ring.as_slices().1.is_empty() {
+                    continue;
+                }
+                let collected: Vec<Complex32> = det.ring.iter().copied().collect();
+                let capacity = det.ring.capacity();
+                let expected =
+                    super::super::sync::estimate_cfo_fine(&collected, 0, symbol_len, sample_rate);
+                let actual = det.estimate_fine_from_ring();
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "prefiltered={prefiltered}: in-place {actual} != collected {expected}"
+                );
+                assert_eq!(det.ring.capacity(), capacity, "make_contiguous reallocated");
+                assert!(
+                    det.ring.iter().copied().eq(collected.iter().copied()),
+                    "make_contiguous changed the ring's logical order"
+                );
+                wrapped_checks += 1;
+                if expected != 0.0 {
+                    nonzero_checks += 1;
+                }
+            }
+            assert!(
+                wrapped_checks > 10 && nonzero_checks > 10,
+                "prefiltered={prefiltered}: too few wrapped checks \
+                 ({wrapped_checks}, {nonzero_checks} non-zero)"
+            );
         }
     }
 }

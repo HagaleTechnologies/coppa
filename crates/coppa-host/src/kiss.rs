@@ -6,11 +6,21 @@
 //! connections simultaneously.
 //!
 //! Reference: <http://www.ax25.net/kiss.aspx>
+//!
+//! Commands 1 (TXDELAY), 2 (persistence), 3 (slot time) and 5 (full duplex)
+//! on port 0 set one [`KissChannelParams`] per server, read with
+//! [`KissServer::channel_params`]. The values are per server, not per client:
+//! the most recent command from any client wins, and the values last until the
+//! server is dropped. Commands on other ports, command 4 (TXtail) and `0xFF`
+//! change nothing.
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, Semaphore};
+
+use crate::web_guard::WebGuard;
 
 // ---------------------------------------------------------------------------
 // KISS framing constants
@@ -24,6 +34,7 @@ const CMD_DATA: u8 = 0x00;
 const CMD_TX_DELAY: u8 = 0x01;
 const CMD_PERSISTENCE: u8 = 0x02;
 const CMD_SLOT_TIME: u8 = 0x03;
+const CMD_FULL_DUPLEX: u8 = 0x05;
 const CMD_RETURN: u8 = 0xFF;
 
 /// Maximum number of concurrent KISS client connections.
@@ -51,6 +62,84 @@ pub enum KissFrame {
     SlotTime(u8),
     /// Return to KISS mode from host-mode (CMD_RETURN).
     Return,
+}
+
+// ---------------------------------------------------------------------------
+// Channel parameters
+// ---------------------------------------------------------------------------
+
+/// Channel-access values a KISS host sets with commands 1 (TXDELAY),
+/// 2 (persistence), 3 (slot time) and 5 (full duplex). One set per server
+/// (KISS port 0); the most recent command from any client wins.
+///
+/// TXDELAY and slot time are in 10 ms units. Persistence is 0 to 255: the
+/// KISS specification transmits when a random 0-255 value is at most it.
+#[derive(Debug)]
+pub struct KissChannelParams {
+    tx_delay: AtomicU8,
+    persistence: AtomicU8,
+    slot_time: AtomicU8,
+    full_duplex: AtomicBool,
+}
+
+impl KissChannelParams {
+    /// KISS specification default TXDELAY: 50 (500 ms).
+    pub const DEFAULT_TX_DELAY: u8 = 50;
+    /// KISS specification default persistence: 63 (P = 0.25).
+    pub const DEFAULT_PERSISTENCE: u8 = 63;
+    /// KISS specification default slot time: 10 (100 ms).
+    pub const DEFAULT_SLOT_TIME: u8 = 10;
+
+    /// TXDELAY, in 10 ms units.
+    pub fn tx_delay(&self) -> u8 {
+        self.tx_delay.load(Ordering::Acquire)
+    }
+
+    /// Persistence, 0 to 255.
+    pub fn persistence(&self) -> u8 {
+        self.persistence.load(Ordering::Acquire)
+    }
+
+    /// Slot time, in 10 ms units.
+    pub fn slot_time(&self) -> u8 {
+        self.slot_time.load(Ordering::Acquire)
+    }
+
+    /// Whether a host set full duplex (command 5 with a non-zero value).
+    pub fn full_duplex(&self) -> bool {
+        self.full_duplex.load(Ordering::Acquire)
+    }
+
+    /// Set TXDELAY, in 10 ms units.
+    pub fn set_tx_delay(&self, value: u8) {
+        self.tx_delay.store(value, Ordering::Release);
+    }
+
+    /// Set persistence, 0 to 255.
+    pub fn set_persistence(&self, value: u8) {
+        self.persistence.store(value, Ordering::Release);
+    }
+
+    /// Set slot time, in 10 ms units.
+    pub fn set_slot_time(&self, value: u8) {
+        self.slot_time.store(value, Ordering::Release);
+    }
+
+    /// Set or clear full duplex.
+    pub fn set_full_duplex(&self, enabled: bool) {
+        self.full_duplex.store(enabled, Ordering::Release);
+    }
+}
+
+impl Default for KissChannelParams {
+    fn default() -> Self {
+        Self {
+            tx_delay: AtomicU8::new(Self::DEFAULT_TX_DELAY),
+            persistence: AtomicU8::new(Self::DEFAULT_PERSISTENCE),
+            slot_time: AtomicU8::new(Self::DEFAULT_SLOT_TIME),
+            full_duplex: AtomicBool::new(false),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -158,7 +247,7 @@ fn decode_closed_frames(data: &[u8]) -> (Vec<KissFrame>, usize) {
             continue;
         }
 
-        if let Some(frame) = frame_from_payload(&payload) {
+        if let Some(Decoded::Frame(frame)) = decode_payload(&payload) {
             frames.push(frame);
         }
     }
@@ -166,16 +255,26 @@ fn decode_closed_frames(data: &[u8]) -> (Vec<KissFrame>, usize) {
     (frames, consumed)
 }
 
-fn frame_from_payload(payload: &[u8]) -> Option<KissFrame> {
+/// A decoded KISS frame, including commands the public [`KissFrame`] does not
+/// carry. Kept private so the public enum does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decoded {
+    Frame(KissFrame),
+    FullDuplex(u8),
+}
+
+fn decode_payload(payload: &[u8]) -> Option<Decoded> {
     let (&cmd, body) = payload.split_first()?;
-    Some(match cmd {
+    let value = body.first().copied().unwrap_or(0);
+    Some(Decoded::Frame(match cmd {
         CMD_DATA => KissFrame::Data(body.to_vec()),
-        CMD_TX_DELAY => KissFrame::TxDelay(body.first().copied().unwrap_or(0)),
-        CMD_PERSISTENCE => KissFrame::Persistence(body.first().copied().unwrap_or(0)),
-        CMD_SLOT_TIME => KissFrame::SlotTime(body.first().copied().unwrap_or(0)),
+        CMD_TX_DELAY => KissFrame::TxDelay(value),
+        CMD_PERSISTENCE => KissFrame::Persistence(value),
+        CMD_SLOT_TIME => KissFrame::SlotTime(value),
+        CMD_FULL_DUPLEX => return Some(Decoded::FullDuplex(value)),
         CMD_RETURN => KissFrame::Return,
         _ => return None,
-    })
+    }))
 }
 
 /// Streaming KISS decoder that retains partial frames and escapes across reads.
@@ -198,13 +297,24 @@ impl KissDecoder {
 
     /// Decode complete, delimiter-terminated frames from the next stream bytes.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<KissFrame> {
+        self.push_decoded(bytes)
+            .into_iter()
+            .filter_map(|decoded| match decoded {
+                Decoded::Frame(frame) => Some(frame),
+                Decoded::FullDuplex(_) => None,
+            })
+            .collect()
+    }
+
+    /// [`Self::push`], also returning full-duplex commands.
+    fn push_decoded(&mut self, bytes: &[u8]) -> Vec<Decoded> {
         let mut frames = Vec::new();
         for &b in bytes {
             if self.oversized {
                 break;
             }
             if b == FEND {
-                if let Some(frame) = frame_from_payload(&self.payload) {
+                if let Some(frame) = decode_payload(&self.payload) {
                     frames.push(frame);
                 }
                 self.payload.clear();
@@ -254,6 +364,8 @@ pub struct KissServer {
     tx_receiver: Option<mpsc::Receiver<Vec<u8>>>,
     /// Broadcast AX.25 payloads from the air to all connected KISS clients.
     rx_broadcast: broadcast::Sender<Vec<u8>>,
+    /// Channel-access values the clients set; shared by every client task.
+    params: Arc<KissChannelParams>,
     port: u16,
     bind_addr: String,
 }
@@ -272,9 +384,16 @@ impl KissServer {
             tx_sender,
             tx_receiver: Some(tx_receiver),
             rx_broadcast,
+            params: Arc::new(KissChannelParams::default()),
             port,
             bind_addr,
         }
+    }
+
+    /// The values this server's clients set with KISS commands 1, 2, 3 and 5.
+    /// Clone the `Arc` before the server is moved into its task.
+    pub fn channel_params(&self) -> Arc<KissChannelParams> {
+        Arc::clone(&self.params)
     }
 
     /// Take the TX receiver (may only be called once; returns `None` thereafter).
@@ -324,10 +443,11 @@ impl KissServer {
             };
             let tx_sender = self.tx_sender.clone();
             let rx_broadcast = self.rx_broadcast.clone();
+            let params = Arc::clone(&self.params);
 
             clients.spawn(async move {
                 let _permit = permit;
-                handle_kiss_client(stream, peer.to_string(), tx_sender, rx_broadcast).await;
+                handle_kiss_client(stream, peer.to_string(), tx_sender, rx_broadcast, params).await;
             });
         }
     }
@@ -338,11 +458,18 @@ impl KissServer {
 // ---------------------------------------------------------------------------
 
 async fn handle_kiss_client(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     peer: String,
     tx_sender: mpsc::Sender<Vec<u8>>,
     rx_broadcast: broadcast::Sender<Vec<u8>>,
+    params: Arc<KissChannelParams>,
 ) {
+    let peer_addr = stream.peer_addr().ok();
+    let (reader, mut writer) = stream.into_split();
+    // COP-269: a connection that starts like a web request is refused. The
+    // guard keeps undecided bytes in itself, so reading it inside `select!`
+    // loses nothing when the air-frame arm wins.
+    let mut reader = WebGuard::new(reader, "KISS", peer_addr);
     let mut rx_receiver = rx_broadcast.subscribe();
     let mut buf = [0u8; 4096];
     let mut decoder = KissDecoder::new();
@@ -354,7 +481,7 @@ async fn handle_kiss_client(
                 match result {
                     Ok(payload) => {
                         let encoded = kiss_encode_data(&payload);
-                        if stream.write_all(&encoded).await.is_err() {
+                        if writer.write_all(&encoded).await.is_err() {
                             break;
                         }
                     }
@@ -363,16 +490,20 @@ async fn handle_kiss_client(
                 }
             }
             // Client → TX pipeline: read raw bytes → decode KISS → forward Data payloads
-            result = stream.read(&mut buf) => {
+            result = reader.read(&mut buf) => {
                 match result {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        let frames = decoder.push(&buf[..n]);
+                        let frames = decoder.push_decoded(&buf[..n]);
                         for frame in frames {
-                            if let KissFrame::Data(payload) = frame {
-                                if tx_sender.send(payload).await.is_err() {
-                                    // TX pipeline has gone away — keep serving client
+                            match frame {
+                                Decoded::Frame(KissFrame::Data(payload)) => {
+                                    if tx_sender.send(payload).await.is_err() {
+                                        // TX pipeline has gone away — keep serving client
+                                    }
                                 }
+                                Decoded::Frame(KissFrame::Return) => {}
+                                command => apply_command(&params, &peer, command),
                             }
                         }
                         if decoder.pending_len() > MAX_KISS_FRAME_LEN {
@@ -391,6 +522,39 @@ async fn handle_kiss_client(
     }
 
     drop(peer); // suppress unused warning; could log here
+}
+
+/// Store a channel-access command, logging only when it changes the value so
+/// a host that repeats its settings before every frame does not fill the log.
+fn apply_command(params: &KissChannelParams, peer: &str, command: Decoded) {
+    match command {
+        Decoded::Frame(KissFrame::TxDelay(value)) => {
+            if params.tx_delay() != value {
+                params.set_tx_delay(value);
+                tracing::info!(%peer, value, ms = u32::from(value) * 10, "KISS TXDELAY changed");
+            }
+        }
+        Decoded::Frame(KissFrame::Persistence(value)) => {
+            if params.persistence() != value {
+                params.set_persistence(value);
+                tracing::info!(%peer, value, "KISS persistence changed");
+            }
+        }
+        Decoded::Frame(KissFrame::SlotTime(value)) => {
+            if params.slot_time() != value {
+                params.set_slot_time(value);
+                tracing::info!(%peer, value, ms = u32::from(value) * 10, "KISS slot time changed");
+            }
+        }
+        Decoded::FullDuplex(value) => {
+            let enabled = value != 0;
+            if params.full_duplex() != enabled {
+                params.set_full_duplex(enabled);
+                tracing::info!(%peer, enabled, "KISS full duplex changed");
+            }
+        }
+        Decoded::Frame(KissFrame::Data(_) | KissFrame::Return) => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -572,8 +736,126 @@ mod tests {
         let (stream, peer) = listener.accept().await.unwrap();
         let (tx, receiver) = mpsc::channel(64);
         let (air, _) = broadcast::channel(64);
-        let task = tokio::spawn(handle_kiss_client(stream, peer.to_string(), tx, air));
+        let task = tokio::spawn(handle_kiss_client(
+            stream,
+            peer.to_string(),
+            tx,
+            air,
+            Arc::new(KissChannelParams::default()),
+        ));
         (client, receiver, task)
+    }
+
+    #[test]
+    fn channel_params_default_to_the_kiss_specification() {
+        let server = KissServer::new(0);
+        let params = server.channel_params();
+        assert_eq!(params.tx_delay(), 50);
+        assert_eq!(params.persistence(), 63);
+        assert_eq!(params.slot_time(), 10);
+        assert!(!params.full_duplex());
+        assert_eq!(KissChannelParams::DEFAULT_TX_DELAY, 50);
+        assert_eq!(KissChannelParams::DEFAULT_PERSISTENCE, 63);
+        assert_eq!(KissChannelParams::DEFAULT_SLOT_TIME, 10);
+    }
+
+    #[test]
+    fn public_decoder_still_ignores_full_duplex() {
+        assert!(kiss_decode(&[FEND, CMD_FULL_DUPLEX, 1, FEND]).is_empty());
+        assert!(KissDecoder::new()
+            .push(&[FEND, CMD_FULL_DUPLEX, 1, FEND])
+            .is_empty());
+    }
+
+    async fn params_server() -> (
+        std::net::SocketAddr,
+        mpsc::Receiver<Vec<u8>>,
+        Arc<KissChannelParams>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = KissServer::new(0);
+        let params = server.channel_params();
+        let receiver = server.take_tx_receiver().unwrap();
+        let task = tokio::spawn(async move {
+            server.run_with_listener(listener).await.unwrap();
+        });
+        (addr, receiver, params, task)
+    }
+
+    async fn recv_frame(rx: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("data frame within 5 s")
+            .expect("receiver open")
+    }
+
+    #[tokio::test]
+    async fn timing_commands_set_the_servers_channel_params() {
+        let (addr, mut rx, params, task) = params_server().await;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut wire = vec![
+            FEND,
+            CMD_TX_DELAY,
+            30,
+            FEND,
+            FEND,
+            CMD_PERSISTENCE,
+            0,
+            FEND,
+            FEND,
+            CMD_SLOT_TIME,
+            20,
+            FEND,
+            FEND,
+            CMD_FULL_DUPLEX,
+            1,
+            FEND,
+        ];
+        wire.extend(kiss_encode_data(b"A"));
+        client.write_all(&wire).await.unwrap();
+        assert_eq!(recv_frame(&mut rx).await, b"A");
+        assert_eq!(params.tx_delay(), 30);
+        assert_eq!(params.persistence(), 0);
+        assert_eq!(params.slot_time(), 20);
+        assert!(params.full_duplex());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "commands must not reach the transmit receiver"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn most_recent_client_value_wins() {
+        let (addr, mut rx, params, task) = params_server().await;
+        let mut a = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut b = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut wire = vec![FEND, CMD_TX_DELAY, 30, FEND, FEND, CMD_PERSISTENCE, 0, FEND];
+        wire.extend(kiss_encode_data(b"A"));
+        a.write_all(&wire).await.unwrap();
+        assert_eq!(recv_frame(&mut rx).await, b"A");
+        assert_eq!(params.tx_delay(), 30);
+
+        let mut wire = vec![FEND, CMD_TX_DELAY, 40, FEND, FEND, CMD_FULL_DUPLEX, 1, FEND];
+        wire.extend(kiss_encode_data(b"B"));
+        b.write_all(&wire).await.unwrap();
+        assert_eq!(recv_frame(&mut rx).await, b"B");
+        assert_eq!(params.tx_delay(), 40);
+        assert_eq!(params.persistence(), 0);
+        assert!(params.full_duplex());
+
+        // Full duplex 0 clears it; a port-1 TXDELAY changes nothing.
+        let mut wire = vec![FEND, CMD_FULL_DUPLEX, 0, FEND, FEND, 0x11, 30, FEND];
+        wire.extend(kiss_encode_data(b"C"));
+        a.write_all(&wire).await.unwrap();
+        assert_eq!(recv_frame(&mut rx).await, b"C");
+        assert!(!params.full_duplex());
+        assert_eq!(params.tx_delay(), 40);
+        task.abort();
     }
 
     #[tokio::test]
@@ -741,6 +1023,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_post_is_refused_and_queues_nothing() {
+        let (mut client, mut receiver, _, task) = prebound_server().await;
+        let body = b"\xC0\x00web-page-datagram\xC0";
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        client.write_all(&request).await.unwrap();
+        let mut buf = [0];
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("the refused KISS connection must close");
+        assert!(
+            matches!(result, Ok(0))
+                || matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "expected the connection to close, got {result:?}"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), receiver.recv())
+                .await
+                .is_err(),
+            "a refused request queued a frame for transmission"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn undecided_client_still_receives_air_frames() {
+        // `PO` may still become `POST `, so the web check has not ruled yet;
+        // frames heard on the air must reach the client meanwhile.
+        let (mut client, _receiver, sender, task) = prebound_server().await;
+        client.write_all(b"PO").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sender.send(b"air".to_vec()).unwrap();
+        let mut wire = [0u8; 6];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read_exact(&mut wire),
+        )
+        .await
+        .expect("the air frame must arrive while the check is undecided")
+        .unwrap();
+        assert_eq!(wire, [FEND, CMD_DATA, b'a', b'i', b'r', FEND]);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn run_with_listener_serves_a_prebound_listener() {
         let (mut client, mut receiver, sender, task) = prebound_server().await;
         client.write_all(&kiss_encode_data(b"out")).await.unwrap();
@@ -853,7 +1185,14 @@ mod tests {
 
         let task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            handle_kiss_client(stream, peer.to_string(), tx_sender, rx_broadcast_clone).await;
+            handle_kiss_client(
+                stream,
+                peer.to_string(),
+                tx_sender,
+                rx_broadcast_clone,
+                Arc::new(KissChannelParams::default()),
+            )
+            .await;
         });
 
         // Connect a client

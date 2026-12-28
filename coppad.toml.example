@@ -14,6 +14,10 @@
 # Use coppa --config PATH or COPPA_CONFIG to select a specific file.
 
 [audio]
+# Audio path: "cpal" (default, a sound card) or "tci" (the radio's own TCI
+# audio stream; needs [radio] ptt_method = "tci" and tci_address, and
+# coppad built with --features tci). The sound-card keys below then do not apply.
+# backend = "tci"
 # Preferred hardware sample rate in Hz. If unsupported, coppad selects a
 # supported f32 rate nearest the engine's profile rate and resamples audio.
 # The modem engine always runs at its profile rate (normally 48000 Hz).
@@ -35,6 +39,9 @@ input_channel = 0
 output_channel = 0
 
 [radio]
+# Example TCI (ExpertSDR3, Thetis; coppad built with --features tci):
+#   ptt_method = "tci"
+#   tci_address = "127.0.0.1:40001"   # the SDR program's TCI server, host:port or ws://host:port
 # PTT method: "none", "vox", "rigctld", "serial:<port>:<dtr|rts>",
 # "gpio:<chip>:<line>", or "cm108:<hidraw-path>[:<gpio>]". A bare "serial",
 # "gpio" or "cm108" (missing the required arguments)
@@ -61,11 +68,15 @@ ptt_method = "none"
 ptt_invert = false
 # rigctld TCP address (hamlib)
 rigctld_address = "127.0.0.1:4532"
-# Delay in ms after keying PTT before sending audio
+# Delay in ms after keying PTT before sending audio. Together with
+# ptt_tail_delay_ms it must be less than max_tx_duration_s x 1000, or coppad
+# refuses the file at startup and on reload (COP-321).
 ptt_pre_delay_ms = 50
-# Delay in ms after audio ends before unkeying PTT
+# Delay in ms after audio ends before unkeying PTT (see ptt_pre_delay_ms)
 ptt_tail_delay_ms = 200
-# Safety: max TX duration in seconds before forced unkey
+# Safety: max TX duration in seconds before forced unkey, 1-3600. A frame
+# that joins a keyed transmission near this limit has its pre-delay cut at
+# the limit and is cancelled there.
 max_tx_duration_s = 30
 # COP-31: PTT guardian. With rigctld, GPIO or CM108 PTT, coppad starts a small
 # helper process ("coppad --ptt-guardian ...") that releases PTT if coppad
@@ -76,8 +87,9 @@ max_tx_duration_s = 30
 ptt_guardian = true
 # COP-84: let a VARA command-port client retune the rig (FREQ <hz>) or change
 # its mode (MODE USB|LSB|PKTUSB|PKTLSB) through rigctld. Off by default: the
-# command port has no authentication, and any web page you visit can send it
-# a line. Reading the frequency and mode (FREQ, MODE) works without this.
+# command port has no authentication, so any program on this machine can send
+# it a line (web pages are refused, COP-269). Reading the frequency and mode
+# (FREQ, MODE) works without this.
 # Sets are refused while transmitting or while a session is live.
 host_rig_control = false
 # Half-duplex RX->TX turnaround: after decoding a frame, wait this many ms
@@ -114,13 +126,16 @@ turnaround_ms = 500
 # kiss_port = 8100
 
 # What a host application sends and receives on each port: docs/HOST-API.md.
-# Address all host servers (VARA-style TCP, WebSocket) bind to.
+# Address the host servers bind to: the VARA-style, ARDOP and KISS ports
+# always, and the WebSocket port unless websocket_bind_address (below) is set.
 # Default "127.0.0.1" restricts access to this machine only.
 # WARNING: setting this to "0.0.0.0" (or any non-loopback address) exposes the
-# VARA-style ports, which have NO authentication, to the network. Anyone who can
-# reach this host could key your transmitter. The WebSocket port needs
-# websocket_token (below), but over plain ws:// the token crosses the network
-# in clear text. Only change this on a trusted, firewalled network.
+# VARA-style, ARDOP and KISS ports, which have NO authentication, to the
+# network. Anyone who can reach this host could key your transmitter. The
+# WebSocket port needs websocket_token (below), but over plain ws:// the token
+# crosses the network in clear text. Only change this on a trusted, firewalled
+# network. To reach the dashboard from a phone, leave this on loopback and set
+# websocket_bind_address instead.
 bind_address = "127.0.0.1"
 # VARA-style TCP control interface (not RF/waveform-compatible with VARA)
 vara_enabled = false
@@ -146,12 +161,26 @@ vara_data_port = 8301
 #   openssl rand -hex 32
 # and keep this file readable only by the account coppad runs as.
 websocket_enabled = false
+# Address for the WebSocket port alone (COP-303), in the same syntax as
+# bind_address. Unset (the default), WebSocket uses bind_address. Set it to
+# "0.0.0.0" or this host's LAN address to reach the dashboard from a phone or
+# tablet while the VARA-style, ARDOP and KISS ports stay on bind_address. Only
+# on a trusted, firewalled network: over plain ws:// the token crosses the LAN
+# in clear text. Restart-only: a SIGHUP reload keeps the running address. It
+# does not apply to `coppad --tnc` or `coppa tnc`, which have no WebSocket port.
+# websocket_bind_address = "0.0.0.0"
 websocket_port = 8400
 # websocket_token = "paste the output of openssl rand -hex 32 here"
 # Browser pages allowed to connect, as exact origins: scheme://host[:port].
 # Empty (the default) refuses every web page. Scripts that send no Origin
 # header need only the token.
 # websocket_allowed_origins = ["http://localhost:3000"]
+# Also allow a browser page whose origin is the IP address and port this
+# connection reached, for example "http://192.168.1.40:8400" when a phone opens
+# the dashboard by the address its Wi-Fi gave this host. Host names never match
+# this rule, so DNS rebinding cannot use it; https never matches; the token is
+# still required. Off by default. Restart-only.
+# websocket_allow_address_origin = true
 # A browser opening http://127.0.0.1:8400/ (GET /) gets an operator page from
 # this same port; loading it needs no token, and it holds none. For the page to
 # connect, add its own origin exactly as the browser's address bar shows it,
@@ -167,11 +196,20 @@ websocket_port = 8400
 # page at / and the health check at /health). Phones, tablets, macOS, Windows
 # and browsers resolve .local names themselves; a Linux client needs nss-mdns
 # (Avahi). Needs a coppad built with --features mdns, websocket_enabled = true,
-# and a bind_address other hosts can reach (for example "0.0.0.0"; read the
-# bind_address warning above first). Uses UDP port 5353. A page opened at
+# and a WebSocket address other hosts can reach: websocket_bind_address =
+# "0.0.0.0" with bind_address left on "127.0.0.1" (read the warnings above
+# first). A legacy bind_address = "0.0.0.0" with no websocket_bind_address also
+# works, but exposes every enabled port. Uses UDP port 5353. A page opened at
 # http://coppad.local:8400/ needs "http://coppad.local:8400" in
 # websocket_allowed_origins.
 mdns_enabled = false
+
+# Answer inbound calls from startup, as if a host had sent LISTEN ON.
+# Calls are answered only while a callsign is set ([engine] callsign or a
+# host's MYCALL). A host or the dashboard can still turn listening on or off;
+# that choice lasts until coppad restarts. Restart-only: a SIGHUP reload
+# keeps the running value.
+listen_on_start = false
 
 [engine]
 # Profile: HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY (case-insensitive).
@@ -244,3 +282,25 @@ fade_protection = "accept"
 # idle_timeout_s = 120
 # Max frames per TX turn before yielding (default 4) -- not yet a real key
 # max_frames_per_turn = 4
+
+# --- Received-audio recording (COP-278) ---
+# Records exactly what the receiver is fed (48 kHz mono, 16-bit WAV) and a
+# JSON-lines decode log with the same name, so a failed contact can be
+# replayed with `coppa rx` and attached to a field report. Off by default.
+# Recordings can contain other stations' traffic: files are created
+# owner-only (mode 600) and are never uploaded. Changes need a restart.
+[recording]
+enabled = false
+# Absolute path. coppad creates it (mode 700) when it is missing. Under the
+# packaged systemd unit, also add ReadWritePaths= for it (docs/OPERATING.md,
+# "Recording received audio").
+directory = ""
+# Upper bound on all recordings in `directory`, in decimal megabytes
+# (1 MB = 1,000,000 bytes), counting both files of every pair. The oldest
+# recordings are deleted first, and only files coppad named itself. One
+# pair is at most half of this.
+max_total_mb = 1000
+# Start a new pair after this many minutes of audio (1-60). A pair also
+# ends when a connected session ends. 10 minutes is 57.6 MB; 3 keeps each
+# WAV under GitHub's 25 MB attachment limit.
+max_file_minutes = 10

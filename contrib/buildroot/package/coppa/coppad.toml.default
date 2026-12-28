@@ -1,0 +1,32 @@
+# coppad configuration for the X6100 image (COP-176).
+#
+# /etc/init.d/S97coppad copies this file to /mnt/coppa/coppad.toml on first
+# boot, with a generated token in place of @TOKEN@, and coppad reads that copy.
+# /mnt is the DATA partition, which survives firmware updates; edit
+# /mnt/coppa/coppad.toml (for example from a PC with the SD card), not this
+# file. Every key is described in coppad.toml.example and docs/OPERATING.md.
+
+[audio]
+# The image's own ALSA mixers (/etc/asound.conf), shared with the GUI.
+input_device_id = "alsa:mixcapture"
+output_device_id = "alsa:mixplayback"
+
+[radio]
+# Receive only: the X6100 GUI offers no PTT interface to other programs yet.
+ptt_method = "none"
+
+[host]
+bind_address = "127.0.0.1"
+vara_enabled = false
+websocket_enabled = true
+websocket_bind_address = "0.0.0.0"
+websocket_port = 8400
+websocket_token = "@TOKEN@"
+websocket_allowed_origins = ["http://coppad.local:8400"]
+websocket_allow_address_origin = true
+mdns_enabled = true
+
+[engine]
+profile = "HF_STANDARD"
+# Set your callsign here. While it is empty, coppad receives and never transmits.
+callsign = ""

@@ -65,6 +65,11 @@ pub mod io {
         pub starved: AtomicU64,
         pub overflow: AtomicU64,
         pub counting: AtomicBool,
+        /// Blocks written to each station's capture FIFO, by station.
+        pub capture_ticks: [AtomicU64; 2],
+        /// Blocks the relay could not write whole because that station's
+        /// capture FIFO was full, counted at all times, by station.
+        pub capture_drops: [AtomicU64; 2],
         power: Mutex<[(f64, u64); 2]>,
     }
 
@@ -117,6 +122,39 @@ pub mod io {
             ref_power: [f32; 2],
             seed: u64,
         ) -> Result<Self> {
+            Self::start_relay(dir, capture, config, snr_db, ref_power, seed, Vec::new())
+        }
+
+        /// Adds deterministic receiver noise to the real-time capture stream.
+        #[cfg(feature = "cpal-backend")]
+        pub(in crate::compare::blackbox) fn start_noisy(
+            dir: &Path,
+            noise: Vec<f32>,
+        ) -> Result<Self> {
+            anyhow::ensure!(
+                !noise.is_empty() && noise.len() % BLOCK == 0,
+                "invalid cable noise"
+            );
+            Self::start_relay(
+                dir,
+                Capture::unity(NativeFormat::CHANNEL),
+                None,
+                None,
+                [1.0; 2],
+                0,
+                noise,
+            )
+        }
+
+        fn start_relay(
+            dir: &Path,
+            capture: Capture,
+            config: Option<WattersonConfig>,
+            snr_db: Option<i32>,
+            ref_power: [f32; 2],
+            seed: u64,
+            noise: Vec<f32>,
+        ) -> Result<Self> {
             let native = capture.native;
             let a_in = open(&dir.join("ab_in"), native)?;
             let b_in = open(&dir.join("ba_in"), native)?;
@@ -142,6 +180,7 @@ pub mod io {
                     &st,
                     &ct,
                     &marker_dir,
+                    &noise,
                 )
             });
             Ok(Self {
@@ -240,6 +279,7 @@ pub mod io {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_loop(
         mut inputs: [File; 2],
         mut outputs: [File; 2],
@@ -248,6 +288,7 @@ pub mod io {
         stop: &AtomicBool,
         counts: &Counters,
         marker_dir: &Path,
+        noise: &[f32],
     ) -> Result<()> {
         let native = capture.native;
         let mut bytes = [Vec::new(), Vec::new()];
@@ -258,6 +299,7 @@ pub mod io {
         let block = native.block();
         let period = Duration::from_millis(20);
         let mut next = Instant::now();
+        let mut noise_offset = 0;
         while !stop.load(Ordering::Relaxed) {
             let counting = counts.counting.load(Ordering::Relaxed)
                 || (marker_dir.join("probe-start").exists()
@@ -295,6 +337,13 @@ pub mod io {
             if mute_a {
                 ba.fill(0.0);
             }
+            if !noise.is_empty() {
+                let input = &noise[noise_offset..noise_offset + BLOCK];
+                for (s, n) in ba.iter_mut().zip(input) {
+                    *s += n;
+                }
+                noise_offset = (noise_offset + BLOCK) % noise.len();
+            }
             // Station B captures A's channel output, and A captures B's.
             // COP-256: one fixed gain scales both captures after the
             // channel and before quantization, so the SNR is unchanged;
@@ -303,11 +352,15 @@ pub mod io {
             let mut ba = converters[0].down(&ba);
             capture.scale(&mut ab);
             capture.scale(&mut ba);
-            if !write_samples(&mut outputs[0], native.format, &ab)? && counting {
-                counts.overflow.fetch_add(1, Ordering::Relaxed);
-            }
-            if !write_samples(&mut outputs[1], native.format, &ba)? && counting && seen[1] {
-                counts.overflow.fetch_add(1, Ordering::Relaxed);
+            for (i, audio) in [&ab, &ba].into_iter().enumerate() {
+                if write_samples(&mut outputs[i], native.format, audio)? {
+                    counts.capture_ticks[1 - i].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counts.capture_drops[1 - i].fetch_add(1, Ordering::Relaxed);
+                    if counting && (i == 0 || seen[1]) {
+                        counts.overflow.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             next += period;
             let now = Instant::now();

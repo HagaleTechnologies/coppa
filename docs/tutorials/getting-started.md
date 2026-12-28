@@ -427,6 +427,8 @@ LD_LIBRARY_PATH=target/release ./hello
 
 It prints `Encoded 65520 samples`.
 
+These commands link the library in the checkout's `target/` directory. To install the library with a SONAME and a `coppa.pc`, and build with `pkg-config`, see [Use the C library from C or C++](embedding.md#use-the-c-library-from-c-or-c) in the embedding guide.
+
 `coppa_engine_destroy` takes the address of your handle (`coppa_engine_t **`), not the handle. It frees the engine and sets your variable to `NULL`, so a second call on the same variable does nothing. It is the only function in the API shaped this way: `coppa_free_samples` and the other `coppa_free_*` functions take the pointer itself. Include `coppa.h` rather than writing your own prototypes; with the header, a compiler flags `coppa_engine_destroy(engine)` as an incompatible pointer type.
 
 `coppa.h` wraps its declarations in `extern "C"`, so the same program builds as C++:
@@ -487,6 +489,32 @@ N0BBB received 23 bytes: hello over a coppa link
 N0AAA disconnected (local)
 N0BBB disconnected (remote)
 ```
+
+`./link_loopback restart` shows a peer that restarts. It destroys the caller
+without disconnecting, as a killed app would, creates it again and dials. A
+listening link answers its connected peer's new call only 30 s or more after
+the session was established, so the example lets 35 s pass on the clock it
+passes in before the restart. The listener reports the old session's end
+before the new one:
+
+```text
+$ ./link_loopback restart
+N0AAA connected to N0BBB
+N0BBB connected to N0AAA
+N0AAA restarted without disconnecting
+N0BBB disconnected (remote)
+N0AAA connected to N0BBB
+N0BBB connected to N0AAA
+N0BBB received 200 bytes after the restart
+```
+
+Since COP-308, `coppa_link_stats` reports a link's signal. Set the
+`struct_size` of a `coppa_link_stats_t` to `sizeof(coppa_link_stats_t)` and
+pass it with the link. `heard` is 0 until the link decodes a frame. After
+that, `snr_db`, `cfo_hz` and `speed_level` describe the last decoded frame.
+`frames_retransmitted` and `frames_failed` count since the session started.
+The call needs ABI 1.2. `crates/coppa-ffi/tests/c/link_stats.c` checks it,
+built as C11 and as C++17.
 
 ## Driving a link from Python
 

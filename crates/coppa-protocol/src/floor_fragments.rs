@@ -1,23 +1,52 @@
-//! Bounded stop-and-wait fragments for one reliable transport PDU on the floor.
+//! Bounded stop-and-wait fragments for one reliable transport PDU on the
+//! robust floor (COP-222, `docs/SPEC.md` "Negotiated low-rate floor session
+//! policy").
+//!
+//! When a session that negotiated CONNECT bit 7 (`floor_fragments`) falls
+//! back to the floor with a reliable segment too large for one 40-byte floor
+//! frame in flight, the sender carries that segment's transport PDU as
+//! `FloorFragment` frames under its original sequence. Each fragment payload is
+//! an eight-byte header (sequence, fragment index, big-endian u16 transport
+//! length, big-endian u32 CRC-32/ISO-HDLC of the whole transport PDU) followed
+//! by up to [`CHUNK`] transport bytes. The receiver answers each accepted
+//! fragment with a `FloorFragmentAck` carrying the header with the next index
+//! it wants, and answers the last one with the ordinary transport ACK once the
+//! reassembled PDU passes its CRC.
+//!
+//! Both adapters share this codec: coppad's session event loop and the
+//! library `Link` in `coppa-engine` (COP-293).
 
-use coppa_protocol::transport::{TransportPdu, TransportType};
+use crate::transport::{TransportPdu, TransportType};
 use crc::{Crc, CRC_32_ISO_HDLC};
 
-pub(crate) const HEADER: usize = 8;
-pub(crate) const CHUNK: usize = 18;
-const MAX_TRANSPORT: usize = 4103;
+/// Bytes in a fragment header: sequence, index, u16 BE length, u32 BE CRC.
+pub const HEADER: usize = 8;
+/// Transport bytes carried by every fragment except possibly the last.
+pub const CHUNK: usize = 18;
+/// Smallest transport PDU sent as fragments; a shorter one fits one floor
+/// frame as plain Data.
+pub const MIN_TRANSPORT: usize = 27;
+/// Largest transport PDU sent as fragments (228 fragments).
+pub const MAX_TRANSPORT: usize = 4103;
 const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
+/// The identity of one fragmented transport PDU: its reliable sequence, its
+/// length and its CRC-32/ISO-HDLC. Every fragment and progress reply repeats it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Identity {
+pub struct Identity {
+    /// Reliable transport sequence of the segment.
     pub seq: u8,
+    /// Length of the whole transport PDU in bytes.
     pub len: u16,
+    /// CRC-32/ISO-HDLC of the whole transport PDU.
     pub crc: u32,
 }
 
 impl Identity {
+    /// Identify `data`, a whole transport PDU, sent under sequence `seq`.
+    /// Returns `None` outside [`MIN_TRANSPORT`]`..=`[`MAX_TRANSPORT`] bytes.
     pub fn new(data: &[u8], seq: u8) -> Option<Self> {
-        if !(27..=MAX_TRANSPORT).contains(&data.len()) {
+        if !(MIN_TRANSPORT..=MAX_TRANSPORT).contains(&data.len()) {
             return None;
         }
         Some(Self {
@@ -27,6 +56,9 @@ impl Identity {
         })
     }
 
+    /// Split a fragment or progress-reply payload into its identity, its
+    /// fragment index and its data bytes. Returns `None` for a payload shorter
+    /// than [`HEADER`] or a length outside the fragmentable range.
     pub fn parse(bytes: &[u8]) -> Option<(Self, u8, &[u8])> {
         if bytes.len() < HEADER {
             return None;
@@ -36,12 +68,14 @@ impl Identity {
             len: u16::from_be_bytes([bytes[2], bytes[3]]),
             crc: u32::from_be_bytes(bytes[4..8].try_into().ok()?),
         };
-        if !(27..=MAX_TRANSPORT).contains(&(id.len as usize)) {
+        if !(MIN_TRANSPORT..=MAX_TRANSPORT).contains(&(id.len as usize)) {
             return None;
         }
         Some((id, bytes[1], &bytes[HEADER..]))
     }
 
+    /// The eight-byte header naming fragment `index` of this PDU. A progress
+    /// reply is this header alone, naming the next index the receiver wants.
     pub fn header(self, index: u8) -> Vec<u8> {
         let mut out = vec![self.seq, index];
         out.extend_from_slice(&self.len.to_be_bytes());
@@ -49,25 +83,37 @@ impl Identity {
         out
     }
 
+    /// Number of fragments the PDU takes.
     pub fn count(self) -> usize {
         (self.len as usize).div_ceil(CHUNK)
     }
+
+    /// Data bytes fragment `index` carries, or `None` past the last fragment.
     pub fn expected(self, index: u8) -> Option<usize> {
         let start = index as usize * CHUNK;
         (start < self.len as usize).then(|| (self.len as usize - start).min(CHUNK))
     }
 }
 
-pub(crate) struct Tx {
+/// The sender's state for one fragment exchange.
+#[derive(Debug)]
+pub struct Tx {
+    /// Identity of the PDU being sent.
     pub id: Identity,
+    /// The whole transport PDU.
     pub data: Vec<u8>,
+    /// Index of the fragment being sent.
     pub index: u8,
+    /// When the current fragment's reply window ends.
     pub deadline: std::time::Instant,
+    /// Whether the current fragment has been keyed and awaits its reply.
     pub keyed: bool,
+    /// Consecutive unanswered windows for the current fragment.
     pub failed_exchanges: u8,
 }
 
 impl Tx {
+    /// The `FloorFragment` payload for the current index: header plus data.
     pub fn frame_payload(&self) -> Vec<u8> {
         let start = self.index as usize * CHUNK;
         let mut out = self.id.header(self.index);
@@ -76,24 +122,33 @@ impl Tx {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Rx {
+/// The receiver's reassembly state: at most one PDU, built in index order.
+#[derive(Debug, Default)]
+pub struct Rx {
     id: Option<Identity>,
     prefix: Vec<u8>,
 }
 
-pub(crate) enum Receive {
+/// What the receiver does with one fragment.
+#[derive(Debug)]
+pub enum Receive {
+    /// Drop the fragment silently.
     Ignore,
+    /// Reply with a progress header naming this next index (0 restarts).
     Progress(u8),
+    /// The PDU is whole and passed its CRC: deliver it and send the ACK.
     Complete(TransportPdu),
 }
 
 impl Rx {
+    /// Forget any partial PDU.
     pub fn reset(&mut self) {
         self.id = None;
         self.prefix.clear();
     }
 
+    /// Accept fragment `index` of `id` carrying `bytes`, when the receiver
+    /// expects reliable sequence `expected_seq` next.
     pub fn push(&mut self, id: Identity, index: u8, bytes: &[u8], expected_seq: u8) -> Receive {
         if id.seq != expected_seq || id.expected(index) != Some(bytes.len()) {
             return Receive::Ignore;
@@ -139,6 +194,7 @@ impl Rx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn cop222_fragment_bounds_and_integrity() {
         assert!(Identity::new(&[0; 26], 0).is_none());

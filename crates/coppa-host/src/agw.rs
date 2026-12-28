@@ -1,5 +1,6 @@
 //! Connectionless AGWPE adapter for the KISS TNC (AFSK 1200 or G3RUH 9600).
 //! Frames exclude FCS.
+use crate::web_guard::WebGuard;
 use crate::HostError;
 use std::{
     collections::HashSet,
@@ -319,7 +320,10 @@ async fn client(
     pending: Arc<AtomicUsize>,
     info: AgwPortInfo,
 ) {
-    let (mut reader, mut writer) = stream.into_split();
+    let peer = stream.peer_addr().ok();
+    let (reader, mut writer) = stream.into_split();
+    // COP-269: a connection that starts like a web request is refused.
+    let mut reader = WebGuard::new(reader, "AGWPE", peer);
     let (out, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
     let writing = async move {
         while let Some(record) = outgoing.recv().await {
@@ -432,6 +436,51 @@ mod tests {
         assert!(ui(&v, &[1, 0]).is_none());
         v[8] = b'!';
         assert!(ui(&v, &[0]).is_none());
+    }
+    #[tokio::test]
+    async fn web_post_is_refused() {
+        async fn assert_closes(c: &mut TcpStream) {
+            let mut buf = [0u8; 64];
+            match tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .expect("the refused AGWPE connection must close")
+            {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected the connection to close, got {other:?}"),
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = AgwServer::new(0);
+        let mut tx = server.take_tx_receiver().unwrap();
+        let task = tokio::spawn(async move { server.run_with_listener(listener).await.unwrap() });
+
+        // Fewer bytes than one 36-byte AGWPE header: only the web check can
+        // close this connection, not the body-length limit.
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"POST / HTTP/1.1\r\n").await.unwrap();
+        assert_closes(&mut c).await;
+
+        // A whole browser request whose body is a valid transmit request.
+        let body = packet(b'M', b"N0CALL", b"APRS", 240, b"web page");
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&body);
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&request).await.unwrap();
+        assert_closes(&mut c).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), tx.recv())
+                .await
+                .is_err(),
+            "a refused request queued a frame for transmission"
+        );
+        task.abort();
     }
     #[tokio::test]
     async fn tcp_fragmentation_receive_and_replies() {

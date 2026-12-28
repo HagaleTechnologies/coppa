@@ -8,13 +8,16 @@ sources:
   - crates/coppa-ffi/src/lib.rs
   - crates/coppa-ffi/cbindgen.toml
   - crates/coppa-engine/src/link.rs
+  - crates/coppa-engine/src/engine.rs
   - bindings/python/coppa/_ffi.py
+  - tools/ffi/install.sh
 verified:
-  commit: 2526b50
-  date: 2026-11-03
+  commit: 4fa0d320f6dc9c9c8db454437fcb698407a7bdc7
+  date: 2026-12-25
 links:
   - overview
   - coppa-engine
+  - mobile-libraries
 ---
 COP-139 added readable FFI errors (`coppa_last_error`), an ABI version
 (`coppa_abi_version`), the `coppa_link_*` connected-link API over
@@ -25,11 +28,23 @@ and [bindings/python/README.md](../../bindings/python/README.md); the design is
 [the C ABI decision](../../docs/DECISIONS/2026-11-03-c-abi-versioning.md); the gaps
 are in [LIMITATIONS](../../docs/LIMITATIONS.md). These are the traps.
 
-## A SONAME breaks `-L target/... -lcoppa_ffi` runs
+## The SONAME comes from `tools/ffi/install.sh`, not from cargo
 
 With `-Wl,-soname,libcoppa_ffi.so.1` the linked program asks the loader for
-`libcoppa_ffi.so.1`, which cargo never writes, so the tutorial and the CI smoke
-step fail at start. Leave the SONAME to packaging.
+`libcoppa_ffi.so.1`, which cargo never writes, so a SONAME in `build.rs` makes
+the tutorial and the CI smoke step fail at start. The in-tree library in
+`target/` therefore has no SONAME. `tools/ffi/install.sh` (COP-277) passes the
+flag at install time, builds into `target/ffi-install` and refuses the
+repository's `target/`, so the in-tree library never gets one. Building with
+the flag into `target/debug` or `target/release` by hand brings the trap back
+until the next plain build.
+
+In an installed prefix both `libcoppa_ffi.so` and `libcoppa_ffi.a` sit in one
+directory, and `-lcoppa_ffi` always takes the shared library, even with
+`pkg-config --static`. A static link names the archive with
+`-l:libcoppa_ffi.a`; the
+[embedding guide](../../docs/tutorials/embedding.md#use-the-c-library-from-c-or-c)
+shows the command.
 
 ## `struct_size` on `coppa_config_t` is a semver major
 
@@ -38,6 +53,25 @@ Adding a field to the public `CoppaConfig` fails `cargo-semver-checks`
 structs start with `uint32_t struct_size` instead; `coppa_config_t` waits for
 the next ABI major.
 
+## An ABI minor bump touches more than the constant
+
+COP-308 (1.1 to 1.2) and COP-309 (1.2 to 1.3) each changed all of these:
+
+- `COPPA_ABI_VERSION_MINOR` in `crates/coppa-ffi/src/lib.rs` and its four test
+  pins (two in `test_abi_version_matches_constants`, the `#define` line in
+  `test_checked_in_header_declares_version_accessors` and
+  `test_checked_in_header_documents_abi_and_threads`).
+- `crates/coppa-ffi/cbindgen.toml`: a rename per new struct and the preamble
+  line naming the calls that need the minor; then regenerate `coppa.h`.
+- `REQUIRED_ABI` and `ABI_VERSION_MINOR` in `bindings/python/coppa/_ffi.py`, their
+  two pins in `bindings/python/tests/test_link.py`, and the README's ABI rule.
+  Bump `REQUIRED_ABI` with the new `_DECLS` entry: `_open` resolves every name
+  after `check_abi`, so an older library otherwise fails with `AttributeError`.
+- The `for src in` list in `.github/workflows/ci.yml`; CI builds no other C file.
+
+`tools/ffi/install.sh` reads the minor from `coppa.h`. Python's `test_header_constants.py`
+and the [Kotlin constant test](mobile-libraries.md#mobile-header-checks) check their bindings against the header.
+
 ## `build.rs` can leave a stale header
 
 `build.rs` prints `cbindgen: skipping header generation (parse error)` and keeps
@@ -45,18 +79,42 @@ the old `coppa.h` when cbindgen cannot parse `lib.rs`. After an FFI change,
 check that `coppa.h` actually changed; CI's `git diff --exit-code` step catches
 a stale header only if the build regenerated it.
 
-## Link tests are about 11 times slower in debug
+## Link tests are slower under `cargo test`
 
-The streaming receiver runs on every block, silence included. A 5-frame
-exchange took 0.52 s in release and 5.81 s in debug. Keep link payloads small,
-one exchange per test, and shorten timers through `LinkConfig`.
+The streaming receiver runs on every block, silence included. Before COP-272,
+the 39 link unit tests took 3.97 s in release and 26.49 s under `cargo test`,
+where `coppa-engine` builds at opt-level 2. Keep link payloads small, one
+exchange per test, and shorten timers through `LinkConfig`. The 30 s restart
+guard and the 180 s and 375 s idle bounds are constants, not `LinkConfig`
+fields, so tests of them run the real times in virtual time.
+
+## A restarted caller gets back in only after 30 s, and only to a listener
+
+Since COP-272 a link answers its connected peer's new CONNECT_REQ only when it
+is listening and the request arrives 30 s or more after the old session was
+established. It then reports `Disconnected { Remote }` before the new
+`Connected`. An earlier request is ignored as a late copy, so a caller that
+restarts at once can end with `HandshakeFailed` and must dial again. A link
+with listening off (`set_listening(false)`, `coppa_link_listen(link, false)`,
+`Link.listen(False)`) ignores every restart. Destroying a link
+(`coppa_link_destroy`, `Link.close`) keys nothing, so the peer learns of it
+only from the redial or from the idle rule, 180 s after it last heard this
+station. `link_loopback restart` and
+`test_in_process_pair_recovers_from_a_restarted_caller` wait 35 s for that
+reason. The rule is
+[ADR-015](../../docs/adr/015-cop271-session-restart-and-idle-liveness.md)'s,
+and the residuals are in [LIMITATIONS](../../docs/LIMITATIONS.md).
 
 ## Both ends must share a profile
 
-`CoppaCore` compresses whenever the profile turns compression on
-(`HF_STANDARD` does, the default config does not), and a receiver with
-compression off cannot parse a compressed frame. Two links with different
-profiles connect to nothing.
+`CoppaCore` compresses when the profile turns compression on (`HF_STANDARD`
+does, the default config does not). Since COP-274 it sends a frame raw when
+the envelope would not shrink it, so the CONNECT handshake goes raw and two
+links on different profiles can connect. The compression-off end then gets
+envelope bytes (first byte `0xFE`) as data, with no error, starting with the
+first frame the envelope shrinks. Give both ends the same profile. The rule
+is SPEC §15.5, the gap is in [LIMITATIONS](../../docs/LIMITATIONS.md), and
+COP-300 tracks the fix.
 
 ## C examples avoid designated initializers
 

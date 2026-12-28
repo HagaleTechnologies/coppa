@@ -203,6 +203,177 @@ the 3 kHz reference with every level pinned to the `hf_standard` profile, is lis
 comment on `bracket` in [crates/coppa-bench/src/runner.rs](../../crates/coppa-bench/src/runner.rs).
 The `waterfall_bracket_level_N` tests there check one SNR point below and one above each band.
 
+## Use the C library from C or C++
+
+The sections above are for Rust programs. C and C++ programs use `coppa-ffi`, coppa's C
+library. On Linux you can install it from a checkout or download a developer archive, and then
+build with pkg-config. iOS and Android apps use the release's XCFramework and AAR (see
+[Use the library on iOS and Android](#use-the-library-on-ios-and-android)). macOS and Windows
+have no install path yet; see [docs/LIMITATIONS.md](../LIMITATIONS.md).
+
+### Install it from a checkout
+
+`tools/ffi/install.sh` builds the library in release mode and installs it under a prefix. It
+needs Linux, a Rust toolchain and `readelf` (from binutils):
+
+```bash
+tools/ffi/install.sh --prefix "$HOME/.local/coppa"
+```
+
+It prints what it installed:
+
+```text
+installed coppa 0.18.0 (C ABI 1.1) into /home/me/.local/coppa
+  include/coppa/coppa.h
+  lib/libcoppa_ffi.so.1.1
+  lib/libcoppa_ffi.so.1 -> libcoppa_ffi.so.1.1
+  lib/libcoppa_ffi.so -> libcoppa_ffi.so.1
+  lib/libcoppa_ffi.a
+  lib/pkgconfig/coppa.pc
+to use it: export PKG_CONFIG_PATH=/home/me/.local/coppa/lib/pkgconfig
+           export LD_LIBRARY_PATH=/home/me/.local/coppa/lib (or run ldconfig for a system prefix)
+```
+
+The build goes to `target/ffi-install`, not `target/release`, so the in-tree library that
+[Using the C FFI](getting-started.md#using-the-c-ffi) links stays as it was. To stage a
+package build, set `DESTDIR`. Files then land under `$DESTDIR` plus the prefix, and `coppa.pc`
+still names the prefix alone:
+
+```bash
+DESTDIR=/tmp/stage tools/ffi/install.sh --prefix /usr/local
+```
+
+`tools/ffi/install.sh --help` lists the other options.
+
+### Or download a developer archive
+
+Each release carries a `coppa-dev-<version>-<target>.tar.gz` archive for
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`.
+It holds the same tree as the install, plus both licences and the third-party notices. The
+libraries need glibc 2.31 or newer. Its `coppa.pc` starts with `prefix=${pcfiledir}/../..`, so
+pkg-config finds the files wherever you unpack the archive:
+
+```bash
+tar -xzf coppa-dev-0.18.0-aarch64-unknown-linux-gnu.tar.gz
+export PKG_CONFIG_PATH=$PWD/coppa-dev-0.18.0-aarch64-unknown-linux-gnu/lib/pkgconfig
+pkg-config --cflags --libs coppa
+```
+
+### Build and run a program
+
+This builds the link example, `crates/coppa-ffi/examples/c/link_loopback.c`, against the
+installed library:
+
+```bash
+export PKG_CONFIG_PATH=$HOME/.local/coppa/lib/pkgconfig
+pkg-config --modversion coppa
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror link_loopback.c $(pkg-config --cflags --libs coppa) -o link_loopback
+LD_LIBRARY_PATH=$HOME/.local/coppa/lib ./link_loopback
+```
+
+`pkg-config --modversion coppa` prints the crate version, `0.18.0`. The program prints:
+
+```text
+N0AAA connected to N0BBB
+N0BBB connected to N0AAA
+N0BBB received 23 bytes: hello over a coppa link
+N0AAA disconnected (local)
+N0BBB disconnected (remote)
+```
+
+`LD_LIBRARY_PATH` is needed because the prefix is not on the loader's search path. For a
+system prefix such as `/usr/local`, run `sudo ldconfig` once instead. The `Cflags` name both
+`include` and `include/coppa`, so `#include "coppa.h"` and `#include <coppa/coppa.h>` both
+work:
+
+```c
+#include <coppa/coppa.h>
+```
+
+C++ programs use the same flags with `c++`, for example `c++ -std=c++17`.
+
+### Link it statically
+
+With both libraries in one directory, the linker always takes `libcoppa_ffi.so` for
+`-lcoppa_ffi`, even with `pkg-config --static`. So name the archive with `-l:libcoppa_ffi.a`
+and take the rest from pkg-config:
+
+```bash
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror link_loopback.c $(pkg-config --cflags coppa) \
+    $(pkg-config --static --libs coppa | sed 's/-lcoppa_ffi/-l:libcoppa_ffi.a/') -o link_loopback_static
+./link_loopback_static
+```
+
+`--static` adds the `Libs.private` line: the system libraries the Rust standard library needs,
+`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc` on Linux today. The program then needs no
+`libcoppa_ffi` at run time and no `LD_LIBRARY_PATH`, but it still links the C library
+dynamically. A fully static program (`cc -static`) fails with `cannot find -lgcc_s`. Drop that
+flag from the pkg-config output for it.
+
+### The SONAME follows the C ABI major
+
+The shared library's SONAME is `libcoppa_ffi.so.1`, where 1 is `COPPA_ABI_VERSION_MAJOR` in
+`coppa.h`. A program built against it keeps running when a release adds to the ABI and bumps
+only the minor version. A new ABI major gives a new SONAME, so an old program fails at start
+instead of calling functions whose layout changed. `coppa_abi_version()` returns the ABI the
+loaded library implements. See
+[docs/DECISIONS/2026-11-03-c-abi-versioning.md](../DECISIONS/2026-11-03-c-abi-versioning.md).
+
+## Use the library on iOS and Android
+
+Each release carries the C library for phone apps, built in CI from the tag:
+
+- `coppa-ffi-<version>-ios.xcframework.zip` holds `CoppaFFI.xcframework`, with static
+  libraries for arm64 devices and the arm64 simulator (iOS 15.0 or later), `coppa.h` and a
+  module map for the module `CoppaFFI`.
+- `coppa-ffi-<version>-android.aar` holds `jni/arm64-v8a/libcoppa_ffi.so` and
+  `jni/x86_64/libcoppa_ffi.so` (API 24 or later, 16 KB page aligned) and no Java classes.
+
+On iOS, add the XCFramework to a Swift package as a binary target, using the checksum
+`SHA256SUMS` lists for the zip:
+
+```swift
+.binaryTarget(
+    name: "CoppaFFI",
+    url: "https://github.com/HagaleTechnologies/coppa/releases/download/v<version>/coppa-ffi-<version>-ios.xcframework.zip",
+    checksum: "<sha256 of the zip>"
+),
+```
+
+In an Xcode app project without SwiftPM, drag `CoppaFFI.xcframework` into the target's
+"Frameworks, Libraries, and Embedded Content" and set it to "Do Not Embed" (it is a static
+library). Either way, `import CoppaFFI` gives Swift every function in `coppa.h`. The static
+libraries need only `-lSystem -lc -lm`, which every iOS app links.
+
+On Android, add the AAR to an app module and limit the APK to the two ABIs it carries:
+
+```kotlin
+android {
+    defaultConfig {
+        minSdk = 24
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+}
+dependencies {
+    implementation(files("libs/coppa-ffi-<version>-android.aar"))
+}
+```
+
+Call the library through JNI or JNA (`Native.register("coppa_ffi")`). The AAR does not bundle
+a binding.
+
+Keep coppa off the audio thread. `coppa_link_process` can take several milliseconds per call
+(up to 12.5 ms measured on a desktop CPU), which is too close to a 20 ms audio callback on a
+phone. Let the audio callback only copy samples into and out of ring buffers, and call
+`coppa_link_process` from one worker thread. Pass the worker's audio clock (blocks processed
+times the block length) as `now_ms` to `coppa_link_process`, `coppa_link_connect` and
+`coppa_link_disconnect`, so the times one link sees never decrease. The library runs at
+48 kHz only: `coppa_engine_new_with` rejects any other `sample_rate`.
+
+The Kotlin sample in [`bindings/kotlin-sample`](../../bindings/kotlin-sample/README.md) does
+all of this: a JNA binding, `ModemPump` between the audio callback and the link, and a bench
+that runs a 2 KB transfer with 20 ms callbacks and records each callback's cost.
+
 ## What the library does not do
 
 - **No sessions or ARQ.** The library sends and receives single frames. It does not connect to
@@ -212,7 +383,7 @@ The `waterfall_bracket_level_N` tests there check one SNR point below and one ab
   and [docs/PAT.md](../PAT.md) for Pat/Winlink.
 - **No audio or radio I/O.** You capture and play the samples. `coppa-audio` (CPAL, WAV) and
   `coppa-radio` (rigctld CAT, serial and GPIO PTT) are what the CLI and daemon use.
-- **No C API here.** C, C++ and other languages use `coppa-ffi`. See
-  [Using the C FFI](getting-started.md#using-the-c-ffi) in the getting-started tutorial.
+- **No C API in these crates.** C, C++ and other languages use `coppa-ffi`. See
+  [Use the C library from C or C++](#use-the-c-library-from-c-or-c) above.
 
 Known gaps in the modem itself are listed in [docs/LIMITATIONS.md](../LIMITATIONS.md).

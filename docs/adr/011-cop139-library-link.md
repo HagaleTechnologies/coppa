@@ -48,14 +48,79 @@ frames, over a 960-sample-per-20-ms lockstep cable.
    ends with `HandshakeFailed`. Until the first ACK the initiator sends its
    cached CONNECT_CFM before each data retransmission. coppad as responder
    re-ACKs a repeat REQ while `Accepting` and ignores a repeat CFM.
+
+   **COP-272 update (2026-12-25):** the initiator also replays its cached
+   CONNECT_CFM on a timer. While it has heard nothing from the answerer since
+   the CONNECT_ACK, has nothing in flight and has nothing queued, it re-sends
+   the CFM at its CONNECT_REQ retry interval, up to
+   `session::MAX_CFM_RETRIES` (3) copies. A data, ACK, keepalive or floor
+   fragment frame from the answerer stops it. A lost CFM with nothing to send
+   therefore no longer leaves the answerer to time out its handshake after
+   30 s. `Session::maybe_retry_cfm` was not used: it waits 2 x RTO, which is
+   40 s on a floor-negotiated session (RTO floor 20 s), after the listener's
+   30 s handshake timeout. An answerer that re-sends its ACK while
+   `Accepting` was rejected too: it only helps two `Link`s. The initiator's
+   replay also helps a `Link` calling coppad, and coppad ignores a repeat CFM
+   once it is established.
 6. **Retry exhaustion ends the link (D10)** with `RetriesExhausted` and one
    best-effort DISCONNECT frame, as coppad's `fail_session_link` does. There is
    no fade hold.
 7. **Defaults match coppad (D11)**: turnaround 500 ms, `max_retransmit` 5,
    `initial_rto` 5 s, `connect_retries` 3, keepalive 30 s and session timeout
    120 s, all in `LinkConfig`. The C config exposes `turnaround_ms`.
+
+   **COP-272 update (2026-12-25):** no default changed and `LinkConfig`
+   gained no field. Its fields are public and it is not `#[non_exhaustive]`,
+   so a new field is a semver break and the C config could not carry it
+   without an ABI addition. `session_timeout` keeps its role: the link's own
+   keepalives refresh it, so it ends an established link only when they are
+   slower than it, and it caps a floor session's keepalive interval at a
+   third of its value. The idle rule uses fixed bounds instead: 180 s with no
+   frame from the peer, and 375 s after the peer's last data frame. They
+   mirror coppad's `SESSION_FALLBACK_NO_EVIDENCE` and
+   `SESSION_PEER_HOLD_BOUND` (ADR-015). Raising `session_timeout` to 180 s
+   was rejected, because it would move a floor session's keepalive from 40 s
+   to 60 s. A bound of `max(180 s, 3 x keepalive_interval)` was rejected as a
+   rule coppad does not have; the `keepalive_interval` doc says to keep it at
+   60 s or less instead.
 8. **Python uses `ctypes` and the standard library only**, through the C API,
    with an ABI check at load (`docs/DECISIONS/2026-11-03-c-abi-versioning.md`).
+9. **An opt-in busy-channel wait for the call (COP-309, 2026-12-27).** The
+   link feeds the receive audio `process` already gets to one
+   `coppa_ml::BusyGate`, built at the engine sample rate, before decoding; the
+   gate survives across sessions. `Link::channel_busy()` (C
+   `coppa_link_channel_busy`, Python `Link.channel_busy`) returns its current
+   reading whether or not a wait is set. It starts clear, needs about 250 ms
+   of disagreeing audio to change, and keeps its last reading while the link
+   transmits or gets no receive samples.
+
+   `LinkConfig::busy_wait` (C `coppa_link_set_busy_wait`, Python
+   `busy_wait_ms`) is `Duration::ZERO` by default: the wait is off, and a
+   CONNECT_REQ keys at the first tick the turnaround allows, as before. A
+   positive bound, snapshotted at a successful `connect` and counted from the
+   dial time, holds the opening CONNECT_REQ and its retries while the gate
+   reads busy, and after a busy-to-clear reading until it has read clear for
+   the turnaround plus 500 ms; a fresh busy reading restarts that hold. Before
+   any busy reading a clear channel adds no delay. `channel_busy` can
+   therefore be clear while the hold still delays the call. If the bound
+   expires while the first request is still held, the call ends with one
+   `Disconnected { ChannelBusy }` and no TX; if a retry is held at the bound
+   after a request keyed, the reason is `HandshakeFailed`. While the first
+   request is held its handshake timeout is deferred, so it gets the usual
+   handshake time from key-up (the rule COP-248 set for coppad). Replies
+   (CONNECT_ACK, CFM, ACKs) never wait; nor do retransmits and keepalives
+   inside an established session. `Link::set_busy_wait` changes the bound for
+   the next successful `connect` only.
+
+   The wait is opt-in so existing embedders key exactly as before and an ABI
+   1.2 Python binding never sees a reason it cannot decode. ABI 1 freezes
+   `coppa_link_config_t` (decision 3 of
+   `docs/DECISIONS/2026-11-03-c-abi-versioning.md`), so C gets a setter at ABI
+   1.3 rather than a new config field; the Rust field is a source break for
+   struct literals, released as 0.21.0. The detector's limits (quiet
+   SSB-shaped audio can latch it busy; a steady broadband signal can read
+   clear while on the air) are in `docs/OPERATING.md` ("BUSY lines on the
+   command port"); tuning them is COP-135.
 
 ## Rejected alternatives
 
@@ -76,12 +141,34 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   codeword per frame (COP-69), no busy-channel wait, PTT, beacon or CW ID.
   `docs/LIMITATIONS.md` lists these, and that it has not run against a live
   coppad.
+- **COP-309 update (2026-12-27):** the link has an opt-in busy-channel wait
+  for its CONNECT request (decision 9). It still has no fade hold, PTT,
+  beacon or CW ID, and nothing inside an established session waits for a
+  clear channel.
+- **COP-273 update (2026-12-25):** the link now runs against coppad's event
+  loop in CI (`crates/coppa-daemon/tests/link_interop.rs`,
+  `event_loop::tests::link_interop`), and its frame builders are pinned to
+  the SPEC §21 vectors. `docs/testing/link-interop.md` lists what those tests
+  leave out.
 - Both ends must use the same profile, because a receiver with compression
   off cannot parse a compressed frame.
-- Link tests are about 11 times slower in debug than in release, so they keep
-  payloads at 24 to 100 bytes and shorten timers through `LinkConfig`. Two of
-  them (handshake failure and retry exhaustion) use `initial_rto = 4 s`,
-  because B's ACK lands about 3.3 s after the REQ starts and a 3 s REQ retry
-  would key over it. In the lost-data test the initiator sends 5 frames, not 4:
-  no ACK has arrived yet, so the cached CFM goes out before the data
-  retransmission.
+- Link tests are slower under `cargo test` than in release (before COP-272,
+  the 39 link unit tests took 3.97 s in release and 26.49 s under
+  `cargo test`), so they keep payloads at 24 to 100 bytes and shorten timers
+  through `LinkConfig`. Two of them (handshake failure and retry exhaustion)
+  use `initial_rto = 4 s`, because B's ACK lands about 3.3 s after the REQ
+  starts and a 3 s REQ retry would key over it. In the lost-data test the
+  initiator sends 5 frames, not 4: no ACK has arrived yet, so the cached CFM
+  goes out before the data retransmission.
+- **COP-272 update (2026-12-25):** the link follows ADR-015 decisions 1 to 6.
+  A listening link answers its connected peer's CONNECT_REQ 30 s or more after
+  establishment and ends the old session with `Disconnected { Remote }`, each
+  end keys its own keepalives, and an idle link ends with
+  `Disconnected { Timeout }` after 180 s with no frame from the peer (375 s
+  after the peer's last data). The timed CFM replay has a cost on a clean
+  connection: when neither side sends in the first 15 s, the caller keys up
+  to three extra CFM frames of 1.365 s each at level 1, once per connection.
+  When the listener sends first, it keys none. The restart guard and the idle
+  bounds are constants, not `LinkConfig` fields, so their tests run the real
+  30 s and 180 s in virtual time. Timed on a prototype, the new link tests
+  add about 35 s of CPU under `cargo test`, the longest about 9 s.

@@ -9,7 +9,7 @@ use coppa_protocol::compression::huffman::HuffmanCodec;
 use coppa_protocol::compression::lz4::{lz4_compress, lz4_decompress};
 use coppa_protocol::cp_negotiator::CpMode;
 use coppa_protocol::modem::floor::{FloorFrame, FloorStream};
-use coppa_protocol::modem::streaming::StreamingReceiver;
+use coppa_protocol::modem::streaming::{FailedFrame, StreamingReceiver};
 use coppa_protocol::modem::transceiver::{CoppaTransceiver, HarqPolicy, MAX_CODEWORDS};
 
 use std::sync::Arc;
@@ -20,6 +20,9 @@ use crate::profiles::Profile;
 /// Marker byte prepended to frames to indicate compression.
 /// On decode, if the first byte of the payload is this marker, the rest is
 /// Huffman+LZ4 compressed. Otherwise the payload is raw.
+/// On encode, a compressing engine sends the envelope only when it is
+/// strictly shorter than the payload, or when the payload itself starts with
+/// this marker (SPEC §15.5 sender rule, COP-274); otherwise it sends raw.
 const COMPRESSION_MARKER: u8 = 0xFE;
 
 /// Coppa wire-format version this engine transmits and decodes
@@ -85,10 +88,12 @@ pub struct StreamFrame {
     pub cfo_hz: f32,
     /// Sample index of the frame's preamble start, counted over the samples
     /// passed to [`CoppaCore::push_samples`] since the engine's streaming
-    /// receiver was last built. Construction, `reconfigure`, `set_speed_level`,
-    /// `set_ofdm_band` and `set_cp_profile` each build a fresh receiver and
-    /// restart the count at 0. A chunk that squelch drops never reaches the
-    /// receiver, so its samples are not counted.
+    /// receiver was last built. Construction, `reconfigure`, `set_ofdm_band`,
+    /// `set_cp_profile`, and a `set_speed_level` that rebuilds (see its doc) each
+    /// build a fresh receiver and restart the count at 0. A `set_speed_level`
+    /// keeps the receiver and its count only when it stays on the same OFDM
+    /// profile and both engine halves are resident. A chunk that squelch drops
+    /// never reaches the receiver, so its samples are not counted.
     pub frame_start: u64,
     /// Speed level (1-9) the transmitting station encoded this frame at, from the
     /// decoded protected header (`DecodedFrame::header.speed_level`). Added for
@@ -369,18 +374,43 @@ impl ReceiveHalf {
     pub fn push_floor_samples(&mut self, chunk: &[f32]) -> Vec<Vec<u8>> {
         self.floor_stream.push(chunk)
     }
+
+    /// COP-278: pass-through of [`StreamingReceiver::take_failed_frames`],
+    /// the frames whose header decoded and whose full decode failed since the
+    /// last call, oldest first. Independent of
+    /// [`CoppaCore::take_failed_headers`]' queue.
+    pub fn take_failed_frames(&mut self) -> Vec<FailedFrame> {
+        self.streaming.take_failed_frames()
+    }
+
+    /// COP-278: pass-through of [`StreamingReceiver::samples_pushed`], the
+    /// samples fed to this half's streaming receiver since it was built: the
+    /// end of the coordinate [`StreamFrame::frame_start`] and
+    /// [`FailedFrame::frame_start`] use. A chunk the squelch rejects is not
+    /// fed to the receiver and is not counted.
+    pub fn samples_pushed(&self) -> u64 {
+        self.streaming.samples_pushed()
+    }
 }
 
 /// The shared compression step of the `encode_bytes` family (COP-41):
-/// optionally Huffman+LZ4-compress `data` with the marker byte prepended,
-/// otherwise return `data` unchanged. Shared by the core's payload-length
-/// queries and by [`TransmitHalf`] (COP-258), so the two can never measure
-/// and send different bytes.
+/// with compression enabled, the Huffman+LZ4 envelope with the marker byte
+/// prepended when it is strictly shorter than `data` or `data` starts with
+/// the marker, otherwise `data` unchanged (SPEC §15.5 sender rule, COP-274).
+/// Shared by the core's payload-length queries and by [`TransmitHalf`]
+/// (COP-258), so the two can never measure and send different bytes.
 fn compress_payload(data: &[u8], compression_enabled: bool) -> Vec<u8> {
     if compression_enabled {
         let huffman = HuffmanCodec::new();
         let huffman_bytes = huffman.encode(data);
         let lz4_bytes = lz4_compress(&huffman_bytes);
+        // SPEC §15.5 sender rule (COP-274): send raw when the envelope is not
+        // shorter, so incompressible data costs no more than its own size. A
+        // payload starting with the marker must keep the envelope, or a
+        // compressing receiver would misread its raw bytes as compressed.
+        if data.first() != Some(&COMPRESSION_MARKER) && 1 + lz4_bytes.len() >= data.len() {
+            return data.to_vec();
+        }
         let mut out = Vec::with_capacity(1 + lz4_bytes.len());
         out.push(COMPRESSION_MARKER);
         out.extend_from_slice(&lz4_bytes);
@@ -454,37 +484,51 @@ impl CoppaCore {
 
     /// Build the engine from a config, selecting the appropriate OFDM profile.
     fn build(config: EngineConfig) -> Self {
+        let floor = Arc::new(FloorFrame::new());
+        let (ofdm_profile, transmit, receive) =
+            Self::build_halves(&config, &floor, FloorStream::default());
+        Self {
+            transmit: Some(transmit),
+            transmit_generation: 0,
+            ofdm_profile,
+            config,
+            receive: Some(receive),
+            receive_generation: 0,
+            harq_policy: HarqPolicy::default(),
+            floor,
+        }
+    }
+
+    /// Build the profile-dependent halves for `config` around an existing
+    /// floor codec and floor detector (COP-287). Both halves carry
+    /// generation 0; the caller stamps them. Split from [`Self::build`] so
+    /// [`Self::reconfigure`] reuses the core's floor codec and moves the old
+    /// floor detector in instead of building replacements it would drop.
+    fn build_halves(
+        config: &EngineConfig,
+        floor: &Arc<FloorFrame>,
+        floor_stream: FloorStream,
+    ) -> (CoppaProfile, TransmitHalf, ReceiveHalf) {
         let ofdm_profile =
             Self::select_ofdm_profile(config.speed_level, config.cp_mode, config.ofdm_band);
         let transceiver = CoppaTransceiver::new(ofdm_profile.clone(), WIRE_FORMAT_VERSION);
         let streaming = StreamingReceiver::new(ofdm_profile.clone(), WIRE_FORMAT_VERSION);
-        let floor = Arc::new(FloorFrame::new());
-        let floor_stream = FloorStream::default();
-        let receive = Some(ReceiveHalf {
+        let receive = ReceiveHalf {
             streaming,
             floor_stream,
             squelch_threshold_db: config.squelch_threshold_db,
             compression_enabled: config.compression_enabled,
             generation: 0,
-        });
-        let transmit = Some(TransmitHalf {
+        };
+        let transmit = TransmitHalf {
             transceiver,
             speed_level: config.speed_level,
             compression_enabled: config.compression_enabled,
             on_vhf: Self::resolves_to_vhf(config.speed_level, config.ofdm_band),
-            floor: Arc::clone(&floor),
+            floor: Arc::clone(floor),
             generation: 0,
-        });
-        Self {
-            transmit,
-            transmit_generation: 0,
-            ofdm_profile,
-            config,
-            receive,
-            receive_generation: 0,
-            harq_policy: HarqPolicy::default(),
-            floor,
-        }
+        };
+        (ofdm_profile, transmit, receive)
     }
 
     /// The engine's separately detected low-rate floor codec
@@ -612,8 +656,9 @@ impl CoppaCore {
     }
 
     /// The exact payload `encode_bytes` would hand the transceiver for
-    /// `data`: optionally Huffman+LZ4-compressed with the marker byte
-    /// prepended, otherwise `data` unchanged (COP-41 refactor out of
+    /// `data`: with compression enabled, the Huffman+LZ4 envelope with the
+    /// marker byte prepended when the SPEC §15.5 sender rule chooses it
+    /// (COP-274), otherwise `data` unchanged (COP-41 refactor out of
     /// `encode_bytes`, which calls this — the two can never measure and send
     /// different bytes). Reads only the engine-held config, so it works with
     /// the transmit half taken out.
@@ -626,7 +671,9 @@ impl CoppaCore {
     /// header or synthesizing samples. Callers use this to size writes that
     /// must fit a speed level's payload budget (COP-41): a chunk whose
     /// `encoded_payload_len` is at most `max_payload_for_level(level)` is
-    /// exactly a chunk `encode_bytes` will accept at that level.
+    /// exactly a chunk `encode_bytes` will accept at that level. It is never
+    /// more than `data.len()` unless `data` starts with `0xFE`, which keeps
+    /// the envelope (SPEC §15.5 sender rule, COP-274).
     pub fn encoded_payload_len(&self, data: &[u8]) -> usize {
         self.compress_payload(data).len()
     }
@@ -732,8 +779,9 @@ impl CoppaCore {
         self.compress_payload(data).len()
     }
 
-    /// COP-68: `encode_bytes`' exact pipeline (optional Huffman+LZ4
-    /// compression with the marker byte, `CoppaFrameType::Data`, `seq_num`/
+    /// COP-68: `encode_bytes`' exact pipeline (Huffman+LZ4 compression with
+    /// the marker byte when enabled and the SPEC §15.5 sender rule chooses
+    /// it, COP-274; `CoppaFrameType::Data`, `seq_num`/
     /// `fec_type` stamped exactly like every other session frame) at an
     /// explicit `level` (1-9), overriding `self.config.speed_level` for this
     /// one call.
@@ -801,6 +849,17 @@ impl CoppaCore {
         self.receive
             .as_mut()
             .map_or_else(Vec::new, |rx| rx.streaming.take_failed_headers())
+    }
+
+    /// COP-278: pass-through of [`StreamingReceiver::take_failed_frames`],
+    /// the frames whose header decoded and whose full decode failed since
+    /// the last call, oldest first. Empty while the receive half is taken out
+    /// (read [`ReceiveHalf::take_failed_frames`] then). A rebuild drops the
+    /// backlog.
+    pub fn take_failed_frames(&mut self) -> Vec<FailedFrame> {
+        self.receive
+            .as_mut()
+            .map_or_else(Vec::new, |rx| rx.streaming.take_failed_frames())
     }
 
     /// COP-168: pass-through of
@@ -1021,30 +1080,31 @@ impl CoppaCore {
     /// COP-258: installs a fresh transmit half stamped with a new
     /// generation, so a half a worker still holds is stale when returned
     /// (see [`Self::put_transmit`]). The shared floor codec carries over.
+    ///
+    /// COP-287: the new halves are built around the core's existing floor
+    /// codec, and the resident receive half's floor detector moves into the
+    /// new one (a fresh detector when the receive half is taken), so a
+    /// rebuild constructs no floor codec or detector it would drop.
     pub fn reconfigure(&mut self, config: EngineConfig) {
         let policy = self.harq_policy;
-        let mut new = Self::build(config);
+        let floor_stream = self
+            .receive
+            .take()
+            .map_or_else(FloorStream::default, |previous| previous.floor_stream);
+        // COP-258: every half this core installs shares the core's one
+        // reusable floor codec, so `floor()` and the resident half stay a
+        // single instance across reconfigures, exactly as within one build.
+        let (ofdm_profile, mut transmit, mut receive) =
+            Self::build_halves(&config, &self.floor, floor_stream);
         self.transmit_generation = self.transmit_generation.wrapping_add(1);
-        if let Some(tx) = new.transmit.as_mut() {
-            tx.generation = self.transmit_generation;
-            // COP-258: every half this core installs shares the core's one
-            // reusable floor codec (the codec `build` constructed is dropped),
-            // so `floor()` and the resident half stay a single instance
-            // across reconfigures, exactly as they are within one build.
-            tx.floor = Arc::clone(&self.floor);
-        }
-        self.transmit = new.transmit;
-        self.ofdm_profile = new.ofdm_profile;
-        self.config = new.config;
+        transmit.generation = self.transmit_generation;
+        self.transmit = Some(transmit);
+        self.ofdm_profile = ofdm_profile;
+        self.config = config;
         self.receive_generation = self.receive_generation.wrapping_add(1);
-        if let Some(rx) = new.receive.as_mut() {
-            rx.generation = self.receive_generation;
-            rx.streaming.set_harq_policy(policy);
-            if let Some(previous) = self.receive.as_mut() {
-                std::mem::swap(&mut rx.floor_stream, &mut previous.floor_stream);
-            }
-        }
-        self.receive = new.receive;
+        receive.generation = self.receive_generation;
+        receive.streaming.set_harq_policy(policy);
+        self.receive = Some(receive);
     }
 
     /// Move the transmit state to a worker while retaining the receive
@@ -1054,7 +1114,8 @@ impl CoppaCore {
     /// [`EngineError::TransmitHalfUnavailable`]; configuration queries,
     /// streaming receive and the floor codec stay available. A second take
     /// returns `None`. A reconfigure installs a new half and makes the
-    /// taken one stale, so return it to the same core.
+    /// taken one stale, so return it to the same core. `set_speed_level`
+    /// also rebuilds while this half is out.
     pub fn take_transmit(&mut self) -> Option<TransmitHalf> {
         self.transmit.take()
     }
@@ -1076,7 +1137,8 @@ impl CoppaCore {
     /// read zero and `harq_evict` is a no-op; configuration calls such as
     /// [`Self::set_harq_policy`] keep recording engine-side and apply on
     /// restore. A reconfigure installs a new receive half and makes the
-    /// taken one stale.
+    /// taken one stale. `set_speed_level` also rebuilds while this half is
+    /// out.
     pub fn take_receive(&mut self) -> Option<ReceiveHalf> {
         self.receive.take()
     }
@@ -1095,10 +1157,22 @@ impl CoppaCore {
     /// Change this engine's configured speed level in place (Phase 4 Task 6,
     /// added for FFI v2's `coppa_engine_set_speed_level`).
     ///
-    /// This is not a cheap field mutation: it rebuilds the transceiver and
-    /// streaming receiver exactly like `reconfigure` does -- any samples already
-    /// buffered in the streaming receiver (not yet resolved into a completed
-    /// frame) are discarded as a result.
+    /// COP-287: when the new level selects the same OFDM profile as the current
+    /// one and both halves are resident, this only records the level. The
+    /// transmit half encodes at it from the next frame. Nothing is rebuilt or
+    /// allocated, and the streaming receiver keeps its buffered audio, its
+    /// `frame_start` count and its HARQ buffers. The receive path does not depend
+    /// on this station's level, because every frame carries its own level in its
+    /// protected header. On an engine whose band is `OfdmBand::Hf` or
+    /// `OfdmBand::Vhf`, every level change made with both halves resident takes
+    /// this path.
+    ///
+    /// Otherwise it rebuilds the transceiver and streaming receiver exactly like
+    /// `reconfigure`: when the level moves an `OfdmBand::LevelDerived` engine
+    /// between the HF and VHF profiles (between levels 4 and 5), or when a worker
+    /// holds either half (see `take_transmit` and `take_receive`). A rebuild
+    /// discards samples buffered in the streaming receiver, restarts the
+    /// `frame_start` count, and makes a taken half stale.
     ///
     /// The level does NOT change the OFDM band of an engine whose `ofdm_band` is
     /// `OfdmBand::Hf` or `OfdmBand::Vhf` -- which includes every engine built from
@@ -1127,7 +1201,20 @@ impl CoppaCore {
     /// truth for valid levels that this deliberately defers to rather than
     /// duplicating.
     pub fn set_speed_level(&mut self, level: u8) -> Result<(), EngineError> {
-        self.check_level(level, Self::resolves_to_vhf(level, self.config.ofdm_band))?;
+        let on_vhf = Self::resolves_to_vhf(level, self.config.ofdm_band);
+        self.check_level(level, on_vhf)?;
+        // COP-287: nothing `build` makes depends on the level, only on the
+        // profile. With the profile unchanged and both halves resident, record
+        // the level on the config and the transmit half and keep everything.
+        let profile = Self::select_ofdm_profile(level, self.config.cp_mode, self.config.ofdm_band);
+        if profile == self.ofdm_profile && self.receive.is_some() {
+            if let Some(tx) = self.transmit.as_mut() {
+                tx.speed_level = level;
+                tx.on_vhf = on_vhf;
+                self.config.speed_level = level;
+                return Ok(());
+            }
+        }
         let mut config = self.config.clone();
         config.speed_level = level;
         self.reconfigure(config);
@@ -1137,9 +1224,9 @@ impl CoppaCore {
     /// Rebind this engine's OFDM band in place (COP-21), keeping its speed level
     /// and negotiated CP mode.
     ///
-    /// Like `set_speed_level`, this rebuilds the transceiver and streaming
-    /// receiver (any samples buffered mid-frame in the streaming receiver are
-    /// discarded). The engine itself stays frequency-blind: a caller that holds
+    /// Like a cross-profile `set_speed_level`, this rebuilds the transceiver and
+    /// streaming receiver (any samples buffered mid-frame in the streaming
+    /// receiver are discarded). The engine itself stays frequency-blind: a caller that holds
     /// RF-frequency evidence (`coppad` does) decides when to call this, typically
     /// after `occupied_bandwidth_hz_at` shows a level would be wideband.
     ///
@@ -1200,8 +1287,9 @@ impl CoppaCore {
     /// Unlike `set_speed_level`, there's no invalid `CpMode` value to
     /// reject, so this is infallible.
     ///
-    /// Like `set_speed_level`, this rebuilds the transceiver and streaming
-    /// receiver (any samples buffered mid-frame in the streaming receiver
+    /// Like a cross-profile `set_speed_level`, this rebuilds the transceiver
+    /// and streaming receiver on every call, including a call with the
+    /// current mode (any samples buffered mid-frame in the streaming receiver
     /// are discarded).
     pub fn set_cp_profile(&mut self, mode: CpMode) {
         let mut config = self.config.clone();
@@ -1259,6 +1347,140 @@ mod tests {
         let frames = core.push_samples(&samples);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].payload.as_ref().unwrap(), b"new profile");
+    }
+
+    /// COP-278 fixture: a level-1, 39-byte frame behind 4,800 zero samples
+    /// with its last 70 percent zeroed (the header survives, the payload does
+    /// not), then 13,000 zeros.
+    fn damaged_frame_stream(core: &CoppaCore) -> Vec<f32> {
+        let payload: Vec<u8> = (0..39u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(1))
+            .collect();
+        let mut frame = core.encode_bytes_at_level(&payload, 1).unwrap();
+        let keep = frame.len() * 3 / 10;
+        frame[keep..].fill(0.0);
+        let mut stream = vec![0.0f32; 4_800];
+        stream.extend_from_slice(&frame);
+        stream.extend(std::iter::repeat_n(0.0f32, 13_000));
+        stream
+    }
+
+    /// COP-278 (AC16): a taken receive half reports its failed frames and
+    /// its sample count; the core reads nothing while the half is out, and
+    /// nothing after it returns, because the half was already drained.
+    #[test]
+    fn receive_half_hands_over_failed_frames_and_samples_pushed() {
+        let mut core = CoppaCore::new();
+        let stream = damaged_frame_stream(&core);
+        let mut half = core.take_receive().unwrap();
+        let mut frames = Vec::new();
+        for chunk in stream.chunks(960) {
+            frames.extend(half.push_samples(chunk));
+        }
+        assert!(frames.is_empty(), "the damaged frame must not decode");
+        assert_eq!(half.samples_pushed(), stream.len() as u64);
+        assert!(
+            core.take_failed_frames().is_empty(),
+            "empty while the half is taken out"
+        );
+        let failed = half.take_failed_frames();
+        assert_eq!(failed.len(), 1, "one failed frame: {failed:?}");
+        assert_eq!(failed[0].header.speed_level, 1);
+        assert_eq!(failed[0].header.payload_len, 39);
+        assert!(failed[0].snr_db.is_some_and(f32::is_finite));
+        assert!(failed[0].frame_start < half.samples_pushed());
+        core.put_receive(half);
+        assert!(
+            core.take_failed_frames().is_empty(),
+            "already drained from the half"
+        );
+
+        // Resident again, the core reports a new failure itself.
+        assert!(core.push_samples(&stream).is_empty());
+        let failed = core.take_failed_frames();
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(
+            failed[0].kind,
+            crate::FrameFailureKind::LdpcNotConverged | crate::FrameFailureKind::CrcMismatch
+        ));
+    }
+
+    /// COP-278 (AC16, Decision 3): `stream_pos - (samples_pushed -
+    /// frame_start)` places each frame on the caller's stream, exactly before
+    /// a receiver rebuild and within 48 samples (1 ms) after one, against a
+    /// reference core that decoded the whole stream without a rebuild.
+    #[test]
+    fn frame_offsets_map_onto_the_stream_across_a_rebuild() {
+        const TOLERANCE: u64 = 48;
+        let encoder = CoppaCore::new();
+        // Deterministic low-level noise (xorshift32, about -60 dBFS).
+        let mut state = 0x2545_F491u32;
+        let mut noise = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32 - 0.5) * 0.002
+        };
+        let levels = [2u8, 4, 1, 3];
+        let mut stream: Vec<f32> = Vec::new();
+        let mut frame_ends = Vec::new();
+        for (i, &level) in levels.iter().enumerate() {
+            stream.extend((0..20_000 + 1_000 * i).map(|_| noise()));
+            let payload = format!("COP-278 frame {i} at level {level}");
+            for s in encoder
+                .encode_bytes_at_level(payload.as_bytes(), level)
+                .unwrap()
+            {
+                stream.push(s + noise());
+            }
+            frame_ends.push(stream.len() as u64);
+        }
+        stream.extend((0..20_000).map(|_| noise()));
+        // Rebuild in the gap between the second and third frame.
+        let rebuild_at = frame_ends[1] + 10_000;
+
+        // Reference: one receiver, no rebuild, the same chunking.
+        let mut reference = CoppaCore::new();
+        let mut expected = Vec::new();
+        for chunk in stream.chunks(960) {
+            expected.extend(reference.push_samples(chunk));
+        }
+        assert_eq!(expected.len(), 4, "the reference decodes all four frames");
+
+        let mut core = CoppaCore::new();
+        let mut stream_pos = 0u64;
+        let mut rebuilt = false;
+        let mut mapped: Vec<(Vec<u8>, u64)> = Vec::new();
+        for chunk in stream.chunks(960) {
+            if !rebuilt && stream_pos >= rebuild_at {
+                // Both halves are resident here, so a level change inside
+                // one profile would keep the receiver. Rebuild directly.
+                core.reconfigure(core.config().clone());
+                rebuilt = true;
+            }
+            let mut half = core.take_receive().unwrap();
+            let frames = half.push_samples(chunk);
+            stream_pos += chunk.len() as u64;
+            for f in frames {
+                let offset = stream_pos - (half.samples_pushed() - f.frame_start);
+                mapped.push((f.payload.unwrap(), offset));
+            }
+            core.put_receive(half);
+        }
+        assert!(rebuilt);
+        assert_eq!(mapped.len(), 4, "all four frames decode across the rebuild");
+        for (i, (want, (payload, offset))) in expected.iter().zip(&mapped).enumerate() {
+            assert_eq!(want.payload.as_ref().unwrap(), payload, "frame {i} order");
+            let diff = offset.abs_diff(want.frame_start);
+            if i < 2 {
+                assert_eq!(diff, 0, "frame {i} before the rebuild maps exactly");
+            } else {
+                assert!(
+                    diff <= TOLERANCE,
+                    "frame {i} after the rebuild maps within {TOLERANCE} samples, off by {diff}"
+                );
+            }
+        }
     }
 
     /// COP-258 (AC5): every moved synchronous entry point produces the same
@@ -1449,6 +1671,221 @@ mod tests {
         assert_eq!(core.push_floor_samples(&after_change), [payload.to_vec()]);
     }
 
+    /// COP-287 test configs: a pinned band, everything else default.
+    fn hf(level: u8) -> EngineConfig {
+        EngineConfig {
+            speed_level: level,
+            ofdm_band: OfdmBand::Hf,
+            ..EngineConfig::default()
+        }
+    }
+
+    fn vhf(level: u8) -> EngineConfig {
+        EngineConfig {
+            speed_level: level,
+            ofdm_band: OfdmBand::Vhf,
+            ..EngineConfig::default()
+        }
+    }
+
+    /// The frame `core` encodes for `payload`, decoded by a fresh receiver on
+    /// the same band.
+    fn decoded_level(core: &CoppaCore, rx_config: EngineConfig, payload: &[u8]) -> u8 {
+        let mut rx = CoppaCore::with_config(rx_config);
+        let frames = rx.push_samples(&with_lead_and_trail(&core.encode_bytes(payload).unwrap()));
+        assert_eq!(frames.len(), 1, "one frame decodes");
+        assert_eq!(frames[0].payload.as_ref().unwrap(), payload);
+        frames[0].speed_level
+    }
+
+    /// COP-287 (AC1): on a pinned band a level change with both halves
+    /// resident builds nothing, and the next frame carries the new level.
+    #[test]
+    fn in_band_speed_level_change_keeps_both_halves() {
+        let mut core = CoppaCore::with_config(hf(4));
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        let profile = core.ofdm_profile.clone();
+        for level in [5u8, 8, 2] {
+            core.set_speed_level(level).unwrap();
+            assert_eq!(core.transmit_generation, tx_gen);
+            assert_eq!(core.receive_generation, rx_gen);
+            assert_eq!(core.ofdm_profile, profile);
+            assert_eq!(core.transmit.as_ref().unwrap().generation, tx_gen);
+            assert_eq!(core.receive.as_ref().unwrap().generation, rx_gen);
+            assert_eq!(core.speed_level(), level);
+            assert_eq!(core.transmit.as_ref().unwrap().speed_level, level);
+            assert_eq!(decoded_level(&core, hf(1), b"in-band level change"), level);
+        }
+
+        let mut core = CoppaCore::with_config(vhf(9));
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        let profile = core.ofdm_profile.clone();
+        core.set_speed_level(5).unwrap();
+        assert_eq!(core.transmit_generation, tx_gen);
+        assert_eq!(core.receive_generation, rx_gen);
+        assert_eq!(core.ofdm_profile, profile);
+        assert_eq!(core.speed_level(), 5);
+        assert_eq!(core.transmit.as_ref().unwrap().speed_level, 5);
+        assert_eq!(decoded_level(&core, vhf(1), b"vhf level change"), 5);
+    }
+
+    /// COP-287 (AC1): a level-derived engine changes in place while its
+    /// level stays on one side of 5, and rebuilds when it crosses.
+    #[test]
+    fn level_derived_change_within_hf_keeps_both_halves() {
+        let mut core = CoppaCore::new();
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        core.set_speed_level(3).unwrap();
+        assert_eq!(
+            (core.transmit_generation, core.receive_generation),
+            (tx_gen, rx_gen)
+        );
+        assert_eq!(core.transmit.as_ref().unwrap().speed_level, 3);
+        core.set_speed_level(6).unwrap();
+        assert_ne!(core.transmit_generation, tx_gen, "HF to VHF rebuilds");
+        assert_ne!(core.receive_generation, rx_gen, "HF to VHF rebuilds");
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        core.set_speed_level(8).unwrap();
+        assert_eq!(
+            (core.transmit_generation, core.receive_generation),
+            (tx_gen, rx_gen)
+        );
+        assert_eq!(core.speed_level(), 8);
+        assert_eq!(core.transmit.as_ref().unwrap().speed_level, 8);
+    }
+
+    /// COP-287 (AC5): a frame whose first half arrived before an in-place
+    /// level change still decodes after it. Before COP-287 the change
+    /// rebuilt the receiver and the frame was lost.
+    #[test]
+    fn in_band_speed_level_change_keeps_a_frame_mid_decode() {
+        let tx = CoppaCore::with_config(hf(2));
+        let mut stream = vec![0.0f32; 4800];
+        stream.extend(tx.encode_bytes(b"mid-decode frame").unwrap());
+        stream.extend(std::iter::repeat_n(0.0f32, 20_000));
+        let mid = 4800 + (stream.len() - 24_800) / 2;
+
+        let mut rx = CoppaCore::with_config(hf(4));
+        let mut frames = Vec::new();
+        for c in stream[..mid].chunks(960) {
+            frames.extend(rx.push_samples(c));
+        }
+        assert!(frames.is_empty(), "the frame is not complete yet");
+        rx.set_speed_level(6).unwrap();
+        for c in stream[mid..].chunks(960) {
+            frames.extend(rx.push_samples(c));
+        }
+        assert_eq!(frames.len(), 1, "the split frame decodes once");
+        assert_eq!(frames[0].payload.as_ref().unwrap(), b"mid-decode frame");
+        assert_eq!(frames[0].speed_level, 2);
+    }
+
+    /// COP-287 (AC6): with the transmit half out, a level change rebuilds;
+    /// the stale half is dropped on return and the next frame carries the
+    /// new level.
+    #[test]
+    fn speed_level_change_with_a_taken_transmit_half_rebuilds() {
+        let mut core = CoppaCore::new();
+        let tx_gen = core.transmit_generation;
+        let stale = core.take_transmit().unwrap();
+        core.set_speed_level(3).unwrap();
+        assert_ne!(core.transmit_generation, tx_gen);
+        assert_eq!(
+            core.transmit.as_ref().unwrap().generation,
+            core.transmit_generation,
+            "a new half is installed"
+        );
+        core.put_transmit(stale);
+        assert_eq!(
+            core.transmit.as_ref().unwrap().generation,
+            core.transmit_generation,
+            "the stale return is dropped"
+        );
+        assert_eq!(
+            decoded_level(&core, EngineConfig::default(), b"after a stale return"),
+            3
+        );
+    }
+
+    /// COP-287 (AC6): with the receive half out, a level change rebuilds and
+    /// the stale receive half is dropped on return.
+    #[test]
+    fn speed_level_change_with_a_taken_receive_half_rebuilds() {
+        let mut core = CoppaCore::new();
+        let rx_gen = core.receive_generation;
+        let stale = core.take_receive().unwrap();
+        core.set_speed_level(3).unwrap();
+        assert_ne!(core.receive_generation, rx_gen);
+        assert_eq!(
+            core.receive.as_ref().unwrap().generation,
+            core.receive_generation,
+            "a new receive half is installed"
+        );
+        core.put_receive(stale);
+        assert_eq!(
+            core.receive.as_ref().unwrap().generation,
+            core.receive_generation,
+            "the stale return is dropped"
+        );
+    }
+
+    /// COP-287 (AC7): a level change that changes the profile still rebuilds
+    /// onto it.
+    #[test]
+    fn cross_profile_speed_level_change_rebuilds() {
+        let mut core = CoppaCore::new();
+        core.set_speed_level(4).unwrap();
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        core.set_speed_level(5).unwrap();
+        assert_eq!(core.occupied_bandwidth_hz(), 5600);
+        assert!(core.on_vhf_profile());
+        assert_ne!(core.transmit_generation, tx_gen);
+        assert_ne!(core.receive_generation, rx_gen);
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        core.set_speed_level(4).unwrap();
+        assert_eq!(core.occupied_bandwidth_hz(), 2400);
+        assert!(!core.on_vhf_profile());
+        assert_ne!(core.transmit_generation, tx_gen);
+        assert_ne!(core.receive_generation, rx_gen);
+    }
+
+    /// COP-287 (AC7): `set_cp_profile` rebuilds on every call, including a
+    /// call with the current mode (coppad's tests use that as a reset).
+    #[test]
+    fn set_cp_profile_always_rebuilds() {
+        let mut core = CoppaCore::new();
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        core.set_cp_profile(core.cp_mode());
+        assert_ne!(core.transmit_generation, tx_gen);
+        assert_ne!(core.receive_generation, rx_gen);
+        let (tx_gen, rx_gen) = (core.transmit_generation, core.receive_generation);
+        core.set_cp_profile(CpMode::ShortCp);
+        assert_ne!(core.transmit_generation, tx_gen);
+        assert_ne!(core.receive_generation, rx_gen);
+    }
+
+    /// COP-287 (AC7): the floor detector keeps its history across a real
+    /// rebuild, so the floor-stream move inside `reconfigure` stays covered
+    /// when both halves are resident.
+    #[test]
+    fn floor_frame_survives_reconfigure() {
+        use coppa_codec::floor::SAMPLE_RATE;
+
+        let mut core = CoppaCore::new();
+        let payload = b"floor probe";
+        let frame = core.floor().encode(payload).unwrap();
+        let midpoint = frame.len() / 2;
+        let mut after_change = frame[midpoint..].to_vec();
+        // The floor detector tries a decode once per second of input.
+        after_change.resize(after_change.len() + SAMPLE_RATE, 0.0);
+
+        assert!(core.push_floor_samples(&frame[..midpoint]).is_empty());
+        let rx_gen = core.receive_generation;
+        core.set_cp_profile(CpMode::ShortCp);
+        assert_ne!(core.receive_generation, rx_gen, "the receiver rebuilt");
+        assert_eq!(core.push_floor_samples(&after_change), [payload.to_vec()]);
+    }
+
     #[test]
     fn engine_receive_calls_are_inert_while_the_half_is_taken() {
         let mut core = CoppaCore::new();
@@ -1558,10 +1995,12 @@ mod tests {
     }
 
     #[test]
-    fn uncompressed_encode_fits_where_the_compressed_path_does_not() {
+    fn uncompressed_encode_and_the_compressed_path_agree_on_incompressible_bytes() {
         let core = CoppaCore::from_profile(&crate::profiles::HF_STANDARD);
         let payload = datagram_test_payload();
-        assert!(core.encoded_payload_len(&payload) > 585);
+        // COP-274: the incompressible Datagram payload no longer grows on the
+        // compressing path; the sender rule sends it raw.
+        assert_eq!(core.encoded_payload_len(&payload), payload.len());
         assert!(core.encode_uncompressed_with_codewords(&payload, 5).is_ok());
     }
 
@@ -1604,7 +2043,13 @@ mod tests {
             compression_enabled: true,
             ..Default::default()
         });
-        let payload = compressed.compress_payload(b"CQ CQ DE W5AU");
+        // COP-274: long enough that the envelope is shorter than the text,
+        // so the sender rule keeps it.
+        let payload = compressed.compress_payload(b"CQ CQ CQ DE W5AU W5AU W5AU K");
+        assert_eq!(
+            payload[0], COMPRESSION_MARKER,
+            "precondition: the envelope is shorter"
+        );
         assert!(plain.appears_compressed_with_wrong_profile(&payload));
         assert!(!compressed.appears_compressed_with_wrong_profile(&payload));
         for bytes in [
@@ -1629,6 +2074,107 @@ mod tests {
         let mut corrupted = payload;
         corrupted.push(0);
         assert!(!plain.appears_compressed_with_wrong_profile(&corrupted));
+    }
+
+    /// COP-274: seeded xorshift bytes. Seed 0x00c0_ffee_0274_0001 starts 0x53,
+    /// seed 3 starts 0xc1, so neither starts with the marker.
+    fn cop274_random(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// What every sender before COP-274 emitted: always the envelope.
+    fn cop274_envelope(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![COMPRESSION_MARKER];
+        out.extend(lz4_compress(&HuffmanCodec::new().encode(data)));
+        out
+    }
+
+    #[test]
+    fn cop274_incompressible_payload_goes_out_raw() {
+        let data = cop274_random(0x00c0_ffee_0274_0001, 4096);
+        assert_ne!(data[0], COMPRESSION_MARKER);
+        let wire = compress_payload(&data, true);
+        assert_eq!(wire, data);
+        assert_eq!(decompress_if_needed(wire, true).unwrap(), data);
+    }
+
+    #[test]
+    fn cop274_marker_first_payload_keeps_the_envelope() {
+        let mut data = cop274_random(0x00c0_ffee_0274_0002, 4096);
+        data[0] = COMPRESSION_MARKER;
+        let wire = compress_payload(&data, true);
+        assert_eq!(wire, cop274_envelope(&data));
+        assert!(wire.len() > data.len(), "random bytes do not compress");
+        assert_eq!(decompress_if_needed(wire, true).unwrap(), data);
+    }
+
+    #[test]
+    fn cop274_previous_release_rule_returns_a_raw_frame_unchanged() {
+        // The receive rule as of 6c317cb, copied so a later change to
+        // `decompress_if_needed` cannot weaken this test.
+        fn previous_release_receive(payload: Vec<u8>) -> Vec<u8> {
+            if payload.first() == Some(&0xFE) {
+                HuffmanCodec::new().decode(&lz4_decompress(&payload[1..]).unwrap())
+            } else {
+                payload
+            }
+        }
+        let data = cop274_random(3, 56);
+        let wire = compress_payload(&data, true);
+        assert_eq!(wire, data, "the new sender sends incompressible bytes raw");
+        assert_eq!(previous_release_receive(wire), data);
+    }
+
+    #[test]
+    fn cop274_sender_rule_matches_spec_15_6_vectors() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        for (input, expected) in [
+            (
+                &b"CQ CQ CQ DE W1AW K"[..],
+                "43512043512043512044452057314157204b",
+            ),
+            (
+                &b"CQ CQ CQ DE W1AW W1AW W1AW PSE K"[..],
+                "fe15000000f00605b3496692cd2568bf63de5fb1ef2fd8f798e68cc0",
+            ),
+            (&[0xFE][..], "fe030000003000fffe"),
+            (&[0x7F][..], "7f"),
+            (&[][..], ""),
+        ] {
+            assert_eq!(hex(&compress_payload(input, true)), expected, "{input:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// COP-274 (SPEC §15.5): up to a full session chunk plus headers.
+        #[test]
+        fn cop274_sender_rule_round_trips_any_bytes(
+            data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=4117),
+            marker_first in proptest::prelude::any::<bool>(),
+        ) {
+            let mut data = data;
+            if marker_first && !data.is_empty() {
+                data[0] = COMPRESSION_MARKER;
+            }
+            let wire = compress_payload(&data, true);
+            let envelope = cop274_envelope(&data);
+            if data.first() == Some(&COMPRESSION_MARKER) || envelope.len() < data.len() {
+                proptest::prop_assert_eq!(&wire, &envelope);
+            } else {
+                proptest::prop_assert_eq!(&wire, &data);
+            }
+            proptest::prop_assert_eq!(decompress_if_needed(wire, true).unwrap(), data);
+        }
     }
 
     #[test]
@@ -1851,6 +2397,51 @@ mod tests {
             frames2[0].payload.as_ref().expect("payload2 decompresses"),
             &payload2
         );
+    }
+
+    /// COP-294 scenario 1: one long-lived streaming receiver on a VHF
+    /// engine returns every clean frame, pass after pass. Before COP-294 the
+    /// sync detector's real-part CFO hypothesis score depended on the
+    /// receiver's absolute sample count, so about half of the passes confirmed
+    /// the preamble at a +/-94 Hz comb alias and dropped the frame.
+    #[test]
+    fn vhf_stream_returns_every_clean_frame_across_100_passes() {
+        let mut core = CoppaCore::with_config(EngineConfig {
+            speed_level: 9,
+            ofdm_band: OfdmBand::Vhf,
+            ..Default::default()
+        });
+        assert!(core.on_vhf_profile());
+        let len = coppa_protocol::modem::speed_levels::max_multi_payload_for_level(9, 1)
+            .expect("level 9 exists");
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let frame = core
+            .encode_uncompressed_with_codewords(&payload, 1)
+            .expect("encode");
+        let mut clean = vec![0.0f32; 2 * 48_000];
+        clean.extend_from_slice(&frame);
+        clean.extend(std::iter::repeat_n(0.0f32, 2 * 48_000));
+        let audio = coppa_channel::awgn_ref_seeded(
+            &clean,
+            100.0,
+            coppa_channel::mean_power(&frame),
+            48_000.0,
+            0xC0FFEE,
+        );
+        let mut per_pass = String::new();
+        let mut returned = 0usize;
+        for _ in 0..100 {
+            let mut got = 0usize;
+            for chunk in audio.chunks(960) {
+                for f in core.push_samples(chunk) {
+                    assert_eq!(f.payload.as_deref().ok(), Some(&payload[..]));
+                    got += 1;
+                }
+            }
+            returned += got;
+            per_pass.push(if got == 1 { '#' } else { '.' });
+        }
+        assert_eq!(returned, 100, "frames per pass: {per_pass}");
     }
 
     #[test]

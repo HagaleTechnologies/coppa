@@ -2,6 +2,7 @@
 
 pub use coppa_radio::band::FrequencyConfig;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -34,12 +35,17 @@ pub struct DaemonConfig {
     /// parameter stays negotiated with the peer; this section holds the
     /// operator-side knobs.
     pub session: SessionConfig,
+    /// Received-audio recording (COP-278): a WAV of what the receiver is fed
+    /// plus a JSON-lines decode log. Off by default; restart-only.
+    pub recording: RecordingConfig,
 }
 
 /// Audio configuration section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
+    /// Audio transport. TCI uses the radio's WebSocket stream.
+    pub backend: AudioBackend,
     /// Input device name (empty = default).
     pub input_device: String,
     /// Output device name (empty = default).
@@ -58,6 +64,15 @@ pub struct AudioConfig {
     pub buffer_size: usize,
 }
 
+/// Audio transport selected at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioBackend {
+    #[default]
+    Cpal,
+    Tci,
+}
+
 /// Radio control configuration section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -72,11 +87,16 @@ pub struct RadioConfig {
     pub ptt_method: String,
     /// rigctld address (e.g., "127.0.0.1:4532").
     pub rigctld_address: String,
-    /// Delay in ms after asserting PTT before transmitting audio.
+    /// Address of the SDR program's TCI WebSocket server.
+    pub tci_address: Option<String>,
+    /// Delay in ms after asserting PTT before transmitting audio. With the
+    /// other delay, less than `max_tx_duration_s` x 1000 (COP-321).
     pub ptt_pre_delay_ms: u64,
-    /// Delay in ms after audio ends before releasing PTT.
+    /// Delay in ms after audio ends before releasing PTT. With the other
+    /// delay, less than `max_tx_duration_s` x 1000 (COP-321).
     pub ptt_tail_delay_ms: u64,
-    /// Maximum TX duration in seconds before forced PTT unkey (safety).
+    /// Maximum TX duration in seconds before forced PTT unkey (safety),
+    /// 1-3600 (COP-321).
     pub max_tx_duration_s: u64,
     /// Minimum time in ms between the end of a frame this station decodes and
     /// this station keying PTT (half-duplex RX->TX turnaround, COP-60). The
@@ -128,6 +148,7 @@ pub enum PttConfig {
     None,
     Vox,
     Rigctld,
+    Tci,
     Serial {
         port: String,
         line: PttSerialLine,
@@ -219,6 +240,7 @@ impl PttConfig {
             ("" | "none", None) => Ok(PttConfig::None),
             ("vox", None) => Ok(PttConfig::Vox),
             ("rigctld", None) => Ok(PttConfig::Rigctld),
+            ("tci", None) => Ok(PttConfig::Tci),
             ("serial", Some(rest)) => {
                 let (port, line) = rest.rsplit_once(':').ok_or_else(|| {
                     PttConfigError(format!(
@@ -231,8 +253,8 @@ impl PttConfig {
                     "rts" => PttSerialLine::Rts,
                     other => {
                         return Err(PttConfigError(format!(
-                        "unknown serial PTT line {other:?} in {s:?}; expected \"dtr\" or \"rts\""
-                    )))
+                            "unknown serial PTT line {other:?} in {s:?}; expected \"dtr\" or \"rts\""
+                        )));
                     }
                 };
                 if port.is_empty() {
@@ -259,7 +281,7 @@ impl PttConfig {
                                 return Err(PttConfigError(format!(
                                     "invalid CM108 GPIO {gpio:?} in {s:?}; expected a number \
                                      from 1 to 8 (most interfaces use 3)"
-                                )))
+                                )));
                             }
                         }
                     }
@@ -277,7 +299,7 @@ impl PttConfig {
                 })
             }
             _ => Err(PttConfigError(format!(
-                "unknown PTT method {s:?}; expected one of \"none\", \"vox\", \"rigctld\", \
+                "unknown PTT method {s:?}; expected one of \"none\", \"vox\", \"rigctld\", \"tci\", \
                  \"serial:<port>:<dtr|rts>\", \"gpio:<chip>:<line>\", \
                  \"cm108:<hidraw-path>[:<gpio 1-8>]\""
             ))),
@@ -309,6 +331,35 @@ impl std::fmt::Display for PttConfigError {
 impl std::error::Error for PttConfigError {}
 
 impl RadioConfig {
+    /// Normalized, non-TLS TCI address.
+    pub fn tci_url(&self) -> Result<String, String> {
+        let address = self.tci_address.as_deref().unwrap_or("").trim();
+        if address.starts_with("wss://") {
+            return Err(format!(
+                "[radio] tci_address = {address:?} uses TLS, which coppad's TCI client does not support; use ws://host:port or host:port"
+            ));
+        }
+        let url = if address.starts_with("ws://") {
+            address.to_string()
+        } else {
+            format!("ws://{address}")
+        };
+        let authority = url
+            .strip_prefix("ws://")
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if authority
+            .rsplit_once(':')
+            .is_none_or(|(host, port)| host.is_empty() || port.parse::<u16>().is_err())
+        {
+            return Err(format!(
+                "[radio] tci_address = {address:?} is not host:port or a ws:// URL"
+            ));
+        }
+        Ok(url)
+    }
     /// Parse [`Self::ptt_method`] into a [`PttConfig`].
     pub fn ptt_config(&self) -> Result<PttConfig, PttConfigError> {
         PttConfig::parse(&self.ptt_method)
@@ -407,7 +458,9 @@ impl std::fmt::Debug for SecretToken {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HostConfig {
-    /// Address all host servers bind to. Defaults to "127.0.0.1" (loopback only).
+    /// Address the host servers bind to. Defaults to "127.0.0.1" (loopback only).
+    /// The VARA-style, ARDOP and OFDM KISS ports always use it; the WebSocket
+    /// listener uses it unless `websocket_bind_address` is set.
     ///
     /// WARNING: binding to a non-loopback address (e.g. "0.0.0.0") exposes the
     /// VARA-style, ARDOP and KISS ports, which have no authentication and can key a
@@ -415,6 +468,13 @@ pub struct HostConfig {
     /// `websocket_token`, but over `ws://` the token crosses the network in
     /// clear text. Only change this on a trusted, firewalled network.
     pub bind_address: String,
+    /// COP-303: address for the WebSocket listener alone (the operator page,
+    /// `/ws` and `/health`), in the same syntax as `bind_address`. Unset (the
+    /// default), the listener uses `bind_address`. Setting it, for example to
+    /// "0.0.0.0", lets a phone on the LAN reach the dashboard while the
+    /// unauthenticated host-program ports stay on `bind_address`. The token
+    /// still crosses the network in clear text over `ws://`. Restart-only.
+    pub websocket_bind_address: Option<String>,
     /// Enable VARA-style TCP control interface (not RF/waveform-compatible with VARA).
     pub vara_enabled: bool,
     /// VARA command port.
@@ -451,16 +511,31 @@ pub struct HostConfig {
     /// the WebSocket. Empty (the default) refuses every web page; scripts that
     /// send no `Origin` header need only the token.
     pub websocket_allowed_origins: Vec<String>,
+    /// COP-176: also allow a browser page whose origin is the IP address and
+    /// port this connection reached, for example `http://192.168.1.40:8400`
+    /// when a phone opens the dashboard by the address its Wi-Fi gave this
+    /// host. Host names never match this rule, so DNS rebinding cannot use it;
+    /// `https` never matches; the token is still required. Off by default.
+    /// Restart-only.
+    #[serde(default)]
+    pub websocket_allow_address_origin: bool,
     /// COP-140: advertise this daemon on the local network over mDNS as
     /// `coppad.local`, with one `_coppa._tcp` service for the WebSocket port
     /// (the operator page at `/` and the health check at `/health`), and
     /// nothing else. Needs a build with the `mdns` feature,
-    /// `websocket_enabled = true`, and a `bind_address` other hosts can reach.
+    /// `websocket_enabled = true`, and a WebSocket bind address
+    /// (`websocket_bind_address`, else `bind_address`) other hosts can reach.
     pub mdns_enabled: bool,
     /// Allow data-port and WebSocket host data to transmit without an established
     /// session. Off by default; intended for sessionless bench rigs. Enabling it
     /// lets any data-port client key the transmitter.
     pub sessionless_tx_enabled: bool,
+    /// COP-270: answer inbound calls from startup, as if a host had sent
+    /// `LISTEN ON`. Calls are answered only while a callsign is set
+    /// (`[engine] callsign` or a host's `MYCALL`). A host or the dashboard
+    /// can still turn listening on or off; that choice lasts until coppad
+    /// restarts. Restart-only: a reload keeps the running value.
+    pub listen_on_start: bool,
 }
 
 /// Engine configuration section.
@@ -703,7 +778,9 @@ fn deserialize_fade_protection<'de, D: serde::Deserializer<'de>>(
         "off" => Ok(FadeProtection::Off),
         "accept" => Ok(FadeProtection::Accept),
         "request" => Ok(FadeProtection::Request),
-        _ => Err(serde::de::Error::custom(format!("invalid [session] fade_protection ({value:?}); must be one of \"off\", \"accept\", \"request\""))),
+        _ => Err(serde::de::Error::custom(format!(
+            "invalid [session] fade_protection ({value:?}); must be one of \"off\", \"accept\", \"request\""
+        ))),
     }
 }
 
@@ -731,6 +808,51 @@ impl SessionConfig {
     }
 }
 
+/// COP-278: the `[recording]` section. Records exactly what the receiver is
+/// fed (engine rate, mono, 16-bit WAV) plus a JSON-lines decode log with the
+/// same name, written by [`crate::recording::Recorder`]. Every key needs a
+/// restart (none is in [`RELOADABLE_KEYS`]); run mode checks the section with
+/// [`DaemonConfig::check_recording`] whether or not it is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordingConfig {
+    /// Record received audio and the decode log. Off by default.
+    pub enabled: bool,
+    /// Absolute path of the recordings directory. coppad creates it (mode
+    /// 700 on Unix) when it is missing and leaves an existing one as it is.
+    /// Must be set when `enabled = true`.
+    pub directory: String,
+    /// Upper bound on all recordings in `directory`, in decimal megabytes
+    /// (1 MB = 1,000,000 bytes), counting both files of every pair. The
+    /// oldest pairs are deleted first, and only files coppad named itself.
+    /// One pair is at most half of this. At least 1.
+    pub max_total_mb: u64,
+    /// Start a new pair after this many minutes of audio (1-60). A pair also
+    /// ends when a connected session ends.
+    pub max_file_minutes: u32,
+}
+
+/// COP-278: the longest `[recording] max_file_minutes` run mode accepts.
+pub const MAX_RECORDING_FILE_MINUTES: u32 = 60;
+
+/// COP-321: shortest `[radio] max_tx_duration_s` run mode accepts. A zero
+/// limit cancels every transmission the moment PTT is keyed.
+pub const MIN_MAX_TX_DURATION_S: u64 = 1;
+/// COP-321: longest `[radio] max_tx_duration_s` run mode accepts. It keeps
+/// the event loop's keyed-interval deadline arithmetic far from overflow.
+pub const MAX_MAX_TX_DURATION_S: u64 = 3600;
+
+impl Default for RecordingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: String::new(),
+            max_total_mb: 1000,
+            max_file_minutes: 10,
+        }
+    }
+}
+
 // Sub-structs have non-trivial defaults (custom port numbers, strings, etc.),
 // so we keep explicit Default impls rather than deriving.
 #[allow(clippy::derivable_impls)]
@@ -743,6 +865,7 @@ impl Default for DaemonConfig {
             engine: EngineSection::default(),
             station_id: StationIdConfig::default(),
             session: SessionConfig::default(),
+            recording: RecordingConfig::default(),
         }
     }
 }
@@ -750,6 +873,7 @@ impl Default for DaemonConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            backend: AudioBackend::Cpal,
             input_device: String::new(),
             output_device: String::new(),
             input_device_id: String::new(),
@@ -767,6 +891,7 @@ impl Default for RadioConfig {
         Self {
             ptt_method: "none".to_string(),
             rigctld_address: "127.0.0.1:4532".to_string(),
+            tci_address: None,
             ptt_pre_delay_ms: 50,
             ptt_tail_delay_ms: 200,
             max_tx_duration_s: 30,
@@ -780,10 +905,23 @@ impl Default for RadioConfig {
     }
 }
 
+impl HostConfig {
+    /// COP-303: the config key the WebSocket listener's address comes from,
+    /// and that address: `websocket_bind_address` when it is set, else the
+    /// shared `bind_address`.
+    pub fn websocket_bind_setting(&self) -> (&'static str, &str) {
+        match &self.websocket_bind_address {
+            Some(address) => ("websocket_bind_address", address),
+            None => ("bind_address", &self.bind_address),
+        }
+    }
+}
+
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
             bind_address: "127.0.0.1".to_string(),
+            websocket_bind_address: None,
             vara_enabled: false,
             vara_command_port: 8300,
             vara_data_port: 8301,
@@ -796,8 +934,10 @@ impl Default for HostConfig {
             websocket_port: 8400,
             websocket_token: None,
             websocket_allowed_origins: Vec::new(),
+            websocket_allow_address_origin: false,
             mdns_enabled: false,
             sessionless_tx_enabled: false,
+            listen_on_start: false,
         }
     }
 }
@@ -1194,7 +1334,7 @@ impl DaemonConfig {
             match std::fs::metadata(path) {
                 Ok(_) => {}
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    continue
+                    continue;
                 }
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                     permission_denied.push(path.clone());
@@ -1227,18 +1367,74 @@ impl DaemonConfig {
     /// not through `check_sample_rate`'s fallback rate. The build checks read
     /// this binary's own features. `--check` does not call it.
     pub fn check_for_run(&self) -> Result<(), String> {
+        self.check_tci(cfg!(feature = "tci"))?;
         self.check_profile()?;
         self.check_buffer_size()?;
         self.check_sample_rate()?;
         self.check_audio_selectors()?;
         self.check_session()?;
         self.check_station_id()?;
+        self.check_recording()?;
+        self.check_radio_timing()?;
         self.check_websocket_auth()?;
         self.check_websocket_built(cfg!(feature = "websocket"))?;
         self.check_ardop_built(cfg!(feature = "ardop"))?;
         self.check_kiss_built(cfg!(feature = "kiss-tnc"))?;
         self.check_mdns(cfg!(feature = "mdns"))?;
-        self.check_devices_built(cfg!(feature = "cpal-backend"))
+        if self.audio.backend == AudioBackend::Tci {
+            Ok(())
+        } else {
+            self.check_devices_built(cfg!(feature = "cpal-backend"))
+        }
+    }
+
+    /// Whether either audio or PTT requires one shared TCI connection.
+    pub fn uses_tci(&self) -> bool {
+        self.audio.backend == AudioBackend::Tci
+            || matches!(self.radio.ptt_config(), Ok(PttConfig::Tci))
+    }
+
+    /// COP-282: the TCI gates, in order: the feature, the address, the
+    /// address form, TCI audio needing TCI PTT, and no sound-card selector
+    /// beside TCI audio. `built` is whether this binary has the `tci` feature.
+    pub fn check_tci(&self, built: bool) -> Result<(), String> {
+        let audio = self.audio.backend == AudioBackend::Tci;
+        let ptt = matches!(self.radio.ptt_config(), Ok(PttConfig::Tci));
+        if audio && !built {
+            return Err("[audio] backend = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or set backend = \"cpal\"".into());
+        }
+        if ptt && !built {
+            return Err("[radio] ptt_method = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or choose another ptt_method".into());
+        }
+        if audio || ptt {
+            if self
+                .radio
+                .tci_address
+                .as_deref()
+                .is_none_or(|a| a.trim().is_empty())
+            {
+                return Err("[radio] tci_address must be set when [audio] backend or [radio] ptt_method is \"tci\": the address of the SDR program's TCI server, for example \"127.0.0.1:40001\"".into());
+            }
+            self.radio.tci_url()?;
+        }
+        if audio {
+            if !ptt {
+                return Err("[audio] backend = \"tci\" needs [radio] ptt_method = \"tci\": the radio transmits TCI audio only when coppad keys it over TCI".into());
+            }
+            for (key, value) in [
+                ("input_device", &self.audio.input_device),
+                ("output_device", &self.audio.output_device),
+                ("input_device_id", &self.audio.input_device_id),
+                ("output_device_id", &self.audio.output_device_id),
+            ] {
+                if !value.is_empty() {
+                    return Err(format!(
+                        "[audio] {key} = {value:?} is a sound-card setting, but [audio] backend = \"tci\"; clear it or set backend = \"cpal\""
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// COP-85: the gates a SIGHUP reload applies before it changes anything:
@@ -1314,6 +1510,67 @@ impl DaemonConfig {
         ))
     }
 
+    /// COP-278: validate the `[recording]` section, naming the key on
+    /// failure. The ranges are checked whether or not recording is enabled;
+    /// the directory only when it is. Called by run mode before any hardware
+    /// or socket is touched; `--check` does not call it. Whether the
+    /// directory is usable is checked later, by `Recorder::start`.
+    pub fn check_recording(&self) -> Result<(), String> {
+        let recording = &self.recording;
+        if recording.enabled && !Path::new(&recording.directory).is_absolute() {
+            return Err(
+                "[recording] enabled = true needs [recording] directory set to an absolute path"
+                    .to_string(),
+            );
+        }
+        if recording.max_total_mb == 0 {
+            return Err(
+                "[recording] max_total_mb = 0 is not supported; set at least 1".to_string(),
+            );
+        }
+        let minutes = recording.max_file_minutes;
+        if !(1..=MAX_RECORDING_FILE_MINUTES).contains(&minutes) {
+            return Err(format!(
+                "[recording] max_file_minutes = {minutes} is outside 1-{MAX_RECORDING_FILE_MINUTES}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// COP-321: validate the `[radio]` PTT timing, naming the keys and the
+    /// rule on failure. `max_tx_duration_s` must be 1-3600, and
+    /// `ptt_pre_delay_ms + ptt_tail_delay_ms` must be less than
+    /// `max_tx_duration_s` x 1000. Without this, a zero limit cancels every
+    /// transmission the moment PTT is keyed; delays that fill the limit key a
+    /// silent carrier while the event loop is held in the pre-delay wait and
+    /// cannot run the PTT backstop; and an absurd `max_tx_duration_s`
+    /// overflows the event loop's keyed-interval deadline arithmetic while
+    /// PTT is keyed. Called by run mode before any hardware or socket is
+    /// touched, and by every SIGHUP reload through [`Self::check_for_run`];
+    /// `--check` does not call it.
+    pub fn check_radio_timing(&self) -> Result<(), String> {
+        let radio = &self.radio;
+        let max = radio.max_tx_duration_s;
+        if !(MIN_MAX_TX_DURATION_S..=MAX_MAX_TX_DURATION_S).contains(&max) {
+            return Err(format!(
+                "[radio] max_tx_duration_s = {max} is outside \
+                 {MIN_MAX_TX_DURATION_S}-{MAX_MAX_TX_DURATION_S}"
+            ));
+        }
+        let pre = radio.ptt_pre_delay_ms;
+        let tail = radio.ptt_tail_delay_ms;
+        let delays = pre.saturating_add(tail);
+        // Cannot overflow: the range check above caps `max` at 3600.
+        let limit_ms = max * 1000;
+        if delays >= limit_ms {
+            return Err(format!(
+                "[radio] ptt_pre_delay_ms ({pre}) + ptt_tail_delay_ms ({tail}) = {delays} ms \
+                 must be less than [radio] max_tx_duration_s ({max} s = {limit_ms} ms)"
+            ));
+        }
+        Ok(())
+    }
+
     /// COP-36: `[audio] buffer_size` sizes the RX and TX audio rings, and a
     /// zero-capacity ring silently drops every sample. Checked by run mode
     /// before any hardware is touched; `--check` does not call it.
@@ -1370,9 +1627,11 @@ impl DaemonConfig {
 
     /// COP-140: `[host] mdns_enabled = true` needs a build with the `mdns`
     /// feature (`built`), the WebSocket listener it advertises, and a
-    /// `bind_address` other hosts can reach. A host name such as `localhost`
-    /// passes here; run mode checks the address it binds to as well. Checked
-    /// by run mode before any hardware is touched; `--check` does not call it.
+    /// WebSocket bind address other hosts can reach (COP-303:
+    /// `websocket_bind_address` when set, else `bind_address`). A host name
+    /// such as `localhost` passes here; run mode checks the address it binds
+    /// to as well. Checked by run mode before any hardware is touched;
+    /// `--check` does not call it.
     pub fn check_mdns(&self, built: bool) -> Result<(), String> {
         let host = &self.host;
         if !host.mdns_enabled {
@@ -1393,14 +1652,12 @@ impl DaemonConfig {
                     .to_string(),
             );
         }
-        let literal = host
-            .bind_address
-            .trim_start_matches('[')
-            .trim_end_matches(']');
+        let (key, address) = host.websocket_bind_setting();
+        let literal = address.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
             let bound = std::net::SocketAddr::new(ip, host.websocket_port);
             if crate::mdns::advertisement(bound).is_err() {
-                return Err(crate::mdns::unreachable_bind_address(&host.bind_address));
+                return Err(crate::mdns::unreachable_bind_address(key, address));
             }
         }
         Ok(())
@@ -1475,6 +1732,13 @@ impl DaemonConfig {
                     .to_string(),
             );
         }
+        if is_published_example_token(token) {
+            return Err(
+                "[host] websocket_token is an example value published in coppa's documentation, \
+                 so anyone can read it; generate a new one with `openssl rand -hex 32`"
+                    .to_string(),
+            );
+        }
         for entry in &self.host.websocket_allowed_origins {
             check_origin_entry(entry).map_err(|reason| {
                 format!("[host] websocket_allowed_origins entry {entry:?} {reason}")
@@ -1486,6 +1750,19 @@ impl DaemonConfig {
 
 /// COP-53: the shortest `[host] websocket_token` run mode accepts.
 const MIN_WEBSOCKET_TOKEN_CHARS: usize = 16;
+
+/// COP-329: SHA-256 of the WebSocket token printed by docs/OPERATING.md in 638ee1a.
+const PUBLISHED_EXAMPLE_TOKEN_SHA256: [[u8; 32]; 1] = [[
+    0xeb, 0x65, 0xdc, 0x6a, 0x7a, 0x33, 0x9b, 0xf0, 0x5a, 0x0b, 0x75, 0x70, 0x59, 0xf1, 0x77, 0xb4,
+    0x08, 0x46, 0x24, 0x46, 0x94, 0x75, 0x7c, 0xae, 0xab, 0x4d, 0x63, 0xfc, 0xfd, 0xce, 0xfd, 0xeb,
+]];
+
+fn is_published_example_token(token: &str) -> bool {
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    PUBLISHED_EXAMPLE_TOKEN_SHA256
+        .iter()
+        .any(|published| digest.as_slice() == published)
+}
 
 /// COP-53: why `entry` is not a browser origin (`scheme "://" host [":"
 /// port]`), or `Ok`. The caller prefixes the key and the entry. The first
@@ -2290,6 +2567,94 @@ beacon_interval_secs = 600
         );
     }
 
+    /// COP-321: a zero key-down limit cancels every transmission at once, and
+    /// an absurd one overflows the event loop's deadline arithmetic.
+    #[test]
+    fn cop321_max_tx_duration_must_be_1_through_3600() {
+        let with_max = |max: u64| {
+            let mut config = DaemonConfig::default();
+            config.radio.max_tx_duration_s = max;
+            config.check_radio_timing()
+        };
+        assert_eq!(with_max(1), Ok(()));
+        assert_eq!(with_max(3600), Ok(()));
+        assert_eq!(
+            with_max(0).unwrap_err(),
+            "[radio] max_tx_duration_s = 0 is outside 1-3600"
+        );
+        assert_eq!(
+            with_max(3601).unwrap_err(),
+            "[radio] max_tx_duration_s = 3601 is outside 1-3600"
+        );
+        assert_eq!(
+            with_max(u64::MAX).unwrap_err(),
+            format!("[radio] max_tx_duration_s = {} is outside 1-3600", u64::MAX)
+        );
+        assert_eq!(DaemonConfig::default().check_radio_timing(), Ok(()));
+    }
+
+    /// COP-321: PTT delays that fill the key-down limit key a silent carrier.
+    /// The rule is strict, its sum saturates, and the range check runs first.
+    #[test]
+    fn cop321_ptt_delays_must_be_less_than_max_tx_duration() {
+        let with = |pre: u64, tail: u64, max: u64| {
+            let mut config = DaemonConfig::default();
+            config.radio.ptt_pre_delay_ms = pre;
+            config.radio.ptt_tail_delay_ms = tail;
+            config.radio.max_tx_duration_s = max;
+            config.check_radio_timing()
+        };
+        assert_eq!(
+            with(45_000, 200, 30).unwrap_err(),
+            "[radio] ptt_pre_delay_ms (45000) + ptt_tail_delay_ms (200) = 45200 ms must be \
+             less than [radio] max_tx_duration_s (30 s = 30000 ms)"
+        );
+        assert_eq!(
+            with(29_800, 200, 30).unwrap_err(),
+            "[radio] ptt_pre_delay_ms (29800) + ptt_tail_delay_ms (200) = 30000 ms must be \
+             less than [radio] max_tx_duration_s (30 s = 30000 ms)"
+        );
+        assert_eq!(with(29_799, 200, 30), Ok(()));
+        assert_eq!(
+            with(0, 30_000, 30).unwrap_err(),
+            "[radio] ptt_pre_delay_ms (0) + ptt_tail_delay_ms (30000) = 30000 ms must be \
+             less than [radio] max_tx_duration_s (30 s = 30000 ms)"
+        );
+        assert_eq!(
+            with(u64::MAX, 200, 30).unwrap_err(),
+            format!(
+                "[radio] ptt_pre_delay_ms ({max}) + ptt_tail_delay_ms (200) = {max} ms must \
+                 be less than [radio] max_tx_duration_s (30 s = 30000 ms)",
+                max = u64::MAX
+            )
+        );
+        assert_eq!(
+            with(50, 200, 0).unwrap_err(),
+            "[radio] max_tx_duration_s = 0 is outside 1-3600"
+        );
+    }
+
+    /// COP-321: startup and SIGHUP reload refuse bad PTT timing with the same
+    /// text, and the defaults pass all three gates.
+    #[test]
+    fn cop321_reload_gate_refuses_bad_radio_timing() {
+        let config = DaemonConfig::default();
+        assert_eq!(config.check_radio_timing(), Ok(()));
+        assert_eq!(config.check_for_run(), Ok(()));
+        assert_eq!(config.check_for_reload(), Ok(()));
+
+        let mut zero = DaemonConfig::default();
+        zero.radio.max_tx_duration_s = 0;
+        let mut long_pre = DaemonConfig::default();
+        long_pre.radio.ptt_pre_delay_ms = 45_000;
+        for config in [zero, long_pre] {
+            let err = config.check_radio_timing();
+            assert!(err.is_err());
+            assert_eq!(config.check_for_run(), err);
+            assert_eq!(config.check_for_reload(), err);
+        }
+    }
+
     #[test]
     fn cop84_example_config_sets_the_cwid_keys_under_station_id() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../coppad.toml.example");
@@ -2561,18 +2926,20 @@ beacon_interval_secs = 600
 
     #[test]
     fn check_mdns_refuses_a_loopback_bind_address() {
-        for bind in ["127.0.0.1", "127.0.0.2", "::1", "[::1]"] {
+        // No websocket_bind_address: WebSocket inherits bind_address.
+        for bind in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "::ffff:127.0.0.1"] {
             assert_eq!(
                 mdns_config(bind).check_mdns(true),
-                Err(crate::mdns::unreachable_bind_address(bind)),
+                Err(crate::mdns::unreachable_bind_address("bind_address", bind)),
                 "{bind}"
             );
         }
         let err = mdns_config("127.0.0.1").check_mdns(true).unwrap_err();
         assert!(
             err.starts_with(
-                "[host] mdns_enabled = true needs a bind_address other hosts can reach, but \
-                 bind_address = \"127.0.0.1\" is loopback, so coppad.local would send"
+                "[host] mdns_enabled = true needs a WebSocket bind address other hosts can \
+                 reach, but bind_address = \"127.0.0.1\" is loopback. Set \
+                 websocket_bind_address = \"0.0.0.0\""
             ),
             "{err}"
         );
@@ -2581,6 +2948,176 @@ beacon_interval_secs = 600
         }
         // A host name: the bound-address check in run mode decides it.
         assert_eq!(mdns_config("localhost").check_mdns(true), Ok(()));
+    }
+
+    /// COP-303 (AC9): mDNS judges the WebSocket listener's own address, so
+    /// the shared address can stay on loopback, and a loopback override is
+    /// refused whatever the shared address is.
+    #[test]
+    fn check_mdns_uses_the_websocket_bind_address() {
+        let mut lan = mdns_config("127.0.0.1");
+        lan.host.websocket_bind_address = Some("0.0.0.0".to_string());
+        assert_eq!(lan.check_mdns(true), Ok(()));
+        for override_address in ["[::]", "192.168.1.20"] {
+            lan.host.websocket_bind_address = Some(override_address.to_string());
+            assert_eq!(lan.check_mdns(true), Ok(()), "{override_address}");
+        }
+
+        for bind in ["0.0.0.0", "[::]", "192.168.1.20"] {
+            for override_address in ["127.0.0.1", "[::1]", "::ffff:127.0.0.1"] {
+                let mut config = mdns_config(bind);
+                config.host.websocket_bind_address = Some(override_address.to_string());
+                assert_eq!(
+                    config.check_mdns(true),
+                    Err(crate::mdns::unreachable_bind_address(
+                        "websocket_bind_address",
+                        override_address
+                    )),
+                    "{bind} / {override_address}"
+                );
+            }
+        }
+        let mut config = mdns_config("0.0.0.0");
+        config.host.websocket_bind_address = Some("127.0.0.1".to_string());
+        assert_eq!(
+            config.check_mdns(true).unwrap_err(),
+            "[host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, \
+             but websocket_bind_address = \"127.0.0.1\" is loopback. Set \
+             websocket_bind_address = \"0.0.0.0\" or this host's LAN address on a trusted, \
+             firewalled network"
+        );
+        // A host-name override is left to the bound-address check, as before.
+        config.host.websocket_bind_address = Some("localhost".to_string());
+        assert_eq!(config.check_mdns(true), Ok(()));
+    }
+
+    /// COP-303 (AC1): an explicit `websocket_bind_address` wins over the
+    /// shared `bind_address` and survives a print-and-parse round trip.
+    #[test]
+    fn websocket_bind_address_overrides_the_shared_address() {
+        let parsed: DaemonConfig = toml::from_str(
+            "[host]\nbind_address = \"127.0.0.1\"\nwebsocket_bind_address = \"0.0.0.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.host.bind_address, "127.0.0.1");
+        assert_eq!(
+            parsed.host.websocket_bind_address.as_deref(),
+            Some("0.0.0.0")
+        );
+        assert_eq!(
+            parsed.host.websocket_bind_setting(),
+            ("websocket_bind_address", "0.0.0.0")
+        );
+
+        let printed = toml::to_string(&parsed).unwrap();
+        assert!(
+            printed.contains("websocket_bind_address = \"0.0.0.0\""),
+            "{printed}"
+        );
+        let reparsed: DaemonConfig = toml::from_str(&printed).unwrap();
+        assert_eq!(
+            reparsed.host.websocket_bind_setting(),
+            ("websocket_bind_address", "0.0.0.0")
+        );
+        assert_eq!(reparsed.host.bind_address, "127.0.0.1");
+
+        // Bracketed IPv6 keeps the shared key's syntax.
+        let ipv6: DaemonConfig =
+            toml::from_str("[host]\nwebsocket_bind_address = \"[::]\"\n").unwrap();
+        assert_eq!(
+            ipv6.host.websocket_bind_setting(),
+            ("websocket_bind_address", "[::]")
+        );
+        // Still strict: a misspelled key is refused, naming it.
+        let err = toml::from_str::<DaemonConfig>("[host]\nwebsocket_bind_addr = \"0.0.0.0\"\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("websocket_bind_addr"), "{err}");
+    }
+
+    /// COP-303 (AC2): a legacy config with only `bind_address` gives that
+    /// address to WebSocket too, and the default omits the optional key and
+    /// keeps WebSocket on loopback.
+    #[test]
+    fn websocket_bind_address_inherits_the_shared_address() {
+        let legacy: DaemonConfig = toml::from_str("[host]\nbind_address = \"0.0.0.0\"\n").unwrap();
+        assert_eq!(legacy.host.websocket_bind_address, None);
+        assert_eq!(
+            legacy.host.websocket_bind_setting(),
+            ("bind_address", "0.0.0.0")
+        );
+
+        let default = DaemonConfig::default();
+        assert_eq!(default.host.websocket_bind_address, None);
+        assert_eq!(
+            default.host.websocket_bind_setting(),
+            ("bind_address", "127.0.0.1")
+        );
+        let printed = toml::to_string(&default).unwrap();
+        assert!(!printed.contains("websocket_bind_address"), "{printed}");
+        assert!(
+            printed.contains("bind_address = \"127.0.0.1\""),
+            "{printed}"
+        );
+    }
+
+    /// COP-176 (AC3): the address-origin rule is off unless set, and a reload
+    /// that changes it is restart-only (the WebSocket server holds its WsAuth).
+    #[test]
+    fn address_origin_defaults_off_and_is_restart_only() {
+        let parsed: DaemonConfig =
+            toml::from_str("[host]\nwebsocket_enabled = false\nwebsocket_allowed_origins = []\n")
+                .unwrap();
+        assert!(!parsed.host.websocket_allow_address_origin);
+        assert!(!HostConfig::default().websocket_allow_address_origin);
+        let on: DaemonConfig =
+            toml::from_str("[host]\nwebsocket_allow_address_origin = true\n").unwrap();
+        assert!(on.host.websocket_allow_address_origin);
+        assert!(!RELOADABLE_KEYS.contains(&("host", "websocket_allow_address_origin")));
+
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.host.websocket_allow_address_origin = true;
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(
+            plan.restart_required,
+            ["[host] websocket_allow_address_origin"]
+        );
+        assert!(!plan.effective.host.websocket_allow_address_origin);
+
+        let plan = plan_reload(&file, &running).unwrap();
+        assert_eq!(
+            plan.restart_required,
+            ["[host] websocket_allow_address_origin"]
+        );
+        assert!(plan.effective.host.websocket_allow_address_origin);
+    }
+
+    /// COP-303 (AC3): a reload keeps the running WebSocket address and lists
+    /// an override change as restart-only.
+    #[test]
+    fn websocket_bind_address_is_restart_only() {
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.host.websocket_bind_address = Some("0.0.0.0".to_string());
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(plan.restart_required, ["[host] websocket_bind_address"]);
+        assert_eq!(plan.effective.host.websocket_bind_address, None);
+        assert_eq!(
+            plan.effective.host.websocket_bind_setting(),
+            ("bind_address", "127.0.0.1")
+        );
+        assert!(!RELOADABLE_KEYS.contains(&("host", "websocket_bind_address")));
+
+        // Removing a running override is restart-only as well.
+        let plan = plan_reload(&file, &running).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(plan.restart_required, ["[host] websocket_bind_address"]);
+        assert_eq!(
+            plan.effective.host.websocket_bind_address.as_deref(),
+            Some("0.0.0.0")
+        );
     }
 
     #[test]
@@ -2659,6 +3196,50 @@ beacon_interval_secs = 600
     }
 
     #[test]
+    fn check_websocket_auth_rejects_the_token_the_docs_once_published() {
+        // Public since 638ee1a. Keep this literal so the digest gate cannot drift.
+        // gitleaks:allow
+        let published = "3f9c0e5b7a2d4c1e8f6a0b9d2c7e4a1f5b8d0c3e6a9f2b5d8c1e4a7f0b3d6c9e";
+        let config = ws(Some(published), &[]);
+        let err = config.check_websocket_auth().unwrap_err();
+        assert!(
+            err.starts_with("[host] websocket_token is an example value published"),
+            "{err}"
+        );
+        assert!(err.contains("openssl rand -hex 32"), "{err}");
+        assert!(!err.contains(published));
+        assert_eq!(config.check_for_run(), Err(err.clone()));
+        assert_eq!(config.check_for_reload(), Err(err));
+        assert_eq!(ws(Some(GOOD), &[]).check_websocket_auth(), Ok(()));
+    }
+
+    #[test]
+    fn docs_never_print_a_websocket_token_coppad_accepts() {
+        const PLACEHOLDER: &str = "paste the output of openssl rand -hex 32 here";
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        for name in [
+            "docs/OPERATING.md",
+            "coppad.toml.example",
+            "docs/tutorials/raspberry-pi-install.md",
+        ] {
+            let doc = std::fs::read_to_string(format!("{root}/{name}")).unwrap();
+            let mut count = 0;
+            for line in doc.lines() {
+                let line = line.trim_start().trim_start_matches('#').trim();
+                if let Some(value) = line.strip_prefix("websocket_token = \"") {
+                    count += 1;
+                    let value = value
+                        .strip_suffix('"')
+                        .expect("token example must end in a quote");
+                    assert_eq!(value, PLACEHOLDER, "{name}");
+                    assert!(ws(Some(value), &[]).check_websocket_auth().is_err());
+                }
+            }
+            assert!(count > 0, "{name} has no websocket_token example");
+        }
+    }
+
+    #[test]
     fn check_websocket_auth_accepts_a_valid_token_and_origins() {
         let origins = [
             "http://localhost:3000",
@@ -2731,6 +3312,63 @@ beacon_interval_secs = 600
             origins_line,
             "no commented websocket_allowed_origins line in [host]"
         );
+
+        // COP-303: the WebSocket-only address is documented in [host] as an
+        // opt-in, commented out, so the example keeps every listener on
+        // bind_address.
+        let mut table = String::new();
+        let mut address_line = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start_matches('#').trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains(' ') {
+                table = trimmed.to_string();
+            }
+            if trimmed.starts_with("websocket_bind_address = ") {
+                assert!(
+                    line.trim_start().starts_with('#'),
+                    "websocket_bind_address must stay commented out: {line:?}"
+                );
+                assert_eq!(
+                    table, "[host]",
+                    "websocket_bind_address outside [host]: {line:?}"
+                );
+                address_line = true;
+            }
+        }
+        assert!(
+            address_line,
+            "no commented websocket_bind_address line in [host]"
+        );
+
+        // COP-176: the address-origin rule is documented in [host] as an
+        // opt-in, commented out, so the example keeps it off.
+        let mut table = String::new();
+        let mut address_origin_line = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start_matches('#').trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains(' ') {
+                table = trimmed.to_string();
+            }
+            if trimmed.starts_with("websocket_allow_address_origin = ") {
+                assert!(
+                    line.trim_start().starts_with('#'),
+                    "websocket_allow_address_origin must stay commented out: {line:?}"
+                );
+                assert_eq!(
+                    table, "[host]",
+                    "websocket_allow_address_origin outside [host]: {line:?}"
+                );
+                address_origin_line = true;
+            }
+        }
+        assert!(
+            address_origin_line,
+            "no commented websocket_allow_address_origin line in [host]"
+        );
+        let example: DaemonConfig = toml::from_str(&text).unwrap();
+        assert!(!example.host.websocket_allow_address_origin);
+        assert_eq!(example.host.websocket_bind_address, None);
+        assert_eq!(example.host.bind_address, "127.0.0.1");
         assert!(text.contains("openssl rand -hex 32"));
 
         let config: DaemonConfig = toml::from_str(&text).unwrap();
@@ -3252,6 +3890,11 @@ beacon_interval_secs = 600
         assert!(config.check_for_run().is_err());
 
         let mut config = DaemonConfig::default();
+        config.radio.max_tx_duration_s = 0;
+        assert_eq!(config.check_for_run(), config.check_radio_timing());
+        assert!(config.check_for_run().is_err());
+
+        let mut config = DaemonConfig::default();
         config.host.websocket_enabled = true;
         assert_eq!(config.check_for_run(), config.check_websocket_auth());
         assert!(config.check_for_run().is_err());
@@ -3483,6 +4126,185 @@ beacon_interval_secs = 600
         assert!(host.contains("# kiss_enabled = true"));
         assert!(host.contains("# kiss_port = 8100"));
     }
+
+    /// COP-278 (AC14): the example documents every `[recording]` key with
+    /// its default, recording off, and still parses to the defaults.
+    #[test]
+    fn example_config_documents_the_recording_keys() {
+        let text = include_str!("../../../coppad.toml.example");
+        let parsed: DaemonConfig = toml::from_str(text).unwrap();
+        assert_eq!(parsed.recording, RecordingConfig::default());
+        let section = text.split("\n[recording]").nth(1).unwrap();
+        let section = section.split("\n[").next().unwrap();
+        for line in [
+            "enabled = false",
+            "directory = \"\"",
+            "max_total_mb = 1000",
+            "max_file_minutes = 10",
+        ] {
+            assert!(
+                section.lines().any(|l| l.trim() == line),
+                "[recording] in coppad.toml.example lacks {line:?}"
+            );
+        }
+    }
+
+    /// COP-278 (AC14): `[recording]` is off by default, parses, and rejects
+    /// an unknown key by name.
+    #[test]
+    fn recording_section_defaults_off() {
+        let recording = DaemonConfig::default().recording;
+        assert_eq!(
+            recording,
+            RecordingConfig {
+                enabled: false,
+                directory: String::new(),
+                max_total_mb: 1000,
+                max_file_minutes: 10,
+            }
+        );
+        let config: DaemonConfig =
+            toml::from_str("[recording]\nenabled = true\ndirectory = \"/r\"").unwrap();
+        assert!(config.recording.enabled);
+        assert_eq!(config.recording.directory, "/r");
+        assert_eq!(config.recording.max_total_mb, 1000);
+        assert_eq!(config.recording.max_file_minutes, 10);
+        let error = toml::from_str::<DaemonConfig>("[recording]\nmax_total_gb = 1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("max_total_gb"), "{error}");
+    }
+
+    /// COP-278 (AC14): run mode refuses a bad `[recording]` section, naming
+    /// the key.
+    #[test]
+    fn check_recording_names_the_key() {
+        let with = |edit: &dyn Fn(&mut RecordingConfig)| {
+            let mut config = DaemonConfig::default();
+            edit(&mut config.recording);
+            config
+        };
+        type Edit<'a> = &'a dyn Fn(&mut RecordingConfig);
+        let cases: [(Edit, &str); 5] = [
+            (
+                &|r| {
+                    r.enabled = true;
+                    r.directory = String::new();
+                },
+                "[recording] directory",
+            ),
+            (
+                &|r| {
+                    r.enabled = true;
+                    r.directory = "rel/dir".to_string();
+                },
+                "[recording] directory",
+            ),
+            (&|r| r.max_total_mb = 0, "[recording] max_total_mb"),
+            (&|r| r.max_file_minutes = 0, "[recording] max_file_minutes"),
+            (&|r| r.max_file_minutes = 61, "[recording] max_file_minutes"),
+        ];
+        for (edit, key) in cases {
+            let config = with(edit);
+            let error = config.check_for_run().unwrap_err();
+            assert!(error.contains(key), "{error} should name {key}");
+            assert_eq!(config.check_recording().unwrap_err(), error);
+        }
+        assert_eq!(
+            with(&|r| r.max_file_minutes = 61).check_recording(),
+            Err("[recording] max_file_minutes = 61 is outside 1-60".to_string())
+        );
+        assert_eq!(
+            with(&|r| r.max_total_mb = 0).check_recording(),
+            Err("[recording] max_total_mb = 0 is not supported; set at least 1".to_string())
+        );
+        assert_eq!(
+            with(&|r| r.enabled = true).check_recording(),
+            Err(
+                "[recording] enabled = true needs [recording] directory set to an absolute path"
+                    .to_string()
+            )
+        );
+        assert!(DaemonConfig::default().check_for_run().is_ok());
+        let absolute = std::env::temp_dir().join("coppa-recordings");
+        let enabled = with(&|r| {
+            r.enabled = true;
+            r.directory = absolute.to_string_lossy().into_owned();
+            r.max_file_minutes = 60;
+            r.max_total_mb = 1;
+        });
+        assert_eq!(enabled.check_for_run(), Ok(()));
+    }
+
+    /// COP-278 (AC14): a reload keeps the running `[recording]` values and
+    /// lists the changed keys as restart-only.
+    #[test]
+    fn reload_treats_recording_keys_as_restart_only() {
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.recording.enabled = true;
+        file.recording.max_total_mb = 50;
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(
+            plan.restart_required,
+            ["[recording] enabled", "[recording] max_total_mb"]
+        );
+        assert_eq!(plan.effective.recording, running.recording);
+    }
+
+    /// COP-270 (AC6): `[host] listen_on_start` is restart-only, so a reload
+    /// never overrides a host's live listening choice.
+    #[test]
+    fn reload_treats_listen_on_start_as_restart_only() {
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.host.listen_on_start = true;
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(plan.restart_required, ["[host] listen_on_start"]);
+        assert!(!plan.effective.host.listen_on_start);
+        assert!(!RELOADABLE_KEYS.contains(&("host", "listen_on_start")));
+    }
+
+    /// COP-270 (AC5): listening stays off by default, and the key parses.
+    #[test]
+    fn listen_on_start_defaults_off() {
+        assert!(!HostConfig::default().listen_on_start);
+        assert!(!DaemonConfig::default().host.listen_on_start);
+        let config: DaemonConfig = toml::from_str("[host]\nlisten_on_start = true").unwrap();
+        assert!(config.host.listen_on_start);
+    }
+
+    /// COP-270 (AC7): the example sets `listen_on_start = false` in `[host]`
+    /// and says it needs a restart.
+    #[test]
+    fn example_config_documents_listen_on_start() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../coppad.toml.example");
+        // A core.autocrlf=true checkout (the Windows CI runner) has CRLF line
+        // endings; the `\n` patterns below expect LF.
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let config: DaemonConfig = toml::from_str(&text).unwrap();
+        assert!(!config.host.listen_on_start);
+        let host = text
+            .split("\n[host]\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("coppad.toml.example has a [host] table");
+        let at = host
+            .find("\nlisten_on_start = false\n")
+            .expect("[host] sets listen_on_start = false");
+        let comment: String = host[..at]
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            comment.to_lowercase().contains("restart"),
+            "the comment above listen_on_start must say it needs a restart: {comment}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3508,5 +4330,141 @@ mod fade_protection_tests {
             .to_string();
         assert!(error.contains("fade_protection"), "{error}");
         toml::from_str::<DaemonConfig>(include_str!("../../../coppad.toml.example")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cop282_tci_tests {
+    use super::*;
+
+    #[test]
+    fn audio_backend_defaults_to_cpal_and_parses_tci() {
+        assert_eq!(AudioConfig::default().backend, AudioBackend::Cpal);
+        let tci: DaemonConfig = toml::from_str("[audio]\nbackend = 'tci'").unwrap();
+        assert_eq!(tci.audio.backend, AudioBackend::Tci);
+        assert!(toml::from_str::<DaemonConfig>("[audio]\nbackend = 'bogus'").is_err());
+    }
+
+    #[test]
+    fn ptt_method_tci_parses_and_the_unknown_method_error_lists_it() {
+        assert_eq!(PttConfig::parse("tci").unwrap(), PttConfig::Tci);
+        assert_eq!(PttConfig::parse("TCI").unwrap(), PttConfig::Tci);
+        assert!(PttConfig::parse("bogus")
+            .unwrap_err()
+            .to_string()
+            .contains("\"tci\""));
+    }
+
+    #[test]
+    fn tci_address_accepts_host_port_and_ws_urls_and_refuses_wss() {
+        let mut c = RadioConfig {
+            tci_address: Some("127.0.0.1:40001".into()),
+            ..Default::default()
+        };
+        assert_eq!(c.tci_url().unwrap(), "ws://127.0.0.1:40001");
+        c.tci_address = Some("ws://radio.local:40001".into());
+        assert_eq!(c.tci_url().unwrap(), "ws://radio.local:40001");
+        c.tci_address = Some("wss://radio:40001".into());
+        assert!(c.tci_url().unwrap_err().contains("uses TLS"));
+        c.tci_address = Some("radio".into());
+        assert!(c.tci_url().unwrap_err().contains("not host:port"));
+    }
+
+    fn tci_config() -> DaemonConfig {
+        let mut c = DaemonConfig::default();
+        c.audio.backend = AudioBackend::Tci;
+        c.radio.ptt_method = "tci".into();
+        c.radio.tci_address = Some("127.0.0.1:40001".into());
+        c
+    }
+
+    #[test]
+    fn configs_without_tci_pass_every_tci_gate() {
+        let plain = DaemonConfig::default();
+        assert!(!plain.uses_tci());
+        assert_eq!(plain.check_tci(false), Ok(()));
+        assert_eq!(plain.check_tci(true), Ok(()));
+        assert!(tci_config().uses_tci());
+        assert_eq!(tci_config().check_tci(true), Ok(()));
+    }
+
+    #[test]
+    fn check_tci_refuses_tci_settings_in_a_build_without_the_feature() {
+        assert_eq!(
+            tci_config().check_tci(false).unwrap_err(),
+            "[audio] backend = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or set backend = \"cpal\""
+        );
+        let mut ptt_only = DaemonConfig::default();
+        ptt_only.radio.ptt_method = "tci".into();
+        ptt_only.radio.tci_address = Some("127.0.0.1:40001".into());
+        assert_eq!(
+            ptt_only.check_tci(false).unwrap_err(),
+            "[radio] ptt_method = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or choose another ptt_method"
+        );
+        assert_eq!(ptt_only.check_tci(true), Ok(()));
+    }
+
+    #[test]
+    fn check_tci_needs_an_address() {
+        let mut c = tci_config();
+        c.radio.tci_address = None;
+        let expected = "[radio] tci_address must be set when [audio] backend or [radio] ptt_method is \"tci\": the address of the SDR program's TCI server, for example \"127.0.0.1:40001\"";
+        assert_eq!(c.check_tci(true).unwrap_err(), expected);
+        c.radio.tci_address = Some(String::new());
+        assert_eq!(c.check_tci(true).unwrap_err(), expected);
+        c.radio.tci_address = Some("wss://radio:40001".into());
+        assert_eq!(
+            c.check_tci(true).unwrap_err(),
+            "[radio] tci_address = \"wss://radio:40001\" uses TLS, which coppad's TCI client does not support; use ws://host:port or host:port"
+        );
+        c.radio.tci_address = Some("radio".into());
+        assert_eq!(
+            c.check_tci(true).unwrap_err(),
+            "[radio] tci_address = \"radio\" is not host:port or a ws:// URL"
+        );
+    }
+
+    #[test]
+    fn check_tci_needs_tci_ptt_for_tci_audio() {
+        let mut c = tci_config();
+        c.radio.ptt_method = "rigctld".into();
+        assert_eq!(
+            c.check_tci(true).unwrap_err(),
+            "[audio] backend = \"tci\" needs [radio] ptt_method = \"tci\": the radio transmits TCI audio only when coppad keys it over TCI"
+        );
+    }
+
+    #[test]
+    fn check_tci_refuses_sound_card_selectors_with_tci_audio() {
+        for key in [
+            "input_device",
+            "output_device",
+            "input_device_id",
+            "output_device_id",
+        ] {
+            let mut c = tci_config();
+            let field = match key {
+                "input_device" => &mut c.audio.input_device,
+                "output_device" => &mut c.audio.output_device,
+                "input_device_id" => &mut c.audio.input_device_id,
+                _ => &mut c.audio.output_device_id,
+            };
+            *field = "USB Audio".into();
+            assert_eq!(
+                c.check_tci(true).unwrap_err(),
+                format!("[audio] {key} = \"USB Audio\" is a sound-card setting, but [audio] backend = \"tci\"; clear it or set backend = \"cpal\"")
+            );
+        }
+        // ptt_method = "tci" with a sound card is allowed.
+        let mut cpal_audio = tci_config();
+        cpal_audio.audio.backend = AudioBackend::Cpal;
+        cpal_audio.audio.input_device = "USB Audio".into();
+        assert_eq!(cpal_audio.check_tci(true), Ok(()));
+    }
+
+    #[test]
+    fn tci_keys_are_restart_only() {
+        assert!(!RELOADABLE_KEYS.contains(&("audio", "backend")));
+        assert!(!RELOADABLE_KEYS.contains(&("radio", "tci_address")));
     }
 }

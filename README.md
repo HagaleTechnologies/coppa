@@ -28,12 +28,15 @@ follows the
 | VARA-style TCP interface | Implemented, opt-in | Control/data ports default to 8300/8301; server disabled by default; not RF-compatible with VARA; verified with Pat (Winlink) — see [docs/PAT.md](docs/PAT.md); protocol guide in [docs/HOST-API.md](docs/HOST-API.md) |
 | C FFI | Implemented | Shared/static library with one-shot encode/decode, streaming decode, connected links (`coppa_link_*`), readable errors and an ABI version |
 | Python binding | Implemented, not published | `bindings/python`: a stdlib-only `ctypes` binding that drives a connected link; Linux-tested; see [bindings/python/README.md](bindings/python/README.md) |
+| iOS and Android libraries | Provided, not device-tested | Each release carries `coppa-ffi-<version>-ios.xcframework.zip` (arm64 device and simulator, iOS 15+) and `coppa-ffi-<version>-android.aar` (arm64-v8a and x86_64, API 24+); a Kotlin sample for the desktop JVM in [bindings/kotlin-sample](bindings/kotlin-sample/README.md); no phone measurement yet (COP-340); see [docs/tutorials/embedding.md](docs/tutorials/embedding.md#use-the-library-on-ios-and-android) |
 | Operating profiles | Implemented | 48 kHz OFDM profiles with runtime speed-level selection within the configured band |
 | Link adaptation | Implemented, limited calibration | Measurement-driven speed selection and ACK-driven RateLoop with ARQ enabled; no model inference; performance targets remain unmet, see [BENCHMARKS.md](BENCHMARKS.md) |
 | Serial/GPIO PTT | Implemented, feature-gated | Daemon serial DTR/RTS uses `serial-ptt`; Linux GPIO (character device, `gpio:<chip>:<line>`; deprecated sysfs `gpio:<number>`) uses `gpio-ptt` |
 | CM108 PTT | Implemented, no feature flag | Daemon CM108/CM119 HID GPIO PTT (AIOC, Digirig Lite, DRA) through a Linux `/dev/hidraw` node (`ptt_method = "cm108:<hidraw-path>[:<gpio>]"`); tested only against a regular-file stand-in |
+| TCI radio link | Implemented, feature-gated (`tci`) | `coppad` receives and transmits audio, controls PTT, and reads frequency over one WebSocket; not yet tested with a real ExpertSDR3 or Thetis station; see [docs/OPERATING.md](docs/OPERATING.md#connecting-to-an-sdr-over-tci) |
 | Release binaries | Provided, not hardware-verified | Linux x86-64/aarch64/armv7 (glibc 2.31+), Windows x86-64, macOS 11+ universal; see [Install](#install) |
 | Service files | Provided, not hardware-verified | systemd unit and macOS launchd agent in `contrib/`; Raspberry Pi 4 install guide in [docs/tutorials/raspberry-pi-install.md](docs/tutorials/raspberry-pi-install.md) |
+| Image packages | Provided, not hardware-verified, not yet upstream | DigiPi package in [`contrib/digipi/`](contrib/digipi/README.md) with [docs/tutorials/digipi.md](docs/tutorials/digipi.md); X6100 Buildroot package in [`contrib/buildroot/`](contrib/buildroot/README.md) with [docs/tutorials/x6100.md](docs/tutorials/x6100.md), receive only; upstream status in [docs/tutorials/upstream-packages.md](docs/tutorials/upstream-packages.md) |
 | KISS datagrams (HF OFDM) | Implemented | Reticulum TCP KISS on port 8100; see [docs/RETICULUM.md](docs/RETICULUM.md) |
 | KISS TNC (AFSK 1200) | Implemented, bring-up and testing only | Needs the kiss-tnc and cpal-backend features; not a Direwolf replacement; see [docs/TNC.md](docs/TNC.md) |
 | IR-HARQ | Unwired codec primitive | Redundancy-version and combining support exists in the codec; engine/daemon retransmissions do not wire it into an operational IR-HARQ feature |
@@ -49,6 +52,7 @@ follows the
 - VARA-style TCP command/data interface for host applications, disabled by default and not RF-compatible with VARA.
 - C FFI shared/static library with one-shot encode/decode, streaming decode, connected links (`coppa_link_*`), readable errors and an ABI version.
 - Python binding (`bindings/python`, not published) that drives a connected link over audio samples.
+- The same C library for phone apps in every release: an iOS XCFramework (arm64 device and simulator) and an Android AAR (arm64-v8a and x86_64), built in CI from the tag.
 - Deterministic link adaptation and spectrum sensing. Short-CP recommendation and negotiation are opt-in; IR-HARQ remains an unwired codec primitive.
 
 ## Install
@@ -68,7 +72,7 @@ validation yet (COP-20). Each archive holds both binaries, the licences,
 | macOS 11 or later, Apple silicon and Intel | `coppa-0.13.0-universal-apple-darwin.tar.gz` |
 
 `coppad` is built with `cpal-backend`, `websocket`, `serial-ptt`, `gpio-ptt`,
-`kiss-tnc`, `ardop` and `mdns`; `coppa` with `cpal-backend` and `kiss-tnc`.
+`kiss-tnc`, `ardop`, `mdns` and `tci`; `coppa` with `cpal-backend` and `kiss-tnc`.
 GPIO PTT works on Linux only. The Linux binaries need `libasound.so.2`
 (package `libasound2`, or `libasound2t64` on newer distributions) and do not
 run on ARMv6 boards (Raspberry Pi 1, Zero, Zero W).
@@ -188,8 +192,9 @@ Build with `kiss-tnc`, enable `[host] kiss_enabled = true`, and follow
 `coppa tnc` runs a 1200-baud AFSK (Bell 202) AX.25 TNC behind a KISS TCP port. Use it for
 KISS bring-up and testing: checking that a KISS client, your audio routing and your PTT reach
 coppa. It is not a Direwolf replacement. Digipeating is opt-in with
-`--digipeat CALL[-SSID]`; a spectral busy check gates automatic repeats. KISS client
-transmissions still start immediately and ignore TXDELAY, persistence and slot time.
+`--digipeat CALL[-SSID]`; a spectral busy check gates automatic repeats. KISS and AGWPE
+transmissions wait for a clear channel and follow the KISS TXDELAY, persistence, slot time and
+full-duplex commands; see [Channel access](docs/TNC.md#channel-access).
 AGWPE is connectionless only. It has no beaconing. It runs at 1200 baud (AFSK) or 9600 baud (G3RUH). Remaining parity work
 is planned as H-122 in the
 [2026-09-05 product review](docs/reviews/2026-09-05-product-ux-market-review.md).
@@ -209,7 +214,7 @@ Each crate has a README in `crates/<name>/`; to call the modem from your own Rus
 | `coppa-protocol` | OFDM transceiver, NR BG2 LDPC payload coding, framing, ARQ, compression and session management |
 | `coppa-channel` | Channel models for testing: AWGN, Watterson HF fading, SSB passband filter, frequency, timing and sample-clock offsets, sinusoidal fading |
 | `coppa-audio` | Audio backends: CPAL real-time I/O, WAV file read/write |
-| `coppa-radio` | Radio control: rigctld CAT, serial PTT (DTR/RTS, `serial-ptt` feature), GPIO PTT (Linux GPIO character device, plus deprecated sysfs, `gpio-ptt` feature), CM108 PTT (Linux hidraw, no feature) |
+| `coppa-radio` | Radio control: rigctld CAT, serial PTT (DTR/RTS, `serial-ptt` feature), GPIO PTT (Linux GPIO character device, plus deprecated sysfs, `gpio-ptt` feature), CM108 PTT (Linux hidraw, no feature), TCI WebSocket audio/PTT/frequency (`tci` feature) |
 | `coppa-ml` | Measurement-driven speed selection, RateLoop, CpGate, BusyGate and spectrum sensing |
 | `coppa-engine` | CoppaTransceiver wrapper with compression, squelch and streaming receive |
 | `coppa-host` | Host interfaces: VARA-style TCP control server, WebSocket JSON API, KISS datagram and AFSK TNC TCP servers (`kiss-tnc` feature) |

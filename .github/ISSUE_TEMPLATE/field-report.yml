@@ -109,3 +109,14 @@ body:
       label: "`coppa doctor` output"
       description: Optional. `coppa doctor` checks audio devices and rigctld without transmitting. Remove tokens, addresses and anything else you would not post publicly.
       render: text
+  - type: textarea
+    id: recording
+    attributes:
+      label: Recording of the failure
+      description: >-
+        Optional. If coppad ran with `[recording]` enabled, zip the .wav and .jsonl
+        pair whose time covers the failure and attach the zip here (drag it into
+        this box; GitHub accepts up to 25 MB). Recordings can contain other
+        stations' traffic. Steps: "Attaching a recording to a field report" in
+        docs/OPERATING.md.
+      placeholder: Drag the zip here, or paste a link to it

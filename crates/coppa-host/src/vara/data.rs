@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::web_guard::WebGuard;
 use crate::HostEvent;
 
 /// Payloads each data-port client's queue holds. A payload that finds the
@@ -62,9 +63,16 @@ impl VaraDataPort {
         event_tx: mpsc::Sender<HostEvent>,
         mut data_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
-        let (mut reader, mut writer) = stream.into_split();
+        let peer = stream.peer_addr().ok();
+        let (reader, mut writer) = stream.into_split();
+        // COP-269: a connection that starts like a web request is refused.
+        let mut reader = WebGuard::new(reader, "VARA data", peer);
 
         let event_tx_clone = event_tx.clone();
+        // A read error, a refused web request among them, stops the writer
+        // too, so the socket closes. A clean end of stream does not: a host
+        // that half-closes still receives data, as before.
+        let (read_failed_tx, mut read_failed_rx) = mpsc::channel::<()>(1);
 
         // Read data from client
         let read_task = tokio::spawn(async move {
@@ -81,7 +89,10 @@ impl VaraDataPort {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        let _ = read_failed_tx.try_send(());
+                        break;
+                    }
                 }
             }
         });
@@ -89,7 +100,14 @@ impl VaraDataPort {
 
         // Write data to client
         let write_task = tokio::spawn(async move {
-            while let Some(data) = data_rx.recv().await {
+            loop {
+                let data = tokio::select! {
+                    data = data_rx.recv() => match data {
+                        Some(data) => data,
+                        None => break,
+                    },
+                    Some(()) = read_failed_rx.recv() => break,
+                };
                 if writer.write_all(&data).await.is_err() {
                     break;
                 }
@@ -151,6 +169,54 @@ mod tests {
         assert_eq!(got, payloads, "the late payload must not be queued");
         drop(rx);
         assert_eq!(queue_data(&tx, b"after".to_vec()), DataQueued::Closed);
+    }
+
+    #[tokio::test]
+    async fn web_post_closes_the_data_connection_and_forwards_nothing() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, client) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (server, _) = accepted.unwrap();
+        let mut client = client.unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        // The test keeps the data sender, as the server does while the
+        // client is registered: the refusal alone must close the socket.
+        let (_data_tx, data_rx) = data_channel();
+        let handler = tokio::spawn(VaraDataPort::handle_client(
+            server,
+            0x8000_0001,
+            event_tx,
+            data_rx,
+        ));
+        let body = b"hello from a web page";
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        client.write_all(&request).await.unwrap();
+        let mut buf = [0u8; 64];
+        match tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("the refused data connection must close")
+        {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected the connection to close, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("the handler must return while the data sender lives")
+            .unwrap()
+            .unwrap();
+        assert!(
+            event_rx.try_recv().is_err(),
+            "a refused request reached the daemon"
+        );
     }
 
     #[tokio::test]

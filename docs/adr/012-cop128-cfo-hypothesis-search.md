@@ -43,6 +43,25 @@ acquisition uses the shared crate-private fine estimator instead.
 These are search bounds, not a guarantee under every channel impairment.
 There is no TX, public API, or wire-format change. SPEC §3.1 is untouched.
 
+**COP-294 update (2026-12-24):** "Choose the global maximum normalized
+confirm cross-correlation" is amended. Each hypothesis now gets two scores
+from one fused loop: the real-part score above, and the magnitude of the
+complex correlation normalized by the window's `0.5 * |z|^2` energy. Each
+score picks a winner with the same tie rule. When both winners have the same
+`j`, the real-part winner is used unchanged, bit for bit. When they
+disagree, the magnitude winner's score, timing and CFO are used. The
+threshold and strongest/first-path timing then run on the chosen score
+vector. The reason: the preamble is a comb on even FFT bins, 100 Hz apart,
+and on VHF wide `j = ±2` (94.1 Hz) lands within 6 Hz of one comb period, so
+an alias scores up to 0.95. The real-part score also falls with the cosine
+of a residual phase that grows with absolute stream position, so on a
+long-lived VHF receiver an alias won for about half of all clean frames.
+"Preserve the absolute sample phase origin" is qualified: the origin is kept
+so the real-part path stays bit-identical, and the magnitude selection does
+not depend on it. Its `f32` precision over long uptimes is a recorded
+limitation (COP-295). Measurements:
+`docs/benchmarks/2026-12-24-cop-294-vhf-cfo-alias.md`.
+
 ## Rejected alternative
 
 A shorter coarse lag such as N/6 would need a different preamble comb

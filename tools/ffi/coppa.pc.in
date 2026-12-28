@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: coppa
+Description: Coppa OFDM modem C library, C ABI @ABI_MAJOR@.@ABI_MINOR@
+URL: https://github.com/HagaleTechnologies/coppa
+Version: @VERSION@
+Libs: -L${libdir} -lcoppa_ffi
+Libs.private: @LIBS_PRIVATE@
+Cflags: -I${includedir} -I${includedir}/coppa

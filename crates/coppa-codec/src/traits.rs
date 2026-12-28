@@ -50,6 +50,15 @@ pub trait ConstellationMapper: Send {
     /// Positive LLR means bit is more likely 0, negative means more likely 1.
     /// Uses max-log-MAP approximation for efficiency.
     fn demap_soft(&self, symbol: Complex32, noise_variance: f32) -> Vec<f32>;
+
+    /// Soft demapping that appends this symbol's `bits_per_symbol()` LLRs to
+    /// `out` instead of returning a new `Vec`. The values are bit-identical
+    /// to [`ConstellationMapper::demap_soft`]. The default body calls
+    /// `demap_soft`. Every mapper in this crate overrides it, so it makes no
+    /// allocation once `out` has capacity.
+    fn demap_soft_into(&self, symbol: Complex32, noise_variance: f32, out: &mut Vec<f32>) {
+        out.extend(self.demap_soft(symbol, noise_variance));
+    }
 }
 
 /// Complete modem: modulates bytes to audio samples, demodulates samples to bytes.

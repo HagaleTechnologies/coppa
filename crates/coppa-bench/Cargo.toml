@@ -21,6 +21,8 @@ coppa-dsp = { path = "../coppa-dsp" }
 coppa-ml = { path = "../coppa-ml" }
 # COP-170: `compare` drives two library Links in virtual time.
 coppa-engine = { path = "../coppa-engine" }
+# Exercise the daemon's actual metering and spectrum functions.
+coppa-daemon = { path = "../coppa-daemon", default-features = false, features = ["websocket"] }
 # default-features = false: coppa-audio's defaults turn on cpal-backend (ALSA on
 # Linux). The COP-112 TNC benchmark needs only the WAV file backend and the resampler.
 coppa-audio = { path = "../coppa-audio", default-features = false, features = ["file-backend"] }
@@ -34,15 +36,39 @@ hound = { workspace = true }
 toml = { workspace = true }
 serde = { workspace = true }
 crc = { workspace = true }
+# COP-136: `compare hardware` resets each data connection it closes, so the
+# coppad station frees that data-port slot (std has no stable SO_LINGER;
+# socket2 is already locked through tokio).
+socket2 = "0.6"
 
 # COP-221: the relay sizes each FIFO so a native-format cable holds the same
 # 20 ms ticks of lead as the f32le 48000 Hz one (rustix is already locked).
 # 1.1.6 is the first release outside RUSTSEC-2026-0486, which cargo-deny denies.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe"] }
+# COP-283: `time` reads the thread CPU clock for `coppa-bench efficiency`.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe", "time", "param"] }
 
-[lints]
-workspace = true
+[dev-dependencies]
+# COP-136: a unit test runs the real VARA-style server to prove that the
+# hardware harness gives back every data-port slot it uses.
+coppa-host = { path = "../coppa-host" }
+tokio = { workspace = true }
+
+# COP-290. This crate cannot inherit `[workspace.lints]` (root Cargo.toml):
+# the workspace forbids `unsafe_code`, a forbid cannot be overridden, and
+# Cargo rejects `workspace = true` plus a local override. The per-frame
+# allocation guard (`tests/alloc_per_frame.rs`) installs a counting global
+# allocator, which needs `unsafe`, so this table denies `unsafe_code` and
+# that one file opts in with an inner `allow` attribute. COP-283: the
+# `efficiency` command's scoped counting allocator
+# (`src/efficiency/alloc.rs`) opts in the same way. Keep the shared
+# entries here in step with `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+return_self_not_must_use = "warn"
+undocumented_unsafe_blocks = "deny"
 
 [[example]]
 name = "adaptive_mcs_validation"
@@ -235,3 +261,7 @@ path = "diagnostics/floor_mode.rs"
 [[example]]
 name = "floor_candidate"
 path = "diagnostics/floor_candidate.rs"
+
+[[example]]
+name = "engine_build_cost"
+path = "diagnostics/engine_build_cost.rs"

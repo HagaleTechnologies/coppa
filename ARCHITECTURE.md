@@ -62,7 +62,7 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 - **ARQ**: selective-repeat `ArqTx`/`ArqRx` carried in `TransportPdu`s, plus `rv_for_attempt` for IR-HARQ redundancy-version cycling (not called by any production path; see the gaps list)
 - **MAC, transport, application PDUs** and the **session** state machine (connect, data, disconnect, callsigns)
 - **CP negotiation** (`cp_negotiator`): the propose/confirm/switched handshake that moves both stations between long and short cyclic prefix
-- **Compression**: a fixed Huffman table tuned for ham radio text, followed by LZ4
+- **Compression**: a fixed Huffman table tuned for ham radio text, followed by LZ4. The engine skips it when the envelope would not shrink the payload, unless the payload starts with `0xFE` (COP-274, SPEC §15.5)
 - **AX.25**: a UI-frame codec, exercised by `tests/afsk_loopback.rs`
 
 #### Channel Models (`coppa-channel`)
@@ -84,6 +84,7 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 - **Serial PTT** (`serial-ptt`): DTR/RTS line control through the `serialport` crate
 - **GPIO PTT** (`gpio-ptt`): the GPIO character device (`/dev/gpiochipN`, via `gpiocdev`) for `gpio:<chip>:<line>`, and deprecated `/sys/class/gpio` writes for the old `gpio:<number>` form; real hardware access is Linux-only
 - **CM108 PTT** (no feature, `ptt_method = "cm108:<hidraw-path>[:<gpio>]"`): CM108/CM119 HID GPIO output reports written to a `/dev/hidraw` node with `std::fs`; real hardware access is Linux-only
+- **TCI client** (`tci`): one WebSocket carries receive audio, server-paced transmit audio, PTT and frequency; `coppad` owns the audio adapters
 - **VOX PTT** and a no-op PTT for soundcard-only operation
 
 #### Channel Adaptation (`coppa-ml`)
@@ -145,6 +146,8 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 ```
 payload bytes
   → optional Huffman + LZ4 compression (0xFE marker byte)          CoppaCore::encode_bytes
+    (skipped when the envelope would not shrink the payload,
+    COP-274)                                                       SPEC §15.5
   → CoppaHeader: version, phy_mode, frame_type, bandwidth,
     redundancy version, speed_level, seq_num, payload_len, codewords  SPEC §4.2
   → split the payload across codewords                              SPEC §9.1
@@ -215,9 +218,9 @@ The speed ladder has nine wire levels. HF tops out at level 8 (`HF_MAX_SPEED_LEV
 These components still compile and have tests, but no production TX or RX path calls them. Do not use them to understand how Coppa transmits.
 
 - **`coppa_codec::BpskModem`**: a single-carrier BPSK modem with AGC, RRC pulse shaping, a Costas-loop carrier recovery, Gardner timing recovery and a 1 kHz carrier. Its only caller outside its own file is `benches/throughput.rs`. The `coppa-dsp` carrier recovery (`CostasLoop`), timing recovery (`GardnerTimingRecovery`), `RrcFilter` and `AdaptiveAgc` are used only by `BpskModem` and that benchmark. `examples/bpsk_loopback.rs` does not use it: it runs `CoppaCore` at level 1, which is BPSK on OFDM carriers.
-- **`coppa_protocol::fec::convolutional`**: a rate-1/2 K=7 convolutional code with a soft Viterbi decoder. Callers: `benches/throughput.rs` and `fuzz/fuzz_targets/fuzz_viterbi.rs`.
+- **`coppa_protocol::fec::convolutional`**: a rate-1/2 K=7 convolutional code with a soft Viterbi decoder. Callers: `benches/throughput.rs`.
 - **`coppa_protocol::fec::ldpc::codes`**: the six-rate IEEE 802.11 QC-LDPC codes (Z = 81, N = 1944), with `LdpcCodec`, `LdpcEncoder` and `LdpcDecoder`. They are used only by `coppa-protocol` examples, `coppa-bench` examples and the harness's `transfer` module, and by unit tests. The module's `CodeRate` enum survives as a label returned by `speed_level_components`; `CoppaTransceiver` ignores it (SPEC §12).
-- **`coppa_protocol::frame`**: the pre-OFDM frame (`[Preamble][Sync][Length][MAC PDU][CRC-16]`), re-exported as `coppa_protocol::Frame`. Callers: its own tests, `tests/proptest_roundtrip.rs` and `fuzz/fuzz_targets/fuzz_frame_parse.rs`.
+- **`coppa_protocol::frame`**: the pre-OFDM frame (`[Preamble][Sync][Length][MAC PDU][CRC-16]`), re-exported as `coppa_protocol::Frame`. Callers: its own tests, `tests/proptest_roundtrip.rs`.
 - **The generic OFDM stack** in `coppa-codec/src/ofdm/mod.rs` (`OfdmProfile`, `OfdmModulator`, `OfdmDemodulator`, `equalizer::LinearInterpolationEstimator`): a single-symbol teaching example (SPEC §0.2). Outside `coppa-codec`, only `tests/integration_test.rs` uses it, and only `OfdmProfile`, `OfdmModulator` and `OfdmDemodulator`; `LinearInterpolationEstimator` is called only by `equalizer.rs`'s own tests. Its training symbols in `ofdm/frame.rs` (`SignalField`, `generate_sts`, `generate_lts`) are called only by that file's tests; the same file's `CoppaHeader` is on the production path.
 
 ## Current Status
@@ -230,8 +233,8 @@ These components still compile and have tests, but no production TX or RX path c
 - Huffman + LZ4 compression; binary payloads through `encode_bytes`/`decode_bytes`
 - Host interfaces: VARA-style TCP, a WebSocket JSON server, and KISS over TCP for OFDM datagrams and the AFSK 1200 TNC mode
 - Radio control: rigctld CAT, plus serial, GPIO, CM108 and VOX PTT
-- Tests: unit tests, workspace and per-crate integration tests, proptest round trips, 42 frozen golden WAV vectors (every speed level, multi-codeword frames and retransmissions; `testdata/golden/`, SPEC §14), cargo-fuzz targets, criterion benchmarks, and the `coppa-bench` harness. Simulated AWGN and Watterson results are in [BENCHMARKS.md](BENCHMARKS.md)
-- CI: `ci.yml` runs check, lib tests with features, fmt and the platform matrix (Linux, macOS, Windows); `ci-full.yml` runs the full test suite, clippy, MSRV (1.85.0), bench and fuzz builds, cargo-deny, the security audit and the wiki lint
+- Tests: unit tests, workspace and per-crate integration tests, proptest round trips, 42 frozen golden WAV vectors (every speed level, multi-codeword frames and retransmissions; `testdata/golden/`, SPEC §14), cargo-fuzz targets covering production over-the-air and host-port parsers ([inventory](fuzz/README.md)), criterion benchmarks, and the `coppa-bench` harness. Simulated AWGN and Watterson results are in [BENCHMARKS.md](BENCHMARKS.md)
+- CI: `ci.yml` runs check, lib tests with features, fmt and the platform matrix (Linux, macOS, Windows); `ci-full.yml` runs the full test suite, clippy, MSRV (1.85.0), bench and fuzz builds, a fixed-seed fuzz smoke run, cargo-deny, the security audit and the wiki lint
 
 ## Not implemented and known gaps
 
@@ -277,6 +280,7 @@ Declared in a crate's own manifest rather than the workspace table:
 |---|---|---|---|
 | `coppa-host` | `tokio-tungstenite` | 0.29 | optional, `websocket`: WebSocket server |
 | `coppa-host` | `futures-util` | 0.3 | optional, `websocket` |
+| `coppa-radio` | `tokio-tungstenite`, `futures-util` | 0.29, 0.3 | optional, `tci`: TCI WebSocket client |
 | `coppa-daemon` | `mdns-sd` | 0.21 | optional, `mdns`: mDNS responder; also a dev-dependency for the discovery test |
 | `coppa-ffi` | `cbindgen` | 0.29 | build-dependency: generates `coppa.h` |
 
@@ -286,12 +290,12 @@ Feature flags (`[features]` tables):
 |---|---|---|
 | `coppa-audio` | `cpal-backend`, `file-backend` | — |
 | `coppa-cli` | `file-backend` | `cpal-backend`, `kiss-tnc` |
-| `coppa-daemon` | none | `cpal-backend`, `websocket`, `kiss-tnc`, `serial-ptt`, `gpio-ptt`, `mdns` (implies `websocket`) |
+| `coppa-daemon` | none | `cpal-backend`, `websocket`, `kiss-tnc`, `serial-ptt`, `gpio-ptt`, `mdns` (implies `websocket`), `tci` |
 | `coppa-host` | `vara-tcp` | `websocket`, `kiss-tnc` |
-| `coppa-radio` | none | `serial-ptt`, `gpio-ptt` |
+| `coppa-radio` | none | `serial-ptt`, `gpio-ptt`, `tci` |
 | `coppa-ml` | none (`default = []`) | — |
 
-The other crates declare no features. CI builds the full suite with `--features cpal-backend,websocket`. The `Cargo.toml` files win any conflict with these tables.
+The other crates declare no features. CI's feature test includes `tci` alongside the audio and host features. The `Cargo.toml` files win any conflict with these tables.
 
 ## Project Structure
 
@@ -324,7 +328,7 @@ coppa/
 ├── tests/                        # Workspace integration tests
 ├── benches/                      # Criterion benchmark (throughput.rs)
 ├── examples/                     # bpsk_loopback.rs, ofdm_roundtrip.rs
-├── fuzz/                         # cargo-fuzz targets (outside the workspace)
+├── fuzz/                         # production parser cargo-fuzz targets (outside the workspace)
 ├── testdata/golden/              # Frozen golden WAV vectors + manifest.toml (SPEC §14)
 ├── results/                      # Committed benchmark-run outputs
 ├── docs/                         # SPEC.md (normative wire format), OPERATING.md, adr/, tutorials/, DECISIONS/

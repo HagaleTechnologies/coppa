@@ -9,6 +9,8 @@
 //! transmit and as `SyncDetector`'s cached confirmation reference) and CFO
 //! estimation/removal (still applied post-sync in `coppa_modem.rs`; two-stage
 //! CFO estimation folding into `SyncDetector` itself is Task 6).
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
 use coppa_dsp::fft::FftProcessor;
 use num_complex::Complex32;
 
@@ -116,6 +118,60 @@ pub fn generate_coppa_preamble(profile: &CoppaProfile, version: u8) -> Vec<f32> 
     out
 }
 
+/// Every profile input [`generate_coppa_preamble`] reads, plus the version:
+/// `(fft_size, cp_samples, carrier_offset, total_active_carriers(), version)`.
+/// The comb bins ([`preamble_comb_bins`]) depend only on `carrier_offset` and
+/// `total_active_carriers()`; nothing else in the profile reaches the preamble.
+type PreambleKey = (usize, usize, usize, usize, u8);
+
+/// How many distinct preambles [`shared_preamble`] keeps. A process uses one
+/// or two profiles at a time, so this is ample; past it the oldest is dropped.
+const PREAMBLE_CACHE_CAP: usize = 8;
+
+/// [`shared_preamble`]'s entries, oldest first.
+type PreambleCache = Vec<(PreambleKey, Arc<[f32]>)>;
+
+/// The preamble [`generate_coppa_preamble`] returns for `profile` and
+/// `version`, built on first use and shared afterwards, so detectors and
+/// modems for the same profile hold one copy instead of regenerating it.
+/// An entry is immutable once built, so a poisoned lock (a panic in another
+/// thread while it held the list) leaves nothing half-written and is
+/// recovered.
+pub(crate) fn shared_preamble(profile: &CoppaProfile, version: u8) -> Arc<[f32]> {
+    static PREAMBLES: OnceLock<Mutex<PreambleCache>> = OnceLock::new();
+    cached_preamble(
+        PREAMBLES.get_or_init(|| Mutex::new(Vec::new())),
+        profile,
+        version,
+    )
+}
+
+/// [`shared_preamble`]'s lookup against a given cache, so a test can use a
+/// cache no other thread touches.
+fn cached_preamble(
+    cache: &Mutex<PreambleCache>,
+    profile: &CoppaProfile,
+    version: u8,
+) -> Arc<[f32]> {
+    let key: PreambleKey = (
+        profile.fft_size,
+        profile.cp_samples,
+        profile.carrier_offset,
+        profile.total_active_carriers(),
+        version,
+    );
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, preamble)) = cache.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(preamble);
+    }
+    let preamble: Arc<[f32]> = generate_coppa_preamble(profile, version).into();
+    if cache.len() >= PREAMBLE_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&preamble)));
+    preamble
+}
+
 // ---------------------------------------------------------------------------
 // Carrier frequency offset (CFO) estimation + correction
 // ---------------------------------------------------------------------------
@@ -131,6 +187,20 @@ pub(crate) fn analytic_signal(x: &[f32]) -> Vec<Complex32> {
         return Vec::new();
     }
     let fft = FftProcessor::new(n);
+    analytic_signal_with(&fft, x)
+}
+
+/// Same FFT-Hilbert analytic signal as [`analytic_signal`], reusing a caller
+///held transform of exactly `x.len()` points (COP-285: `SyncDetector` passes
+/// its lazily-planned confirmation transform so a full-length confirm window
+/// plans no FFT of its own). Panics if the sizes disagree.
+pub(crate) fn analytic_signal_with(fft: &FftProcessor, x: &[f32]) -> Vec<Complex32> {
+    let n = x.len();
+    assert_eq!(
+        fft.size(),
+        n,
+        "analytic_signal_with: transform size mismatch"
+    );
     let xc: Vec<Complex32> = x.iter().map(|&v| Complex32::new(v, 0.0)).collect();
     let mut xf = fft.forward(&xc);
     let half = n / 2;
@@ -430,6 +500,66 @@ mod tests {
         for i in 0..sym {
             assert!((pre[i] - pre[i + sym]).abs() < 1e-6);
         }
+    }
+
+    fn all_profiles() -> [CoppaProfile; 7] {
+        [
+            CoppaProfile::hf_standard(),
+            CoppaProfile::hf_robust(),
+            CoppaProfile::hf_narrow(),
+            CoppaProfile::hf_wide(),
+            CoppaProfile::hf_standard_short_cp(),
+            CoppaProfile::vhf_narrow(),
+            CoppaProfile::vhf_wide(),
+        ]
+    }
+
+    /// AC11: the cached preamble is the generated one, bit for bit, for every
+    /// public `CoppaProfile` constructor and versions 0 to 15, and a repeat
+    /// call with the same arguments hands back the same allocation while the
+    /// entry is resident. The identity check uses a cache of its own: on the
+    /// process-wide cache another test thread could evict the entry between
+    /// the two lookups and hand back an equal preamble in a new allocation.
+    #[test]
+    fn shared_preamble_matches_generate_and_is_shared() {
+        let cache: Mutex<PreambleCache> = Mutex::new(Vec::new());
+        for p in &all_profiles() {
+            for v in 0..=15u8 {
+                let first = cached_preamble(&cache, p, v);
+                let second = cached_preamble(&cache, p, v);
+                assert!(
+                    Arc::ptr_eq(&first, &second),
+                    "{p:?} v{v}: two calls must share one allocation"
+                );
+                let generated = generate_coppa_preamble(p, v);
+                let fresh: Vec<u32> = generated.iter().map(|x| x.to_bits()).collect();
+                for got in [first, shared_preamble(p, v)] {
+                    let cached: Vec<u32> = got.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(cached, fresh, "{p:?} v{v}: cached preamble differs");
+                }
+            }
+        }
+    }
+
+    /// The interleaving the identity check above avoids: once
+    /// `PREAMBLE_CACHE_CAP` other keys arrive between two lookups, the
+    /// oldest entry is gone and the second lookup builds a new allocation
+    /// with the same samples.
+    #[test]
+    fn cached_preamble_evicts_oldest_past_cap() {
+        let cache: Mutex<PreambleCache> = Mutex::new(Vec::new());
+        let p = CoppaProfile::hf_standard();
+        let first = cached_preamble(&cache, &p, 0);
+        for v in 1..=PREAMBLE_CACHE_CAP as u8 {
+            cached_preamble(&cache, &p, v);
+        }
+        assert_eq!(cache.lock().unwrap().len(), PREAMBLE_CACHE_CAP);
+        let again = cached_preamble(&cache, &p, 0);
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "evicted entry must be rebuilt"
+        );
+        assert_eq!(first[..], again[..]);
     }
 
     #[test]

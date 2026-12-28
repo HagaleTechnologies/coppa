@@ -14,6 +14,7 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+<<<<<<< HEAD
 ## Unreleased: 0.19.0
 
 - COP-280: a WebSocket client can send one file of up to 65,536 bytes to
@@ -49,9 +50,324 @@ Older releases have no entry here. Their on-air breaks are listed in
   length (SPEC §23.5 rule 3). No capability bit is added.
 - **Host-API version:** 1, unchanged. The file requests, pushes and the
   `status.files` field are additive.
+=======
+## Unreleased: 0.21.0
+
+- COP-282: `coppad` gains `[audio] backend = "tci"`, `[radio] tci_address` and TCI PTT behind the `tci` feature, which release binaries include. Receive and transmit audio, PTT and fresh `FREQ` reads share one WebSocket. `coppa_radio::tci_protocol` and feature-gated `coppa_radio::tci` are new, and `PttControl::query_frequency` is a provided method. Host-API, air-protocol and C ABI versions are unchanged.
+
+- COP-290: a warm level 4 frame makes 25 allocation events to encode and
+  253 to decode, down from 361 and 3,204, and the 44.1 kHz resamplers make
+  none in steady state. New public methods, all additive:
+  `coppa_dsp::fft::FftProcessor::forward_into`, `inverse_into` and
+  `scratch_len` transform into a caller's buffer with a caller's scratch, and
+  `coppa_codec::traits::ConstellationMapper::demap_soft_into` (a provided
+  method, so other implementors compile unchanged) appends LLRs to a caller's
+  vector. All are bit-identical to the allocating methods. A `coppa-bench`
+  test fails when either level 4 count reaches its budget (40 and 300). The
+  wire format and the C ABI are unchanged.
+- COP-176: two image packages and one new daemon key. `contrib/digipi/`
+  holds a DigiPi launcher, systemd unit, config template and installer; the
+  three Linux release archives now carry it, and
+  `docs/tutorials/digipi.md` is the guide. `contrib/buildroot/package/coppa/`
+  is a Buildroot package for the X6100 image that installs the armv7 release
+  binary and starts coppad at boot, receive only (`docs/tutorials/x6100.md`);
+  `release.py buildroot-hash` writes its hash file from the published
+  archive. The new `[host] websocket_allow_address_origin` key (off by
+  default, restart-only) lets a browser open the dashboard by the IP address
+  and port the connection reached, for a phone on the radio's Wi-Fi; host
+  names and `https` never match it, and the token is still required. Neither
+  package has run on its device, and neither has been offered upstream yet
+  (`docs/tutorials/upstream-packages.md`). Host-API version: the WebSocket
+  handshake accepts one more origin form when the key is on; nothing else
+  changes.
+- COP-310: gated CI now runs fixed-seed fuzz smoke across production
+  over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and
+  `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes
+  codec decoders to `fuzz/` without changing the default API.
+- COP-171: each release also carries coppa's C library for phone apps, built
+  in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
+  `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
+  simulator, iOS 15.0 or later, module `CoppaFFI`), and
+  `coppa-ffi-<version>-android.aar` holds the shared library for arm64-v8a and
+  x86_64 (API 24 or later, 16 KB page aligned). The new release jobs "Build
+  the iOS XCFramework" and "Build the Android AAR" check every library with
+  `tools/ffi/mobile.py` (architecture, platform, minimum OS, SONAME, linked
+  libraries and exports against `coppa.h`), and `publish` now expects ten
+  archives. The C ABI stays 1.3 and the wire format is unchanged. The Kotlin
+  sample (`bindings/kotlin-sample/lib`) binds the library with JNA, runs the
+  encode/decode and link exercise, keeps coppa off the audio thread with
+  `ModemPump`, and measures a paced 2 KB transfer with 20 ms callbacks on a
+  desktop JVM; ci.yml runs its tests on every pull request. Its Android app
+  and the Swift sample are not in this release yet, and no phone has run the
+  libraries (COP-340).
+- COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) can hold a call while another station is on the air. The
+  link feeds the receive audio it already gets to the same busy detector
+  coppad uses, so an app can read the channel state and opt into a bounded
+  wait before its CONNECT request keys. The wait is off by default; an app
+  that sets nothing keys as before. A positive bound holds the opening
+  CONNECT_REQ and its retries while the channel reads busy, and, after a
+  busy-to-clear reading, until it has read clear for the turnaround plus
+  500 ms (1 s at the default turnaround). A channel that never read busy adds
+  no delay. The bound counts from the dial time. If it runs out while the
+  first request is still held, the call ends with one `Disconnected` event
+  with reason `ChannelBusy` and nothing is keyed; if a retry is held when it
+  runs out, the reason is `HandshakeFailed`. Replies (CONNECT_ACK, CFM and
+  ACKs) never wait. The handshake timeout of a held first request starts when
+  it keys. The detector needs about 250 ms of disagreeing audio to change
+  state and keeps its last reading while the link transmits; its limits are
+  in `docs/OPERATING.md` ("Busy lines on the command port"). See ADR-011.
+- **Rust API, source-breaking for struct literals:** new `LinkConfig::busy_wait:
+  Duration` field (`LinkConfig::new` sets `Duration::ZERO`, off); code that
+  builds `LinkConfig` with a struct literal adds `busy_wait: Duration::ZERO`
+  to keep its current behaviour. New `Link::channel_busy()`,
+  `Link::set_busy_wait(Duration)` (applies to the next successful `connect`)
+  and `DisconnectReason::ChannelBusy` (the enum is non-exhaustive).
+- **C:** `coppa_link_set_busy_wait(link, bound_ms)` (a `uint32_t` in ms;
+  0 = off) and `coppa_link_channel_busy(link)` (1 busy, 0 clear, or a
+  negative error), plus `COPPA_LINK_REASON_CHANNEL_BUSY` (6).
+  `coppa_link_config_t` keeps its layout; ABI 1 freezes it, so the wait is a
+  setter.
+- **Python:** `coppa.Link(..., *, busy_wait_ms=0)` takes an int from 0 to
+  4294967295 (`ValueError` outside it, `TypeError` for a non-int), the
+  read-only `Link.channel_busy` bool, and `DisconnectReason.CHANNEL_BUSY`.
+  The binding now needs ABI 1.3 and refuses an ABI 1.2 library.
+- **Crate version:** 0.21.0. Minor bump over 0.20.0 for the `LinkConfig`
+  field above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged.
+- **C ABI version:** 1.2 to 1.3 (COP-309), compatible additions only: the two
+  functions and reason 6. No existing function, struct layout or constant
+  changed, so binaries built against 1.2 keep working, and a link reports
+  reason 6 only after the app sets a positive wait.
+
+## Unreleased: 0.20.0
+
+- COP-136: `coppa-bench compare hardware` drives two running coppad stations
+  wired through an external channel simulator and appends each trial to
+  `results/compare/hardware.csv`, with the same seeds, payloads and scoring as
+  the library and black-box rows. The comparison page gains a "Hardware
+  simulator" region, which reads "Not recorded yet." because no simulator
+  run has been made. `docs/testing/hardware-matrix.md` is the run book for the
+  IONOS matrix, the VHF-FM two-rig test and the HF NVIS test with Pat. No
+  public API outside `coppa-bench` changes (`coppa-bench` is not
+  semver-checked).
+
+- COP-329: coppad now refuses the WebSocket example token once printed in
+  `docs/OPERATING.md` with `[host] websocket_token is an example value published
+  in coppa's documentation`. A station that used that example must generate a
+  new token with `openssl rand -hex 32`. No public Rust API is added or removed
+  (`coppa-daemon` is not semver-checked).
+
+- COP-304: coppad no longer keeps running deaf when its sound card
+  disappears. When the audio input or output stream fails after `Daemon
+  ready`, coppad logs `Audio device lost; stopping coppad so its service
+  manager can restart it` at ERROR, releases PTT if keyed, logs `audio input
+  device lost: ...` (or `audio output device lost: ...`) and exits with
+  status 1, so the packaged systemd units and launchd plist restart it. If
+  teardown hangs, it exits 1 after 5 s. An xrun is still not fatal; an input
+  xrun now logs WARN `CPAL input overrun (stream recovered)` instead of ERROR
+  `CPAL input error`. `CpalSource::read` and `LiveSource::read` on a running
+  stream now return an error after a terminal stream error or once the
+  capture callback is gone, instead of `Ok(0)` forever, so `coppa rx` and
+  `coppa listen` on a live device end with an error. A playback stream no
+  longer fails on cpal's `RealtimeDenied`. The KISS TNC only logs an input
+  loss (COP-330). No public Rust API is added or removed; the `coppa-daemon`
+  `DaemonEvent` enum gains an `AudioFailed` variant and `OutputWorker::run`
+  an `on_failure` argument (`coppa-daemon` is not semver-checked).
+- COP-270: a coppad driven only from its web dashboard can answer inbound
+  calls. The WebSocket API gains a `listen` request,
+  `{"type":"listen","enabled":true,"id":1}`, which turns listening on or off
+  for the whole daemon through the same path as VARA `LISTEN ON`/`OFF`; off
+  also ends a pending inbound attempt. Every WebSocket client gets a reliable
+  `{"type":"listening","state":true}` push when any host changes the switch,
+  and `status` gains an optional `listening` field. The new `[host]
+  listen_on_start` key (default `false`, restart-only) starts coppad
+  listening. The dashboard's Session card gains a Listen switch that follows
+  the daemon. A WebSocket `connect` refused because another session holds the
+  link now gets an `error` with the request's `id`, `The link is busy: a
+  session with <CALL> holds it; disconnect first`, in place of the `ack`; if
+  the link is taken between that check and the dial, the client gets the
+  `ack` and then the same `error` without an `id`.
+- **Rust API, breaking for exhaustive matches and struct literals:** new
+  `WsClientMessage::Listen` and `WsServerMessage::Listening` variants, and a
+  new `listening` field on the `WsServerMessage::Status` variant and on
+  `WsStatus`.
+- COP-272: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) recovers from a restarted peer, a lost CONNECT_CFM and a
+  silent peer, following coppad's rules (ADR-015). A listening link answers
+  a restarted peer's call that arrives 30 s or more after the session was
+  established: it ends the old session with `Disconnected { Remote }` (C
+  `COPPA_LINK_REASON_REMOTE`), then connects again. A lost CONNECT_CFM no
+  longer leaves the two ends disagreeing: the initiator re-sends its cached
+  CFM up to three times at its CONNECT_REQ retry interval while nothing is
+  in flight, until it hears the responder. An idle link keys one DISCONNECT
+  and ends with `Disconnected { Timeout }` 180 s after it last heard its
+  peer (375 s after the peer's last data). A received keepalive no longer
+  resets the link's keepalive timer, so both ends of an idle link key their
+  own; keep `keepalive_interval` at 60 s or less. The C example gains a
+  `link_loopback restart` run, in which the caller restarts without
+  disconnecting and dials again; with no argument it prints what it printed
+  before. No wire-format change, and COP-272 changes none of the version
+  numbers. See ADR-011 and ADR-015.
+- COP-308: host apps using the library link can read the session's signal
+  quality. `Link::stats()` returns a `LinkStats`. Its `last_frame` is a
+  `FrameSignal` with the last decoded frame's SNR, carrier offset and speed
+  level, and is `None` until the link decodes a frame. Its
+  `frames_retransmitted` and `frames_failed` count the frames keyed again and
+  the frames that failed to decode since the session started. C gets
+  `coppa_link_stats()` and `coppa_link_stats_t`, whose `struct_size` the
+  caller sets and whose `heard` is 0 until a frame is decoded. Python gets
+  the `Link.stats` property, which returns `coppa.LinkStats` and
+  `coppa.FrameSignal`. C ABI 1.2: `COPPA_ABI_VERSION_MINOR` goes to 2, and
+  the Python binding refuses an ABI 1.1 library. New Rust items, all
+  additive: `coppa_engine::FrameSignal` and `coppa_engine::LinkStats` (both
+  non-exhaustive) and `Link::stats`. What the counters miss is in
+  `docs/LIMITATIONS.md`.
+- **Crate version:** 0.20.0. Minor bump over 0.19.0 for the `coppa-host`
+  changes above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged. The `listen` request, the `listening`
+  message and the `status.listening` field are additive.
+- **C ABI version:** 1.1 to 1.2 (COP-308), compatible additions only:
+  `coppa_link_stats()` and `coppa_link_stats_t`. No existing function,
+  struct layout or constant changed, so binaries built against 1.1 keep
+  working.
+
+## Unreleased: 0.19.0
+
+- coppad lists every coppa frame it hears or sends (COP-275). A WebSocket
+  client that sends `{"type":"monitor","enabled":true}` gets one lossy
+  `monitor` message for each MAC frame coppad decodes (`"direction":"rx"`),
+  including frames between two other stations, and for each frame it keys
+  (`"direction":"tx"`), so a session reads as a conversation. Each message
+  carries the source and destination callsigns, the SSID, the frame kind
+  (`data`, `ack`, `connect_req`, `beacon`, `outer_data` and the rest), the
+  waveform (`ofdm` or `floor`), the speed level and S/N when they exist, the
+  payload size, and for `data` and `datagram` frames the payload as `text`
+  when it is UTF-8 or `base64` when it is not. Monitoring is opt-in per
+  client and transmits nothing. A fade-protected burst is 12 `outer_data`
+  messages, size only. The dashboard gains a third tab, `Monitor`, that lists
+  the newest 200 frames since the page opened with time, direction,
+  stations, kind, S/N, level and size, and shows text off the air as plain
+  text only. See `docs/HOST-API.md` ("Channel monitor") and
+  `docs/OPERATING.md` ("The Monitor tab").
+- **Rust API, breaking for exhaustive matches:** new `WsClientMessage::Monitor`
+  and `WsServerMessage::Monitor` variants; new `MonitorFrame`,
+  `MonitorDirection`, `MonitorFrameKind` (non-exhaustive) and
+  `MonitorWaveform` (non-exhaustive).
+- **Crate version:** 0.19.0. Minor bump over 0.18.0 for the `coppa-host` enum
+  changes above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged. The `monitor` request and message are
+  additive.
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 - **C ABI version:** unchanged.
 
 ## Unreleased: 0.18.0
+
+- COP-269: a web page in the operator's browser can no longer key the
+  transmitter or change settings through coppad's host ports. The VARA-style
+  command and data ports, the ARDOP command and data ports, both KISS ports
+  (OFDM datagrams and the AFSK TNC) and the AGWPE port now close a connection
+  whose first bytes are `GET `, `HEAD `, `POST ` or `OPTIONS ` followed by a
+  space, or a TLS handshake (`0x16 0x03`). coppad acts on none of its bytes
+  and sends no reply. It logs one warning per refused connection,
+  `Refused a web request; closing the connection`, with the port's name, the
+  kind (`HTTP` or `TLS`) and the client's address, and never the request's
+  bytes. Only the first bytes of a connection are checked, and no timer is
+  added. The ports still have no password, so any program on the machine can
+  still connect, and Pat and other hosts work unchanged. A VARA data-port
+  host whose first bytes start the same way is refused too, and so is an
+  ARDOP host whose first data frame is exactly 5,635 bytes long; see
+  `docs/HOST-API.md#security` for every case. The WebSocket port is
+  unchanged. Crate, air-protocol, host-API and C ABI versions do not change.
+- COP-277: C and C++ programs on Linux can install coppa's C library and
+  find it with pkg-config. `tools/ffi/install.sh --prefix DIR` (with
+  `DESTDIR` for staging) builds `coppa-ffi` with SONAME `libcoppa_ffi.so.1`,
+  taken from `COPPA_ABI_VERSION_MAJOR` in `coppa.h`, and installs the header
+  as `include/coppa/coppa.h`, `libcoppa_ffi.so.1.1` with its
+  `libcoppa_ffi.so.1` and `libcoppa_ffi.so` links, `libcoppa_ffi.a` and
+  `lib/pkgconfig/coppa.pc`. After that,
+  `cc prog.c $(pkg-config --cflags --libs coppa)` builds a program. The
+  in-tree library in `target/` keeps no SONAME, so `-Ltarget/debug
+  -lcoppa_ffi` builds still run. Each release gains three
+  `coppa-dev-<version>-<target>.tar.gz` developer archives for x86-64,
+  aarch64 and armv7 Linux at the glibc 2.31 floor, so a release now has
+  eight archives. See `docs/tutorials/embedding.md`. Crate, air-protocol,
+  host-API and C ABI versions do not change.
+- COP-274: with compression on (`HF_STANDARD`, `VHF_FAST`), the engine sends
+  a payload raw when the compression envelope would not shrink it. A payload
+  whose first byte is `0xFE` still gets the envelope, so a receiver cannot
+  misread it. Random or already-compressed data no longer grows on the wire,
+  and both chunkers cut larger chunks of it. 16,384 random bytes take 170.6 s
+  of data-frame airtime at level 2 instead of 302.1 s, at coppad's default of
+  up to 8 codewords per frame. `encode_bytes`, `encoded_payload_len`,
+  `coppa tx` and the C `coppa_encode_bytes` return the raw bytes for such
+  input. Receivers need no change: they already decompress only a payload
+  that starts with `0xFE`. Because the CONNECT handshake now goes raw, a
+  compressing station and a station on a compression-off profile can connect,
+  and the compression-off host then receives envelope bytes for every frame
+  the envelope shrank. Stations must still share a profile; COP-300 tracks
+  the fix. SPEC §15.5 states the sender rule and §15.6 adds its vectors.
+  Crate, air-protocol, host-API and C ABI versions do not change.
+- COP-276: the packet TNC (`coppa tnc`, `coppad --tnc`) no longer keys over
+  other stations. A KISS or AGWPE frame now waits for the busy detector to
+  read clear and then runs the KISS p-persistence procedure, and the TNC
+  follows KISS commands 1 (TXDELAY), 2 (persistence), 3 (slot time) and 5
+  (full duplex) on port 0. Values are per TNC, and the most recent value from
+  any client wins. Until a host sends one, the KISS defaults apply: TXDELAY 50,
+  persistence 63, slot time 10, half duplex. The default lead-in therefore
+  grows to 500 ms, from 240 ms at 1200 baud and 30 ms at 9600 baud; send
+  TXDELAY 24 (1200 baud) or TXDELAY 3 (9600 baud) for the old timing. A frame
+  that has not keyed 60 s after the TNC took it is dropped with one warning,
+  `TNC dropped a host frame after waiting 60 s for the channel`. Digipeater
+  repeats are unchanged: fixed 36-flag lead-in and the 5 s busy wait. The busy
+  detector now runs whenever the TNC runs, not only when digipeating; its
+  237 ms onset and the short 9600 baud packets it misses are in
+  `docs/LIMITATIONS.md` (COP-299 tracks a faster detector). New public items,
+  all additive: `coppa_host::kiss::KissChannelParams`,
+  `KissServer::channel_params`, `afsk::modulate_with_preamble`,
+  `afsk::modulate_fx25_with_preamble`, `g3ruh::modulate_with_preamble` and
+  `il2p::modulate_with_lead_in`. See `docs/TNC.md`, "Channel access". Crate,
+  air-protocol, host-API and C ABI versions do not change.
+- COP-293: a floor-capable library `Link` cuts floor-sized (19-byte)
+  segments only while it is on the robust floor or probing, not for the whole
+  session, so 2000 bytes at level 4 on a clean channel take 38.0 s instead of
+  279.8 s. It now advertises CONNECT bit 7 (`floor_fragments`) whenever it
+  advertises `robust_floor`, and when it falls back to the floor with an
+  OFDM-sized segment in flight it sends that segment as floor fragments under
+  its original sequence, as coppad does. Against a peer without bit 7 it
+  keeps the 19-byte cut for the whole session. The fragment codec moved from
+  coppad to a new public module, `coppa_protocol::floor_fragments`. Crate,
+  air-protocol, host-API and C ABI versions do not change.
+- COP-278: coppad can record what its receiver hears. A new `[recording]`
+  section (`enabled`, `directory`, `max_total_mb`, `max_file_minutes`) writes
+  a 48 kHz mono 16-bit WAV and a JSON-lines decode log with the same name,
+  `coppa-rx-<UTC start>-<sequence>.wav` and `.jsonl`. The log lists every
+  decoded frame, every frame whose header decoded but whose payload failed,
+  floor frames, this station's transmit spans and input overflows, each at its
+  offset in the WAV, so `coppa rx --json --profile <profile>` replays the
+  frames the log lists. Recording is off by default; files are owner-only,
+  the directory stays under `max_total_mb`, and a write failure stops
+  recording with one warning while the modem keeps running. Under the packaged
+  systemd unit the directory needs a `ReadWritePaths=` drop-in
+  (`docs/OPERATING.md`, "Recording received audio"). The field-report form
+  gains an optional `Recording of the failure` field. `coppa-protocol` and
+  `coppa-engine` add the additive receive API `FailedFrame`,
+  `FrameFailureKind`, `MAX_FAILED_FRAMES`, `take_failed_frames` and
+  `samples_pushed`.
+- COP-271: coppad answers a connect request from the station it is already
+  connected to once the session is 30 s old, so a caller whose station
+  crashed can reconnect at once; the host sees `DISCONNECTED`, `PENDING`,
+  then `CONNECTED`. An idle session now ends after 180 s with no decodable
+  frame from the peer (at least 375 s after the peer's last data frame):
+  coppad keys one `DISCONNECT`, and the host sees `DISCONNECTED`. Each station now keys its own keepalive after 30 s without
+  transmitting, and receiving the peer's keepalive no longer resets that
+  timer, so idle keepalive traffic doubles. An idle session with a coppad
+  built before this change, or with the library `Link`, ends after about
+  180 s. No wire-format change; the crate, host-API and C ABI versions do
+  not change. See ADR-015.
 
 - COP-251: Floor frames now peak-normalize to -6.02 dBFS, about 6 dB lower
   in peak and RMS. Normal floor transmissions no longer trigger the

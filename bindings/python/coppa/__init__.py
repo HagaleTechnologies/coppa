@@ -27,6 +27,7 @@ import ctypes
 from array import array
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Optional
 
 from . import _ffi
 from ._ffi import (
@@ -57,9 +58,11 @@ __all__ = [
     "ERR_PANIC",
     "ERR_POISONED",
     "EventKind",
+    "FrameSignal",
     "Link",
     "LinkEvent",
     "LinkState",
+    "LinkStats",
     "NONE_PENDING",
     "OK",
     "abi_version",
@@ -144,6 +147,9 @@ class DisconnectReason(IntEnum):
     TIMEOUT = _ffi.LINK_REASON_TIMEOUT
     RETRIES_EXHAUSTED = _ffi.LINK_REASON_RETRIES_EXHAUSTED
     HANDSHAKE_FAILED = _ffi.LINK_REASON_HANDSHAKE_FAILED
+    #: The channel stayed busy until the ``busy_wait_ms`` bound ran out, so
+    #: the first CONNECT request never keyed (COP-309).
+    CHANNEL_BUSY = _ffi.LINK_REASON_CHANNEL_BUSY
 
 
 @dataclass(frozen=True)
@@ -156,17 +162,67 @@ class LinkEvent:
     reason: DisconnectReason
 
 
+@dataclass(frozen=True)
+class FrameSignal:
+    """The signal of one decoded OFDM frame (COP-308): ``snr_db`` is the
+    frame's per-carrier SNR estimate in dB, ``cfo_hz`` the carrier frequency
+    offset the receiver measured for it in Hz, and ``speed_level`` the speed
+    level (1-9) the sending station encoded it at."""
+
+    snr_db: float
+    cfo_hz: float
+    speed_level: int
+
+
+@dataclass(frozen=True)
+class LinkStats:
+    """A link's signal report, from ``Link.stats`` (COP-308).
+
+    ``last_frame`` is the FrameSignal of the last OFDM frame this link
+    decoded, from any station, or None until it decodes its first frame. It
+    is never cleared, and a floor-waveform frame leaves it unchanged.
+    ``frames_retransmitted`` counts frames keyed again because their data was
+    not acknowledged; handshake re-sends are not counted. ``frames_failed``
+    counts frames whose header decoded but whose payload did not, plus frames
+    whose payload failed to decompress; it misses frames whose header never
+    decoded, every floor-waveform failure, and failures heard while no
+    session is open. Both counters start over with each session and stay
+    readable after it ends.
+    """
+
+    last_frame: Optional[FrameSignal]
+    frames_retransmitted: int
+    frames_failed: int
+
+
 class Link:
     """One connected, reliable coppa session over 48 kHz mono float audio.
 
     ``process`` is the audio callback: pass the samples captured since the
     last call and get back the samples to play plus the signal length.
     Key the transmitter while that length is above zero.
+
+    ``busy_wait_ms`` (COP-309) is how long a call waits for a clear channel,
+    an int from 0 to 4294967295. ``0``, the default, turns the wait off: a
+    CONNECT request keys as soon as the receive-to-transmit turnaround allows,
+    busy or not. A positive bound holds the opening CONNECT request and its
+    retries while ``channel_busy`` is True, and after a busy-to-clear reading
+    until the channel has stayed clear for the turnaround plus 500 ms. The
+    bound counts from the ``now_ms`` passed to ``connect``. If it runs out
+    while the first request is still held, the call ends with one
+    DISCONNECTED event with ``DisconnectReason.CHANNEL_BUSY`` and nothing is
+    keyed; if a retry is held when it runs out, the reason is
+    ``HANDSHAKE_FAILED``. Replies to the peer never wait.
     """
 
-    def __init__(self, callsign, profile=None, speed_level=0, turnaround_ms=0):
+    def __init__(self, callsign, profile=None, speed_level=0, turnaround_ms=0, *, busy_wait_ms=0):
         self._h = ctypes.c_void_p()
         self._tx_buf = None
+        # Checked before the handle exists, so ctypes never wraps the value.
+        if isinstance(busy_wait_ms, bool) or not isinstance(busy_wait_ms, int):
+            raise TypeError("busy_wait_ms must be an int, not %s" % type(busy_wait_ms).__name__)
+        if not 0 <= busy_wait_ms <= _ffi.BUSY_WAIT_MS_MAX:
+            raise ValueError("busy_wait_ms must be between 0 and 4294967295")
         cfg = _ffi.LinkConfigStruct()
         cfg.struct_size = ctypes.sizeof(_ffi.LinkConfigStruct)
         cfg.callsign = callsign.encode("utf-8")
@@ -177,6 +233,12 @@ class Link:
         if not handle:
             raise CoppaError(ERR_INVALID_PARAM, last_error() or strerror(ERR_INVALID_PARAM))
         self._h = ctypes.c_void_p(handle)
+        if busy_wait_ms > 0:
+            try:
+                _check(_ffi.lib.coppa_link_set_busy_wait(self._h, busy_wait_ms))
+            except BaseException:
+                self.close()
+                raise
 
     def _handle(self):
         if not self._h:
@@ -184,7 +246,13 @@ class Link:
         return self._h
 
     def listen(self, on=True):
-        """Answer incoming CONNECT requests addressed to this callsign."""
+        """Answer incoming CONNECT requests addressed to this callsign.
+
+        A listening link also answers its connected peer when that peer calls
+        again 30 s or more after the session was established (a restarted
+        app): the old session ends with ``DisconnectReason.REMOTE``, then the
+        link connects again.
+        """
         _check(_ffi.lib.coppa_link_listen(self._handle(), bool(on)))
 
     def connect(self, remote, now_ms):
@@ -262,14 +330,41 @@ class Link:
         return LinkState(_check(_ffi.lib.coppa_link_state(self._handle())))
 
     @property
+    def channel_busy(self):
+        """True while this link's channel detector hears another station.
+
+        It starts False, needs about 250 ms of disagreeing audio to change,
+        and keeps its last reading while the link transmits or gets no
+        receive samples. It works whether or not ``busy_wait_ms`` is set, and
+        can read False while a call still waits out the clear time after a
+        busy reading.
+        """
+        return bool(_check(_ffi.lib.coppa_link_channel_busy(self._handle())))
+
+    @property
     def pending_bytes(self):
         """Bytes queued or in flight and not yet acknowledged."""
         out = ctypes.c_size_t(0)
         _check(_ffi.lib.coppa_link_pending(self._handle(), ctypes.byref(out)))
         return out.value
 
+    @property
+    def stats(self):
+        """This link's signal report, a LinkStats. It is not cleared at
+        disconnect; the counters start over with each session."""
+        out = _ffi.LinkStatsStruct()
+        out.struct_size = ctypes.sizeof(_ffi.LinkStatsStruct)
+        _check(_ffi.lib.coppa_link_stats(self._handle(), ctypes.byref(out)))
+        last_frame = FrameSignal(out.snr_db, out.cfo_hz, out.speed_level) if out.heard else None
+        return LinkStats(last_frame, out.frames_retransmitted, out.frames_failed)
+
     def close(self):
-        """Destroy the link. Call only after other threads are done with it."""
+        """Destroy the link. Call only after other threads are done with it.
+
+        Destroying a connected link keys nothing. The peer notices when this
+        station calls it again 30 s or more after the session was established,
+        or 180 s after it last heard this station.
+        """
         if self._h:
             _ffi.lib.coppa_link_destroy(ctypes.byref(self._h))
             self._h = ctypes.c_void_p()

@@ -684,7 +684,12 @@ fn floor_outcome(
     })
 }
 
-fn floor_attempt(
+/// One floor attempt at `snr_db` with `seed`: the exact capture a sweep trial
+/// builds, run through each receive path in `paths`, plus the frame airtime.
+///
+/// # Errors
+/// Production capacity/encoding failures are command errors, not FER.
+pub fn floor_attempt(
     frame: &coppa_protocol::modem::floor::FloorFrame,
     channel: SweepChannel,
     paths: &[RxPath],

@@ -9,8 +9,9 @@ This page covers the separate packet TNC mode.
 (Bell 202); `--baud 9600` selects G3RUH. Use it for
 KISS bring-up and testing: checking that a KISS client, your audio routing and your PTT reach
 coppa. It is not a Direwolf replacement. Digipeating is opt-in with
-`--digipeat CALL[-SSID]`; a spectral busy check gates automatic repeats. KISS client
-transmissions still start immediately and ignore TXDELAY, persistence and slot time.
+`--digipeat CALL[-SSID]`; a spectral busy check gates automatic repeats. KISS and AGWPE
+transmissions wait for a clear channel and follow the KISS TXDELAY, persistence, slot time and
+full-duplex commands; see [Channel access](#channel-access).
 AGWPE is connectionless only. It has no beaconing. It runs at 1200 baud (AFSK) or 9600 baud (G3RUH). Remaining parity work
 is planned as H-122 in the
 [2026-09-05 product review](reviews/2026-09-05-product-ux-market-review.md).
@@ -25,21 +26,30 @@ What it does:
   The KISS client builds complete AX.25 frames without FCS; digipeating
   inspects only their address fields.
 - `--il2p` selects maximum-FEC IL2P transmission with up to 1023 information bytes
-  for losslessly representable two-address UI frames. Other frames use transparent
+  for losslessly representable two-address UI frames (the codec's own limit: the
+  1024-byte host frame cap in [Channel access](#channel-access) holds KISS and AGWPE
+  submission to 1008 information bytes on that frame shape). Other frames use transparent
   encapsulation with a 1023-byte limit on the entire AX.25 frame.
   `--il2p` and `--fx25` are mutually exclusive.
 - Modulates and demodulates Bell 202 (1200 Hz mark, 2200 Hz space) or G3RUH 9600 at 48 kHz.
   IL2P transmit and receive are 1200-baud only; `--il2p` is refused at 9600.
 - Keys PTT through rigctld (`--rig localhost:4532`), or not at all.
+- Waits for a clear channel before it keys a KISS or AGWPE frame, and follows KISS TXDELAY,
+  persistence, slot time and full duplex (see [Channel access](#channel-access)).
 
 What it does not do:
 
 - No AX.25 connected sessions. Winlink Express packet and Outpost BBS messaging require
   a future link layer; UI-View interoperability has not been verified.
 - Only KISS port 0 carries data. A data frame addressed to any other KISS port is dropped.
-- KISS TXDELAY, persistence and slot time are accepted and ignored. Client-initiated
-  transmissions start immediately. Only automatic repeats wait for a clear channel.
 - No beaconing and no configuration file.
+- A host frame longer than 1024 bytes is never transmitted. It is dropped before PTT with one
+  warning that names its length and the limit (COP-317); see [Channel access](#channel-access).
+- PTT stays keyed for at most 30 s per frame. A frame still playing at 30 s is cut mid-frame
+  and PTT release is attempted at once (COP-317); see [Channel access](#channel-access).
+- A refused PTT release is logged and retried every 5 ms until the rig accepts it, and a frame
+  whose key-down is refused is dropped unplayed (COP-319); see
+  [PTT failures](#ptt-failures).
 - `--vox` keys nothing. It behaves like no PTT, so the radio's own VOX has to key it.
 - IL2P is 1200 baud only.
 - Ordinary AX.25 uses FCS validation. IL2P uses Reed-Solomon correction and has no
@@ -58,10 +68,133 @@ On the pinned Direwolf-generated 100-frame recording at 10 dB SNR, coppa deliver
 [measurement record](testing/tnc-direwolf-g3ruh-9600.md) for the fixture and method.
 This synthetic result does not measure real radio performance or clock drift.
 
-The KISS contract, PTT controls and ignored TXDELAY are unchanged. Both modems run
+The KISS contract, PTT controls and channel access are the same at 9600 baud. The default
+TXDELAY of 50 is 600 flags (500 ms); send TXDELAY 3 for the 30 ms lead-in older versions used.
+Both modems run
 at a 48 kHz engine rate. The 9600 receiver merges five fixed sampling phases and
 suppresses identical frames received within 150 ms; see
 [LIMITATIONS.md](LIMITATIONS.md) for the timing limits.
+
+## Channel access
+
+Before it keys PTT for a frame from a KISS or AGWPE client, the TNC waits for a clear channel
+and then runs the KISS p-persistence procedure. The values come from the KISS commands a host
+sends on port 0. Values are in 10 ms units, except persistence, which is 0 to 255:
+
+```text
+host -> TNC   C0 01 1E C0          TXDELAY 30  (300 ms lead-in)
+host -> TNC   C0 02 3F C0          persistence 63
+host -> TNC   C0 03 0A C0          slot time 10 (100 ms)
+host -> TNC   C0 05 00 C0          full duplex off
+host -> TNC   C0 00 <AX.25> C0     data frame
+```
+
+The rules:
+
+- **Defaults.** Until any client sends a value, the TNC uses the KISS specification's
+  defaults: TXDELAY 50 (500 ms), persistence 63, slot time 10 (100 ms) and full duplex 0
+  (half duplex).
+- **Most recent value wins.** The values belong to the TNC (KISS port 0), not to a client
+  connection. A command from any KISS client replaces the value for every client and for AGWPE
+  frames. Values last until the TNC restarts; a client disconnecting does not reset them.
+- **When each value is read.** TXDELAY is read when the TNC takes a frame from its queue and
+  modulates it. Persistence, slot time and full duplex are read at every channel test, so a
+  change applies to a frame that is already waiting.
+- **The procedure.** The TNC tests the channel once per slot time. While the channel reads
+  busy it waits. On a clear test it draws a random number from 0 to 255 and keys PTT if the
+  draw is at or below persistence; otherwise it waits one slot time and tests again. Slot
+  time 0 tests at every 5 ms tick. At persistence 63 on a clear channel the expected extra
+  wait is 3 slots, 300 ms per frame.
+- **Full duplex.** Full duplex set non-zero skips both the busy wait and the persistence draw.
+  The frame still waits for this TNC's own previous frame to finish, and TXDELAY still sets
+  its lead-in.
+- **One frame at a time.** Each frame runs the procedure and keys PTT on its own.
+- **60 s limit.** A frame that has not keyed 60 s after the TNC took it is dropped with one
+  warning, PTT is never keyed for it, and the next queued frame starts its own 60 s.
+- **1024-byte limit.** A host frame longer than 1024 bytes is dropped with one warning that
+  names its length, and PTT is never keyed for it. The 1024 counts the whole AX.25 frame
+  without FCS, matching the AGWPE body limit, so a two-address type-1 UI frame carries at
+  most 1008 information bytes through a host port; IL2P's 1023 figures are the codec's own
+  limits, not this one.
+- **30 s key-down limit.** PTT stays keyed for at most 30 s per frame, counting playback,
+  the PTT tail and digipeater repeats. A frame still keyed at 30 s is cut, the rest
+  dropped and PTT release attempted at the deadline; one that finishes playing exactly at
+  the deadline attempts the release then, with no tail. A refused release is retried as
+  [PTT failures](#ptt-failures) describes. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
+  real-time playback a legal frame never reaches the limit. What it cuts is a frame the
+  1024-byte check never saw, and an accepted frame whose playback is still going at 30 s,
+  for example on an output making slower than real-time progress.
+- **TXDELAY sets the lead-in.** The lead-in is `max(1, round(TXDELAY x 10 ms x baud / 8))`
+  HDLC flags: 1.5 flags per unit at 1200 baud and 12 at 9600 baud. TXDELAY 30 gives 45 flags
+  (300 ms) at 1200 baud and 360 flags (300 ms) at 9600 baud. IL2P uses the same count of
+  `0x55` bytes. TXDELAY 0 gives one flag, which a receiver will usually miss.
+- **Old lead-in.** Before COP-276 the TNC sent a fixed 36-flag lead-in: 240 ms at 1200 baud
+  and 30 ms at 9600 baud. Send TXDELAY 24 (1200 baud) or TXDELAY 3 (9600 baud) to get the
+  old timing back.
+- **AGWPE** has no timing commands. AGWPE frames use the same channel access and the current
+  KISS values.
+- **Digipeater repeats are unchanged.** They keep the fixed 36-flag lead-in (240 ms at 1200
+  baud, 30 ms at 9600 baud) and their existing 5 s wait for a clear channel, with no
+  persistence draw. The 30 s key-down limit applies to repeats too.
+- **Other commands.** Commands on other KISS ports (type byte `0x11`, `0x21`, ...) are ignored,
+  as data on those ports is. Command 4 (TXtail, obsolete in the KISS specification) and `0xFF`
+  are ignored. A command with no parameter byte sets the value 0.
+
+The log lines a packet user will look for:
+
+```text
+INFO coppa_host::kiss: KISS TXDELAY changed peer=127.0.0.1:40122 value=30 ms=300
+WARN coppa_daemon::tnc::channel_access: TNC dropped a host frame after waiting 60 s for the channel busy=true
+WARN coppa_daemon::tnc: TNC host frame is longer than 1024 bytes; dropped before PTT bytes=60000 max_bytes=1024
+ERROR coppa_daemon::tnc: TNC key-down reached the 30 s limit; rest of frame dropped limit_s=30 discarded=406528
+```
+
+Without an output device the 30 s line has no `discarded` field. If rigctld refuses the
+release that follows, the release ERROR below comes right after it.
+
+A `KISS ... changed` line prints only when a command changes the stored value, so a host that
+repeats its settings before every frame does not fill the log. `busy` on the warning is the
+last busy reading; `busy=false` means the persistence draws never succeeded.
+
+**Detector limits.** The busy check is the same spectral detector the digipeater uses, and it
+is slow. On an 800 ms AFSK 1200 packet it reads busy 237 ms after the packet starts and reads
+clear 268 ms after it ends. A frame queued in the first 237 ms of another station's packet can
+still key over it. At 9600 baud, G3RUH packets of 63 ms and 113 ms were never sensed, so
+channel access does little for most 9600 traffic. COP-299 tracks a faster carrier detect built
+on the demodulators' HDLC flags. See [LIMITATIONS.md](LIMITATIONS.md).
+
+## PTT failures
+
+rigctld is the only PTT the TNC drives. Its `set_ptt` fails when rigctld refuses the command
+(`RPRT -5`, for example), does not answer within 2 s, or has closed the connection (COP-319).
+
+- **Refused release.** When the release after a frame's 50 ms tail, a cancel or a 30 s cut
+  fails, the TNC logs one ERROR that the transmitter may still be keyed. It then sends the
+  release again on every 5 ms tick until rigctld accepts it, and logs one INFO when it does.
+  The retries in between log nothing. While the release is pending, no frame keys: a queued
+  frame waits for it, and host frames waiting for the channel and digipeater repeats wait
+  within their existing 60 s and 5 s limits. The AGWPE `y` count does not include the pending
+  release.
+- **Release at shutdown.** On Ctrl-C or SIGTERM with a frame keyed or queued, or a release
+  pending, the TNC sends one release. If rigctld refuses it, the TNC logs an ERROR with
+  `phase="shutdown"` before it exits, even if the running TNC already logged one. The rigctld
+  client then makes its own release attempt as it closes, and logs its own ERROR if that
+  fails too.
+- **Refused key-down.** When the key-down for a frame fails, the frame is dropped before any
+  of it reaches the audio output, with one ERROR. The TNC sends no release for it and takes
+  the next frame as usual.
+
+The log lines, with rigctld refusing the release twice and then accepting it, and with
+rigctld gone when a host frame arrives:
+
+```text
+ERROR coppa_daemon::tnc: PTT release failed. Transmitter may still be keyed error=rigctld set_ptt failed: RPRT -5
+INFO coppa_daemon::tnc: PTT release succeeded
+ERROR coppa_daemon::tnc: PTT release failed. Transmitter may still be keyed phase="shutdown" error=rigctld set_ptt failed: RPRT -5
+ERROR coppa_daemon::tnc: PTT key-down failed. Frame dropped without playback error=Failed to send command: Broken pipe (os error 32)
+```
+
+See [LIMITATIONS.md](LIMITATIONS.md) for what the retry cannot cover.
 
 ## Digipeating
 

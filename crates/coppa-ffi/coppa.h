@@ -49,6 +49,12 @@
  * coppa_air_protocol_version and coppa_host_api_version need ABI 1.1: before
  * resolving them dynamically, check that coppa_abi_version() >> 16 == 1 and
  * (coppa_abi_version() & 0xFFFF) >= 1.
+ * coppa_link_stats needs ABI 1.2: check that (coppa_abi_version() & 0xFFFF)
+ * >= 2 before resolving it dynamically (COP-308).
+ * coppa_link_set_busy_wait and coppa_link_channel_busy need ABI 1.3: check
+ * that (coppa_abi_version() & 0xFFFF) >= 3 before resolving them dynamically.
+ * A link reports COPPA_LINK_REASON_CHANNEL_BUSY (6) only after a positive
+ * wait was set with coppa_link_set_busy_wait (COP-309).
  *
  * Thread safety
  *
@@ -133,8 +139,11 @@
 /**
  * ABI minor version: changes when something is added (COP-139). 1 adds
  * `coppa_air_protocol_version` and `coppa_host_api_version` (COP-178).
+ * 2 adds `coppa_link_stats` and `coppa_link_stats_t` (COP-308).
+ * 3 adds `coppa_link_set_busy_wait`, `coppa_link_channel_busy` and
+ * [`COPPA_LINK_REASON_CHANNEL_BUSY`] (COP-309).
  */
-#define COPPA_ABI_VERSION_MINOR 1
+#define COPPA_ABI_VERSION_MINOR 3
 
 /**
  * Link state: idle (`coppa_link_state`).
@@ -177,12 +186,13 @@
 #define COPPA_LINK_REASON_LOCAL 1
 
 /**
- * Disconnect reason: the peer sent DISCONNECT.
+ * Disconnect reason: the peer sent DISCONNECT, or called again after restarting.
  */
 #define COPPA_LINK_REASON_REMOTE 2
 
 /**
- * Disconnect reason: the session timed out.
+ * Disconnect reason: nothing was heard from the peer (180 s on an idle link),
+ * or the handshake or session timed out.
  */
 #define COPPA_LINK_REASON_TIMEOUT 3
 
@@ -195,6 +205,14 @@
  * Disconnect reason: the CONNECT handshake got no answer.
  */
 #define COPPA_LINK_REASON_HANDSHAKE_FAILED 5
+
+/**
+ * Disconnect reason: the channel stayed busy until the bound set with
+ * [`coppa_link_set_busy_wait`] ran out, so the first CONNECT request never
+ * keyed. Needs ABI 1.3 (COP-309); a link reports it only after a positive
+ * wait was set.
+ */
+#define COPPA_LINK_REASON_CHANNEL_BUSY 6
 
 /**
  * Opaque handle to a Coppa engine instance (`coppa_engine_t` in the
@@ -393,6 +411,46 @@ typedef struct coppa_link_event_t {
   char remote[16];
 } coppa_link_event_t;
 
+/**
+ * A link's signal report (`coppa_link_stats_t`), filled by
+ * [`coppa_link_stats`] (COP-308). 32 bytes on 32- and 64-bit targets.
+ */
+typedef struct coppa_link_stats_t {
+  /**
+   * Set to `sizeof(coppa_link_stats_t)` before the call.
+   */
+  uint32_t struct_size;
+  /**
+   * 1 when `speed_level`, `snr_db` and `cfo_hz` describe the last decoded
+   * frame; 0 when the link has decoded no frame since it was created (the
+   * three are then 0).
+   */
+  uint8_t heard;
+  /**
+   * Speed level (1-9) the last decoded frame was sent at.
+   */
+  uint8_t speed_level;
+  /**
+   * Per-carrier SNR estimate of the last decoded frame, in dB.
+   */
+  float snr_db;
+  /**
+   * Carrier frequency offset measured for the last decoded frame, in Hz.
+   */
+  float cfo_hz;
+  /**
+   * Frames keyed again because their data was not acknowledged, since the
+   * current or last session started.
+   */
+  uint64_t frames_retransmitted;
+  /**
+   * Frames whose header decoded but whose payload did not, plus frames
+   * whose payload failed to decompress, heard while the current or last
+   * session was open.
+   */
+  uint64_t frames_failed;
+} coppa_link_stats_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -571,11 +629,20 @@ COPPA_API struct coppa_engine_t *coppa_engine_new_with(const struct coppa_config
 /**
  * Change an existing engine handle's configured speed level.
  *
- * Rebuilds the engine's transceiver/streaming receiver for the new level
- * (see `CoppaCore::set_speed_level`) — any samples already buffered inside
- * the streaming receiver but not yet resolved into a completed frame are
- * discarded as a result. Frames already queued for [`coppa_next_frame`]
- * (fully decoded before this call) are **not** affected.
+ * COP-287: when the new level uses the same OFDM profile as the current
+ * one, this only changes the level of the next encoded frame. Nothing is
+ * rebuilt, and samples buffered inside the streaming receiver are kept, so
+ * a frame that is half received still decodes. That is every level change
+ * on a handle created from a named profile, and any change that keeps a
+ * default (level-derived) handle on the same side of level 5.
+ *
+ * When the level moves a default handle between the HF and VHF profiles
+ * (between levels 4 and 5), the engine rebuilds its transceiver and
+ * streaming receiver for the new profile (see `CoppaCore::set_speed_level`),
+ * and samples buffered inside the streaming receiver but not yet resolved
+ * into a completed frame are discarded. Frames already queued for
+ * [`coppa_next_frame`] (fully decoded before this call) are **not**
+ * affected in either case.
  *
  * Returns `0` on success, `-1` if `handle` is null, `-6` if `level` is not
  * a valid wire speed level (1-9) or is level 9 on an HF-profile handle,
@@ -785,6 +852,10 @@ COPPA_API struct coppa_link_t *coppa_link_new(const struct coppa_link_config_t *
 /**
  * Destroy a link and set `*link` to null. Null or already-null is a no-op.
  *
+ * Destroying a connected link keys nothing. The peer notices when this
+ * station calls it again 30 s or more after the session was established, or
+ * 180 s after it last heard this station.
+ *
  * # Safety
  *
  * `link` must be null or point to a variable holding a pointer from
@@ -794,6 +865,11 @@ COPPA_API void coppa_link_destroy(struct coppa_link_t **link);
 
 /**
  * Accept (`on = true`) or refuse incoming connections while idle.
+ *
+ * A listening link also answers its connected peer when that peer calls
+ * again 30 s or more after the session was established (a restarted app):
+ * the old session ends with [`COPPA_LINK_REASON_REMOTE`], then the link
+ * connects again.
  *
  * # Safety
  *
@@ -904,6 +980,67 @@ COPPA_API int32_t coppa_link_state(const struct coppa_link_t *link);
  * `out_bytes` must be writable.
  */
 COPPA_API int32_t coppa_link_pending(const struct coppa_link_t *link, uintptr_t *out_bytes);
+
+/**
+ * Set how long the next call waits for a clear channel, in ms. Needs ABI
+ * 1.3 (COP-309).
+ *
+ * `0` (the default) turns the wait off: a CONNECT request keys at the first
+ * `coppa_link_process` call the receive-to-transmit turnaround allows, busy
+ * or not. A positive bound holds the opening CONNECT request and its retries
+ * while [`coppa_link_channel_busy`] reports busy, and after a busy-to-clear
+ * reading until the channel has stayed clear for the turnaround plus 500 ms.
+ * The bound counts from the `now_ms` passed to `coppa_link_connect`. If it
+ * runs out while the first request is still held, the call ends with one
+ * `COPPA_LINK_EVENT_DISCONNECTED` event with reason
+ * [`COPPA_LINK_REASON_CHANNEL_BUSY`] and keys nothing; if it runs out while
+ * a retry is held, the reason is `COPPA_LINK_REASON_HANDSHAKE_FAILED`.
+ * Replies (CONNECT_ACK, its confirmation and data ACKs) never wait.
+ *
+ * The value applies to the next successful `coppa_link_connect`; a call
+ * already in progress keeps its bound. Returns `COPPA_OK`, or
+ * `COPPA_ERR_NULL_ARG` for a null `link`.
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`].
+ */
+COPPA_API int32_t coppa_link_set_busy_wait(struct coppa_link_t *link, uint32_t bound_ms);
+
+/**
+ * The link's channel detector reading: 1 when it hears another station's
+ * signal, 0 when the channel is clear, or a negative error code. Needs ABI
+ * 1.3 (COP-309).
+ *
+ * The reading starts at 0, needs about 250 ms of disagreeing audio to
+ * change, and keeps its last value while the link transmits or gets no
+ * receive samples. It works whether or not a wait is set. It can read 0
+ * while a call still holds for the clear time after a busy reading (see
+ * [`coppa_link_set_busy_wait`]).
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`].
+ */
+COPPA_API int32_t coppa_link_channel_busy(const struct coppa_link_t *link);
+
+/**
+ * Fill `*out` with the link's signal report: the last decoded OFDM frame's
+ * SNR, carrier offset and speed level (`heard` is 0 until the link decodes
+ * a frame), and the frames retransmitted and frames that failed to decode
+ * since the current or last session started. Needs ABI 1.2 (COP-308).
+ *
+ * Returns `COPPA_OK`, `COPPA_ERR_NULL_ARG` for a null `link` or `out`, or
+ * `COPPA_ERR_INVALID_PARAM` when `out->struct_size` is smaller than this
+ * library's `coppa_link_stats_t`. On an error `*out` is left unchanged.
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`]; `out` must
+ * be null or point to a writable `coppa_link_stats_t` whose `struct_size`
+ * is set.
+ */
+COPPA_API int32_t coppa_link_stats(const struct coppa_link_t *link, struct coppa_link_stats_t *out);
 
 #ifdef __cplusplus
 }  // extern "C"

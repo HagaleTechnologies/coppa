@@ -30,12 +30,21 @@ name = "coppa_daemon"
 path = "src/lib.rs"
 
 [[test]]
+name = "tci_radio"
+required-features = ["tci"]
+
+[[test]]
 name = "pat_ardop_session"
 required-features = ["ardop"]
 
 [[test]]
 name = "kiss_datagram"
 required-features = ["kiss-tnc"]
+
+# COP-269: one coppad with VARA, ARDOP, KISS and the WebSocket on.
+[[test]]
+name = "web_request_refusal"
+required-features = ["kiss-tnc", "ardop", "websocket"]
 
 [dependencies]
 coppa-engine = { path = "../coppa-engine" }
@@ -54,14 +63,18 @@ clap = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true }
 toml = { workspace = true }
+# COP-278: the [recording] writer; COP-126's golden-vector receive test also
+# reads the committed WAVs with it.
+hound = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # COP-140: mDNS responder for coppad.local; pure Rust, no system daemon.
 mdns-sd = { version = "0.22", optional = true }
 axum = { version = "0.8", optional = true }
 serde_path_to_error = { version = "0.1", optional = true }
+sha2 = "0.10"
 
 [dev-dependencies]
 # COP-140: the round-trip test browses and resolves with the same crate.
@@ -69,8 +82,6 @@ mdns-sd = "0.22"
 futures-util = "0.3"
 tokio-tungstenite = "0.29"
 coppa-channel = { path = "../coppa-channel" }
-# COP-126: the golden-vector receive test reads the committed WAVs.
-hound = { workspace = true }
 # test-util: only pulled in for test builds (Cargo dev-dependency feature
 # unification under resolver = "2" doesn't leak into the release binary) --
 # needed for `#[tokio::test(start_paused = true)]` / `tokio::time::advance`
@@ -81,10 +92,11 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 default = []
 cpal-backend = ["coppa-audio/cpal-backend"]
-websocket = ["coppa-host/websocket", "dep:serde_json", "dep:axum", "dep:serde_path_to_error"]
+websocket = ["coppa-host/websocket", "dep:axum", "dep:serde_path_to_error"]
 kiss-tnc = ["coppa-host/kiss-tnc"]
 ardop = ["coppa-host/ardop"]
 serial-ptt = ["coppa-radio/serial-ptt"]
 gpio-ptt = ["coppa-radio/gpio-ptt"]
+tci = ["coppa-radio/tci"]
 # mDNS needs the WebSocket listener: it advertises that port and nothing else.
 mdns = ["websocket", "dep:mdns-sd"]

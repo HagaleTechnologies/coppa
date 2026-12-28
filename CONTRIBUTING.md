@@ -33,13 +33,15 @@ cargo fmt --all -- --check
 - CI has two tiers. `ci.yml` runs on every push, pull request and merge-queue run: `cargo check`
   (default, all and no default features), `cargo test --lib` with features, `cargo fmt --check`,
   the tutorial checks, rustdoc with `-D warnings`, and a Linux/macOS/Windows matrix (`--lib`
-  only). `ci-full.yml` runs the full `cargo test --workspace` suite, clippy with `-D warnings`,
+  only). `ci-full.yml` runs the full `cargo test --workspace` suite, a fixed-seed fuzz smoke run, clippy with `-D warnings`,
   the MSRV check, cargo-semver-checks, the C ABI compatibility check
   (`docs/testing/c-abi-check.md`), cargo-deny, the security audit, bench and fuzz builds, and
-  `wiki-lint` on `wiki/`. Run the full `cargo test --workspace` locally before pushing; it is
+  `wiki-lint` on `wiki/`. On a push to main whose SHA the merge queue already tested, it
+  short-circuits to one lookup job (COP-311). Run the full `cargo test --workspace` locally
+  before pushing; it is
   faster feedback than waiting for `ci-full.yml`.
 - To exercise feature-gated code, use CI's feature set:
-  `--features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns`. `cpal-backend` needs
+  `--features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns,tci`. `cpal-backend` needs
   `libasound2-dev`. The `serial-ptt` feature (and so `--all-features`) also needs `libudev-dev`.
 
 ## Submitting changes
@@ -70,7 +72,7 @@ cargo fmt --all -- --check
 - Rustdoc must build without warnings. CI runs
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, which needs
   `libudev-dev`. Without it, run
-  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns`.
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns,tci`.
   Do not link a private item from public docs; write its name in backticks instead. Escape
   indices in math as `\[k\]` so rustdoc does not read them as links.
 - The [embedding guide](docs/tutorials/embedding.md) is doctested: the root crate includes it

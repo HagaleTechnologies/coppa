@@ -31,9 +31,19 @@ fn descramble(bit: u8, state: &mut u32) -> u8 {
     out
 }
 /// Modulate a frame that already includes its two-byte AX.25 FCS.
+///
+/// The lead-in is 36 HDLC flags (30 ms); [`modulate_with_preamble`] takes
+/// another count.
 pub fn modulate(frame_bytes: &[u8]) -> Vec<f32> {
+    modulate_with_preamble(frame_bytes, PREAMBLE_FLAGS)
+}
+
+/// [`modulate`] with `preamble_flags` HDLC flags before the frame.
+///
+/// Each flag is 8 bits at 9600 baud, 0.833 ms or 40 samples at 48 kHz.
+pub fn modulate_with_preamble(frame_bytes: &[u8], preamble_flags: usize) -> Vec<f32> {
     let flag = byte_to_bits_lsb(0x7e);
-    let mut bits = flag.repeat(PREAMBLE_FLAGS);
+    let mut bits = flag.repeat(preamble_flags);
     let body: Vec<_> = frame_bytes
         .iter()
         .flat_map(|&b| byte_to_bits_lsb(b))
@@ -184,6 +194,33 @@ mod tests {
             modulate(&f).len(),
             (36 * 8 + bit_stuff(&bits).len() + 2 * 8) * 5
         );
+    }
+    #[test]
+    fn modulate_with_preamble_36_matches_modulate() {
+        let f = append_fcs(b"lead-in");
+        assert_eq!(modulate_with_preamble(&f, 36), modulate(&f));
+    }
+    #[test]
+    fn each_preamble_flag_adds_40_samples() {
+        let f = append_fcs(b"flags");
+        let base = modulate_with_preamble(&f, 1).len();
+        for flags in [1usize, 2, 36, 45, 600] {
+            assert_eq!(
+                modulate_with_preamble(&f, flags).len(),
+                base + (flags - 1) * 40
+            );
+        }
+    }
+    #[test]
+    fn long_preambles_still_decode() {
+        let f = append_fcs(b"long lead-in");
+        for flags in [45, 600] {
+            assert_eq!(
+                decode(&modulate_with_preamble(&f, flags)),
+                vec![f.clone()],
+                "{flags} flags"
+            );
+        }
     }
     #[test]
     fn modulate_levels_are_rectangular_pm_half() {

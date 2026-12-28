@@ -13,6 +13,8 @@
 - [Why do multi-codeword frames retransmit whole, not per codeword?](pages/adr-007-multi-codeword-frames.md) — Phase 3 added multi-codeword frames (up to `MAX_CODEWORDS=8` per frame, with
 - [What did Phase 3's system layer ship, and which targets did it miss?](pages/adr-008-phase3-system-layer.md) — Phase 3 shipped the system layer: payload CRC-32, half-duplex ARQ discipline
 - [Why does the streaming receiver's SyncDetector band-pass and decimate its input?](pages/adr-011-decimated-sync-prefilter.md) — Streaming sync searches a 250-2850 Hz copy decimated by 4; timing stays at 48 kHz.
+- [What will bite you changing SyncDetector's confirmation or streaming candidate reuse?](pages/sync-confirmation-fft-and-reuse.md) — FFT-vs-direct tolerance, the energy floor, the 90-vs-120 VHF anchor trap, and the narrow re-confirm.
+- [Why does sync confirmation pick the CFO hypothesis by correlation magnitude?](pages/adr-012-cfo-hypothesis-search.md) — Confirmation keeps the real-part result when its CFO choice agrees with the complex-correlation magnitude's, and takes the magnitude winner otherwise.
 - [Which flags actually turn CP-switch negotiation on, and what does short CP buy?](pages/cp-negotiation-flags.md) — Two traps live one level up from the handshake itself — in the config flags that
 - [What will bite you about the CP-switch negotiation handshake?](pages/cp-negotiation-gotchas.md) — Four things about `coppa_protocol::cp_negotiator` have each already cost real
 - [What will bite you about the cpal-backend feature flag?](pages/cpal-feature-gate.md) — The daemon (`coppad`) compiles and runs without the `cpal-backend` feature flag,
@@ -29,12 +31,24 @@
 - [What will bite you when a test hands coppad a port?](pages/daemon-test-ports.md) — A picked-then-released port can be taken; bind port 0 and read the log.
 - [What will bite you when a daemon test waits on a quiet window?](pages/daemon-test-quiet-windows.md) — Positive waits should collect the signal itself; runner stalls can close a quiet window early.
 - [What will bite you when calling coppa from C or Python?](pages/c-ffi-and-python-link.md) — SONAME, struct_size, stale header, debug speed, profile and C++ traps.
+- [What will bite you when building coppa for iOS or Android?](pages/mobile-libraries.md) — The -sim target, 16 KB pages, xcodebuild only on macOS, the trailing-block decode and the audio thread.
+- [What will bite you about the library link's busy-channel wait?](pages/link-busy-wait.md) — C gets a setter, not a config field; channel_busy can read clear while the call still holds.
+- [What will bite you about the DigiPi and X6100 image packages?](pages/image-packages.md) — The X6100 GUI owns PTT, the image is glibc, DigiPi stop lists, cpal card names, the address-origin rule.
 - [What will bite you when a paused-clock test drives the daemon's timers?](pages/paused-clock-timers.md) — Under start_paused only tokio's clock is virtual; daemon timers must use clock_now().
 - [What will bite you when measuring coppa's TNC against Direwolf?](pages/tnc-direwolf-benchmark.md) — Misnamed track, two Direwolf defaults, 48 kHz input.
 - [What will bite you about the 9600 baud G3RUH TNC?](pages/tnc-g3ruh-9600.md) — Discriminator wiring, duplicate window and fixed phases.
+- [What will bite you about the packet TNC's key-down cap?](pages/tnc-key-down-cap.md) — Completion beats the watchdog, the no-output arm caps itself, and the 1024-byte check covers host frames only.
 - [What will bite you about session fade protection?](pages/session-fade-protection.md) — HARQ keys, delayed ACKs and the burst-duration guard.
+<<<<<<< HEAD
 - [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; track every stream 1 byte; pull file DATA just in time.
+=======
+- [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; chat bytes stay out of BUFFER.
+- [What will bite you adding a WebSocket request the daemon can refuse?](pages/websocket-request-replies.md) — The ack leaves first; refuse from the snapshot, push_to for the race.
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 - [What will bite you when building or installing coppa release binaries?](pages/release-binaries.md) — glibc 2.39 trap, no libudev, binstall needs @version.
 - [What will bite you when LinBPQ drives coppa as a VARA-style TNC?](pages/linbpq-gateway.md) — Callsign lists, retries, scanner holds and the i386 runtime.
 - [What has the low-rate floor experiment measured?](pages/low-rate-floor.md) — Production floor sweeps, negotiated floor sessions in Link and coppad, and the host `phy_mode` report.
 - [What keeps full CI coverage intact when splitting optimized tests?](pages/full-ci-tests.md) — Profile checks, no-audio coverage and virtual-time measurement traps.
+- [What will bite you about coppad's channel monitor?](pages/channel-monitor.md) — Receive taps in the dispatch loops, transmit_frames for every MAC site, and the four dashboard tab tests.
+- [What will bite you when testing the library Link against coppad?](pages/library-link-against-coppad.md) — Floor watch, one direction at a time, matching compression and the 180 s idle end.
+- [What will bite you when changing how coppad handles a lost sound card?](pages/audio-device-loss.md) — Shared xrun classifier, placeholder ring, report before stop, the exit backstop and the COP-292 wake rule.

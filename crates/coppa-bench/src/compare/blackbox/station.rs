@@ -51,38 +51,54 @@ impl Station {
             }
             fs::write(&path, sub(&f.contents))?;
         }
+        let mut command = Command::new(profile.binary_path());
+        command.args(profile.args.iter().map(|s| sub(s)));
+        let mut station = Self::spawn(command, dir, home)?;
+        station.wait_ready(profile)?;
+        Ok(station)
+    }
+
+    pub(super) fn spawn(mut command: Command, dir: &Path, home: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
         let log = dir.join("coppad.log");
         let stdout = File::create(&log)?;
         let stderr = stdout.try_clone()?;
-        let child = Command::new(profile.binary_path())
-            .args(profile.args.iter().map(|s| sub(s)))
+        let child = command
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
-            .with_context(|| format!("launching {}", profile.binary.display()))?;
-        let mut station = Self {
+            .with_context(|| format!("launching {:?}", command.get_program()))?;
+        Ok(Self {
             child,
             log,
             command_addr: String::new(),
             data_addr: String::new(),
-        };
-        station.wait_ready(profile)?;
-        Ok(station)
+        })
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(super) fn log(&self) -> Result<String> {
+        fs::read_to_string(&self.log).with_context(|| format!("reading {}", self.log.display()))
+    }
+
+    pub(super) fn check_running(&mut self) -> Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            bail!("modem exited {status}: {}", self.log().unwrap_or_default());
+        }
+        Ok(())
     }
 
     fn wait_ready(&mut self, profile: &Profile) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(profile.ready_timeout_s);
         while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait()? {
-                bail!(
-                    "modem exited {status}: {}",
-                    fs::read_to_string(&self.log).unwrap_or_default()
-                );
-            }
-            let text = fs::read_to_string(&self.log)?;
+            self.check_running()?;
+            let text = self.log()?;
             if let Some(line) = text.lines().find(|l| l.contains(&profile.ports.log_line)) {
                 let cmd = field(line, &profile.ports.command_key)
                     .ok_or_else(|| anyhow::anyhow!("missing command address in {line}"))?;

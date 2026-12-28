@@ -13,7 +13,10 @@
 //! `coppa_protocol::compression` API at commit 23e867c. The envelope test
 //! mirrors `CoppaCore::compress_payload`'s transform order (SPEC.md §15.2)
 //! using the protocol-crate primitives: Huffman encode, LZ4 compress,
-//! prepend the `0xFE` marker.
+//! prepend the `0xFE` marker. The sender-rule test mirrors SPEC.md §15.5's
+//! per-payload choice between that envelope and the raw payload (COP-274);
+//! the engine's own `cop274_sender_rule_matches_spec_15_6_vectors` checks
+//! the same hex, so the mirror cannot drift from the transmitter.
 
 use coppa_protocol::compression::{lz4_compress, HuffmanCodec};
 
@@ -82,4 +85,50 @@ fn envelope_vector_matches_spec_15_6() {
         b"CQ CQ CQ DE W1AW K",
         "air protocol v1: codec.decode(&recovered_huffman), b\"CQ CQ CQ DE W1AW K\""
     );
+}
+
+/// COP-274: SPEC.md §15.5's sender rule, mirrored from this crate's
+/// primitives: the envelope when the payload starts with the marker or the
+/// envelope is shorter, the raw payload otherwise. The engine's own
+/// `cop274_sender_rule_matches_spec_15_6_vectors` checks the same hex.
+fn sender_rule(data: &[u8]) -> Vec<u8> {
+    let mut envelope = vec![COMPRESSION_MARKER];
+    envelope.extend_from_slice(&lz4_compress(&HuffmanCodec::new().encode(data)));
+    if data.first() == Some(&COMPRESSION_MARKER) || envelope.len() < data.len() {
+        envelope
+    } else {
+        data.to_vec()
+    }
+}
+
+/// The sender-rule vectors of SPEC.md §15.6.
+#[test]
+fn sender_rule_vectors_match_spec_15_6() {
+    for (input, expected) in [
+        (
+            &b"CQ CQ CQ DE W1AW K"[..],
+            "43512043512043512044452057314157204b",
+        ),
+        (
+            &b"CQ CQ CQ DE W1AW W1AW W1AW PSE K"[..],
+            "fe15000000f00605b3496692cd2568bf63de5fb1ef2fd8f798e68cc0",
+        ),
+        (&[0xFE][..], "fe030000003000fffe"),
+        (&[0x7F][..], "7f"),
+        (&[][..], ""),
+    ] {
+        let wire = sender_rule(input);
+        assert_eq!(
+            hex(&wire),
+            expected,
+            "air protocol v1: sender-rule vector for {input:?}"
+        );
+        let recovered = if wire.first() == Some(&COMPRESSION_MARKER) {
+            let huffman = coppa_protocol::compression::lz4_decompress(&wire[1..]).unwrap();
+            HuffmanCodec::new().decode(&huffman)
+        } else {
+            wire
+        };
+        assert_eq!(recovered, input, "air protocol v1: sender-rule round trip");
+    }
 }

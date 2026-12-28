@@ -15,8 +15,12 @@
 //! unkeys it; the guardian must write the RX report.
 //!
 //! The daemon side ([`PttGuardian`]) is told about PTT only from
-//! `EventLoop::set_ptt`, the one place the daemon drives its PTT backend; a
-//! new direct `self.ptt.set_ptt` call elsewhere must report too.
+//! `EventLoop::set_ptt` (`K`) and `EventLoop::release_ptt_backend` (`R`), the
+//! RX path `set_ptt(false)` and the running loop's retries of a refused
+//! release share (COP-316), so `R` follows the first release the backend
+//! accepts. The exit-only `release_ptt_for_forced_exit` reports too, and a
+//! new direct `self.ptt.set_ptt` call elsewhere must as well. What releases
+//! PTT in each situation: `docs/OPERATING.md`, "PTT safety when coppad stops".
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -148,7 +152,7 @@ pub fn release_once(ptt: &PttConfig, rigctld_address: &str, inverted: bool) -> a
 /// Whether the daemon should run a guardian: `[radio] ptt_guardian` is set
 /// and the backend is a connected rigctld client, a GPIO pin or a CM108
 /// hidraw node. A rigctld that was unreachable at startup left `NullPtt`,
-/// which has nothing to guard; serial is excluded (see the module docs).
+/// which has nothing to guard; serial and TCI are excluded (see the module docs).
 pub fn ptt_guardian_eligible(radio: &RadioConfig, backend_is_rigctld: bool) -> bool {
     if !radio.ptt_guardian {
         return false;
@@ -592,5 +596,19 @@ mod tests {
                 "hf"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod cop282_tci_tests {
+    use super::*;
+    #[test]
+    fn tci_ptt_is_not_guardian_eligible() {
+        let radio = RadioConfig {
+            ptt_method: "tci".into(),
+            ..Default::default()
+        };
+        assert!(!ptt_guardian_eligible(&radio, false));
+        assert!(!ptt_guardian_eligible(&radio, true));
     }
 }

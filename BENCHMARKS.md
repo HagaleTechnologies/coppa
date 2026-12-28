@@ -82,6 +82,11 @@ means the waterfall moved and the anchors need re-measuring.
 - **COP-132, 2026-11-04:** Synthetic impulse, clipping, AGC and tilt presets use independent-frame decoding, including the control; they are distinct from the legacy transfer baseline. [Log](docs/benchmarks/2026-11-05-cop-132-synthetic-transfer-impairments.md).
 - **COP-152, 2026-11-06 merge date:** Bounded-prefix residual screening improved held-out scores, but production adoption was withdrawn after full-loop failure. [Log](docs/benchmarks/2026-11-06-cop-152-bounded-prefix-residual.md).
 - **COP-183, 2026-11-16:** The re-measure on main equals COP-152's baseline; raise dwell 1 was adopted after passing all four pre-registered gates on both profiles. The best-fixed half is met on standard (1.1055), and the oracle half (0.7630) and the robust historical comparison stay unmet. [Log](docs/benchmarks/2026-11-16-cop-183-rate-loop-dwell.md).
+- **COP-284, 2026-12-23:** The 601-tap HF band-pass now runs FFT overlap-save on long blocks. A level-4 maximum-size frame encodes about 20x faster on x86-64, the band-pass falls from about 43% to about 1% of a clean decode, and every `waterfall_bracket` cell is unchanged. No Raspberry Pi was measured; Pi figures are projections. [Log](docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md).
+- **COP-294, 2026-12-24:** A long-lived VHF streaming receiver now returns every clean frame: 100 of 100 at VHF levels 5, 7, 8 and 9 (54, 49, 56 and 56 before), and at -80, +120 and -150 Hz offsets (0, 0 and 64 before). Sync confirmation takes the complex-correlation magnitude's CFO hypothesis when it disagrees with the real-part score. Two `VHF_FAST` daemons move 3000 bytes on OFDM in 11.2 s with no floor frame. HF is unchanged, and so is every `waterfall_bracket` cell. [Log](docs/benchmarks/2026-12-24-cop-294-vhf-cfo-alias.md).
+- **COP-274, 2026-12-24:** With compression on, a payload the envelope would not shrink now goes out raw. 16,384 random bytes take 170.6 s of data-frame airtime at level 2 instead of 302.1 s, 56.8 s at level 4 instead of 99.7 s, and 45.4 s at level 6 instead of 80.4 s, at coppad's default of up to 8 codewords per frame. ACK frames and turnaround are not counted. [Log](docs/benchmarks/2026-12-24-cop-274-raw-fallback-airtime.md).
+- **COP-290, 2026-12-28:** A warm level 4 frame now makes 25 allocation events to encode (361 before) and 253 to decode (3,204 before) in the `cargo test` profile, and both resamplers make none in steady state (1,327 and 428 per 10 s before). `alloc_per_frame.rs` fails if a count reaches its budget. Decoded and transmitted output is bit-identical and every `waterfall_bracket` cell is unchanged. Counted on x86-64 only. [Log](docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md).
+- **COP-283, 2026-12-28:** `cargo run --release -p coppa-bench -- efficiency` prints CPU per second of audio, allocations and bytes per frame and peak transient heap for 38 in-process workloads, with the clock and load at both ends of each window. A clean level 4 decode costs 0.31% of one x86-64 core in real time and at most 197 allocation events in release. The idle floor receiver and busy detector allocate nothing. `efficiency_allocations_within_ceilings` fails at twice a recorded count and names the workload; `efficiency_cpu_within_ceilings` holds release CPU ratios on Linux x86-64. On Linux, `efficiency process` measures idle HF, a 3,000-byte HF transfer, and idle TNC over the ALSA cable. Pi figures at this tree are unmeasured. [Log](docs/benchmarks/2026-12-28-cop-283-efficiency.md).
 
 ## Unmet bars
 
@@ -99,7 +104,6 @@ the authority; see these bullets there:
 - "Multi-codeword frames (Phase 3 Task 5) do not extend ACK addressing, turbo re-estimation, or persistent IR-HARQ combining to the per-codeword level."
 - "Phase 2 channel estimation (Task 1 delay-domain estimator + Task 7 Kalman tracker) — a real, unresolved regression, shipped anyway."
 - "At level 3, an RV2 retransmission never rescues a failed RV0 frame (COP-129)."
-- "Session payload compression has no store-raw fallback, so incompressible data grows on the wire."
 
 ## Reproduce
 
@@ -233,6 +237,13 @@ command regenerates it: `cargo run -p coppa-bench --release -- compare`, and
 unmodified coppad processes through the same channel for a harness self-test,
 and `compare channel-check` measures the Watterson presets (COP-214,
 `docs/LIMITATIONS.md`).
+
+COP-136 adds `compare hardware`. It drives two running coppad stations whose
+audio goes through an external channel simulator, one grid cell per run, and
+records those rows in `results/compare/hardware.csv` and their own
+"Hardware simulator" region of the comparison page. They are never pooled
+with the library or black-box rows. None are recorded yet; the run book is
+`docs/testing/hardware-matrix.md`.
 
 ## Log index
 
@@ -663,3 +674,163 @@ the 200-trial final-seed bar, negotiated sessions, connection success or fade
 recovery. The floor-aware Link/daemon controller and connection trials are
 still missing. COP-191 owns the final-seed sweeps, Poor ramp and diagnostic
 drivers.
+
+## COP-285 sync confirmation cost
+
+Ticket: receivers should confirm a frame's timing and frequency without a
+brute-force search costing a quarter of each decode. The change replaces
+`SyncDetector::try_resolve_one`'s time-domain confirmation (nine CFO
+hypotheses x 601 timing positions x a 2520-sample direct-sum correlation,
+~27 million multiply-adds, recomputing the window energy at every position)
+with an FFT cross-correlation (one complex correlation per hypothesis, whose
+real part and magnitude give both COP-294 scores; prefix-sum window
+energies; an energy floor over near-silence; a transform plan and reference
+spectrum planned once per preamble and shared by every detector; a 5-smooth
+correlation size; and a phasor-recurrence derotation near the start of a
+stream), stops the batch
+scan at the first confirmed candidate (`detect_first`), and lets the
+streaming receiver decode a located frame from its own candidate
+(`CoppaModem::demodulate_frame_with_sync`) instead of a second full search.
+Behaviour is pinned by golden values, a debug dual-run comparator against
+the retained reference implementation, and before/after streaming
+decode-rate tests; the waterfall brackets are unchanged.
+
+Reproduce with `cargo run --release -p coppa-protocol --example
+confirm_perf --features perf-instrument` (medians over 30 frames), on the
+branch merged with main (COP-284's overlap-save band-pass and COP-294's
+dual-score confirmation both in):
+
+```
+HF  level 8 : decode   3.10 ms/frame, confirmation 0.356 ms = 11.5% (target < 5%)
+HF  level 4 : decode   3.55 ms/frame, confirmation 0.458 ms = 12.9%
+VHF level 9 : decode   2.99 ms/frame, confirmation 0.215 ms =  7.2%
+streamed  HF level 4 :   9.05 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 2
+idle streaming, 10 s of noise (VHF level 9): 0.00159x realtime
+```
+
+Host: a remediation container, x86-64, 2026-12-24, shared and loaded, so
+read the ratios, not the milliseconds; a second run read 0.363 ms for level
+8. The confirmation column times the whole confirmation: the window copy,
+the analytic-signal pass, the hypothesis search and candidate selection.
+
+**The 5% bar is measured against the decode the ticket measured, before
+COP-284** (owner decision on COP-296, option B). On this container class
+that decode took about 10.8 ms for a clean HF level 8 frame, so the 0.36 ms
+confirmation is about 3.3% of it: under the bar. The printed share is
+against current main's decode, which COP-284 made about 3.5x faster; there
+the confirmation is 11.5%, and a follow-up ticket owns that share.
+
+What moved the confirmation from the 0.57 ms this section previously
+recorded (5.1%), measured separately in release on this host:
+
+- Merging COP-294 doubled the correlation work: its magnitude score needs
+  each hypothesis's complex correlation, so the two-hypotheses-per-transform
+  packing no longer applies (nine transform pairs instead of five). Before
+  the steps below, the merged confirmation read 0.70 ms.
+- The transform plan and reference spectrum are now planned once per
+  preamble and shared (planning the 3120-point transform alone costs about
+  0.10 ms, previously paid on every batch decode).
+- The correlation runs at 3200 points instead of `hf_standard`'s exact
+  3120 (a factor of 13): about 5 us per transform instead of 12 us. Correlating
+  at a larger size only adds zero padding.
+- Derotation was the largest remaining cost: per-sample `sin`/`cos` took
+  about 39 us per hypothesis. While every phase in the window stays below
+  1024 rad (`FAST_DEROTATE_MAX_PHASE`, about half a second into a stream at
+  the widest hypotheses), the fast path advances an `f64` phasor instead;
+  beyond that it uses the reference's own `derotate_window`. The debug
+  comparator checks every confirmation against the reference either way.
+
+VHF level 9 sits at 7.2%: that profile has no RX band-pass filter and a
+shorter frame (smaller decode denominator), so its share stays higher; the
+ticket's bar is the HF engine's level 8. The streamed row's "streaming confirmations:
+2" is the pre-existing shape (the streaming detector confirms one spurious
+candidate per frame that the header peek discards), not a second search:
+`SyncDetector::detect_all`/`detect_first` calls per streamed frame are 0.
+The streamed payload decode does run one narrow re-confirmation
+(`SyncDetector::refine_anchor`: the search's own confirm step over a ±cp
+window at the candidate's hypothesis and its two neighbours) instead of
+trusting the anchor verbatim — the pre-agreed fallback, shipped on the
+evidence of the `L9_awgn12_rtx_rv0` golden vector, which a fixed anchor
+lost to the search's 1-2 sample noise jitter.
+
+Prior evidence (the research phase's scratch prototype, same tree): the
+confirmation fell from about 10 ms to 0.54-0.74 ms on that host, matching
+the original on 1447 of 1447 real confirmations across the codec, protocol
+and bench suites; the one hazard it found (FFT rounding noise divided by a
+near-zero window energy producing a false candidate in a near-silent tail)
+is what the energy floor fixes, with regression tests
+`confirm_rejects_frame_followed_by_exact_zeros` and
+`confirm_rejects_near_silent_tail`.
+
+Residual: the Pi 4 number itself was not measured here (CI cannot prove an
+aarch64 timing). The owner runs the same command on a Pi 4; the ratio
+argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
+host's, so a 3.3% share here corresponds to a share in the same band there.
+The 601-tap RX band-pass's share of the shortened decode (56-63% on the
+research host) is COP-284's, not this change's.
+
+## COP-287 engine construction and level change cost
+
+Ticket: adaptive sessions should change speed level without rebuilding the
+whole modem, so that a rate change costs no CPU or memory spike. Before this
+change `CoppaCore::set_speed_level` rebuilt both transceivers on every call.
+With both engine halves resident, a level change that keeps the OFDM
+profile records the level and returns. This covers changes on a pinned
+`OfdmBand::Hf` or `OfdmBand::Vhf` engine and level-derived changes on one
+side of level 5. The NR LDPC code, the floor tone table and the bulk-bias
+calibration are each built once per process and shared, so every remaining
+rebuild and every construction after the first is cheaper.
+
+Reproduce with `cargo run --release -p coppa-bench --example
+engine_build_cost`. This run used a shared 32-core x86_64 container and the
+release profile with fat LTO and one codegen unit. Each alternating setter
+row measures five transitions in each direction after the warm-up.
+
+```text
+COP-287 engine construction and setter cost (mean of 10 calls after one warm-up)
+cold first with_config HF 4                      5.769 ms     441 events     4334 KiB  (median of 5 processes: 6.42, 5.77, 6.32, 5.62, 5.18)
+warm with_config HF 4                            0.754 ms     166 events     1030 KiB
+warm with_config VHF 9                           0.094 ms     111 events      491 KiB
+set_speed_level 4 and 5, HF band                  0.000 ms       0 events        0 KiB
+set_speed_level(current), HF band                0.000 ms       0 events        0 KiB
+set_speed_level 4 and 5, level-derived           0.441 ms     132 events      636 KiB
+set_cp_profile long and short                    0.755 ms     159 events      900 KiB
+set_ofdm_band HF and VHF                         0.453 ms     132 events      636 KiB
+```
+
+Earlier runs on a host with a load average of 27-34 gave cold medians of
+6.138 ms (5.90-7.01), 5.21 ms (4.64-5.36) and 5.95 ms (4.61-6.16). Warm HF
+construction took 0.711 ms, 0.794 ms and 0.544 ms in those runs.
+
+Baseline at `d8ffa1d` on the same host class, release, mean over 10 calls
+after one warm-up (from the COP-287 plan's probe):
+
+| Call | ms | events | KiB |
+| -- | -- | -- | -- |
+| cold first `with_config(Hf, 4)` | 9.5-10.4 (6 processes, median 9.7) | 761 | 7516 |
+| warm `with_config(Hf, 4)` | 7.9-11.5 | 690 | 7265 |
+| warm `with_config(Vhf, 9)` | 8.1 | 635 | 5111 |
+| `set_speed_level` 4 and 5, Hf band | 8.3-10.1 | 690 | 7265 |
+| `set_speed_level(current)`, Hf band | 9.9 | 690 | 7265 |
+| `set_cp_profile` long and short | 8.3 | 696 | 6892 |
+| `set_speed_level` 4 and 5, level-derived | 7.8 | 659 | 6178 |
+
+In the `cargo test` profile, `tests/reconfigure_cost.rs` guards the same
+numbers by allocation count, which does not depend on the host: 101 in-band
+level changes make 0 events with a median of about 80 ns, and warm HF
+construction makes 166 events (1029 KiB) against 802 events (8207 KiB) at
+`d8ffa1d`.
+
+**Raspberry Pi 4 estimate, not a measurement.** No Pi was available to this
+change. The ticket's numbers give the factor: `eb4f0ae` took 121 ms on a
+Pi 4 and 46.6 ms on the research host, and the research host took 11.3 ms
+against this host's 8.3 ms for the same warm rebuild at `d8ffa1d`, so a Pi 4
+is about 3.5x this host overall. The LDPC inversion scales worse: the
+ticket's Pi 5 profile puts it at 32% of a 74-83 ms rebuild, about 6.2 ms per
+build on a Pi 5 and about 9.6 ms on a Pi 4 (the 121/78 Pi 4/Pi 5 ratio),
+against 1.0 ms here. On that basis `d8ffa1d`'s cold construction is roughly
+35-58 ms on a Pi 4, at or over the ticket's 40 ms bar. The new cold
+construction (about 5-6 ms here) projects to 23.6-27.1 ms on a Pi 4 using
+`9.6 + (x86_ms - 1.0) * 3.5`, with one LDPC build at the Pi 4 rate and
+the rest at 3.5x. The in-band level change measured about 80 ns on the
+x86_64 runner. Both Pi 4 timing targets still need hardware measurements.

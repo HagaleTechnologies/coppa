@@ -511,7 +511,11 @@ dependencies = [
 
 [[package]]
 name = "coppa"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "coppa-audio",
  "coppa-bench",
@@ -529,7 +533,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-audio"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "anyhow",
  "coppa-dsp",
@@ -537,20 +545,27 @@ dependencies = [
  "hound",
  "rtrb",
  "rubato",
+ "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "coppa-bench"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "anyhow",
  "clap",
  "coppa-audio",
  "coppa-channel",
  "coppa-codec",
+ "coppa-daemon",
  "coppa-dsp",
  "coppa-engine",
+ "coppa-host",
  "coppa-ml",
  "coppa-protocol",
  "cpal",
@@ -560,12 +575,18 @@ dependencies = [
  "rand 0.10.4",
  "rustix",
  "serde",
+ "socket2",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "coppa-channel"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "approx",
  "coppa-dsp",
@@ -575,7 +596,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-cli"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "anyhow",
  "clap",
@@ -597,7 +622,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-codec"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "approx",
  "coppa-channel",
@@ -612,7 +641,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-daemon"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "anyhow",
  "axum",
@@ -634,6 +667,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "toml 1.2.3+spec-1.1.0",
@@ -643,7 +677,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-dsp"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "approx",
  "num-complex",
@@ -652,29 +690,44 @@ dependencies = [
 
 [[package]]
 name = "coppa-engine"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "approx",
  "coppa-channel",
  "coppa-codec",
  "coppa-dsp",
+ "coppa-ml",
  "coppa-protocol",
  "num-complex",
+ "proptest",
  "rand 0.10.4",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "coppa-ffi"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "cbindgen",
  "coppa-engine",
+ "coppa-ml",
 ]
 
 [[package]]
 name = "coppa-host"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "base64",
  "coppa-engine",
@@ -693,7 +746,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-ml"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "num-complex",
  "rustfft",
@@ -701,7 +758,11 @@ dependencies = [
 
 [[package]]
 name = "coppa-protocol"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "approx",
  "coppa-bench",
@@ -723,12 +784,18 @@ dependencies = [
 
 [[package]]
 name = "coppa-radio"
+<<<<<<< HEAD
 version = "0.19.0"
+=======
+version = "0.21.0"
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 dependencies = [
  "anyhow",
+ "futures-util",
  "gpiocdev",
  "serialport",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 

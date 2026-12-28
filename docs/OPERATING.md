@@ -31,21 +31,22 @@ INFO coppad: PTT method="rigctld 127.0.0.1:4532" active=rigctld state="released"
 |---|---|---|
 | `Coppa Daemon starting` | `version` | The `coppad` version. |
 | | `git_sha` | The commit HEAD pointed at when `coppad` was built (12 hex digits), or `unknown` for a build from a tree without `.git`. Packagers building from a tarball set `COPPA_GIT_SHA` (7-40 hex digits) at build time. It does not flag uncommitted changes. |
-| | `features` | `coppa-daemon`'s cargo features in this build (`cpal-backend`, `gpio-ptt`, `kiss-tnc`, `mdns`, `serial-ptt`, `websocket`), comma-separated, or `none`. |
-| `Host listeners` | `bind_address` | `[host] bind_address`. |
+| | `features` | `coppa-daemon`'s cargo features in this build (`cpal-backend`, `gpio-ptt`, `kiss-tnc`, `mdns`, `serial-ptt`, `tci`, `websocket`), comma-separated, or `none`. |
+| `Host listeners` | `bind_address` | `[host] bind_address`, the shared config value. The VARA-style, ARDOP and KISS ports always use it; WebSocket uses it unless `[host] websocket_bind_address` is set (COP-303). The per-listener fields below show the actual sockets. |
 | | `vara_command`, `vara_data`, `ardop_command`, `ardop_data`, `websocket`, `kiss` | The bound `ip:port` (the real port when 0 is configured), `disabled`, or, `not-built` when the listener feature (`websocket`, `ardop` or `kiss-tnc`) is absent. The `websocket` port also serves the operator dashboard over plain HTTP at `GET /` (COP-79, COP-83; see [Operator dashboard](#operator-dashboard)) and answers `GET /health` (COP-140, see [Health check](#health-check)). |
-| `Host listeners accept connections from other hosts; ...` (WARN) | `bind_address` | Logged when a listener is bound to a non-loopback address such as `0.0.0.0`. Exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires `websocket_token`; over `ws://` the token crosses the network in clear text. Use `bind_address = "127.0.0.1"` unless this network is trusted and firewalled. |
-| `mDNS advertisement` | `host`, `service`, `port`, `addresses` | Only with `[host] mdns_enabled = true` in an `mdns` build. The advertised host (`coppad.local.`), service instance (`coppad._coppa._tcp.local.`), bound WebSocket port, and `every non-loopback IPv4 address` (`bind_address = "0.0.0.0"`), `every non-loopback address` (`"[::]"`) or the single bound address. See [Finding coppad on the network](#finding-coppad-on-the-network-mdns). |
+| `Host listeners accept connections from other hosts; ...` (WARN) | `bind_address` | Logged once when any enabled listener is bound to a non-loopback address such as `0.0.0.0`, including a WebSocket listener on its own `websocket_bind_address`. Not logged when every enabled listener is on loopback. Exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires `websocket_token`; over `ws://` the token crosses the network in clear text. Use `bind_address = "127.0.0.1"` for local host programs. Expose WebSocket only on a trusted, firewalled network. |
+| `mDNS advertisement` | `host`, `service`, `port`, `addresses` | Only with `[host] mdns_enabled = true` in an `mdns` build. The advertised host (`coppad.local.`), service instance (`coppad._coppa._tcp.local.`), bound WebSocket port, and `every non-loopback IPv4 address` (WebSocket bound to `"0.0.0.0"`), `every non-loopback address` (`"[::]"`) or the single bound address. See [Finding coppad on the network](#finding-coppad-on-the-network-mdns). |
 | `mDNS name already in use on this network; ...` (WARN) | `original`, `new_name` | Another host answers for the name, so the responder renamed this daemon, for example to `coppad-2.local.`. Clients must use the new name. |
 | `mDNS responder error` (WARN) | `error` | A socket or interface problem the responder hit after startup. |
-| `Audio devices` | `input`, `output` | The device cpal opened, as its name and cpal id, for example `Default Audio Device (alsa:default)`. On ALSA, `default` is whatever PulseAudio, PipeWire or `.asoundrc` route it to; coppad cannot see further. A named device shows its own description and id. |
+| `Audio devices` | `input`, `output` | The device cpal opened, as its name and cpal id, for example `Default Audio Device (alsa:default)`. On ALSA, `default` is whatever PulseAudio, PipeWire or `.asoundrc` route it to; coppad cannot see further. A named device shows its own description and id. TCI audio shows `TCI <address>`. |
 | `Audio input/output started` | `hardware_rate`, `engine_rate` | The opened stream rate and modem profile rate; they differ when Coppa resamples. |
 | `Audio devices` | `input_hardware_rate`, `output_hardware_rate`, `engine_rate` | The effective input and output hardware rates and the modem profile rate. |
 | `Audio devices: none; ...` (WARN) | | A build without `cpal-backend`: the daemon runs but moves no audio. |
-| `PTT` | `method` | The configured method: `none`, `vox`, `rigctld <address>`, `serial <port> <dtr\|rts>`, `gpio <chip>:<line>`, `gpio <number> (sysfs)` for the deprecated sysfs form, or `cm108 <device> gpio <n>`. With `[radio] ptt_invert = true`, the gpio and cm108 forms end in ` inverted`, for example `gpio pinctrl-bcm2711:17 inverted`. |
-| | `active` | The backend actually in control: `none`, `vox`, `rigctld`, `serial`, `gpio` or `cm108`. An unreachable rigctld shows `active=none`. |
+| `PTT` | `method` | The configured method: `none`, `vox`, `rigctld <address>`, `serial <port> <dtr\|rts>`, `gpio <chip>:<line>`, `gpio <number> (sysfs)` for the deprecated sysfs form, `tci <address>`, or `cm108 <device> gpio <n>`. With `[radio] ptt_invert = true`, the gpio and cm108 forms end in ` inverted`, for example `gpio pinctrl-bcm2711:17 inverted`. |
+| | `active` | The backend actually in control: `none`, `vox`, `rigctld`, `serial`, `gpio`, `cm108` or `tci`. An unreachable rigctld shows `active=none`. |
 | | `state` | `released` (the startup release succeeded), `release failed: <error>`, or `not controlled` (none, VOX, or an unreachable rigctld, where coppad drives no PTT line). |
 | | `guardian` | `running, pid <n>`, `failed to start: <error>`, `off ([radio] ptt_guardian = false)`, or `not used`. See [The PTT guardian](#the-ptt-guardian). |
+| `Recording received audio` | `directory`, `file`, `max_total_mb`, `max_file_minutes` | Only with `[recording] enabled = true`. The recording directory, the name of the first WAV file, and the two limits. Nothing is logged when recording is off. See [Recording received audio](#recording-received-audio). |
 
 The `PTT` line is a WARN when PTT keeps the daemon from calling itself ready.
 `--log-level warn` hides the INFO summary lines but not the WARN ones. Set
@@ -84,6 +85,90 @@ The CLI reads a device *name* from `coppad.toml` (`[audio] input_device` and
 but not the `_device_id` keys or the channel keys: pass `--device-id` and the
 channel flag on the command line. A `--device-id` flag replaces any device
 name from the file or `COPPA_DEVICE`.
+
+## Connecting to an SDR over TCI
+
+Build `coppad` with `--features tci`, then point it at the TCI server in
+ExpertSDR3 or Thetis:
+
+```toml
+[audio]
+backend = "tci"
+
+[radio]
+ptt_method = "tci"
+tci_address = "127.0.0.1:40001"
+```
+
+One WebSocket carries RX audio, TX audio, PTT and frequency. coppad asks for
+48000 Hz, `float32` mono and 50 ms TX buffering. It resamples when the server
+confirms 8000, 12000 or 24000 Hz. It sends transmit audio only when the server
+asks with `TX_CHRONO`; PTT lead, tail and `max_tx_duration_s` still apply.
+`backend = "tci"` requires `ptt_method = "tci"`. With cpal audio and TCI PTT,
+the radio uses its configured microphone input. The sound-card device selectors
+are refused with TCI audio; `sample_rate` and channel selectors are ignored.
+A host `FREQ` read asks the TCI server for a fresh VFO reading. Frequency sets
+and `MODE` remain rigctld only. A read the server does not answer within 1 s
+gives `WRONG`, and coppad sends `TRX:0,false;` if it may have keyed, then drops
+and reconnects the connection, which fails a transmission in progress. TCI
+replies carry no request ID, so a late answer could not be told from a fresh one.
+
+Startup fails if the TCI server is unavailable or does not send `READY;`.
+If a running connection drops, coppad logs `TCI connection lost; reconnecting`,
+fails a transmission in progress and reconnects. coppad pings the server every
+2 s; 8 s with nothing from it, not even a pong, also counts as a drop. When it might have keyed, it
+sends `TRX:0,false;` first on the new connection. Until then, release is up to
+the radio program. The PTT guardian does not cover TCI, so configure the rig's
+TX time-out timer. A real ExpertSDR3 or Thetis station has not been tested;
+the wire byte order is assumed little-endian.
+
+## When the sound card disappears
+
+If the audio input or output device is lost after `Daemon ready` (a USB card
+unplugged, losing power or re-enumerating), coppad stops and exits with
+status 1 (COP-304). It does not reopen the device in place: a re-enumerated
+card can come back under a different id, and a restart finds it the same
+way the first start did. The journal shows, for a lost input device:
+
+```text
+ERROR coppa_audio::cpal_backend: CPAL input error error=The requested audio device is not available. It may have been disconnected.
+ERROR coppa_daemon::event_loop: Audio device lost; stopping coppad so its service manager can restart it direction=input error=input stream failed: The requested audio device is not available. It may have been disconnected.
+ INFO coppa_daemon::event_loop: Releasing PTT before shutdown
+ERROR coppad: audio input device lost: input stream failed: The requested audio device is not available. It may have been disconnected.
+```
+
+A lost output device logs `CPAL output error` and `Audio output failed; TX
+output stopped`, then the same `Audio device lost; ...` line with
+`direction=output` and `audio output device lost: output stream failed`.
+
+- PTT is released first, as on SIGTERM: `Releasing PTT before shutdown`
+  appears only when PTT was keyed, and VARA-style hosts then see `PTT OFF`.
+- Every cpal stream error is fatal except an xrun (an underrun or overrun,
+  which cpal recovers itself) and a refused real-time promotion (cpal: "Audio
+  will still play"). An xrun logs a WARN and coppad keeps running:
+  `CPAL output underrun (stream recovered)` or
+  `CPAL input overrun (stream recovered)`. cpal's `DeviceChanged` (macOS and
+  Windows: the default device changed and the stream was rerouted) is fatal
+  too; the ALSA host the Linux units use never reports it.
+- coppad exits within 10 s of the stream error. If its teardown hangs on the
+  vanished device, it logs
+  `coppad did not exit within 5 s of stopping on an error; exiting now` and
+  exits with status 1 anyway.
+- The packaged supervisors restart it: `contrib/coppad.service` and
+  `contrib/coppad@.service` (`Restart=on-failure`, `RestartSec=10`,
+  `StartLimitIntervalSec=0`) and the launchd plist (restart on a non-zero
+  exit). While the card is still missing, each start fails with
+  `failed to open ... input device ...` and systemd tries again every 10 s,
+  so coppad comes back by itself once the card is plugged in. A coppad run by
+  hand stays stopped.
+- `/health` is not changed in place: the process is gone, so a probe fails
+  to connect, which a monitor sees as unhealthy. See
+  [Health check](#health-check).
+- `coppa rx` and `coppa listen` on a live device now end with
+  `Error: input stream failed: ...` and status 1 instead of reading silence.
+- The KISS TNC (`coppad --tnc`, `coppa tnc`) only logs
+  `Audio input lost; the TNC no longer receives` and keeps running; making it
+  exit is COP-330.
 
 ## TX level calibration (TUNE)
 
@@ -176,21 +261,33 @@ default pull-down can hold low.
 ## PTT safety when coppad stops
 
 coppad releases PTT when it stops, including in the middle of a
-transmission. What does the release depends on how it stops:
+transmission. The table shows what releases PTT during operation, shutdown
+and restart.
 
-| How coppad stops | What releases PTT |
+| Situation | What releases PTT |
 |---|---|
 | `systemctl stop`, SIGTERM or Ctrl-C (SIGINT) | coppad, before it exits. The log shows `Releasing PTT before shutdown`, and VARA hosts see `PTT OFF`. A frame waiting for a busy channel (`[station_id] busy_hold_ms`) is dropped: `Shutdown during the busy-channel wait: dropping the waiting frame`. |
 | A second Ctrl-C, SIGINT or SIGTERM while stopping | coppad, at once: it logs `Received SIGINT again; forcing exit` and `Releasing PTT for a forced exit`, drives PTT to RX on its own backend, tells the guardian, and exits with status 130 (COP-85). It skips the mDNS goodbye, so peers drop `coppad.local` when its records expire. If this cannot finish within 2 s, coppad logs `Shutdown did not finish within 2 s of the second stop signal; exiting now` and exits 130 without it; the guardian then releases rigctld or GPIO PTT. |
 | SIGHUP (`systemctl reload coppad`) | Not a stop. coppad re-reads its configuration and keeps running; see [Reloading the configuration](#reloading-the-configuration). |
+| The audio input or output device is lost after `Daemon ready` (COP-304) | coppad, before it exits with status 1. The log shows `Audio device lost; stopping coppad so its service manager can restart it`, then `Releasing PTT before shutdown` if it was keyed. See [When the sound card disappears](#when-the-sound-card-disappears). |
+| The TCI connection drops (COP-282) | coppad fails the transmission, logs `TCI connection lost; reconnecting`, and sends `TRX:0,false;` first on the new connection. Until it reconnects, release is up to the radio program. |
+| `kill -9`, an out-of-memory kill or a crash, with TCI PTT | Nothing in coppad. The PTT guardian does not cover TCI. What the radio program does when a keyed client disconnects is not stated in the TCI specification; use the rig's TX time-out timer. |
 | An error or a panic | The PTT backend, as coppad unwinds. |
 | coppad keeps running, but the task that ends a transmission has died | A check that runs every 500 ms. Once PTT has been keyed for `max_tx_duration_s` plus 2 s, it forces PTT off and logs `PTT backstop: keyed past max_tx_duration_s plus grace with no release; forcing PTT off`. |
+| coppad keeps running after the PTT backend fails to release | coppad logs `PTT release failed. Transmitter may still be keyed` at ERROR and schedules another attempt after 500 ms. It keeps trying until the backend accepts a release. It then logs `PTT release succeeded` and reports the release to the guardian if enabled. Hosts see `PTT OFF` at the first attempt. |
 | `kill -9`, an out-of-memory kill or a crash, with rigctld, GPIO or CM108 PTT | The PTT guardian (below). |
 | The same, with serial PTT | The operating system, which drops DTR/RTS when it closes the port. This has not been checked on real hardware. |
 | Restart after any of the above | coppad releases PTT at startup (rigctld `T 0`, the serial/GPIO line set to its RX level, or the CM108 report written). If that fails, it logs `Could not release PTT at startup; ...`, keeps running, and logs `Daemon running degraded` with `PTT release at startup failed: ...` in place of `Daemon ready`. |
 
-The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM and
-Ctrl-C.
+coppad refuses to start, and refuses a reload, if `[radio] max_tx_duration_s`
+is outside 1-3600 or if `ptt_pre_delay_ms` plus `ptt_tail_delay_ms` is not
+less than `max_tx_duration_s` x 1000 (COP-321). A frame that joins a keyed
+transmission near its limit has its pre-delay cut at the limit: coppad logs
+`PTT pre-delay exceeds what is left of max TX; capping it` and cancels the
+frame there. `coppa tx` and `coppa tune` do not apply this rule.
+
+The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
+Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops.
 
 ### The PTT guardian
 
@@ -223,7 +320,7 @@ coppad exits with PTT released, the guardian exits without touching the rig.
 
 The guardian runs in its own process group, so a SIGKILL sent to coppad's
 process group does not reach it. It is not started for `none`, `vox` or
-serial PTT, nor when rigctld was unreachable at startup. To turn it off:
+serial or TCI PTT, nor when rigctld was unreachable at startup. To turn it off:
 
 ```toml
 [radio]
@@ -242,6 +339,10 @@ shipped unit; see
 
 Nothing in coppad can release PTT in these cases:
 
+- `kill -9`, an out-of-memory kill or a crash of coppad keyed over TCI
+  (COP-282). The PTT guardian does not cover TCI. What the radio program does
+  when a keyed client disconnects is not stated in the TCI specification; use
+  the rig's TX time-out timer.
 - A SIGKILL to every process in coppad's cgroup, which kills the guardian too.
   `pkill -9 coppad` does this, because the guardian is also named `coppad`. So
   does systemd when a stop takes longer than `TimeoutStopSec` under the default
@@ -257,8 +358,9 @@ Nothing in coppad can release PTT in these cases:
   process after 2 s, but without its own release; the guardian, if
   running, then releases rigctld or GPIO PTT.
 - A second Ctrl-C in `coppa tx` or `coppa tune`, which exits at once without
-  cleanup. The first Ctrl-C (or SIGTERM) releases PTT and stops the audio
-  before exiting with status 130 (COP-86). Errors and panics in them also
+  cleanup. The first Ctrl-C, SIGTERM, or SIGHUP from a terminal hang-up
+  releases PTT and stops the audio before exiting non-zero (COP-86). Errors
+  and panics in them also
   release PTT.
 
 Turn on your rig's TX time-out timer (TOT), set a little longer than
@@ -309,8 +411,8 @@ key until a restart:
 
 | Key | When it takes effect |
 |---|---|
-| `[radio] ptt_pre_delay_ms`, `ptt_tail_delay_ms` | the next transmission. A connected session keeps the ARQ timeout it computed from them when it started. |
-| `[radio] max_tx_duration_s` | the next transmission, and the 500 ms PTT backstop at once |
+| `[radio] ptt_pre_delay_ms`, `ptt_tail_delay_ms` | the next transmission. A connected session keeps the ARQ timeout it computed from them when it started. Together they must be less than `max_tx_duration_s` x 1000; a reload that breaks this is refused. |
+| `[radio] max_tx_duration_s` | the next transmission, and the 500 ms PTT backstop at once. Must be 1-3600; a reload outside that range is refused. |
 | `[radio] turnaround_ms` | the next key-up. A connected session keeps the ARQ timeout it computed when it started. The startup warning about turnaround and tail delay is re-checked. |
 | `[radio] host_rig_control` | the next `FREQ`/`MODE` set from a host |
 | `[station_id] busy_hold_ms`, `id_interval_secs`, `beacon_interval_secs`, `cwid_wpm` | their next use |
@@ -320,9 +422,9 @@ key until a restart:
 | `[session] max_codewords_per_frame` | the next frame |
 | `[host] sessionless_tx_enabled` | the next host send |
 
-Restart-only: all of `[audio]`; `[host]` ports, `bind_address`, every
+Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_address`, `websocket_bind_address`, every
 `*_enabled` switch, `websocket_token`, `websocket_allowed_origins`,
-`mdns_enabled`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
+`websocket_allow_address_origin`, `mdns_enabled`, `listen_on_start`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
 `frequency_hz`, `band`; `[engine] profile`, `arq_enabled`,
 `rate_loop_probe_interval`, `rate_loop_probe_offset`, `cp_gate_enabled`,
 `cp_negotiation_enabled`. A key added to the config later is restart-only
@@ -468,6 +570,271 @@ operator dashboard at `GET /` on the WebSocket port draws it as a meter. See
 | `duration_ms` | Audio span the reading covers |
 | `timestamp_ms` | Wall-clock time the message was sent (Unix epoch, ms) |
 
+## Recording received audio
+
+coppad can record what its receiver hears, so a failed contact can be
+replayed with `coppa rx` and attached to a field report (COP-278). Recording
+is off by default and is not available in `coppad --tnc` mode. coppad never
+uploads a recording.
+
+### What is recorded
+
+Each recording is a pair of files with the same name:
+
+- A WAV file, 48 kHz, mono, 16-bit PCM. It holds exactly the samples the
+  receiver is fed, in the order it gets them. That includes audio coppad held
+  back while a slow decode ran.
+- A JSON-lines decode log (`.jsonl`) that places every frame on the WAV's
+  timeline.
+
+The tap is the receiver's input, not the sound card, because a replay must
+see what the receiver saw. When the input ring overflows, the lost samples
+are missing from both the receiver and the WAV, and a `ring_overflow` line
+marks the place. The 16-bit conversion is the one `coppa-audio` uses, and
+`coppa rx` reads it back as the same frames.
+
+This station's own transmit spans are marked, not muted. The WAV keeps the
+audio received while keyed, and the log brackets each span with a `tx_on`
+line and a `tx_off` line. The receiver keeps decoding while keyed, so a
+muted WAV would no longer replay to the frames the log lists. The marks are
+accurate to within one input ring drain (`[audio] buffer_size` samples).
+
+### Settings
+
+```toml
+[recording]
+enabled = true
+directory = "/var/lib/coppa/recordings"
+max_total_mb = 1000
+max_file_minutes = 10
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns recording on. |
+| `directory` | `""` | Absolute path, required when `enabled = true`. coppad creates it when it is missing (mode 700 on Unix) and leaves an existing directory's mode alone. |
+| `max_total_mb` | `1000` | Upper bound on all recordings in `directory`, in decimal megabytes (1 MB = 1,000,000 bytes), counting both files of every pair. At least 1. One pair is at most half of this. |
+| `max_file_minutes` | `10` | Start a new pair after this many minutes of audio, 1-60. Ten minutes of WAV is 57.6 MB. 3 keeps each WAV under GitHub's 25 MB attachment limit. |
+
+All four keys are restart-only. Startup checks the ranges even when
+recording is off, so an out-of-range value stops coppad either way.
+
+### File names and when a new pair starts
+
+```
+$ sudo ls -l /var/lib/coppa/recordings
+-rw------- 1 coppa coppa 57600044 Dec 22 17:25 coppa-rx-20261222T171500Z-000001.wav
+-rw------- 1 coppa coppa    61417 Dec 22 17:25 coppa-rx-20261222T171500Z-000001.jsonl
+-rw------- 1 coppa coppa 21504044 Dec 22 17:29 coppa-rx-20261222T172500Z-000002.wav
+-rw------- 1 coppa coppa    18833 Dec 22 17:29 coppa-rx-20261222T172500Z-000002.jsonl
+```
+
+A name is `coppa-rx-<UTC start>-<sequence>.wav` or `.jsonl`. The UTC start
+has the form `YYYYMMDDTHHMMSSZ`, and the sequence has 6 or more digits. The
+sequence continues from the highest one already in the directory, so the
+order survives a restart and a clock that was wrong until NTP set it. Sort by
+sequence, not by time stamp.
+
+A pair ends, and the next one starts, for one of these reasons. The log's
+last line names it.
+
+| `reason` | When |
+|---|---|
+| `session_end` | A connected session ended. |
+| `max_minutes` | The pair holds `max_file_minutes` of audio. |
+| `max_size` | The pair reached half of `max_total_mb`. |
+| `shutdown` | coppad stopped. |
+
+A session-end or minute roll waits until the receiver has decoded all the
+audio before it, so a frame is logged in the file that holds it. A size roll
+happens at once. The WAV header is rewritten every second of audio and the
+log is flushed after every line, so a file cut short by a crash still opens
+and holds all but about its last second. It has no `end` line.
+
+### Disk budget
+
+Before it opens a pair, coppad deletes the oldest closed pairs, lowest
+sequence first, until the closed pairs plus one full pair fit in
+`max_total_mb`. So the recordings in the directory never exceed
+`max_total_mb`. Recordings left by an earlier run count, and are pruned at
+startup.
+
+coppad counts and deletes only regular files whose whole name matches the
+pattern above. It never touches other files or symlinks, and they do not
+count against the budget, so leave room for them on the disk.
+
+### Permissions and privacy
+
+Recordings can contain other stations' traffic. On Unix, coppad creates the
+files with mode 600 (owner only) and a missing directory with mode 700. On
+Windows the files take the directory's default ACL. The decode log carries
+each payload's length and CRC-32, never the payload bytes, so a log pasted
+into an issue does not expose message text. The WAV is the full record.
+
+### Under the packaged systemd unit
+
+`contrib/coppad.service` sets `ProtectSystem=strict`, so coppad cannot write
+the recording directory until a drop-in allows it. Create the directory
+first, because systemd refuses to start a unit whose `ReadWritePaths=`
+target is missing:
+
+```bash
+sudo install -d -o coppa -g coppa -m 700 /var/lib/coppa/recordings
+sudo systemctl edit coppad
+```
+
+In the editor, add:
+
+```ini
+[Service]
+ReadWritePaths=/var/lib/coppa/recordings
+```
+
+Set `[recording]` in `/etc/coppa/coppad.toml`, then restart and check:
+
+```bash
+sudo systemctl restart coppad
+journalctl -u coppad -n 20 | grep 'Recording received audio'
+```
+
+### What coppad logs
+
+With `enabled = true`, startup logs one line:
+
+```
+INFO coppa_daemon::event_loop: Recording received audio directory="/var/lib/coppa/recordings" file="coppa-rx-20261222T171500Z-000001.wav" max_total_mb=1000 max_file_minutes=10
+```
+
+Startup refuses a bad `[recording]` section before it opens any hardware,
+and refuses a directory it cannot create or write. coppad then exits 1 with
+one of:
+
+```
+Error: [recording] enabled = true needs [recording] directory set to an absolute path
+Error: [recording] max_total_mb = 0 is not supported; set at least 1
+Error: [recording] max_file_minutes = 61 is outside 1-60
+Error: [recording] directory "/var/lib/coppa/recordings": Read-only file system (os error 30)
+```
+
+Under the systemd unit, `Read-only file system` usually means the
+`ReadWritePaths=` drop-in is missing.
+
+A write that fails after startup, such as a full disk or a removed
+directory, logs exactly one warning. coppad keeps receiving and
+transmitting without recording, and does not retry:
+
+```
+WARN coppa_daemon::event_loop: Recording stopped; coppad keeps running without it. Restart coppad to record again path="/var/lib/coppa/recordings/coppa-rx-20261222T172500Z-000002.wav" error="No space left on device (os error 28)"
+```
+
+Fix the cause, then restart coppad to record again.
+
+### The decode log
+
+One JSON object per line. Every `sample` is an offset in samples into this
+file's WAV; divide by 48,000 for seconds. The first line describes the
+recording and the last line says why the file ended. An example, with
+made-up values:
+
+```json
+{"event":"start","log_format":1,"coppad_version":"0.18.0","git_sha":"eb4f0aed5be6","profile":"HF_STANDARD","band":"hf","cp_mode":"long","sample_rate":48000,"channels":1,"bits_per_sample":16,"started_utc":"2026-12-22T17:15:00Z","wav":"coppa-rx-20261222T171500Z-000001.wav","seq":1,"tx_audio":"marked"}
+{"event":"frame","sample":5070,"level":2,"snr_db":25.4,"cfo_hz":0.02,"payload_len":11,"payload_crc32":"0db35d7b"}
+{"event":"tx_on","sample":60000}
+{"event":"tx_off","sample":88000}
+{"event":"frame","sample":91829,"level":4,"snr_db":27.1,"cfo_hz":0.04,"payload_len":150,"payload_crc32":"10709edd"}
+{"event":"frame_failed","sample":120270,"level":1,"seq":0,"codewords":1,"payload_len":39,"kind":"ldpc_not_converged","snr_db":8.3,"cfo_hz":0.01}
+{"event":"frame","sample":152102,"level":1,"snr_db":25.4,"cfo_hz":0.02,"payload_len":40,"payload_crc32":"a6b215fd"}
+{"event":"ring_overflow","sample":200000,"dropped":3328}
+{"event":"gap","sample":230000,"samples":96000,"reason":"queue_full"}
+{"event":"frame","sample":241325,"level":3,"snr_db":27.8,"cfo_hz":0.05,"payload_len":100,"payload_crc32":"e5cbe543"}
+{"event":"receiver","sample":250000,"band":"hf","cp_mode":"short"}
+{"event":"floor_frame","sample_end":398400,"payload_len":21,"payload_crc32":"5b1f0c2a"}
+{"event":"end","sample":4800000,"reason":"session_end"}
+```
+
+| `event` | Meaning |
+|---|---|
+| `start` | Always line 1: `coppad_version`, `git_sha`, `profile` (`[engine] profile`, the name `coppa rx --profile` takes), `band` (`hf`/`vhf`), `cp_mode` (`long`/`short`), `sample_rate`, `channels`, `bits_per_sample`, `started_utc`, the paired `wav` name, `seq`, and `tx_audio: "marked"`. |
+| `frame` | An OFDM frame the daemon decoded: preamble-anchor offset, speed level, S/N and CFO as `coppa rx` reports them, payload length and CRC-32 (zlib/ISO-HDLC) of the payload bytes. Never the payload itself. A frame whose compressed payload failed to decompress has `"payload_len":0,"payload_crc32":null,"decompress_error":true`. |
+| `frame_failed` | A frame whose protected header decoded but whose full decode failed: offset, the header's `level`, `seq`, `codewords` and `payload_len`, `kind` (`ldpc_not_converged`, `crc_mismatch`, `header_corrupt` or `sync_failed`), `snr_db` (the equalizer's estimate before FEC, `null` when the full-frame resync found nothing), `cfo_hz`. Candidates whose header never decoded are not logged. |
+| `floor_frame` | A floor-waveform PDU (COP-190). Only `sample_end` (where decoding finished) is known; `coppa rx` does not decode floor frames. |
+| `tx_on`, `tx_off` | This station keyed or unkeyed PTT. The audio in between is kept, not muted. Accurate to within one input-ring drain (`[audio] buffer_size` samples). |
+| `ring_overflow` | The input ring dropped `dropped` samples before coppad read them. Neither the receiver nor the WAV has them; the WAV is joined at that point, exactly as the receiver saw it. |
+| `gap` | The recorder's queue was full, so `samples` samples were dropped from the recording only. The receiver did see them; the WAV holds that many zero samples there, so later offsets stay right. |
+| `receiver` | The receiver switched band or CP mode from this offset on. |
+| `end` | Last line of a closed file: samples in the WAV and `reason` (`session_end`, `max_minutes`, `max_size`, `shutdown`). A file cut short by a crash has no `end` line. |
+
+A negative `sample` means the frame began in the previous file (it
+straddled a roll) and cannot be replayed from this file alone.
+
+### Replaying a recording
+
+Take the `profile` from the log's first line and pass it to `coppa rx`:
+
+```
+$ coppa rx --json --profile HF_STANDARD coppa-rx-20261222T171500Z-000001.wav
+{"payload_text":"hello coppa","payload_hex":"68656c6c6f20636f707061","snr_db":25.356123,"cfo_hz":0.020992786,"frame_start":5070,"speed_level":2}
+...
+```
+
+`coppa rx` prints one line per frame it decodes. `frame_start` equals the
+log's `sample`, `speed_level` equals `level`, and the CRC-32 of the
+`payload_hex` bytes equals `payload_crc32`:
+
+```bash
+python3 -c 'import zlib; print(format(zlib.crc32(bytes.fromhex("68656c6c6f20636f707061")), "08x"))'
+# 0db35d7b
+```
+
+A recording with no decodable frame makes `coppa rx` exit 1 with
+`no frames decoded from ...`. That is expected for a contact that failed
+completely; the `frame_failed` lines still say what the receiver heard.
+Some frames do not replay: spans received in short-CP mode, floor frames,
+frames that straddle a roll, and frames that decoded only by combining with
+a copy in an earlier file. `docs/LIMITATIONS.md`, "COP-278 received-audio
+recording", lists them.
+
+### Attaching a recording to a field report
+
+The field-report issue form has an optional `Recording of the failure`
+field. To fill it:
+
+1. Find the pair whose time covers the failure. The UTC stamp in a name is
+   when that pair started, and its `end` line's `sample` divided by 48,000
+   is how many seconds it holds. `frame_failed` lines mark frames the
+   receiver heard but could not decode:
+
+   ```bash
+   sudo ls -l /var/lib/coppa/recordings
+   sudo grep -rl frame_failed /var/lib/coppa/recordings
+   ```
+
+2. Copy the pair out as root and take ownership of the copies. The files are
+   mode 600 and owned by `coppa`, so your own user cannot read them in
+   place:
+
+   ```bash
+   sudo cp /var/lib/coppa/recordings/coppa-rx-20261222T172500Z-000002.{wav,jsonl} ~/
+   sudo chown "$USER": ~/coppa-rx-20261222T172500Z-000002.{wav,jsonl}
+   ```
+
+3. Zip the `.wav` and `.jsonl` together. GitHub does not accept a `.jsonl`
+   attachment on its own, and the pair is only useful together:
+
+   ```bash
+   cd ~ && zip coppa-rx-20261222T172500Z-000002.zip coppa-rx-20261222T172500Z-000002.wav coppa-rx-20261222T172500Z-000002.jsonl
+   ```
+
+4. Drag the zip into the form's `Recording of the failure` field. If the
+   field does not take it, attach it in a comment on the issue instead.
+
+5. GitHub refuses an attachment over 25 MB. Upload a larger zip to a file
+   host and paste the link. To keep future files attachable, set
+   `max_file_minutes = 3`.
+
+A recording can contain other stations' traffic. Attach only what you would
+post publicly.
+
 ## Monitoring and discovery
 
 ### Health check
@@ -504,7 +871,9 @@ with rigctld unreachable), the status line is the same and the body is:
   the body never repeats them.
 - The value is the startup verdict. A fault that starts later does not change
   it, and a build without `cpal-backend` reports `ok`. `docs/LIMITATIONS.md`
-  has the details.
+  has the details. A lost audio device is the exception: coppad exits (see
+  [When the sound card disappears](#when-the-sound-card-disappears)), so the
+  probe fails to connect.
 - The body carries only the status: no version, callsign, frequency, PTT state
   or session data. The query string is ignored, and the response has no
   `Access-Control-Allow-Origin` header, so a page on another site cannot read
@@ -541,11 +910,48 @@ without knowing its address. The feature turns on `websocket` too:
 cargo build --release -p coppa-daemon --features cpal-backend,websocket,mdns
 ```
 
+This is the complete `[host]` block for a station whose host program (Pat,
+for example) runs on the same machine. Merge these keys into your existing
+`[host]` table and replace the placeholder token with the output of
+`openssl rand -hex 32`:
+
 ```toml
 [host]
-bind_address = "0.0.0.0"
+bind_address = "127.0.0.1"
+vara_enabled = true
+vara_command_port = 8300
+vara_data_port = 8301
 websocket_enabled = true
+websocket_bind_address = "0.0.0.0"
+websocket_port = 8400
+websocket_token = "paste the output of openssl rand -hex 32 here"
+websocket_allowed_origins = ["http://coppad.local:8400"]
 mdns_enabled = true
+```
+
+`websocket_bind_address` (COP-303) puts only the WebSocket listener (the
+operator page, `/ws` and `/health`) on the LAN. `bind_address` keeps the
+VARA-style, ARDOP and KISS ports, which have no authentication, on loopback,
+so Pat still uses `127.0.0.1:8300` and `127.0.0.1:8301`. Restart `coppad`
+after editing either bind setting: both are restart-only. On a trusted,
+firewalled LAN, allow TCP 8400 and multicast UDP 5353 as needed.
+
+`websocket_bind_address` takes the same syntax as `bind_address`: `"0.0.0.0"`,
+this host's own LAN IP, or a bracketed IPv6 address such as `"[::]"`. Leave
+it unset and WebSocket uses `bind_address`, as before. An older config that
+sets only `bind_address = "0.0.0.0"` still works, but it exposes every enabled
+listener, and the startup WARN says so.
+
+HTTP serves the page without a token. The page's `/ws` upgrade needs the token
+and the exact allowlisted Origin. Over plain `ws://` the token crosses the LAN
+in clear text, so anyone who can watch that traffic can reuse it; `coppad` has
+no TLS. With this block, the startup summary reads (timestamps omitted):
+
+```text
+INFO coppad: Host listeners bind_address=127.0.0.1 vara_command=127.0.0.1:8300 vara_data=127.0.0.1:8301 ardop_command=disabled ardop_data=disabled websocket=0.0.0.0:8400 kiss=disabled
+WARN coppad: Host listeners accept connections from other hosts; exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires websocket_token; over ws:// the token crosses the network in clear text. Use bind_address = "127.0.0.1" for local host programs. Expose WebSocket only on a trusted, firewalled network bind_address=127.0.0.1
+INFO coppad: mDNS advertisement host=coppad.local. service=coppad._coppa._tcp.local. port=8400 addresses="every non-loopback IPv4 address"
+INFO coppad: Daemon ready
 ```
 
 `mdns_enabled = true` needs all three of:
@@ -553,9 +959,9 @@ mdns_enabled = true
 - a `coppad` built with `--features mdns`;
 - `websocket_enabled = true`, because the WebSocket port is the only one
   advertised;
-- a `bind_address` other hosts can reach, such as `"0.0.0.0"` or this host's
-  LAN address. Read the `bind_address` warning in `coppad.toml.example` first,
-  and use it only on a trusted, firewalled network.
+- a WebSocket bind address other hosts can reach: `websocket_bind_address`
+  when it is set, else `bind_address`. Use `"0.0.0.0"` or this host's LAN
+  address, only on a trusted, firewalled network.
 
 Otherwise `coppad` stops at startup, before it touches audio or PTT, with one
 of:
@@ -563,11 +969,13 @@ of:
 ```text
 Error: [host] mdns_enabled = true is set, but this coppad was built without the mdns feature and advertises nothing; rebuild with --features mdns, or set mdns_enabled = false
 Error: [host] mdns_enabled = true needs [host] websocket_enabled = true: coppad advertises its WebSocket port (the operator page and /health) and nothing else
-Error: [host] mdns_enabled = true needs a bind_address other hosts can reach, but bind_address = "127.0.0.1" is loopback, so coppad.local would send clients to a port that refuses them; set bind_address = "0.0.0.0" or this host's LAN address, on a trusted, firewalled network
+Error: [host] mdns_enabled = true needs a WebSocket bind address other hosts can reach, but websocket_bind_address = "127.0.0.1" is loopback. Set websocket_bind_address = "0.0.0.0" or this host's LAN address on a trusted, firewalled network
 ```
 
-A `bind_address` host name that resolves to loopback, such as `localhost`, gets
-the third message after the listener binds, naming the bound address.
+When WebSocket inherits `bind_address`, the third message names
+`bind_address` and gives the same remedy. A host name that resolves to
+loopback, such as `localhost`, gets the third message after the listener
+binds, naming the key it came from and the bound address.
 
 mDNS uses multicast on UDP port 5353; allow it through the host firewall.
 The responder runs inside `coppad` and needs no Avahi or Bonjour daemon. The
@@ -604,12 +1012,23 @@ name` with `original` and `new_name`. Use the new name, and add its origin if
 you open the page by it. Set `RUST_LOG=mdns_sd=debug` to see the responder's
 own log.
 
+To open the page by the host's address instead (for example
+`http://192.168.1.40:8400/`, the address the phone's Wi-Fi gave this host,
+which can change from one network to the next), set
+`websocket_allow_address_origin = true` in `[host]` (COP-176). The page's
+upgrade is then allowed when its origin is exactly `http://` plus the IP
+address and port the connection reached, with the token. It is restart-only,
+and the startup line reads `WebSocket server listening addr=0.0.0.0:8400
+allowed_origins=1 allow_address_origin=true`. See "Allowing a browser page"
+below for what the rule refuses.
+
 ## WebSocket access
 
 The WebSocket port can key the transmitter, so `coppad` refuses a client
-unless it presents a shared-secret token. This applies on every
-`bind_address`, loopback included: a web page open in your own browser can
-reach `127.0.0.1` too.
+unless it presents a shared-secret token. This applies on every bind
+address, loopback included: a web page open in your own browser can reach
+`127.0.0.1` too. The WebSocket listener binds `[host] websocket_bind_address`
+when it is set, else `bind_address` (COP-303).
 
 For a host author's overview of every port, including the WebSocket
 handshake outcomes and request table, see [HOST-API.md](HOST-API.md). This
@@ -658,6 +1077,9 @@ can still be rejected there with a warning log.
 {"type":"disconnect","id":5}
 {"type":"ack","id":5}
 {"type":"session","state":"disconnected"}
+{"type":"listen","enabled":true,"id":6}
+{"type":"ack","id":6}
+{"type":"listening","state":true}
 {"type":"error","message":"Invalid message"}
 ```
 
@@ -667,13 +1089,18 @@ specifies its encoding and preserves every byte. Raw WebSocket binary frames
 are not payload messages. `heard` is a full snapshot of up to 32 recent
 stations -- session peers and stations whose station-ID beacons were received
 -- including the last-heard timestamp and, for beacon entries, the grid the
-beacon carried, rather than a list of all RF activity.
+beacon carried, rather than a list of all RF activity. The list of all
+decoded coppa frames is the opt-in `monitor` stream (from 0.19.0, below).
 `buffer` is sent when the count of host bytes not yet sent or acknowledged
 changes, the same moment the VARA `BUFFER` line goes out.
 
 Data, session, PTT, busy, SNR, level, heard, buffer, speed-level, `chat`,
+<<<<<<< HEAD
 `chat_receipt` and file (`file_offer`, `file_state`, `file_progress`,
 `file_complete`) events use a reliable queue for each client. A client either receives them in order or
+=======
+`chat_receipt` and `listening` events use a reliable queue for each client. A client either receives them in order or
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 its connection closes. If 256 pending messages fill that queue, the server
 disconnects that client; it never silently skips a state or data event.
 Replies go directly to the requesting socket. Reconnect and query `status`
@@ -687,7 +1114,7 @@ daemon behind it still sends `{"type":"status","id":2,"connected":false,"cp_desy
 Idle, a reply looks like this:
 
 ```json
-{"type":"status","id":1,"connected":false,"cp_desync_episodes":0,"ptt":false,"busy":false,"waiting_for_clear_channel":false,"buffer":0,"speed_level":2,"speed_level_mode":"auto","speed_levels":[1,2,3,4,5,6,7,8],"mycall":"N0CALL","max_tx_s":30,"max_tune_s":30,"loop_age_ms":212,"heard":[]}
+{"type":"status","id":1,"connected":false,"cp_desync_episodes":0,"ptt":false,"busy":false,"waiting_for_clear_channel":false,"buffer":0,"speed_level":2,"speed_level_mode":"auto","speed_levels":[1,2,3,4,5,6,7,8],"mycall":"N0CALL","max_tx_s":30,"max_tune_s":30,"loop_age_ms":212,"heard":[],"phy_mode":{"tx":null,"rx":null},"listening":false}
 ```
 
 A client that joins 1.2 s into a transmission learns it at once:
@@ -779,14 +1206,22 @@ changes, including the rate loop's own changes.
 
 Spectrum, audio levels, logs and decode-failure aggregates are disposable
 telemetry on a separate lossy channel. Lag can skip these messages without
-affecting reliable events. Spectrum, audio levels and logs each require an
-independent opt-in:
+affecting reliable events. Spectrum, audio levels, logs and the channel
+monitor each require an independent opt-in:
 
 ```json
 {"type":"spectrum","enabled":true}
 {"type":"audio_level","enabled":true}
 {"type":"log","enabled":true}
+{"type":"monitor","enabled":true}
 ```
+
+The `monitor` stream (from 0.19.0) carries one message for every coppa frame
+this station decodes or keys, including frames between two other stations,
+with the source and destination callsigns, the frame kind, the S/N and speed
+level when they exist, and the payload size. Text payloads come as `text` and
+other payloads as `base64`. The fields and examples are in
+[HOST-API.md](HOST-API.md#channel-monitor).
 
 Set `enabled` to false to stop a stream. Spectrum frames contain 128 dB bins,
 `timestamp_ms`, `freq_low_hz` and `freq_high_hz`. The bins span the engine's
@@ -996,8 +1431,11 @@ openssl rand -hex 32
 ```toml
 [host]
 websocket_enabled = true
-websocket_token = "3f9c0e5b7a2d4c1e8f6a0b9d2c7e4a1f5b8d0c3e6a9f2b5d8c1e4a7f0b3d6c9e"
+websocket_token = "paste the output of openssl rand -hex 32 here"
 ```
+
+Replace the placeholder with your own value. coppad refuses to start with the
+placeholder, and with the token an earlier version of this guide printed here.
 
 Make the config file readable only by the account `coppad` runs as
 (`chmod 600`). `coppad --check` does not check the token; starting the daemon
@@ -1046,6 +1484,24 @@ shows the page's origin:
 Case does not matter. `coppad` checks every entry at startup and exits with an
 error naming the bad one.
 
+`websocket_allow_address_origin = true` (COP-176, off by default,
+restart-only) also allows a page whose origin is `http://` plus the IP address
+and port the connection reached: `http://192.168.1.40:8400` for a connection
+to `192.168.1.40:8400`, `http://[2001:db8::5]:8400` for an IPv6 one, and plain
+IPv4 when a `[::]` listener accepts an IPv4 client (on port 80 the origin
+has no port, as browsers write it). It is for a phone or
+tablet that opens the dashboard by whatever address its Wi-Fi gave this host,
+which no fixed list can name. The rule refuses:
+
+- every host name, even one that resolves to this address, so a DNS-rebinding
+  page cannot use it (`http://localhost:8400` is refused on a loopback
+  connection unless it is listed);
+- another port, another IP address, and `https` (coppad has no TLS);
+- a connection whose local address the operating system did not report.
+
+The token is still required: the rule only replaces the list lookup for that
+one origin. Listed origins keep working alongside it.
+
 From an allowed page:
 
 ```js
@@ -1071,17 +1527,33 @@ WebSocket handshake from 127.0.0.1:50358 rejected (403): origin "https://evil.ex
 WebSocket handshake from 127.0.0.1:50360 rejected (401): token missing or invalid
 ```
 
-On a non-loopback `bind_address`, the token crosses the network in clear text
-over `ws://`. Anyone who can watch that traffic can reuse it.
+On a non-loopback WebSocket address (`websocket_bind_address`, or
+`bind_address` when that is unset), the token crosses the network in clear
+text over `ws://`. Anyone who can watch that traffic can reuse it.
 
 ### What this does not cover
 
-The VARA-style command and data ports and both KISS TCP ports have no
-authentication, so that Pat and other VARA clients keep working. A web page
-can still deliver a VARA command line to the command port inside an HTTP
-`POST` body, and the daemon executes it. Until that is fixed, if you enable
-`vara_enabled`, do not browse untrusted sites on the same machine, or run
-`coppad` on a host you do not browse from.
+The VARA-style command and data ports, the ARDOP ports, both KISS TCP ports
+and the AGWPE port have no authentication, so that Pat and other host
+programs keep working. Any program on this machine can still connect to them
+and key the transmitter.
+
+Since COP-269, each of these ports closes a connection whose first bytes are
+an HTTP request line (`GET `, `HEAD `, `POST ` or `OPTIONS `) or a TLS
+handshake. A web page in your browser therefore cannot use them. coppad
+logs one line for each refused connection:
+
+```text
+WARN coppa_host::web_guard: Refused a web request; closing the connection port="VARA command" kind="HTTP" peer=127.0.0.1:39540
+```
+
+It means a page you had open, or another program, tried to reach the modem
+through that port. coppad acted on none of its bytes, and nothing went to the
+radio. The line names the port and the client's address. It never holds the
+request's bytes.
+
+A host whose first bytes on a data port start the same way is refused too.
+[HOST-API.md](HOST-API.md#security) gives the exact rule and these cases.
 
 ## Operator dashboard
 
@@ -1101,17 +1573,20 @@ TUNE and tells transmitting from a hang without a terminal.
    reload asks for it again; an automatic reconnect reuses it.
 
 **From a phone or tablet** (COP-122): set up mDNS as in
-[Finding coppad on the network](#finding-coppad-on-the-network-mdns), open
-`http://coppad.local:8400/`, and add that exact origin,
-`"http://coppad.local:8400"`, to `websocket_allowed_origins`. Below 800 px
+[Finding coppad on the network](#finding-coppad-on-the-network-mdns), with
+`websocket_bind_address = "0.0.0.0"` and `bind_address` left on
+`"127.0.0.1"`, open `http://coppad.local:8400/`, and add that exact origin,
+`"http://coppad.local:8400"`, to `websocket_allowed_origins`. Enter the token
+and press **Connect**. Over `ws://` the token crosses the LAN in clear text. Below 800 px
 wide the page is one column, and every button and input is at least 44 px
 in both directions. This is tested at 390 px in headless Chrome on the
 Station tab (`crates/coppa-daemon/tests/dashboard_touch.rs`), not on the
-Chat tab and not on a physical phone.
+Chat tab and not on a physical phone. The Monitor tab has no controls; its
+rows are checked for no sideways scroll at 390 px in the same test file.
 
-The page has two tabs under the header, `Station` (the default) and
-`Chat`. The header stays visible on both. The Station tab holds every card
-below. The page makes no external requests. Each card:
+The page has three tabs under the header, `Station` (the default), `Chat`
+and `Monitor`. The header stays visible on all three. The Station tab holds
+every card below. The page makes no external requests. Each card:
 
 - **Header**: `Connection:`, `Daemon:`, `MYCALL`, the PTT lamp and the
   Channel (BUSY) lamp. See the table below.
@@ -1136,7 +1611,16 @@ below. The page makes no external requests. Each card:
   `Single tone 1500 Hz`. Disabled while PTT is keyed. A TUNE cannot be stopped
   early; it ends after its seconds.
 - **Session**: the session state, the ARQ link (in flight, retries, RTO, fade
-  hold) and the heard list of recent session peers.
+  hold) and the heard list of recent session peers. The `Listen` switch
+  turns answering inbound calls on or off (COP-270). Pressed, the line beside
+  it reads `Answering calls to <MYCALL>`, or
+  `Listening, but no MYCALL is set: calls are not answered`; released, it
+  reads `Not answering calls`. The switch follows the daemon, not the click:
+  it changes when coppad reports the new state, so two dashboards always
+  agree, and a change made by a VARA or ARDOP host shows too. It is disabled
+  while the socket is closed or the daemon does not report `listening`
+  (coppad older than 0.20.0). The result of a click shows under it as
+  `Listen: accepted` or `Listen: refused: <reason>`.
 - **Log**: INFO, WARN and ERROR lines with their `key=value` fields, and
   received data.
 - **Command box**: `MYCALL` and `Set`, `Call station` with `Call` and
@@ -1157,9 +1641,8 @@ one arrived (COP-121). To chat:
    connects as usual, but the Chat tab says
    `W1AW's coppad does not accept chat: it needs coppad 0.11.0 or later with its WebSocket API enabled.`
 2. Connect a session from the Station tab (`Call station`, then `Call`). The
-   called station must be listening; WebSocket cannot turn listening on, so
-   it needs `LISTEN ON` on its VARA command port (see
-   [LIMITATIONS.md](LIMITATIONS.md)).
+   called station must be listening: its dashboard's `Listen` switch,
+   `[host] listen_on_start = true`, or a host's `LISTEN ON`.
 3. Open `Chat`. The status line reads `Chatting with W1AW`. Type in
    `Message` and press `Send`. The counter under the input shows the size,
    for example `14 of 512 bytes`, and `Send` is disabled past 512 bytes.
@@ -1181,6 +1664,47 @@ after it reconnects or reloads, replaces it from coppad's history (the last
 100 messages since coppad started), with every state it missed. A message
 can stay `Sending…` while coppad holds a fading link (see below); it turns
 `Not delivered` when that session ends.
+
+### The Monitor tab
+
+The Monitor tab lists every coppa frame this station decodes or sends
+(COP-275), including frames sent between two other stations. Use it to
+follow a net, to tell a busy frequency from a dead one, and as the first
+check in a two-radio test. Watching sends nothing on the air.
+
+The page asks coppad for the `monitor` stream on every connect, whichever
+tab is open, so frames heard while you look at `Station` are already listed
+when you open `Monitor`. Rows run oldest first, newest last, and the list
+stays at the bottom unless you scroll up. Each row shows:
+
+- the local time the frame was decoded or keyed, as `HH:MM:SS`;
+- `RX` for a frame this station decoded, or `TX` for one it keyed, drawn in
+  the accent colour;
+- the stations, `VK3ABC → W1AW`, or `KD9XYZ → all` for a broadcast datagram.
+  A beacon names its sender on both sides;
+- the frame kind as coppa names it on the wire, for example `data`, `ack`,
+  `connect_req` or `beacon`;
+- `S/N 26 dB`, or `S/N —` for this station's own frames and for floor
+  frames, which carry no S/N;
+- `level 2`, or `floor` for a frame sent on the low-rate floor waveform;
+- the payload size, `5 bytes`;
+- for a `data` or `datagram` frame, the first 80 characters of its text, or
+  `binary` when the payload is not UTF-8.
+
+The page keeps the newest 200 rows while it is open, and the count line
+says how many frames it has seen, for example
+`Showing the newest 200 of 250 frames since this page opened.` A lost
+connection keeps the rows. A reload starts empty, because coppad keeps no
+monitor history. A fade-protected burst shows as 12 `outer_data` rows, one
+per frame on the air, with the size only; coppad does not rebuild another
+pair's block. Text off the air is shown as plain text: control and
+direction-changing characters show as `�`.
+
+The stream is lossy, like the waterfall: on a busy channel a slow page can
+skip rows. Frames without a coppa MAC header (sessionless ARQ, TUNE and
+CW-ID tones) and failed decodes are not listed. See
+[HOST-API.md](HOST-API.md#channel-monitor) for the message fields and
+[LIMITATIONS.md](LIMITATIONS.md) for the gaps.
 
 ### Reading the header: transmitting or hung?
 
@@ -1230,8 +1754,8 @@ station's host gets every byte once, in order.
   A held session shows a `BUFFER` count that is not progressing, and a host
   `DISCONNECT` still ends it immediately.
 - coppad holds one session at a time. While a session exists (connecting or
-  connected), every `CONNECT_REQ`, including a repeat from the station already
-  in the session, gets no answer, so that station's connect attempt times out.
+  connected), every other `CONNECT_REQ` gets no answer, so that station's
+  connect attempt times out.
   The one exception is a repeat from a caller whose inbound attempt is still
   pending (it did not hear the first answer): coppad answers it again (see
   "Inbound connect attempts" below).
@@ -1242,11 +1766,18 @@ station's host gets every byte once, in order.
   `CONNECT`, or `DISCONNECTED` if that handshake fails. In Auto the higher
   caller waits longer between its OFDM repeats, so it hears the lower
   station's floor request.
+  A third exception is the station already in the session restarting
+  (COP-271): a `CONNECT_REQ` from it on the same SSID, 30 s or more after the
+  session connected, ends the old session without a frame to the peer (the
+  host gets `DISCONNECTED`) and is answered as a new attempt (`PENDING`, then
+  `CONNECTED`). Inside those 30 s coppad treats it as a late copy of the
+  request that opened the session and ignores it.
   A host `CONNECT` is answered `DISCONNECTED`, to the dialling host only. Send
-  `DISCONNECT` to end the current session before dialling again. A session
-  nobody ends blocks every caller: an idle connected session does not time
-  out, so a listening station whose peer vanished refuses callers until its
-  host sends `DISCONNECT`.
+  `DISCONNECT` to end the current session before dialling again. An idle
+  connected session ends by itself once coppad has heard nothing from the
+  other station for 180 s and no data from it for 375 s (it sends one
+  `DISCONNECT`, and the host gets `DISCONNECTED`), so a listening station whose peer vanished takes callers
+  again about 3 minutes later.
 - `[engine] arq_enabled` does not affect connected sessions; it only enables
   ARQ for sessionless traffic (`[host] sessionless_tx_enabled`).
 - Dashboard chat (COP-121, see [Chat](#chat)) rides the same session but is
@@ -1435,7 +1966,7 @@ part, including its 7-unit lead-in:
 | `N1CALL/P` | 108 | 6.48 s | 12.96 s |
 | `00000000` (longest 8-character call) | 180 | 10.80 s | 21.60 s |
 
-`[radio] max_tx_duration_s` (default 30) cuts any transmission that runs
+`[radio] max_tx_duration_s` (default 30, 1-3600) cuts any transmission that runs
 longer. If the DISCONNECT frame plus the CW ID would not fit inside
 `max_tx_duration_s` less a 2 s margin, coppad sends the frame alone and
 logs a warning:
@@ -1449,6 +1980,9 @@ pre-delay. At the 30 s default, the longest call at 10 WPM still fits.
 
 ## Rig frequency and mode from a host (FREQ, MODE)
 
+`FREQ` reads also work with `[radio] ptt_method = "tci"`. Sets and `MODE`
+require rigctld.
+
 With `[radio] ptt_method = "rigctld"`, a host on the VARA command port can
 read the rig's frequency and mode. If the operator allows it, the host can
 also set them. These commands are coppa extensions, like `TUNE`. VARA has no
@@ -1456,7 +1990,7 @@ such commands.
 
 | Line | Reply | Effect |
 |---|---|---|
-| `FREQ` | `FREQ <hz>`, the rig's answer to rigctld `f`; `WRONG` with no rigctld backend or no clean answer | none |
+| `FREQ` | `FREQ <hz>`, a fresh rigctld or TCI reading; `WRONG` with no rigctld or TCI backend or no clean answer | none |
 | `FREQ <hz>` (decimal Hz, one argument) | `FREQ <hz>` as the rig reports it after the set; `WRONG` if refused or the rig did not accept it | sends `F <hz>`, then `f` |
 | `MODE` | `MODE <token>`, the rig's own token (`USB`, `PKTLSB`, `CW`, `RTTY`, ...); `WRONG` as for `FREQ` | none |
 | `MODE USB` / `LSB` / `PKTUSB` / `PKTLSB` (any case) | `MODE <token>` as the rig reports it after the set; `WRONG` if refused or rejected | sends `M <TOKEN> 0`, then `m` |
@@ -1466,7 +2000,7 @@ The `0` in `M <TOKEN> 0` asks hamlib for the radio backend's default
 passband. coppad never answers from a cached or default value: every reply
 is a fresh reading from the rig.
 
-Reads work whenever the PTT backend is rigctld. Sets also need:
+Reads work whenever the PTT backend is rigctld or TCI. Sets require rigctld and also need:
 
 ```toml
 [radio]
@@ -1474,15 +2008,15 @@ host_rig_control = true
 ```
 
 `host_rig_control` is `false` by default. The command port has no
-authentication, and any web page you visit can send it a VARA line with a
-no-CORS POST (see `docs/LIMITATIONS.md`). With sets allowed, such a page
-could retune the rig.
+authentication, so any program on this machine can send it a line. Web pages
+are refused (see [What this does not cover](#what-this-does-not-cover)). With
+sets allowed, such a program could retune the rig.
 
 coppad refuses a set with `WRONG` and logs one `INFO` line with the reason.
 It checks in this order and reports the first reason that applies:
 
 1. `[radio] host_rig_control` is `false`.
-2. The PTT backend is not rigctld. This includes a rigctld that was
+2. The PTT backend is not rigctld (including TCI). This includes a rigctld that was
    unreachable at startup, where coppad fell back to no PTT.
 3. The frequency is 0 or above 30 GHz.
 4. coppad is transmitting, or has sessionless data queued to send.
@@ -1560,6 +2094,17 @@ an ARDOP host: after its echo, the host gets `DISCONNECTED` and then
 `NEWSTATE DISC ` (COP-247; see [ARDOP.md](ARDOP.md)). See
 [BPQ.md](BPQ.md) for scanning gateways.
 
+A WebSocket client turns listening on or off with
+`{"type":"listen","enabled":true}` (COP-270); the dashboard's `Listen`
+switch sends it. `false` ends a pending inbound attempt exactly as
+`LISTEN OFF` does. Listening is one switch for the whole daemon: every
+WebSocket client gets `{"type":"listening","state":..}` when any host
+changes it. WebSocket clients see `listening` and `session`, but not
+`PENDING` or `CANCELPENDING`. `[host] listen_on_start = true` starts coppad
+listening, as if a host had sent `LISTEN ON`; it is restart-only, and a
+value a host sets lasts until coppad restarts. Calls are answered only while
+a callsign is set (`[engine] callsign` or a host's `MYCALL`).
+
 A listening coppad (`LISTEN ON`) pushes `PENDING` to every host when it
 answers another station's `CONNECT_REQ`. The attempt then ends in `CONNECTED`
 when the caller confirms, or in `CANCELPENDING` when the handshake does not
@@ -1568,8 +2113,11 @@ confirmation was rejected. `CANCELPENDING` is not followed by `DISCONNECTED`,
 except when the host itself sends `DISCONNECT` during the attempt: it then
 gets `CANCELPENDING` and then `DISCONNECTED`. A repeat `CONNECT_REQ` from the
 same caller while its attempt is pending is answered again, without a second
-`PENDING`. A `CONNECT_REQ` coppad ignores (not listening and not a crossed
-call, addressed to another callsign, or unreadable) produces no line.
+`PENDING`. A `CONNECT_REQ` from the station already connected, 30 s or more
+after the session connected, is a restart: the host gets `DISCONNECTED`, then
+`PENDING`, then `CONNECTED` (see "Connected sessions" above). A `CONNECT_REQ`
+coppad ignores (not listening and not a crossed call, addressed to another
+callsign, or unreadable) produces no line.
 
 ## Host clients that stop reading
 

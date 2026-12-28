@@ -4,6 +4,7 @@ use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -74,6 +75,7 @@ pub enum WsClientMessage {
     /// started, oldest first, each with its current state.
     #[serde(rename = "chat_history")]
     ChatHistory,
+<<<<<<< HEAD
     /// COP-280: offer a file to the session peer. `data` is always base64:
     /// 1 to 65,536 bytes once decoded, at most 87,384 base64 characters.
     /// coppad computes the size and SHA-256 itself and sanitises `name`.
@@ -93,6 +95,18 @@ pub enum WsClientMessage {
     /// acts as `file_decline`.
     #[serde(rename = "file_cancel")]
     FileCancel { transfer_id: u64 },
+=======
+    /// COP-275: opt in to (or, with `false`, out of) the lossy
+    /// [`WsServerMessage::Monitor`] stream: one message for every coppa MAC
+    /// frame this station decodes or keys. Off by default for every client.
+    #[serde(rename = "monitor")]
+    Monitor { enabled: bool },
+    /// COP-270: turn answering inbound calls on or off for the whole daemon,
+    /// as VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.
+    /// Every client then gets a `listening` push when the value changed.
+    #[serde(rename = "listen")]
+    Listen { enabled: bool },
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 }
 
 /// COP-83: the `level` of a `set_speed_level` request: a speed level, or the
@@ -326,10 +340,17 @@ pub enum WsServerMessage {
         /// members are `null` with no session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phy_mode: Option<PhyModeReport>,
+<<<<<<< HEAD
         /// COP-280: live file transfers (at most one each way) with their
         /// current state and byte count; absent when there are none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileSummary>,
+=======
+        /// COP-270: `true` while the daemon answers inbound calls. Present
+        /// once the daemon has published; absent means unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listening: Option<bool>,
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
     },
     /// Data received from remote station.
     #[serde(rename = "data")]
@@ -402,6 +423,10 @@ pub enum WsServerMessage {
         tx: Option<PhyMode>,
         rx: Option<PhyMode>,
     },
+    /// COP-270: the daemon-wide listening switch changed, by any host.
+    /// Reliable.
+    #[serde(rename = "listening")]
+    Listening { state: bool },
     #[serde(rename = "log")]
     Log {
         level: String,
@@ -481,6 +506,7 @@ pub enum WsServerMessage {
         id: Option<u64>,
         messages: Vec<ChatEntry>,
     },
+<<<<<<< HEAD
     /// COP-280: this station queued an offer (`"direction":"out"`,
     /// `"state":"offered"`), refused a `file_offer` request after its `ack`
     /// (`"state":"failed"` with `reason`), or received an offer
@@ -748,6 +774,130 @@ pub fn decode_file_offer(data: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Invalid base64: {e}"))?;
     check_file_size(bytes.len()).map_err(|e| e.to_string())?;
     Ok(bytes)
+=======
+    /// COP-275: one coppa MAC frame this station decoded (`"direction":"rx"`)
+    /// or keyed (`"direction":"tx"`), including frames between other
+    /// stations. Sent only to a client that sent `monitor` with `enabled:
+    /// true`. Lossy, like `spectrum`: a slow client skips messages.
+    #[serde(rename = "monitor")]
+    Monitor(MonitorFrame),
+}
+
+/// COP-275: which way a monitored frame went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitorDirection {
+    /// This station decoded the frame.
+    Rx,
+    /// This station keyed the frame.
+    Tx,
+}
+
+/// COP-275: a monitored frame's MAC frame type, by its wire name. A client
+/// must ignore a kind it does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MonitorFrameKind {
+    /// Session data (the payload after the 7-byte transport header).
+    Data,
+    /// Session acknowledgement.
+    Ack,
+    /// Connect request.
+    ConnectReq,
+    /// Connect acknowledgement.
+    ConnectAck,
+    /// Connect confirmation.
+    ConnectCfm,
+    /// Disconnect.
+    Disconnect,
+    /// Station identification beacon; source and destination are both the
+    /// sender.
+    Beacon,
+    /// Session keepalive.
+    Keepalive,
+    /// Relay frame.
+    Relay,
+    /// Connectionless datagram; the destination is empty for a broadcast.
+    Datagram,
+    /// One RS(12,6) fade-protection frame of a 12-frame burst.
+    OuterData,
+    /// A floor-waveform fragment.
+    FloorFragment,
+    /// A floor-waveform fragment acknowledgement.
+    FloorFragmentAck,
+}
+
+/// COP-275: the waveform a monitored frame was carried on. A client must
+/// ignore a value it does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum MonitorWaveform {
+    /// The OFDM waveform at one of the speed levels.
+    Ofdm,
+    /// The robust floor waveform, which has no speed level.
+    Floor,
+}
+
+/// COP-275: one coppa MAC frame, as the `monitor` message carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MonitorFrame {
+    /// `rx`: this station decoded the frame. `tx`: this station keyed it.
+    pub direction: MonitorDirection,
+    /// Wall-clock time (Unix epoch, ms) this station decoded the frame
+    /// (`rx`) or keyed the transmission that carries it (`tx`).
+    pub timestamp_ms: u64,
+    /// The MAC header's source callsign.
+    pub source: String,
+    /// The MAC header's destination callsign; empty for a broadcast
+    /// datagram.
+    pub destination: String,
+    /// The MAC header's SSID, 0 to 15.
+    pub ssid: u8,
+    /// The MAC frame type.
+    pub kind: MonitorFrameKind,
+    /// `ofdm` or `floor`.
+    pub waveform: MonitorWaveform,
+    /// OFDM frames only: the speed level the transmitting station encoded
+    /// at. Absent for floor frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_level: Option<u8>,
+    /// Received OFDM frames only: S/N in whole dB, rounded as the `snr`
+    /// message rounds it. Absent for `tx` and for floor frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr_db: Option<i32>,
+    /// Bytes after the 14-byte MAC header. For `data`, the 7-byte transport
+    /// header is excluded too, so the value equals the bytes the sending
+    /// host wrote.
+    pub payload_bytes: u32,
+    /// `data` and `datagram` only: the payload, when it is valid UTF-8 and
+    /// not empty. Never present together with `base64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `data` and `datagram` only: the payload in standard base64, when it
+    /// is not valid UTF-8. Never present together with `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+}
+
+impl MonitorFrame {
+    /// Sets `text` when `bytes` is valid UTF-8, otherwise `base64`; neither
+    /// when `bytes` is empty. Clears whichever of the two it does not set.
+    pub fn set_content(&mut self, bytes: &[u8]) {
+        self.text = None;
+        self.base64 = None;
+        if bytes.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => self.text = Some(text.to_owned()),
+            Err(_) => {
+                self.base64 = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+            }
+        }
+    }
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 }
 
 /// COP-121: which way a chat message went.
@@ -946,6 +1096,7 @@ fn is_lossy_telemetry(message: &WsServerMessage) -> bool {
             | WsServerMessage::AudioLevel { .. }
             | WsServerMessage::Log { .. }
             | WsServerMessage::DecodeFail { .. }
+            | WsServerMessage::Monitor(_)
     )
 }
 
@@ -981,6 +1132,37 @@ impl WsPush {
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
+    }
+
+    /// COP-270: send `message` to the one client `client_id` names. Returns
+    /// `false` when no such WebSocket client is connected (for example, a
+    /// VARA command-port id). Overflow disconnects the client, as in
+    /// [`WsPush::push`].
+    pub fn push_to(&self, client_id: u32, message: &WsServerMessage) -> bool {
+        assert!(
+            !is_lossy_telemetry(message),
+            "telemetry belongs on the broadcast path"
+        );
+        let mut clients = self.clients.lock().unwrap();
+        let Some(client) = clients.get(&client_id) else {
+            return false;
+        };
+        match client.tx.try_send(message.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    client_id,
+                    "WebSocket reliable queue full, disconnecting client"
+                );
+                let _ = client.close.send(true);
+                clients.remove(&client_id);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                clients.remove(&client_id);
+                false
+            }
+        }
     }
 }
 
@@ -1072,6 +1254,13 @@ pub struct WsStatus {
     /// COP-210: the session waveform pair; `Some` once the daemon has
     /// published.
     pub phy_mode: Option<PhyModeReport>,
+    /// COP-270: whether the daemon answers inbound calls; `Some` once the
+    /// daemon has published.
+    pub listening: Option<bool>,
+    /// COP-270: the callsign of the station whose session holds the link,
+    /// as the daemon's own dial check sees it. Internal: read by
+    /// [`WsStatus::check_connect`] and never serialised.
+    pub link_holder: Option<String>,
 }
 
 impl WsStatus {
@@ -1109,7 +1298,20 @@ impl WsStatus {
             link: self.link.map(Box::new),
             chat: self.chat,
             phy_mode: self.phy_mode,
+<<<<<<< HEAD
             files: Vec::new(),
+=======
+            listening: self.listening,
+        }
+    }
+
+    /// COP-270: refuse a `connect` while this snapshot shows a session
+    /// holding the link. The daemon re-checks.
+    pub fn check_connect(&self) -> Result<(), String> {
+        match &self.link_holder {
+            Some(holder) => Err(link_busy_message(holder)),
+            None => Ok(()),
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         }
     }
 
@@ -1203,6 +1405,12 @@ pub fn speed_level_unavailable(level: u8, ladder: &[u8]) -> String {
     }
 }
 
+/// COP-270: the refusal text for a dial while a session with `holder` holds
+/// the link, shared by the WS task and the daemon's backstop.
+pub fn link_busy_message(holder: &str) -> String {
+    format!("The link is busy: a session with {holder} holds it; disconnect first")
+}
+
 /// Periodic broadcast streams a connection must opt into before
 /// [`WebSocketServer::run`]'s forwarding loop delivers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1212,6 +1420,8 @@ enum OptInStream {
     /// `WsServerMessage::AudioLevel`.
     AudioLevel,
     Log,
+    /// COP-275: `WsServerMessage::Monitor`.
+    Monitor,
 }
 
 /// Read a serialized telemetry message's type to apply each client's opt-ins.
@@ -1223,6 +1433,7 @@ fn opt_in_stream(json: &str) -> Option<OptInStream> {
         "spectrum" => Some(OptInStream::Spectrum),
         "audio_level" => Some(OptInStream::AudioLevel),
         "log" => Some(OptInStream::Log),
+        "monitor" => Some(OptInStream::Monitor),
         _ => None,
     }
 }
@@ -1233,10 +1444,16 @@ fn opt_in_stream(json: &str) -> Option<OptInStream> {
 /// sends one -- must name one of `allowed_origins` exactly (ASCII case
 /// ignored). Checked during the HTTP upgrade, so a refused client never
 /// becomes a WebSocket. An empty token matches nothing.
+///
+/// COP-176: with [`WsAuth::allow_address_origin`], an `Origin` equal to
+/// `http://` plus the IP address and port the connection reached is also
+/// allowed (the page a phone opens by the host's address). The token is still
+/// required.
 #[derive(Clone)]
 pub struct WsAuth {
     token: String,
     allowed_origins: Vec<String>,
+    allow_address_origin: bool,
 }
 
 impl WsAuth {
@@ -1253,7 +1470,20 @@ impl WsAuth {
                 .into_iter()
                 .map(|o| o.as_ref().to_ascii_lowercase())
                 .collect(),
+            allow_address_origin: false,
         }
+    }
+
+    /// COP-176: also allow a browser page whose origin is `http://` plus the
+    /// IP address and port the connection reached, for example
+    /// `http://192.168.1.40:8400`. Only an IP literal equal to the accepted
+    /// connection's local address, with its local port, matches: a host name
+    /// never does (so DNS rebinding cannot use the rule), `https` never does,
+    /// and the token is still required. Off unless called with `true`.
+    #[must_use]
+    pub fn allow_address_origin(mut self, allow: bool) -> Self {
+        self.allow_address_origin = allow;
+        self
     }
 }
 
@@ -1262,6 +1492,7 @@ impl std::fmt::Debug for WsAuth {
         f.debug_struct("WsAuth")
             .field("token", &"<redacted>")
             .field("allowed_origins", &self.allowed_origins)
+            .field("allow_address_origin", &self.allow_address_origin)
             .finish()
     }
 }
@@ -1299,20 +1530,32 @@ impl WsRejection {
 /// COP-53: decide whether a WebSocket upgrade request may proceed. The
 /// origin is checked first, so a page from a disallowed origin is refused
 /// even if the token leaked to it. `None` (a server built without
-/// [`WebSocketServer::with_auth`]) refuses everything.
-fn authorize_handshake(auth: Option<&WsAuth>, request: &Request) -> Result<(), WsRejection> {
+/// [`WebSocketServer::with_auth`]) refuses everything. `local` is the address
+/// the connection reached, used only by the COP-176 address-origin rule; with
+/// `None` that rule matches nothing.
+fn authorize_handshake(
+    auth: Option<&WsAuth>,
+    request: &Request,
+    local: Option<SocketAddr>,
+) -> Result<(), WsRejection> {
     let Some(auth) = auth else {
         return Err(WsRejection::TokenMissingOrInvalid);
     };
+    let address = local
+        .filter(|_| auth.allow_address_origin)
+        .map(address_origin);
     let mut origins = request.headers().get_all(header::ORIGIN).iter();
     if let Some(first) = origins.next() {
         let allowed = origins.next().is_none()
             && first.to_str().is_ok_and(|o| {
                 !o.eq_ignore_ascii_case("null")
-                    && auth
+                    && (auth
                         .allowed_origins
                         .iter()
                         .any(|a| a.eq_ignore_ascii_case(o))
+                        || address
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(o)))
             });
         if !allowed {
             return Err(WsRejection::OriginNotAllowed);
@@ -1331,6 +1574,25 @@ fn authorize_handshake(auth: Option<&WsAuth>, request: &Request) -> Result<(), W
         Ok(())
     } else {
         Err(WsRejection::TokenMissingOrInvalid)
+    }
+}
+
+/// COP-176: the origin a browser sends for a page opened by `local`'s IP
+/// address and port over plain `http`. An IPv4-mapped IPv6 address (a
+/// listener on `[::]` accepting IPv4) is written as plain IPv4; any other IPv6
+/// address is bracketed in its RFC 5952 form, as browsers serialize it.
+/// Port 80, the `http` default, is omitted, as browsers omit it.
+fn address_origin(local: SocketAddr) -> String {
+    let host = match local.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => format!("[{ip}]"),
+        },
+    };
+    match local.port() {
+        80 => format!("http://{host}"),
+        port => format!("http://{host}:{port}"),
     }
 }
 
@@ -1377,12 +1639,15 @@ fn token_eq(presented: &str, expected: &str) -> bool {
 /// answers with the rejection's status instead of `101`.
 struct HandshakeGate<'a> {
     auth: Option<&'a WsAuth>,
+    /// COP-176: the address this connection reached, for the address-origin
+    /// rule; `None` when the socket could not report it.
+    local: Option<SocketAddr>,
     rejection: &'a mut Option<(WsRejection, Option<String>)>,
 }
 
 impl Callback for HandshakeGate<'_> {
     fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-        match authorize_handshake(self.auth, request) {
+        match authorize_handshake(self.auth, request, self.local) {
             Ok(()) => Ok(response),
             Err(r) => {
                 *self.rejection = Some((r, origin_for_log(request)));
@@ -1616,6 +1881,9 @@ impl WebSocketServer {
 
         loop {
             let (mut stream, peer) = listener.accept().await?;
+            // COP-176: the address and port this connection reached, for the
+            // address-origin rule.
+            let local = stream.local_addr().ok();
             // Cap concurrent connections; drop the client if at capacity.
             let permit = match semaphore.clone().try_acquire_owned() {
                 Ok(p) => p,
@@ -1686,6 +1954,7 @@ impl WebSocketServer {
                 let mut rejection: Option<(WsRejection, Option<String>)> = None;
                 let gate = HandshakeGate {
                     auth: auth.as_deref(),
+                    local,
                     rejection: &mut rejection,
                 };
                 let ws = match accept_hdr_async_with_config(stream, gate, Some(ws_config)).await {
@@ -1752,6 +2021,8 @@ impl WebSocketServer {
                 // Same, for the `audio_level` stream (COP-65). Independent of
                 // `spectrum_enabled`: a client can want one without the other.
                 let mut audio_level_enabled = false;
+                // Same, for the COP-275 `monitor` stream.
+                let mut monitor_enabled = false;
 
                 // Handle client messages and engine broadcasts.
                 loop {
@@ -1772,6 +2043,7 @@ impl WebSocketServer {
                                         Some(OptInStream::Spectrum) if !spectrum_enabled => continue,
                                         Some(OptInStream::AudioLevel) if !audio_level_enabled => continue,
                                         Some(OptInStream::Log) if !log_enabled => continue,
+                                        Some(OptInStream::Monitor) if !monitor_enabled => continue,
                                         _ => {}
                                     }
                                     if sink.send(tokio_tungstenite::tungstenite::Message::Text(json.into())).await.is_err() {
@@ -1802,7 +2074,11 @@ impl WebSocketServer {
                                         let mut error = None;
                                         match message {
                                             WsClientMessage::MyCall {callsign} => host_event = Some(HostEvent::VaraCommand {client_id, command: format!("MYCALL {callsign}")}),
-                                            WsClientMessage::Connect {source, destination} => host_event = Some(HostEvent::ConnectRequest {client_id, source, destination}),
+                                            WsClientMessage::Connect {source, destination} => match status.lock().await.check_connect() {
+                                                Ok(()) => host_event = Some(HostEvent::ConnectRequest {client_id, source, destination}),
+                                                Err(message) => error = Some(message),
+                                            },
+                                            WsClientMessage::Listen {enabled} => host_event = Some(HostEvent::VaraCommand {client_id, command: if enabled {"LISTEN ON"} else {"LISTEN OFF"}.to_owned()}),
                                             WsClientMessage::Disconnect => host_event = Some(HostEvent::DisconnectRequest {client_id}),
                                             WsClientMessage::Send {data, encoding} => {
                                                 let bytes = match encoding {
@@ -1826,6 +2102,7 @@ impl WebSocketServer {
                                             WsClientMessage::Spectrum {enabled} => spectrum_enabled = enabled,
                                             WsClientMessage::AudioLevel {enabled} => audio_level_enabled = enabled,
                                             WsClientMessage::Log {enabled} => log_enabled = enabled,
+                                            WsClientMessage::Monitor {enabled} => monitor_enabled = enabled,
                                             WsClientMessage::Tune {seconds, single_hz} => match status.lock().await.check_tune(seconds, single_hz) {
                                                 Ok(()) => host_event = Some(HostEvent::Tune {client_id, seconds, single_hz}),
                                                 Err(message) => error = Some(message),
@@ -1926,7 +2203,7 @@ mod tests {
     fn handshake_from_untrusted_origin_without_token_is_forbidden() {
         let req = request("/", &[("Origin", "https://evil.example")]);
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -1942,7 +2219,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -1951,7 +2228,7 @@ mod tests {
     fn handshake_from_allowed_origin_without_token_is_unauthorized() {
         let req = request("/", &[("Origin", "http://localhost:3000")]);
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -1963,7 +2240,7 @@ mod tests {
             &[("Origin", "http://localhost:3000")],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -1972,21 +2249,21 @@ mod tests {
     fn handshake_from_allowed_origin_with_query_token_is_accepted() {
         let uri = format!("/?token={TOKEN}");
         let req = request(&uri, &[("Origin", "http://localhost:3000")]);
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
     }
 
     #[test]
     fn handshake_without_origin_with_bearer_token_is_accepted() {
         let bearer = bearer();
         let req = request("/", &[("Authorization", bearer.as_str())]);
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
     }
 
     #[test]
     fn handshake_without_origin_or_token_is_unauthorized() {
         let req = request("/", &[]);
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -2000,7 +2277,7 @@ mod tests {
             &[("Origin", "null"), ("Authorization", bearer.as_str())],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth), &req),
+            authorize_handshake(Some(&auth), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -2015,7 +2292,7 @@ mod tests {
                 ("Authorization", bearer.as_str()),
             ],
         );
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
 
         let upper = WsAuth::new(TOKEN, ["HTTP://localhost:3000"]);
         let req = request(
@@ -2025,7 +2302,7 @@ mod tests {
                 ("Authorization", bearer.as_str()),
             ],
         );
-        assert_eq!(authorize_handshake(Some(&upper), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&upper), &req, None), Ok(()));
     }
 
     #[test]
@@ -2040,7 +2317,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -2049,19 +2326,19 @@ mod tests {
     fn handshake_bearer_scheme_is_case_insensitive() {
         let lower = format!("bearer {TOKEN}");
         let req = request("/", &[("Authorization", lower.as_str())]);
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
     }
 
     #[test]
     fn handshake_token_only_counts_in_the_token_query_parameter() {
         let wrong_key = format!("/?xtoken={TOKEN}");
         assert_eq!(
-            authorize_handshake(Some(&auth()), &request(&wrong_key, &[])),
+            authorize_handshake(Some(&auth()), &request(&wrong_key, &[]), None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
         let second = format!("/?a=1&token={TOKEN}");
         assert_eq!(
-            authorize_handshake(Some(&auth()), &request(&second, &[])),
+            authorize_handshake(Some(&auth()), &request(&second, &[]), None),
             Ok(())
         );
     }
@@ -2070,7 +2347,7 @@ mod tests {
     fn handshake_with_several_tokens_needs_every_one_to_match() {
         let many = format!("/?token=guess-0000000000001&token={TOKEN}");
         assert_eq!(
-            authorize_handshake(Some(&auth()), &request(&many, &[])),
+            authorize_handshake(Some(&auth()), &request(&many, &[]), None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
         let bearer = bearer();
@@ -2078,7 +2355,8 @@ mod tests {
         assert_eq!(
             authorize_handshake(
                 Some(&auth()),
-                &request(&both, &[("Authorization", bearer.as_str())])
+                &request(&both, &[("Authorization", bearer.as_str())]),
+                None
             ),
             Ok(())
         );
@@ -2089,7 +2367,7 @@ mod tests {
         let bearer = bearer();
         let req = request("/", &[("Authorization", bearer.as_str())]);
         assert_eq!(
-            authorize_handshake(None, &req),
+            authorize_handshake(None, &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -2098,13 +2376,215 @@ mod tests {
     fn empty_configured_token_never_matches() {
         let empty = WsAuth::new("", Vec::<String>::new());
         assert_eq!(
-            authorize_handshake(Some(&empty), &request("/?token=", &[])),
+            authorize_handshake(Some(&empty), &request("/?token=", &[]), None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
         assert_eq!(
-            authorize_handshake(Some(&empty), &request("/", &[("Authorization", "Bearer ")])),
+            authorize_handshake(
+                Some(&empty),
+                &request("/", &[("Authorization", "Bearer ")]),
+                None
+            ),
             Err(WsRejection::TokenMissingOrInvalid)
         );
+    }
+
+    // COP-176: the address-origin rule, one case per row of the plan's table.
+    // The connection reached 192.168.1.40:8400 unless a test says otherwise.
+
+    fn ip(addr: &str) -> Option<SocketAddr> {
+        Some(addr.parse().unwrap())
+    }
+
+    fn address_auth() -> WsAuth {
+        WsAuth::new(TOKEN, Vec::<String>::new()).allow_address_origin(true)
+    }
+
+    fn with_origin_and_token(origin: &str) -> Request {
+        let bearer = bearer();
+        request(
+            "/",
+            &[("Origin", origin), ("Authorization", bearer.as_str())],
+        )
+    }
+
+    #[test]
+    fn address_origin_is_refused_while_the_rule_is_off() {
+        let off = WsAuth::new(TOKEN, Vec::<String>::new());
+        assert_eq!(
+            authorize_handshake(
+                Some(&off),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+        // `allow_address_origin(false)` is the same as never calling it.
+        let off = off.allow_address_origin(false);
+        assert_eq!(
+            authorize_handshake(
+                Some(&off),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn address_origin_admits_the_exact_ip_and_port() {
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Ok(())
+        );
+        // Port 80 is the http default, which browsers leave out of the origin.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40"),
+                ip("192.168.1.40:80")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:80"),
+                ip("192.168.1.40:80")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+        // The configured list still works alongside the rule.
+        let both = WsAuth::new(TOKEN, ["http://coppad.local:8400"]).allow_address_origin(true);
+        assert_eq!(
+            authorize_handshake(
+                Some(&both),
+                &with_origin_and_token("http://coppad.local:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn address_origin_refuses_host_names_other_ports_other_ips_and_https() {
+        for origin in [
+            "http://radio.example:8400",
+            "http://192.168.1.40:8401",
+            "http://192.168.1.41:8400",
+            "https://192.168.1.40:8400",
+            "http://192.168.1.40",
+            "http://192.168.1.40:8400/",
+            "null",
+        ] {
+            assert_eq!(
+                authorize_handshake(
+                    Some(&address_auth()),
+                    &with_origin_and_token(origin),
+                    ip("192.168.1.40:8400")
+                ),
+                Err(WsRejection::OriginNotAllowed),
+                "{origin}"
+            );
+        }
+        // A loopback connection does not admit the `localhost` host name.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://localhost:8400"),
+                ip("127.0.0.1:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn address_origin_still_needs_the_token() {
+        let no_token = request("/", &[("Origin", "http://192.168.1.40:8400")]);
+        assert_eq!(
+            authorize_handshake(Some(&address_auth()), &no_token, ip("192.168.1.40:8400")),
+            Err(WsRejection::TokenMissingOrInvalid)
+        );
+        let wrong = request(
+            "/?token=wrong-token-0000000",
+            &[("Origin", "http://192.168.1.40:8400")],
+        );
+        assert_eq!(
+            authorize_handshake(Some(&address_auth()), &wrong, ip("192.168.1.40:8400")),
+            Err(WsRejection::TokenMissingOrInvalid)
+        );
+        assert_eq!(WsRejection::TokenMissingOrInvalid.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn address_origin_matches_an_ipv4_mapped_local_address() {
+        // A listener on `[::]` reports an IPv4 client's local address as
+        // `::ffff:a.b.c.d`; the browser's origin is plain IPv4.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("[::ffff:192.168.1.40]:8400")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://[::ffff:192.168.1.40]:8400"),
+                ip("[::ffff:192.168.1.40]:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn address_origin_matches_a_bracketed_ipv6_address() {
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://[2001:db8::5]:8400"),
+                ip("[2001:db8::5]:8400")
+            ),
+            Ok(())
+        );
+        // ASCII case is ignored, as for listed origins.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://[2001:DB8::5]:8400"),
+                ip("[2001:db8::5]:8400")
+            ),
+            Ok(())
+        );
+        for origin in ["http://2001:db8::5:8400", "http://[2001:db8::6]:8400"] {
+            assert_eq!(
+                authorize_handshake(
+                    Some(&address_auth()),
+                    &with_origin_and_token(origin),
+                    ip("[2001:db8::5]:8400")
+                ),
+                Err(WsRejection::OriginNotAllowed),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_origin_needs_a_local_address() {
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                None
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+        assert_eq!(WsRejection::OriginNotAllowed.status().as_u16(), 403);
     }
 
     #[test]
@@ -2535,6 +3015,7 @@ mod tests {
             r#"{"type":"phy_mode","tx":"floor","rx":"ofdm:2"}"#,
             r#"{"type":"phy_mode","tx":null,"rx":null}"#,
             r#"{"type":"status","id":4,"connected":true,"remote_call":"W1AW","cp_desync_episodes":0,"speed_level":2,"speed_level_mode":"auto","phy_mode":{"tx":"floor","rx":null}}"#,
+<<<<<<< HEAD
             r#"{"type":"file_offer","transfer_id":1,"direction":"out","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"W1AW","timestamp_ms":1766455200000,"state":"offered"}"#,
             r#"{"type":"file_offer","transfer_id":4,"direction":"in","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","timestamp_ms":1766455202400,"state":"offered"}"#,
             r#"{"type":"file_offer","transfer_id":2,"direction":"out","name":"report.txt","size":13,"sha256":"","remote_call":"W1AW","timestamp_ms":1766455203000,"state":"failed","reason":"The session is closing"}"#,
@@ -2544,7 +3025,79 @@ mod tests {
             r#"{"type":"file_progress","transfer_id":1,"direction":"out","bytes":13,"size":13}"#,
             r#"{"type":"file_complete","transfer_id":4,"name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","data":"NzMgZGUgVkszQUJDCg==","encoding":"base64","remote_call":"VK3ABC","timestamp_ms":1766455216000}"#,
             r#"{"type":"status","id":9,"connected":true,"remote_call":"VK3ABC","cp_desync_episodes":0,"chat":true,"files":[{"transfer_id":1,"direction":"out","name":"notes.txt","size":600,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","state":"accepted","bytes":512},{"transfer_id":4,"direction":"in","name":"report.txt","size":3000,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","state":"offered","bytes":0}]}"#,
+=======
+            r#"{"type":"listening","state":true}"#,
+            r#"{"type":"listening","state":false}"#,
+            r#"{"type":"status","id":5,"connected":false,"cp_desync_episodes":0,"listening":true}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":11,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":26,"payload_bytes":5,"text":"hello"}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":12,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":24,"payload_bytes":20,"base64":"gIGCg4SFhoeIiYqLjI2Oj5CRkpM="}"#,
+            r#"{"type":"monitor","direction":"tx","timestamp_ms":13,"source":"N0CCC","destination":"N0CCC","ssid":0,"kind":"beacon","waveform":"ofdm","speed_level":1,"payload_bytes":8}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":14,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"keepalive","waveform":"floor","payload_bytes":0}"#,
+            r#"{"type":"monitor","direction":"rx","timestamp_ms":15,"source":"KD9XYZ","destination":"","ssid":0,"kind":"datagram","waveform":"ofdm","speed_level":3,"snr_db":18,"payload_bytes":2,"base64":"gsA="}"#,
+            r#"{"type":"monitor","direction":"tx","timestamp_ms":16,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"outer_data","waveform":"ofdm","speed_level":2,"payload_bytes":103}"#,
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         ]
+    }
+
+    fn monitor_frame() -> MonitorFrame {
+        MonitorFrame {
+            direction: MonitorDirection::Rx,
+            timestamp_ms: 1,
+            source: "VK3ABC".into(),
+            destination: "W1AW".into(),
+            ssid: 0,
+            kind: MonitorFrameKind::Data,
+            waveform: MonitorWaveform::Ofdm,
+            speed_level: Some(2),
+            snr_db: Some(20),
+            payload_bytes: 0,
+            text: None,
+            base64: None,
+        }
+    }
+
+    /// COP-275: valid UTF-8 sets only `text`, anything else only `base64`,
+    /// and an empty payload neither.
+    #[test]
+    fn monitor_content_is_text_or_base64_never_both() {
+        let mut frame = monitor_frame();
+        frame.set_content(b"hello");
+        assert_eq!(frame.text.as_deref(), Some("hello"));
+        assert_eq!(frame.base64, None);
+
+        let binary: Vec<u8> = (0x80..=0x93).collect();
+        assert_eq!(binary.len(), 20);
+        frame.set_content(&binary);
+        assert_eq!(frame.text, None);
+        assert_eq!(
+            frame.base64.as_deref(),
+            Some("gIGCg4SFhoeIiYqLjI2Oj5CRkpM=")
+        );
+        let json = serde_json::to_value(WsServerMessage::Monitor(frame.clone())).unwrap();
+        assert!(json.get("text").is_none(), "{json}");
+
+        frame.set_content(&[]);
+        assert_eq!(frame.text, None);
+        assert_eq!(frame.base64, None);
+        let json = serde_json::to_value(WsServerMessage::Monitor(frame)).unwrap();
+        assert!(json.get("text").is_none() && json.get("base64").is_none());
+    }
+
+    /// COP-275: the forwarding loop gates `monitor` on its own opt-in.
+    #[test]
+    fn opt_in_stream_classifies_monitor() {
+        let json = serde_json::to_string(&WsServerMessage::Monitor(monitor_frame())).unwrap();
+        assert_eq!(opt_in_stream(&json), Some(OptInStream::Monitor));
+    }
+
+    /// COP-275: `monitor` is lossy telemetry; the reliable path refuses it.
+    #[test]
+    #[should_panic(expected = "telemetry belongs on the broadcast path")]
+    fn monitor_is_lossy_telemetry() {
+        let push = WsPush {
+            clients: Arc::new(Mutex::new(HashMap::new())),
+        };
+        push.push(&WsServerMessage::Monitor(monitor_frame()));
     }
 
     /// COP-178: the hello carries the crate semver, the air-protocol
@@ -2641,10 +3194,16 @@ mod tests {
             serde_json::json!({"type":"set_speed_level","level":"auto"}),
             serde_json::json!({"type":"chat","text":"hi"}),
             serde_json::json!({"type":"chat_history"}),
+<<<<<<< HEAD
             serde_json::json!({"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg=="}),
             serde_json::json!({"type":"file_accept","transfer_id":4}),
             serde_json::json!({"type":"file_decline","transfer_id":4}),
             serde_json::json!({"type":"file_cancel","transfer_id":1}),
+=======
+            serde_json::json!({"type":"listen","enabled":true}),
+            serde_json::json!({"type":"listen","enabled":false}),
+            serde_json::json!({"type":"monitor","enabled":true}),
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         ] {
             let parsed: WsRequest = serde_json::from_value(request.clone()).unwrap();
             assert_eq!(parsed.id, None);
@@ -2654,6 +3213,82 @@ mod tests {
             assert_eq!(parsed.id, Some(17));
         }
         assert!(serde_json::from_str::<WsRequest>(r#"{"type":"unknown","id":1}"#).is_err());
+    }
+
+    /// COP-270: `status` carries `listening`; the internal `link_holder`
+    /// never reaches the wire.
+    #[test]
+    fn status_reply_carries_listening_but_not_the_link_holder() {
+        let snapshot = WsStatus {
+            listening: Some(false),
+            link_holder: Some("W1AW".to_owned()),
+            ..WsStatus::default()
+        };
+        let json = serde_json::to_string(&snapshot.reply(Some(1))).unwrap();
+        assert!(json.contains(r#""listening":false"#), "{json}");
+        assert!(!json.contains("link_holder"), "{json}");
+        assert!(!json.contains("W1AW"), "{json}");
+        let unknown = serde_json::to_string(&WsStatus::default().reply(None)).unwrap();
+        assert!(!unknown.contains("listening"), "{unknown}");
+    }
+
+    /// COP-270: the `connect` pre-check refuses only while the daemon has
+    /// published a session holding the link.
+    #[test]
+    fn check_connect_refuses_only_while_a_holder_is_published() {
+        assert_eq!(WsStatus::default().check_connect(), Ok(()));
+        let held = WsStatus {
+            link_holder: Some("W1AW".to_owned()),
+            ..WsStatus::default()
+        };
+        let message = held.check_connect().unwrap_err();
+        assert_eq!(message, link_busy_message("W1AW"));
+        assert!(message.contains("busy"), "{message}");
+        assert!(message.contains("W1AW"), "{message}");
+    }
+
+    /// COP-270: `push_to` reaches only the named client, reports a missing
+    /// one, and drops a client whose queue is full, as `push` does.
+    #[test]
+    fn push_to_reaches_only_the_named_client() {
+        let (tx1, mut rx1) = mpsc::channel(1);
+        let (tx2, mut rx2) = mpsc::channel(1);
+        let (close1, close1_rx) = tokio::sync::watch::channel(false);
+        let (close2, _close2_rx) = tokio::sync::watch::channel(false);
+        let clients: ClientRegistry = Arc::new(Mutex::new(HashMap::new()));
+        clients.lock().unwrap().insert(
+            1,
+            ReliableClient {
+                tx: tx1,
+                close: close1,
+            },
+        );
+        clients.lock().unwrap().insert(
+            2,
+            ReliableClient {
+                tx: tx2,
+                close: close2,
+            },
+        );
+        let push = WsPush {
+            clients: clients.clone(),
+        };
+        let message = WsServerMessage::Error {
+            message: link_busy_message("W1AW"),
+            id: None,
+        };
+        assert!(push.push_to(1, &message));
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(WsServerMessage::Error { id: None, .. })
+        ));
+        assert!(rx2.try_recv().is_err(), "client 2 must get nothing");
+        assert!(!push.push_to(99, &message));
+        assert!(push.push_to(1, &message));
+        assert!(!push.push_to(1, &message), "a full queue drops the client");
+        assert!(*close1_rx.borrow(), "the full client is told to close");
+        assert!(!clients.lock().unwrap().contains_key(&1));
+        assert!(clients.lock().unwrap().contains_key(&2));
     }
 
     pub(super) fn chat_entry(message_id: u64, state: ChatState) -> ChatEntry {
@@ -3031,10 +3666,15 @@ mod tests {
             r#"{"type":"tune","seconds":5,"single_hz":1500,"id":4}"#,
             r#"{"type":"set_speed_level","level":3,"id":5}"#,
             r#"{"type":"set_speed_level","level":"auto","id":6}"#,
+<<<<<<< HEAD
             r#"{"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}"#,
             r#"{"type":"file_accept","transfer_id":4,"id":5}"#,
             r#"{"type":"file_decline","transfer_id":4,"id":6}"#,
             r#"{"type":"file_cancel","transfer_id":1,"id":7}"#,
+=======
+            r#"{"type":"listen","enabled":false,"id":7}"#,
+            r#"{"type":"monitor","enabled":true,"id":7}"#,
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         ] {
             assert!(
                 validator.is_valid(&serde_json::from_str(request).unwrap()),
@@ -4542,6 +5182,109 @@ mod integration_tests {
         );
     }
 
+    fn monitor_json(source: &str, timestamp_ms: u64) -> String {
+        serde_json::to_string(&WsServerMessage::Monitor(MonitorFrame {
+            direction: MonitorDirection::Rx,
+            timestamp_ms,
+            source: source.into(),
+            destination: "W1AW".into(),
+            ssid: 0,
+            kind: MonitorFrameKind::Data,
+            waveform: MonitorWaveform::Ofdm,
+            speed_level: Some(2),
+            snr_db: Some(20),
+            payload_bytes: 5,
+            text: Some("hello".into()),
+            base64: None,
+        }))
+        .unwrap()
+    }
+
+    async fn opt_in<S>(ws: &mut S, request: &str, id: u64)
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+            + Unpin,
+    {
+        ws.send(Message::Text(request.into())).await.unwrap();
+        assert!(matches!(
+            next_server_message(ws, "client").await,
+            WsServerMessage::Ack { id: got } if got == id
+        ));
+    }
+
+    async fn status_barrier<S>(ws: &mut S, id: u64)
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+            + Unpin,
+    {
+        ws.send(Message::Text(
+            format!(r#"{{"type":"status","id":{id}}}"#).into(),
+        ))
+        .await
+        .unwrap();
+        match next_server_message(ws, "client").await {
+            WsServerMessage::Status { id: Some(got), .. } if got == id => {}
+            other => panic!("expected status {id} with no monitor before it, got {other:?}"),
+        }
+    }
+
+    /// COP-275: only a client that opted in gets `monitor` messages; a
+    /// client that opted in to `log` alone does not.
+    #[tokio::test]
+    async fn monitor_is_opt_in_per_client() {
+        let (addr, mut events, _push, broadcast) = start_push_server().await;
+        let url = format!("ws://{addr}");
+        let (mut x, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        let (mut y, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        opt_in(&mut x, r#"{"type":"monitor","enabled":true,"id":1}"#, 1).await;
+        opt_in(&mut y, r#"{"type":"log","enabled":true,"id":2}"#, 2).await;
+        broadcast.send(monitor_json("VK3ABC", 1)).unwrap();
+        match next_server_message(&mut x, "client").await {
+            WsServerMessage::Monitor(frame) => assert_eq!(frame.source, "VK3ABC"),
+            other => panic!("expected monitor, got {other:?}"),
+        }
+        // Y never opted in: the status reply is the next thing it reads.
+        status_barrier(&mut y, 7).await;
+        opt_in(&mut y, r#"{"type":"monitor","enabled":true,"id":3}"#, 3).await;
+        broadcast.send(monitor_json("W1AW", 2)).unwrap();
+        match next_server_message(&mut y, "client").await {
+            WsServerMessage::Monitor(frame) => assert_eq!(frame.source, "W1AW"),
+            other => panic!("expected monitor, got {other:?}"),
+        }
+    }
+
+    /// COP-275: `enabled: false` stops the stream for that client only.
+    #[tokio::test]
+    async fn monitor_false_stops_the_stream() {
+        let (addr, mut events, _push, broadcast) = start_push_server().await;
+        let url = format!("ws://{addr}");
+        let (mut a, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        let (mut b, _) = connect_test(client_request(&url, None, Some(TOKEN)))
+            .await
+            .unwrap();
+        expect_connected(&mut events).await;
+        opt_in(&mut a, r#"{"type":"monitor","enabled":true,"id":1}"#, 1).await;
+        opt_in(&mut b, r#"{"type":"monitor","enabled":true,"id":2}"#, 2).await;
+        opt_in(&mut b, r#"{"type":"monitor","enabled":false,"id":3}"#, 3).await;
+        broadcast.send(monitor_json("VK3ABC", 1)).unwrap();
+        match next_server_message(&mut a, "client").await {
+            WsServerMessage::Monitor(frame) => assert_eq!(frame.timestamp_ms, 1),
+            other => panic!("expected monitor, got {other:?}"),
+        }
+        status_barrier(&mut b, 4).await;
+    }
+
     #[tokio::test]
     async fn log_is_opt_in_per_client() {
         use futures_util::SinkExt;
@@ -4859,6 +5602,46 @@ mod cop83_tests {
         assert_eq!(
             next_json(&mut ws).await,
             serde_json::json!({"type":"buffer","bytes":15})
+        );
+    }
+
+    /// COP-270: `listen` becomes the VARA `LISTEN` command, and a `connect`
+    /// while the snapshot names a link holder is refused with its id and
+    /// never reaches the daemon.
+    #[tokio::test]
+    async fn listen_becomes_a_listen_command_and_a_held_link_refuses_connect() {
+        let (mut ws, mut events, _push) = serve(WsStatus::default()).await;
+        for (enabled, command) in [(true, "LISTEN ON"), (false, "LISTEN OFF")] {
+            let reply = ask(
+                &mut ws,
+                serde_json::json!({"type":"listen","enabled":enabled,"id":1}),
+            )
+            .await;
+            assert_eq!(reply, serde_json::json!({"type":"ack","id":1}));
+            match next_event(&mut events).await {
+                HostEvent::VaraCommand { command: got, .. } => assert_eq!(got, command),
+                other => panic!("expected VaraCommand, got {other:?}"),
+            }
+        }
+
+        let held = WsStatus {
+            link_holder: Some("W1AW".to_owned()),
+            ..WsStatus::default()
+        };
+        let (mut ws, mut events, _push) = serve(held).await;
+        let reply = ask(
+            &mut ws,
+            serde_json::json!({"type":"connect","source":"N0CALL","destination":"W1AW","id":7}),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            serde_json::json!({"type":"error","message":link_busy_message("W1AW"),"id":7})
+        );
+        let got = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
+        assert!(
+            !matches!(got, Ok(Some(HostEvent::ConnectRequest { .. }))),
+            "a refused connect must not reach the daemon: {got:?}"
         );
     }
 

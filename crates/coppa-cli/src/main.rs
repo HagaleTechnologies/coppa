@@ -5217,9 +5217,15 @@ mod tests {
         const CHILD: &str = "COPPA_TEST_LIVE_DECODE_DIAGNOSTICS";
         if std::env::var_os(CHILD).is_some() {
             let compressed_profile = coppa_engine::profiles::get_profile("HF_STANDARD").unwrap();
-            let compressed = CoppaCore::with_config(EngineConfig::from_profile(compressed_profile))
-                .encode("BAD")
-                .unwrap();
+            // COP-274: long enough that the sender keeps the envelope.
+            let bad = "BAD BAD BAD BAD BAD BAD BAD BAD";
+            let compressing =
+                CoppaCore::with_config(EngineConfig::from_profile(compressed_profile));
+            assert!(
+                compressing.encoded_payload_len(bad.as_bytes()) < bad.len(),
+                "fixture must compress"
+            );
+            let compressed = compressing.encode(bad).unwrap();
             let raw = CoppaCore::new()
                 .encode_bytes(&[0xfe, 1, 2, 3, 4, 5])
                 .unwrap();
@@ -5267,9 +5273,14 @@ mod tests {
     fn stream_decode_counts_good_and_failed_payload_frames() {
         let plain = CoppaCore::new().encode("GOOD").unwrap();
         let profile = coppa_engine::profiles::get_profile("HF_STANDARD").unwrap();
-        let compressed = CoppaCore::with_config(EngineConfig::from_profile(profile))
-            .encode("BAD")
-            .unwrap();
+        // COP-274: long enough that the sender keeps the envelope.
+        let bad = "BAD BAD BAD BAD BAD BAD BAD BAD";
+        let compressing = CoppaCore::with_config(EngineConfig::from_profile(profile));
+        assert!(
+            compressing.encoded_payload_len(bad.as_bytes()) < bad.len(),
+            "fixture must compress"
+        );
+        let compressed = compressing.encode(bad).unwrap();
         let mut samples = plain;
         samples.extend(std::iter::repeat_n(0.0, 48_000));
         samples.extend(compressed);

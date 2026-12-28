@@ -11,8 +11,8 @@ sources:
   - docs/OPERATING.md
   - docs/SPEC.md
 verified:
-  commit: dc18b8b
-  date: 2026-11-03
+  commit: 49f8a42
+  date: 2026-12-27
 links:
   - overview
   - coppa-engine
@@ -40,8 +40,10 @@ a real bug — breaking them will reintroduce that bug.
   drain with a sleep. The same rule now covers the PTT pre-delay and every
   transmit encode: COP-258 moved the encodes onto blocking jobs and made the
   pre-delay a draining wait for the same reason (see the COP-258 entry in
-  `docs/LIMITATIONS.md`). See `docs/OPERATING.md` and
-  `docs/testing/cable-loop-turnaround.md`.
+  `docs/LIMITATIONS.md`). COP-321 caps the pre-delay at the keyed
+  interval's `max_tx_duration_s` deadline, like the tail; it stays a draining
+  wait (rule: `docs/OPERATING.md`, "PTT safety when coppad stops"). See
+  `docs/OPERATING.md` and `docs/testing/cable-loop-turnaround.md`.
 - **The first transmission after startup identifies (COP-61).**
   `last_id_time` is `None` until the first ID, and `id_due` treats `None` as
   due. Seeding it with `Instant::now()` sent every transmission in the first
@@ -67,10 +69,13 @@ a real bug — breaking them will reintroduce that bug.
   `Drop` (rigctld, serial, GPIO, CM108), an explicit release at shutdown and
   at startup, an in-loop backstop on the 500 ms tick, and an out-of-process
   `coppad --ptt-guardian` for rigctld/GPIO/CM108 that releases after a SIGKILL
-  or crash. `EventLoop::set_ptt` is the only place the guardian is told about PTT
-  state, so any new direct `self.ptt.set_ptt` call must report to it too, or
-  the guardian will miss a key or fire a duplicate release. Exit-path table
-  and residuals: `docs/OPERATING.md`, "PTT safety when coppad stops".
+  or crash. The guardian hears `K` from `EventLoop::set_ptt` and `R` from
+  `EventLoop::release_ptt_backend`, the RX path shared by `set_ptt(false)` and
+  the running loop's 500 ms retries of a refused release (COP-316), so `R`
+  comes only after the backend accepts. Any new direct `self.ptt.set_ptt` call
+  must report to it too, or the guardian will miss a key or fire a duplicate
+  release. Situation table and residuals: `docs/OPERATING.md`, "PTT safety
+  when coppad stops".
 - **Every ARQ retransmission must call `ArqTx::mark_retransmitted`.** Before
   this was wired, `get_retransmits`'s expiry check never advanced: every
   unacked segment retransmitted every 500 ms forever, and the `max_retransmit`
@@ -122,6 +127,10 @@ a real bug — breaking them will reintroduce that bug.
   identification); station-ID and beacon do gate on callsign.
 - Hardware audio still needs `cpal-backend` (see [[cpal-feature-gate]]), and
   the daemon's spectrum module needs `websocket`.
+- **Hardware and on-air tests have a run book (COP-136).**
+  `docs/testing/hardware-matrix.md` covers the IONOS matrix through a
+  hardware channel simulator, a VHF-FM two-rig test and an HF NVIS test with
+  Pat. No stage has run yet; read its status line before citing a result.
 
 ## CI gotcha for contributors
 

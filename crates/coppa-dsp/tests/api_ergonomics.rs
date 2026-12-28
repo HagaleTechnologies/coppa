@@ -5,7 +5,7 @@ use coppa_dsp::agc::AdaptiveAgc;
 use coppa_dsp::carrier_recovery::CostasLoop;
 use coppa_dsp::fft::FftProcessor;
 use coppa_dsp::filter::RrcFilter;
-use coppa_dsp::fir::{Fir, StreamingFir};
+use coppa_dsp::fir::{DecimatingFir, Fir, StreamingFir};
 use coppa_dsp::timing_recovery::GardnerTimingRecovery;
 use coppa_dsp::{Complex, Complex32};
 
@@ -19,7 +19,22 @@ fn every_public_struct_is_debug_and_clone() {
     assert_debug_clone::<RrcFilter>();
     assert_debug_clone::<StreamingFir>();
     assert_debug_clone::<Fir>();
+    assert_debug_clone::<DecimatingFir>();
     assert_debug_clone::<GardnerTimingRecovery>();
+}
+
+fn assert_auto_traits<
+    T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+>() {
+}
+
+/// COP-284: `Fir` now holds FFT plans. They must not cost a caller any auto
+/// trait the filters had before (cargo-semver-checks reports a lost one).
+#[test]
+fn fir_types_keep_their_auto_traits() {
+    assert_auto_traits::<Fir>();
+    assert_auto_traits::<StreamingFir>();
+    assert_auto_traits::<DecimatingFir>();
 }
 
 #[test]

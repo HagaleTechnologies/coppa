@@ -56,8 +56,27 @@
 //!
 //! Both ends must use the same OFDM band and compression setting: a receiver
 //! with compression off cannot parse a compressed frame. The link is a subset
-//! of coppad's session; see `docs/LIMITATIONS.md` for what it lacks (fade
-//! hold, multi-codeword frames, busy-channel detection).
+//! of coppad's session. It follows coppad's restart and idle rules (ADR-015):
+//! a listening link answers its connected peer's new call 30 s or more after
+//! the session was established, each end keys its own keepalives, and an
+//! idle link ends 180 s after it last heard its peer. See
+//! `docs/LIMITATIONS.md` for what it still lacks (fade hold, multi-codeword
+//! frames).
+//!
+//! # Busy channel
+//!
+//! The link feeds every captured block to a spectral-occupancy detector
+//! ([`coppa_ml::BusyGate`], the one coppad uses) and reports its reading
+//! through [`Link::channel_busy`], whatever the wait setting. With a positive
+//! [`LinkConfig::busy_wait`] (or [`Link::set_busy_wait`]), the opening
+//! CONNECT_REQ and its retries wait for a clear channel: after a busy reading
+//! turns clear, the request keys only once the channel has stayed clear for
+//! the turnaround plus 500 ms. A clear channel with no busy reading adds no
+//! delay. The bound counts from the dial time; if it ends while the first
+//! request is still held, the call ends with [`DisconnectReason::ChannelBusy`]
+//! and nothing keyed. Replies inside an exchange (CONNECT_ACK, CONNECT_CFM,
+//! ACKs) and established-session traffic never wait. The wait is off by
+//! default; the caller still owns push-to-talk.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -67,10 +86,13 @@ pub use coppa_protocol::floor_controller::LinkPhyMode;
 use coppa_protocol::floor_controller::{self as floor_policy, FloorController};
 
 use coppa_protocol::arq::{self, ArqConfig, ArqRx, ArqTx};
+use coppa_protocol::floor_fragments::{self, Identity, Receive};
 use coppa_protocol::mac::{Callsign, MacFrameType, MacPdu};
 use coppa_protocol::session::{self, LinkCapabilities, Session};
 use coppa_protocol::transport::{TransportPdu, TransportType, TRANSPORT_HEADER_SIZE};
 use coppa_protocol::ProtocolError;
+
+use coppa_ml::BusyGate;
 
 use crate::config::EngineConfig;
 use crate::engine::CoppaCore;
@@ -85,6 +107,25 @@ const SESSION_ARQ_WINDOW: u8 = 1;
 /// Default half-duplex turnaround: the wait after the last decoded frame
 /// before this station keys up.
 const DEFAULT_TURNAROUND: Duration = Duration::from_millis(500);
+
+/// Added to the turnaround to give the clear time a held call waits for after
+/// the channel's last busy reading (COP-309): 1 s at the default turnaround.
+const BUSY_CLEAR_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long after establishment a CONNECT_REQ from the session's own peer
+/// counts as that station restarting, not a late copy of the request that
+/// opened the session. coppad's `SESSION_RESTART_GUARD` (COP-271, ADR-015
+/// decision 2): the handshake timeout.
+const RESTART_GUARD: Duration = Duration::from_secs(session::HANDSHAKE_TIMEOUT_SECS);
+
+/// An idle connected link ends after this long with no frame heard from its
+/// peer. coppad's `SESSION_FALLBACK_NO_EVIDENCE` (COP-271, ADR-015).
+const IDLE_NO_PEER: Duration = Duration::from_secs(180);
+
+/// The least time after the peer's last data frame before the idle rule may
+/// end the link, so a peer still inside its retransmit budget and fade hold
+/// is not dropped. coppad's `SESSION_PEER_HOLD_BOUND` (195 s + 180 s).
+const PEER_DATA_HOLD: Duration = Duration::from_secs(195 + 180);
 
 /// Settings for one [`Link`]. `LinkConfig::new(callsign)` fills coppad's defaults.
 #[derive(Debug, Clone)]
@@ -110,12 +151,29 @@ pub struct LinkConfig {
     /// CONNECT_REQ retries before the handshake fails.
     /// Default [`session::MAX_CONNECT_RETRIES`] (3).
     pub connect_retries: u8,
-    /// Idle time on an established link before a keepalive is sent.
-    /// Default [`session::DEFAULT_KEEPALIVE_SECS`] (30 s).
+    /// Time with nothing keyed by this link, and no data, ACK or handshake frame
+    /// heard from the peer, before it keys a keepalive. A keepalive heard from the
+    /// peer does not reset it, so both ends of an idle link key their own (as
+    /// coppad since COP-271). Keep it at 60 s or less: an idle link ends after
+    /// 180 s with nothing heard from the peer. A floor-negotiated session raises
+    /// it to at least 60 s and caps it at a third of `session_timeout` (40 s at
+    /// the defaults). Default [`session::DEFAULT_KEEPALIVE_SECS`] (30 s).
     pub keepalive_interval: Duration,
-    /// Idle time on an established link before it times out.
+    /// Time on an established link with nothing keyed or heard before it ends
+    /// with [`DisconnectReason::Timeout`]. The link's own keepalives refresh it,
+    /// so it ends an idle link only when keepalives are slower than it. A silent
+    /// peer is caught by the fixed 180 s idle rule instead. It also caps a floor
+    /// session's keepalive interval at a third of its value.
     /// Default [`session::DEFAULT_SESSION_TIMEOUT_SECS`] (120 s).
     pub session_timeout: Duration,
+    /// How long an outbound call may wait for a clear channel (COP-309).
+    /// [`Duration::ZERO`] (the default) keys the CONNECT_REQ as soon as the
+    /// turnaround allows. A positive bound holds the opening CONNECT_REQ and
+    /// its retries while [`Link::channel_busy`] reads busy, and until the
+    /// channel has then stayed clear for `turnaround` + 500 ms. It counts from
+    /// the [`Link::connect`] call; if it ends while the first request is still
+    /// held, the call ends with [`DisconnectReason::ChannelBusy`].
+    pub busy_wait: Duration,
 }
 
 impl LinkConfig {
@@ -132,6 +190,7 @@ impl LinkConfig {
             connect_retries: session::MAX_CONNECT_RETRIES,
             keepalive_interval: Duration::from_secs(session::DEFAULT_KEEPALIVE_SECS),
             session_timeout: Duration::from_secs(session::DEFAULT_SESSION_TIMEOUT_SECS),
+            busy_wait: Duration::ZERO,
         }
     }
 }
@@ -167,15 +226,22 @@ impl fmt::Display for LinkState {
 pub enum DisconnectReason {
     /// This station called [`Link::disconnect`].
     Local,
-    /// The peer sent DISCONNECT.
+    /// The peer sent DISCONNECT, or called again after restarting: a listening
+    /// link answers its connected peer's CONNECT_REQ 30 s or more after the
+    /// session was established, and ends the old session first.
     Remote,
-    /// Nothing was heard from the peer for the session or handshake timeout.
+    /// Nothing was heard from the peer: for 180 s on an idle connected link
+    /// (at least 375 s after the peer's last data frame), or for the handshake
+    /// or session timeout.
     Timeout,
     /// A data frame went unacknowledged after every retransmission.
     RetriesExhausted,
     /// The handshake did not complete (no answer to any CONNECT_REQ, or an
     /// invalid CONNECT_CFM).
     HandshakeFailed,
+    /// The channel stayed busy until [`LinkConfig::busy_wait`] ran out, so the
+    /// first CONNECT_REQ was never keyed (COP-309).
+    ChannelBusy,
 }
 
 /// Something the caller should know about, from [`Link::poll_event`].
@@ -196,6 +262,46 @@ pub enum LinkEvent {
         /// Why it ended.
         reason: DisconnectReason,
     },
+}
+
+/// The signal of one decoded OFDM frame, from [`LinkStats::last_frame`]
+/// (COP-308).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct FrameSignal {
+    /// Per-carrier SNR estimate of the frame, in dB.
+    pub snr_db: f32,
+    /// Carrier frequency offset the receiver measured for the frame, in Hz.
+    pub cfo_hz: f32,
+    /// Speed level (1-9) the sending station encoded the frame at.
+    pub speed_level: u8,
+}
+
+/// A link's signal report, from [`Link::stats`] (COP-308).
+///
+/// Unrelated to coppad's WebSocket `status.link` object
+/// (`coppa_host::websocket::LinkStats`), which describes a daemon session.
+///
+/// `last_frame` comes from OFDM frames only: a frame on the robust floor
+/// waveform carries no SNR or offset, so it leaves `last_frame` at the last
+/// OFDM frame. `frames_failed` misses frames whose header never decoded,
+/// every floor-waveform decode failure, and failures heard while no session
+/// is open. Handshake re-sends (CONNECT_REQ
+/// retries, a repeated CONNECT_CFM) are not counted in
+/// `frames_retransmitted`, because they carry no session data.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct LinkStats {
+    /// The last OFDM frame this link decoded, from any station. `None` until
+    /// the link decodes its first frame. Never cleared.
+    pub last_frame: Option<FrameSignal>,
+    /// Frames keyed again because their data was not acknowledged, since the
+    /// current or last session started.
+    pub frames_retransmitted: u64,
+    /// Frames whose header decoded but whose payload did not, plus frames
+    /// whose payload failed to decompress, heard while the current or last
+    /// session was open.
+    pub frames_failed: u64,
 }
 
 /// Errors from [`Link`]'s methods.
@@ -254,6 +360,12 @@ enum FrameKind {
     Ack,
     Data,
     Control,
+    /// A floor fragment of the in-flight segment this link sends (COP-222).
+    Fragment,
+    /// This link's progress reply to a peer's floor fragment.
+    FragmentAck,
+    /// The initiator's CONNECT_CFM, first copy or replay (COP-272).
+    Cfm,
 }
 
 #[derive(Debug)]
@@ -261,6 +373,9 @@ struct QueuedFrame {
     kind: FrameKind,
     bytes: Vec<u8>,
     mode: Option<LinkPhyMode>,
+    /// Carries session data this link already keyed once; `key` counts it in
+    /// [`LinkStats::frames_retransmitted`].
+    retransmit: bool,
 }
 
 /// Reliable-delivery state of an established session.
@@ -302,14 +417,45 @@ pub struct Link {
     req_attempts: u8,
     /// When the latest CONNECT_REQ was keyed; `None` while one is queued.
     req_keyed_at: Option<Instant>,
-    /// Initiator: no data ACK yet, so the CONNECT_CFM may have been lost.
+    /// Initiator: nothing heard from the answerer since its CONNECT_ACK (no
+    /// data, ACK, keepalive or fragment), so the CONNECT_CFM may have been
+    /// lost and is replayed.
     awaiting_first_ack: bool,
+    /// Initiator: when the latest CONNECT_CFM copy was keyed.
+    cfm_keyed_at: Option<Instant>,
+    /// Initiator: timed CONNECT_CFM replays keyed in this session.
+    cfm_replays: u8,
+    /// When this session was established; never refreshed. The restart
+    /// guard counts from it.
+    established_at: Option<Instant>,
+    /// When the last frame from the session's peer was decoded (any type,
+    /// keepalives included). The idle rule counts from it.
+    last_peer_frame: Option<Instant>,
+    /// When the peer's last data frame or floor fragment was decoded.
+    last_peer_data: Option<Instant>,
     /// When the in-flight data frame was last keyed.
     data_keyed_at: Option<Instant>,
     /// When the last frame was decoded (any station's).
     last_decode: Option<Instant>,
+    /// The floor fragment exchange carrying the in-flight segment, if any.
+    fragment_tx: Option<floor_fragments::Tx>,
+    /// Reassembly of the peer's floor fragments.
+    fragment_rx: floor_fragments::Rx,
+    /// The last delivered segment's transport PDU, so a fragment of it from
+    /// a peer that missed our ACK gets the ordinary ACK again.
+    last_delivered_fragment: Option<(Identity, Vec<u8>)>,
     frames_tx: u64,
     frames_rx: u64,
+    /// The signal report [`Self::stats`] returns.
+    stats: LinkStats,
+    /// Occupancy detector fed every captured block; kept across sessions.
+    busy_gate: BusyGate,
+    /// When the detector last reported busy-to-clear; `None` before any busy
+    /// report and while it reads busy.
+    busy_cleared_at: Option<Instant>,
+    /// The current call's dial time and positive busy-wait bound, snapshot at
+    /// [`Link::connect`]; `None` when the call does not wait.
+    dial_wait: Option<(Instant, Duration)>,
 }
 
 impl Link {
@@ -328,6 +474,7 @@ impl Link {
             level,
             CoppaCore::resolves_to_vhf(level, config.engine.ofdm_band),
         )?;
+        let busy_gate = BusyGate::new(config.engine.sample_rate as f32);
         Ok(Link {
             config,
             floor: FloorController::default(),
@@ -350,14 +497,29 @@ impl Link {
             req_attempts: 0,
             req_keyed_at: None,
             awaiting_first_ack: false,
+            cfm_keyed_at: None,
+            cfm_replays: 0,
+            established_at: None,
+            last_peer_frame: None,
+            last_peer_data: None,
             data_keyed_at: None,
             last_decode: None,
+            fragment_tx: None,
+            fragment_rx: floor_fragments::Rx::default(),
+            last_delivered_fragment: None,
             frames_tx: 0,
             frames_rx: 0,
+            stats: LinkStats::default(),
+            busy_gate,
+            busy_cleared_at: None,
+            dial_wait: None,
         })
     }
 
-    /// Accept (`true`) or refuse (`false`) incoming CONNECT_REQs while idle.
+    /// Accept (`true`) or refuse (`false`) incoming CONNECT_REQs while idle, and
+    /// a CONNECT_REQ from the connected peer 30 s or more after the session was
+    /// established (the peer restarted). That one ends the old session with
+    /// [`DisconnectReason::Remote`] and is answered as a new call.
     pub fn set_listening(&mut self, on: bool) {
         self.listening = on;
     }
@@ -368,7 +530,9 @@ impl Link {
     }
 
     /// Start a session with `remote`. The CONNECT_REQ goes out on the next
-    /// [`Self::process`] call that may key up. Needs an idle link.
+    /// [`Self::process`] call that may key up: after the turnaround and, with
+    /// a positive [`LinkConfig::busy_wait`], once the channel is clear (see
+    /// the module docs' busy-channel section). Needs an idle link.
     pub fn connect(&mut self, remote: &str, now: Instant) -> Result<(), LinkError> {
         if self.phase != Phase::Idle {
             return Err(LinkError::NotIdle {
@@ -378,14 +542,17 @@ impl Link {
         let remote = parse_callsign(remote)?;
         let mut session = self.new_session(remote, 0, now);
         let req = session.initiate(now)?.to_bytes();
+        self.restart_session_counters();
         self.reset_session_state();
         self.session = Some(session);
         self.phase = Phase::Calling;
+        self.dial_wait = (!self.config.busy_wait.is_zero()).then_some((now, self.config.busy_wait));
         self.req_frame = Some(req.clone());
         self.queue.push_back(QueuedFrame {
             kind: FrameKind::Req,
             mode: None,
             bytes: req,
+            retransmit: false,
         });
         Ok(())
     }
@@ -437,6 +604,7 @@ impl Link {
     /// `now` must not go backwards between calls.
     pub fn process(&mut self, now: Instant, rx: &[f32], tx: &mut [f32]) -> usize {
         if !self.is_transmitting() {
+            self.observe_channel(now, rx);
             self.receive(now, rx);
             self.run_timers(now);
             self.key_up(now);
@@ -501,6 +669,15 @@ impl Link {
             .is_some_and(|caps| caps.robust_floor)
     }
 
+    /// Whether the session negotiated both the floor (bit 6) and floor
+    /// fragments (bit 7).
+    fn fragments_negotiated(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.negotiated.as_ref())
+            .is_some_and(|caps| caps.robust_floor && caps.floor_fragments)
+    }
+
     /// The peer's callsign while a session exists.
     pub fn remote(&self) -> Option<&str> {
         self.session.as_ref().map(|s| s.remote.as_str())
@@ -528,9 +705,38 @@ impl Link {
         self.frames_rx
     }
 
-    /// The config the link was built with.
+    /// This link's signal report: the last decoded OFDM frame's SNR, carrier
+    /// offset and speed level (`None` until the link decodes a frame), and
+    /// counts of frames retransmitted and frames that failed to decode.
+    ///
+    /// The report is not cleared at disconnect, so it stays readable after
+    /// [`LinkEvent::Disconnected`]. The two counters start over with each
+    /// session: at [`Self::connect`], or when an idle link accepts a
+    /// CONNECT_REQ.
+    pub fn stats(&self) -> LinkStats {
+        self.stats
+    }
+
+    /// The config the link was built with, with any later
+    /// [`Self::set_busy_wait`] applied.
     pub fn config(&self) -> &LinkConfig {
         &self.config
+    }
+
+    /// Whether the occupancy detector reads the channel busy (COP-309). It
+    /// starts `false`, needs about 250 ms of disagreeing audio to change, and
+    /// keeps its last reading while the link transmits or is given no
+    /// captured samples. It reports regardless of [`LinkConfig::busy_wait`],
+    /// and can read clear while a held call still waits out its clear time.
+    pub fn channel_busy(&self) -> bool {
+        self.busy_gate.current()
+    }
+
+    /// Set [`LinkConfig::busy_wait`] for the next successful [`Self::connect`].
+    /// A call already in progress keeps the bound it started with.
+    /// [`Duration::ZERO`] turns the wait off.
+    pub fn set_busy_wait(&mut self, bound: Duration) {
+        self.config.busy_wait = bound;
     }
 
     // ── internals ──────────────────────────────────────────────────
@@ -543,6 +749,10 @@ impl Link {
             ssid,
             LinkCapabilities {
                 robust_floor: self.config.robust_floor,
+                // Bit 7 follows bit 6, as coppad's `local_link_caps` does: a
+                // segment cut at the OFDM budget can then fall back to the
+                // floor as fragments (COP-293).
+                floor_fragments: self.config.robust_floor,
                 ..Default::default()
             },
             now,
@@ -550,6 +760,14 @@ impl Link {
         s.keepalive_interval = self.config.keepalive_interval;
         s.session_timeout = self.config.session_timeout;
         s
+    }
+
+    /// Zero the per-session counters of [`LinkStats`]. Called when a new
+    /// session starts, not at its end, so a host can read the final counts
+    /// after [`LinkEvent::Disconnected`].
+    fn restart_session_counters(&mut self) {
+        self.stats.frames_retransmitted = 0;
+        self.stats.frames_failed = 0;
     }
 
     fn reset_session_state(&mut self) {
@@ -560,7 +778,61 @@ impl Link {
         self.req_attempts = 0;
         self.req_keyed_at = None;
         self.awaiting_first_ack = false;
+        self.cfm_keyed_at = None;
+        self.cfm_replays = 0;
+        self.established_at = None;
+        self.last_peer_frame = None;
+        self.last_peer_data = None;
         self.data_keyed_at = None;
+        self.fragment_tx = None;
+        self.fragment_rx.reset();
+        self.last_delivered_fragment = None;
+        self.dial_wait = None;
+    }
+
+    /// Feed `rx` to the occupancy detector and note when it turns clear.
+    fn observe_channel(&mut self, now: Instant, rx: &[f32]) {
+        match self.busy_gate.observe(rx) {
+            Some(true) => self.busy_cleared_at = None,
+            Some(false) => self.busy_cleared_at = Some(now),
+            None => {}
+        }
+    }
+
+    /// Whether the busy wait holds the CONNECT_REQ at the front of the queue:
+    /// the call waits, the channel reads busy or has not yet been clear for
+    /// the turnaround plus [`BUSY_CLEAR_MARGIN`].
+    fn busy_wait_holds(&self, now: Instant) -> bool {
+        if self.dial_wait.is_none()
+            || self.phase != Phase::Calling
+            || self.queue.front().is_none_or(|f| f.kind != FrameKind::Req)
+        {
+            return false;
+        }
+        if self.busy_gate.current() {
+            return true;
+        }
+        self.busy_cleared_at.is_some_and(|t| {
+            now.saturating_duration_since(t)
+                < self.config.turnaround.saturating_add(BUSY_CLEAR_MARGIN)
+        })
+    }
+
+    /// Whether the call's busy-wait bound has run out with its request still
+    /// held.
+    fn busy_wait_expired(&self, now: Instant) -> bool {
+        self.dial_wait
+            .is_some_and(|(dial, bound)| now.saturating_duration_since(dial) >= bound)
+            && self.busy_wait_holds(now)
+    }
+
+    /// Whether the call's first CONNECT_REQ is still queued behind the busy
+    /// wait's dial window, so the handshake clock has not started.
+    fn first_req_waiting(&self) -> bool {
+        self.dial_wait.is_some()
+            && self.phase == Phase::Calling
+            && self.req_attempts == 0
+            && self.queue.front().is_some_and(|f| f.kind == FrameKind::Req)
     }
 
     fn start_arq(&mut self) {
@@ -621,6 +893,7 @@ impl Link {
                 kind: FrameKind::Control,
                 mode: Some(closing_mode),
                 bytes,
+                retransmit: false,
             });
             self.phase = Phase::Closing;
             self.closing = Some(event);
@@ -651,12 +924,15 @@ impl Link {
         };
         let bytes = session_ack_frame(session, &arq.rx);
         // One ACK covers everything received, so a newer one replaces any
-        // ACK still waiting for the channel.
-        self.queue.retain(|f| f.kind != FrameKind::Ack);
+        // ACK still waiting for the channel, and supersedes a fragment
+        // progress reply.
+        self.queue
+            .retain(|f| !matches!(f.kind, FrameKind::Ack | FrameKind::FragmentAck));
         self.queue.push_back(QueuedFrame {
             kind: FrameKind::Ack,
             mode: None,
             bytes,
+            retransmit: false,
         });
     }
 
@@ -665,15 +941,35 @@ impl Link {
             return;
         }
         let mut frames = Vec::new();
+        // Failures count only while a session is open, so the counts a host
+        // reads after `Disconnected` stay final while the link sits idle.
+        let in_session = self.phase != Phase::Idle;
+        let mut failed = 0u64;
         for frame in self.core.push_samples(rx) {
-            if let Ok(payload) = frame.payload {
-                frames.push((
-                    payload,
-                    LinkPhyMode::Ofdm {
-                        level: frame.speed_level,
-                    },
-                ));
+            match frame.payload {
+                Ok(payload) => {
+                    self.stats.last_frame = Some(FrameSignal {
+                        snr_db: frame.snr_db,
+                        cfo_hz: frame.cfo_hz,
+                        speed_level: frame.speed_level,
+                    });
+                    frames.push((
+                        payload,
+                        LinkPhyMode::Ofdm {
+                            level: frame.speed_level,
+                        },
+                    ));
+                }
+                // The PHY decoded the frame but its payload did not decompress.
+                Err(_) => failed += 1,
             }
+        }
+        // Frames whose header decoded and whose payload did not. Drain them
+        // on every call, in session or not: `key` rebuilds the receiver,
+        // which drops the queue.
+        failed += self.core.take_failed_frames().len() as u64;
+        if in_session {
+            self.stats.frames_failed += failed;
         }
         if self.config.robust_floor {
             frames.extend(
@@ -686,7 +982,13 @@ impl Link {
         for (payload, mode) in frames {
             self.frames_rx += 1;
             self.last_decode = Some(now);
-            let Ok(pdu) = MacPdu::from_bytes(&payload) else {
+            // Only the floor waveform carries fragment frame types.
+            let parsed = if mode == LinkPhyMode::Floor {
+                MacPdu::from_floor_bytes(&payload)
+            } else {
+                MacPdu::from_bytes(&payload)
+            };
+            let Ok(pdu) = parsed else {
                 continue;
             };
             if pdu.dest != self.local {
@@ -703,6 +1005,12 @@ impl Link {
                 continue;
             }
             let from_peer = self.is_from_peer(&pdu);
+            if from_peer {
+                // As coppad stamps peer evidence before dispatch: any frame
+                // from the peer, even one the filter below drops, shows it is
+                // alive (ADR-015).
+                self.last_peer_frame = Some(now);
+            }
             let connected = matches!(self.phase, Phase::Connected | Phase::Draining);
             let valid = match pdu.frame_type {
                 MacFrameType::ConnectReq => {
@@ -710,7 +1018,8 @@ impl Link {
                         || (from_peer && self.phase == Phase::Accepting)
                         || (from_peer
                             && self.phase == Phase::Calling
-                            && self.local.as_str() > pdu.src.as_str()))
+                            && self.local.as_str() > pdu.src.as_str())
+                        || self.is_restart(from_peer, now))
                         && LinkCapabilities::from_bytes(&pdu.payload).is_ok()
                 }
                 MacFrameType::ConnectAck => {
@@ -736,6 +1045,12 @@ impl Link {
                         })
                 }
                 MacFrameType::Keepalive | MacFrameType::Disconnect => from_peer,
+                MacFrameType::FloorFragment | MacFrameType::FloorFragmentAck => {
+                    from_peer
+                        && connected
+                        && mode == LinkPhyMode::Floor
+                        && self.fragments_negotiated()
+                }
                 _ => false,
             };
             if !valid {
@@ -755,7 +1070,11 @@ impl Link {
             self.handle_pdu(pdu, now);
             // Replies stay on the received waveform, including OFDM probes.
             for reply in &mut self.queue {
-                if reply.mode.is_none() && matches!(reply.kind, FrameKind::Ack | FrameKind::Control)
+                if reply.mode.is_none()
+                    && matches!(
+                        reply.kind,
+                        FrameKind::Ack | FrameKind::Control | FrameKind::Cfm
+                    )
                 {
                     reply.mode = Some(mode);
                 }
@@ -767,6 +1086,21 @@ impl Link {
         self.session.as_ref().is_some_and(|s| {
             s.remote == pdu.src && s.local == pdu.dest && s.ssid & 0x0F == pdu.ssid
         })
+    }
+
+    /// Whether a CONNECT_REQ (`from_peer` as [`Self::is_from_peer`]) is the
+    /// connected peer calling again after a restart, as coppad's
+    /// `restartable_session` (ADR-015 decisions 1 and 2): this link is
+    /// connected (not draining a local disconnect), listening, and the
+    /// session was established at least [`RESTART_GUARD`] ago. An earlier
+    /// copy is a late request of the handshake that opened the session.
+    fn is_restart(&self, from_peer: bool, now: Instant) -> bool {
+        from_peer
+            && self.listening
+            && self.phase == Phase::Connected
+            && self
+                .established_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= RESTART_GUARD)
     }
 
     fn handle_pdu(&mut self, pdu: MacPdu, now: Instant) {
@@ -786,15 +1120,19 @@ impl Link {
                 if let Some(cfm) = cfm {
                     self.queue.retain(|f| f.kind != FrameKind::Req);
                     self.req_keyed_at = None;
+                    self.dial_wait = None;
                     self.queue.push_back(QueuedFrame {
-                        kind: FrameKind::Control,
+                        kind: FrameKind::Cfm,
                         mode: None,
                         bytes: cfm.to_bytes(),
+                        retransmit: false,
                     });
                     if let Some(mode) = self.rx_mode {
                         self.floor.received(mode);
                     }
                     self.established();
+                    self.established_at = Some(now);
+                    self.last_peer_frame = Some(now);
                     self.awaiting_first_ack = true;
                 }
             }
@@ -809,6 +1147,8 @@ impl Link {
                             s.confirm_established();
                         }
                         self.established();
+                        self.established_at = Some(now);
+                        self.last_peer_frame = Some(now);
                     }
                     Some(Err(_)) => {
                         self.end_session(DisconnectReason::HandshakeFailed, now, false);
@@ -823,16 +1163,24 @@ impl Link {
                 let segment = TransportPdu::from_bytes(&pdu.payload)
                     .ok()
                     .filter(|t| t.transport_type == TransportType::Reliable);
-                if let (Some(segment), Some(arq)) = (segment, self.arq.as_mut()) {
+                if let Some(segment) = segment.filter(|_| self.arq.is_some()) {
                     if let Some(mode) = self.rx_mode {
                         self.floor.received(mode);
                     }
-                    for (_seq, data) in arq.rx.receive(segment.seq_num, segment.payload) {
-                        self.received.extend(data);
-                    }
-                    // Built after `receive`, so a duplicate is re-ACKed too.
-                    self.queue_ack();
+                    self.last_peer_data = Some(now);
+                    self.deliver_segment(segment, &pdu.payload);
                 }
+            }
+            MacFrameType::FloorFragment
+                if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
+            {
+                self.last_peer_data = Some(now);
+                self.on_floor_fragment(&pdu);
+            }
+            MacFrameType::FloorFragmentAck
+                if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
+            {
+                self.on_floor_fragment_ack(&pdu, now);
             }
             MacFrameType::Ack
                 if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
@@ -851,10 +1199,188 @@ impl Link {
             _ => {}
         }
         if self.is_from_peer(&pdu) {
-            if let Some(s) = self.session.as_mut() {
-                s.touch(now);
+            // A received keepalive does not refresh the session, so each end
+            // of an idle link keys its own (coppad's `handle_keepalive_rx`,
+            // ADR-015 decision 6).
+            if pdu.frame_type != MacFrameType::Keepalive {
+                if let Some(s) = self.session.as_mut() {
+                    s.touch(now);
+                }
+            }
+            // Any session frame from the answerer after establishment proves
+            // it took our CONNECT_CFM: stop replaying it.
+            if self.awaiting_first_ack
+                && matches!(self.phase, Phase::Connected | Phase::Draining)
+                && matches!(
+                    pdu.frame_type,
+                    MacFrameType::Keepalive
+                        | MacFrameType::Data
+                        | MacFrameType::Ack
+                        | MacFrameType::FloorFragment
+                        | MacFrameType::FloorFragmentAck
+                )
+            {
+                self.awaiting_first_ack = false;
+                self.queue.retain(|f| f.kind != FrameKind::Cfm);
+                if let Some(s) = self.session.as_mut() {
+                    s.confirm_established();
+                }
             }
         }
+    }
+
+    /// Deliver one reliable segment through ARQ and queue the ACK. `transport`
+    /// is the segment's transport PDU as received (or reassembled), kept so a
+    /// floor fragment of it from a peer that missed the ACK is re-ACKed.
+    fn deliver_segment(&mut self, segment: TransportPdu, transport: &[u8]) {
+        let Some(arq) = self.arq.as_mut() else {
+            return;
+        };
+        let seq = segment.seq_num;
+        let mut released = false;
+        for (_seq, data) in arq.rx.receive(seq, segment.payload) {
+            self.received.extend(data);
+            released = true;
+        }
+        if released {
+            self.fragment_rx.reset();
+            self.last_delivered_fragment =
+                Identity::new(transport, seq).map(|id| (id, transport.to_vec()));
+        }
+        // Built after `receive`, so a duplicate is re-ACKed too.
+        self.queue_ack();
+    }
+
+    /// A peer's floor fragment (COP-222), as coppad's `handle_floor_fragment`.
+    fn on_floor_fragment(&mut self, pdu: &MacPdu) {
+        let Some((id, index, bytes)) = Identity::parse(&pdu.payload) else {
+            return;
+        };
+        let Some(expected) = self.arq.as_ref().map(|a| a.rx.recv_base()) else {
+            return;
+        };
+        // A fragment of the segment delivered last: the peer missed our ACK.
+        let delivered = id.seq == expected.wrapping_sub(1)
+            && id.expected(index) == Some(bytes.len())
+            && self
+                .last_delivered_fragment
+                .as_ref()
+                .is_some_and(|(last, data)| {
+                    let start = index as usize * floor_fragments::CHUNK;
+                    *last == id && data.get(start..start + bytes.len()) == Some(bytes)
+                });
+        if delivered {
+            self.floor.received(LinkPhyMode::Floor);
+            self.queue_ack();
+            return;
+        }
+        match self.fragment_rx.push(id, index, bytes, expected) {
+            Receive::Ignore => {}
+            Receive::Progress(next) => {
+                self.floor.received(LinkPhyMode::Floor);
+                let Some(session) = self.session.as_ref() else {
+                    return;
+                };
+                let bytes = MacPdu::new(
+                    MacFrameType::FloorFragmentAck,
+                    session.remote.clone(),
+                    session.local.clone(),
+                    session.ssid,
+                    id.header(next),
+                )
+                .to_bytes();
+                self.queue.retain(|f| f.kind != FrameKind::FragmentAck);
+                self.queue.push_back(QueuedFrame {
+                    kind: FrameKind::FragmentAck,
+                    mode: Some(LinkPhyMode::Floor),
+                    bytes,
+                    retransmit: false,
+                });
+            }
+            Receive::Complete(segment) => {
+                self.floor.received(LinkPhyMode::Floor);
+                let transport = segment.to_bytes();
+                self.deliver_segment(segment, &transport);
+            }
+        }
+    }
+
+    /// The peer's progress reply to our floor fragment, as coppad's
+    /// `handle_floor_fragment_ack`. It does not retire the slot, so the
+    /// controller's acknowledged count is left alone.
+    fn on_floor_fragment_ack(&mut self, pdu: &MacPdu, now: Instant) {
+        let Some((id, next, rest)) = Identity::parse(&pdu.payload) else {
+            return;
+        };
+        let Some(tx) = self.fragment_tx.as_mut() else {
+            return;
+        };
+        let advances = next == tx.index.saturating_add(1) && (next as usize) < id.count();
+        let restarts = next == 0 && tx.index > 0;
+        if !rest.is_empty() || !tx.keyed || id != tx.id || !(advances || restarts) {
+            return;
+        }
+        tx.index = next;
+        tx.keyed = false;
+        tx.failed_exchanges = 0;
+        if restarts {
+            if let Some(arq) = self.arq.as_mut() {
+                let _ = arq.tx.mark_retransmitted(id.seq, now);
+            }
+        }
+        self.floor.received(LinkPhyMode::Floor);
+        self.queue_fragment(restarts);
+    }
+
+    /// The frame carrying the current fragment of the exchange.
+    fn fragment_frame(&self) -> Option<QueuedFrame> {
+        let tx = self.fragment_tx.as_ref()?;
+        let session = self.session.as_ref()?;
+        Some(QueuedFrame {
+            kind: FrameKind::Fragment,
+            mode: Some(LinkPhyMode::Floor),
+            bytes: MacPdu::new(
+                MacFrameType::FloorFragment,
+                session.remote.clone(),
+                session.local.clone(),
+                session.ssid,
+                tx.frame_payload(),
+            )
+            .to_bytes(),
+            retransmit: false,
+        })
+    }
+
+    /// Queue the current fragment, replacing any older one still waiting.
+    /// `retransmit` marks a fragment that re-sends session data (see
+    /// [`QueuedFrame::retransmit`]).
+    fn queue_fragment(&mut self, retransmit: bool) {
+        self.queue.retain(|f| f.kind != FrameKind::Fragment);
+        if let Some(mut frame) = self.fragment_frame() {
+            frame.retransmit = retransmit;
+            self.queue.push_back(frame);
+        }
+    }
+
+    /// Start a fragment exchange for the plain data frame `bytes`, too large
+    /// for one floor frame. `None` when bit 7 was not negotiated or the
+    /// segment is outside the fragmentable range.
+    fn start_fragments(&mut self, bytes: &[u8], now: Instant) -> Option<QueuedFrame> {
+        if !self.fragments_negotiated() {
+            return None;
+        }
+        let transport = MacPdu::from_bytes(bytes).ok()?.payload;
+        let seq = TransportPdu::from_bytes(&transport).ok()?.seq_num;
+        let id = Identity::new(&transport, seq)?;
+        self.fragment_tx = Some(floor_fragments::Tx {
+            id,
+            data: transport,
+            index: 0,
+            deadline: now,
+            keyed: false,
+            failed_exchanges: 0,
+        });
+        self.fragment_frame()
     }
 
     fn on_connect_req(&mut self, pdu: &MacPdu, from_peer: bool, now: Instant) {
@@ -862,7 +1388,8 @@ impl Link {
             && from_peer
             && floor_policy::answers_simultaneous_call(self.local.as_str(), pdu.src.as_str());
         let repeat = (self.phase == Phase::Accepting && from_peer) || simultaneous;
-        if !(repeat || (self.phase == Phase::Idle && self.listening)) {
+        let restart = self.is_restart(from_peer, now);
+        if !(repeat || restart || (self.phase == Phase::Idle && self.listening)) {
             return;
         }
         // A repeat REQ from a caller that missed our ACK restarts the
@@ -871,6 +1398,19 @@ impl Link {
         let Ok(ack) = session.handle_connect_req(&pdu.payload, now) else {
             return;
         };
+        if restart {
+            // The peer restarted (ADR-015 decision 3): end the old session
+            // without a DISCONNECT, which the peer would apply to its new
+            // call, then answer the request as a new call on its waveform.
+            let rx_mode = self.rx_mode;
+            self.end_session(DisconnectReason::Remote, now, false);
+            self.rx_mode = rx_mode;
+        }
+        // A repeated or simultaneous REQ belongs to a session already started;
+        // a restart has just ended the old one, so it counts as a new session.
+        if self.phase == Phase::Idle {
+            self.restart_session_counters();
+        }
         self.reset_session_state();
         self.session = Some(session);
         if let Some(mode) = self.rx_mode {
@@ -881,6 +1421,7 @@ impl Link {
             kind: FrameKind::Control,
             mode: None,
             bytes: ack.to_bytes(),
+            retransmit: false,
         });
     }
 
@@ -909,9 +1450,11 @@ impl Link {
         }
         if arq.tx.in_flight() == 0 {
             self.data_keyed_at = None;
+            self.fragment_tx = None;
             // Retransmissions queued behind a turnaround hold are now stale;
             // keying them would only waste half-duplex airtime.
-            self.queue.retain(|f| f.kind != FrameKind::Data);
+            self.queue
+                .retain(|f| !matches!(f.kind, FrameKind::Data | FrameKind::Fragment));
         }
         if self.awaiting_first_ack && arq.tx.in_flight() < before {
             self.awaiting_first_ack = false;
@@ -938,29 +1481,8 @@ impl Link {
         }
         if self.phase == Phase::Calling {
             if let Some(keyed) = self.req_keyed_at {
-                // Both handshake frames use this link's fixed level/profile.
-                // As for data ARQ, allow the request, ACK and both direction
-                // switches before a retry can interrupt the incoming ACK.
                 let level = self.core.speed_level();
-                let profile = CoppaCore::select_ofdm_profile(
-                    level,
-                    self.core.cp_mode(),
-                    self.core.config().ofdm_band,
-                );
-                let retry_interval = coppa_protocol::modem::frame_airtime_s(level, &profile)
-                    .map(|airtime| {
-                        coppa_protocol::session::connect_req_retry_interval(
-                            Duration::from_secs_f64(airtime),
-                            self.config.turnaround,
-                        )
-                    })
-                    .unwrap_or_default()
-                    .max(self.config.initial_rto);
-                let retry_interval = retry_interval.max(FloorController::response_window(
-                    self.tx_mode.unwrap_or(LinkPhyMode::Ofdm { level }),
-                    Duration::ZERO,
-                    self.config.turnaround,
-                ));
+                let retry_interval = self.handshake_retry_interval();
                 // The lexical answerer listens through the caller's two OFDM
                 // windows and first complete floor request. Unlike callsign hash
                 // buckets, these complementary roles cannot have equal delays
@@ -991,6 +1513,7 @@ impl Link {
                                 kind: FrameKind::Req,
                                 mode: None,
                                 bytes: req,
+                                retransmit: false,
                             });
                         }
                     } else {
@@ -1000,9 +1523,34 @@ impl Link {
                 }
             }
         }
+        // The busy wait's bound ends a held call before the handshake reaper,
+        // whatever the turnaround: no request keyed is a busy channel, a held
+        // retry is a failed handshake.
+        if self.busy_wait_expired(now) {
+            let reason = if self.req_attempts == 0 {
+                DisconnectReason::ChannelBusy
+            } else {
+                DisconnectReason::HandshakeFailed
+            };
+            self.end_session(reason, now, false);
+            return;
+        }
+        // The handshake clock starts when the first request keys (`key`
+        // touches the session), not while it waits for a clear channel. A
+        // first request the turnaround still holds after the bound, with the
+        // channel clear, gets the handshake timeout from the bound's end.
+        let held_until = self
+            .first_req_waiting()
+            .then_some(self.dial_wait)
+            .flatten()
+            .map(|(dial, bound)| dial.checked_add(bound));
         if self.session.as_ref().is_some_and(|s| {
             if matches!(self.phase, Phase::Calling | Phase::Accepting) {
-                now.saturating_duration_since(s.last_activity) >= handshake_timeout
+                let since = match held_until {
+                    None => Some(s.last_activity),
+                    Some(end) => end.map(|end| end.max(s.last_activity)),
+                };
+                since.is_some_and(|t| now.saturating_duration_since(t) >= handshake_timeout)
             } else {
                 s.is_timed_out(now)
             }
@@ -1015,8 +1563,16 @@ impl Link {
             self.end_session(reason, now, false);
             return;
         }
+        if self.idle_without_peer(now) {
+            // coppad's `end_idle_session_without_peer` (ADR-015 decision 5):
+            // one DISCONNECT, then the event once it has been played.
+            self.end_session(DisconnectReason::Timeout, now, true);
+            return;
+        }
+        self.replay_cfm(now);
         if self.phase == Phase::Connected
             && self.queue.is_empty()
+            && self.fragment_tx.is_none()
             && self
                 .session
                 .as_ref()
@@ -1027,13 +1583,135 @@ impl Link {
                     kind: FrameKind::Control,
                     mode: None,
                     bytes: pdu.to_bytes(),
+                    retransmit: false,
                 });
             }
         }
         self.run_retransmits(now);
     }
 
+    /// The CONNECT_REQ retry interval, also the timed CONNECT_CFM replay's.
+    /// Both handshake frames use this link's fixed level/profile. As for data
+    /// ARQ, allow the request, the answer and both direction switches before
+    /// a retry can interrupt the incoming answer; at least `initial_rto`, and
+    /// at least the floor controller's response window for the current
+    /// transmit mode.
+    fn handshake_retry_interval(&self) -> Duration {
+        let level = self.core.speed_level();
+        let profile = CoppaCore::select_ofdm_profile(
+            level,
+            self.core.cp_mode(),
+            self.core.config().ofdm_band,
+        );
+        let retry_interval = coppa_protocol::modem::frame_airtime_s(level, &profile)
+            .map(|airtime| {
+                coppa_protocol::session::connect_req_retry_interval(
+                    Duration::from_secs_f64(airtime),
+                    self.config.turnaround,
+                )
+            })
+            .unwrap_or_default()
+            .max(self.config.initial_rto);
+        retry_interval.max(FloorController::response_window(
+            self.tx_mode.unwrap_or(LinkPhyMode::Ofdm { level }),
+            Duration::ZERO,
+            self.config.turnaround,
+        ))
+    }
+
+    /// Whether coppad's idle rule ends this link at `now`: connected with
+    /// nothing to send or in flight, nothing heard from the peer for
+    /// [`IDLE_NO_PEER`], and no peer data for [`PEER_DATA_HOLD`].
+    fn idle_without_peer(&self, now: Instant) -> bool {
+        self.phase == Phase::Connected
+            && self.backlog.is_empty()
+            && self.fragment_tx.is_none()
+            && self.arq.as_ref().is_none_or(|a| a.tx.in_flight() == 0)
+            && self
+                .last_peer_frame
+                .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_NO_PEER)
+            && self
+                .last_peer_data
+                .is_none_or(|t| now.saturating_duration_since(t) >= PEER_DATA_HOLD)
+    }
+
+    /// Initiator: re-send the cached CONNECT_CFM at the CONNECT_REQ retry
+    /// interval, at most [`session::MAX_CFM_RETRIES`] times, while nothing
+    /// else is going out and the answerer has not been heard since its
+    /// CONNECT_ACK. An answerer that lost the CFM is still accepting and
+    /// would otherwise time out while this end reports connected.
+    fn replay_cfm(&mut self, now: Instant) {
+        if self.phase != Phase::Connected
+            || !self.awaiting_first_ack
+            || self.cfm_replays >= session::MAX_CFM_RETRIES
+            || !self.backlog.is_empty()
+            || self.fragment_tx.is_some()
+            || self.arq.as_ref().is_some_and(|a| a.tx.in_flight() > 0)
+            || self.queue.iter().any(|f| f.kind == FrameKind::Cfm)
+        {
+            return;
+        }
+        let Some(keyed) = self.cfm_keyed_at else {
+            return;
+        };
+        if now.saturating_duration_since(keyed) < self.handshake_retry_interval() {
+            return;
+        }
+        let Some(bytes) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.last_cfm.as_ref())
+            .map(MacPdu::to_bytes)
+        else {
+            return;
+        };
+        self.cfm_replays += 1;
+        // A handshake re-send, not a retransmission (see `LinkStats`).
+        self.queue.push_back(QueuedFrame {
+            kind: FrameKind::Cfm,
+            mode: None,
+            bytes,
+            retransmit: false,
+        });
+    }
+
     fn run_retransmits(&mut self, now: Instant) {
+        if let Some(tx) = self.fragment_tx.as_ref() {
+            if self.floor.mode(self.core.speed_level()) != LinkPhyMode::Floor {
+                // The controller left the floor: the slot's next retry
+                // follows it (coppad stops the exchange the same way).
+                self.fragment_tx = None;
+                self.queue.retain(|f| f.kind != FrameKind::Fragment);
+            } else {
+                // The exchange owns the slot: its RTO neither fires nor backs
+                // off until the exchange ends.
+                let queued = self.queue.iter().any(|f| f.kind == FrameKind::Fragment);
+                if tx.keyed && now >= tx.deadline && !queued {
+                    let seq = tx.id.seq;
+                    if self.arq.as_ref().is_some_and(|a| a.tx.is_failed(seq)) {
+                        self.end_session(DisconnectReason::RetriesExhausted, now, true);
+                    } else {
+                        // As before a Data retry: an answerer that missed the
+                        // CONNECT_CFM is still Accepting and drops fragments.
+                        if self.awaiting_first_ack {
+                            if let Some(cfm) =
+                                self.session.as_ref().and_then(|s| s.last_cfm.as_ref())
+                            {
+                                let bytes = cfm.to_bytes();
+                                self.queue.push_back(QueuedFrame {
+                                    kind: FrameKind::Cfm,
+                                    mode: None,
+                                    bytes,
+                                    retransmit: false,
+                                });
+                            }
+                        }
+                        self.queue_fragment(true);
+                    }
+                }
+                return;
+            }
+        }
         let Some(arq) = self.arq.as_mut() else {
             return;
         };
@@ -1076,9 +1754,10 @@ impl Link {
             if self.awaiting_first_ack {
                 if let Some(cfm) = session.last_cfm.as_ref() {
                     self.queue.push_back(QueuedFrame {
-                        kind: FrameKind::Control,
+                        kind: FrameKind::Cfm,
                         mode: None,
                         bytes: cfm.to_bytes(),
+                        retransmit: false,
                     });
                 }
             }
@@ -1087,6 +1766,7 @@ impl Link {
                 kind: FrameKind::Data,
                 mode: None,
                 bytes,
+                retransmit: true,
             });
         }
     }
@@ -1096,6 +1776,9 @@ impl Link {
             .last_decode
             .is_some_and(|t| now.saturating_duration_since(t) < self.config.turnaround)
         {
+            return;
+        }
+        if self.busy_wait_holds(now) {
             return;
         }
         if let Some(frame) = self.queue.pop_front() {
@@ -1136,6 +1819,7 @@ impl Link {
                 kind: FrameKind::Data,
                 mode: None,
                 bytes,
+                retransmit: false,
             },
             now,
         ) {
@@ -1150,9 +1834,28 @@ impl Link {
 
     /// Encode and start transmitting `frame`. Returns whether it was keyed.
     fn key(&mut self, frame: QueuedFrame, now: Instant) -> bool {
-        let mode = frame
+        if frame.kind == FrameKind::Fragment && self.fragment_tx.is_none() {
+            // A stale fragment of an exchange that already ended.
+            return false;
+        }
+        let mut mode = frame
             .mode
             .unwrap_or_else(|| self.floor.mode(self.core.speed_level()));
+        if frame.kind == FrameKind::Data
+            && mode == LinkPhyMode::Floor
+            && frame.bytes.len() > coppa_protocol::modem::floor::MAX_PAYLOAD
+        {
+            // A segment cut at the OFDM budget is in flight on the floor:
+            // carry it as fragments under its sequence (COP-222), or, when
+            // the peer cannot reassemble them, retry it on OFDM.
+            if let Some(mut fragment) = self.start_fragments(&frame.bytes, now) {
+                fragment.retransmit = frame.retransmit;
+                return self.key(fragment, now);
+            }
+            mode = LinkPhyMode::Ofdm {
+                level: self.core.speed_level(),
+            };
+        }
         let encoded = match mode {
             LinkPhyMode::Floor => {
                 self.core
@@ -1180,6 +1883,7 @@ impl Link {
                 if let Some(s) = self.session.as_mut() {
                     s.touch(now);
                 }
+                let mut resent = frame.retransmit;
                 match frame.kind {
                     FrameKind::Req => {
                         self.req_attempts = self.req_attempts.saturating_add(1);
@@ -1194,7 +1898,35 @@ impl Link {
                             }
                         }
                     }
-                    FrameKind::Ack | FrameKind::Control => {}
+                    FrameKind::Fragment => {
+                        let window = floor_policy::floor_rto_floor(self.config.turnaround);
+                        if let Some(tx) = self.fragment_tx.as_mut() {
+                            // The retransmission the first fragment replaces
+                            // was already counted when it was queued.
+                            let retry = tx.keyed;
+                            tx.failed_exchanges = if tx.keyed {
+                                tx.failed_exchanges.saturating_add(1)
+                            } else {
+                                0
+                            };
+                            tx.keyed = true;
+                            let backoff = window.saturating_mul(1 << tx.failed_exchanges.min(2));
+                            tx.deadline = now + backoff.min(Duration::from_secs(60)).max(window);
+                            let seq = tx.id.seq;
+                            self.data_keyed_at = Some(now);
+                            if retry {
+                                resent = true;
+                                if let Some(arq) = self.arq.as_mut() {
+                                    let _ = arq.tx.mark_retransmitted(seq, now);
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::Cfm => self.cfm_keyed_at = Some(now),
+                    FrameKind::Ack | FrameKind::Control | FrameKind::FragmentAck => {}
+                }
+                if resent {
+                    self.stats.frames_retransmitted += 1;
                 }
                 true
             }
@@ -1213,8 +1945,18 @@ impl Link {
     /// speed level, framed with `seq`. A private copy of the single-codeword
     /// algorithm in `coppa_daemon::tx_chunker::next_chunk_len`; unify after
     /// COP-110 (PR #204) lands.
+    ///
+    /// While a floor session is on the floor or probing, the segment is cut
+    /// so its plain MAC PDU fits one floor frame and its encoded payload one
+    /// level-1 codeword. Otherwise it is cut at the speed level's budget, and
+    /// a larger segment in flight at fallback travels as floor fragments
+    /// (COP-293, as coppad does). A session without bit 7 keeps the floor cut
+    /// throughout, because nothing else can carry an oversized segment on
+    /// the floor.
     fn fit_chunk_len(&self, seq: u8) -> usize {
-        let floor_limit = if self.floor_negotiated() {
+        let floor_cut =
+            self.floor_negotiated() && (self.floor.floor_active() || !self.fragments_negotiated());
+        let floor_limit = if floor_cut {
             let negotiated = self
                 .session
                 .as_ref()
@@ -1226,7 +1968,7 @@ impl Link {
         };
         // Floor-capable segments can be retransmitted on a level-1 recovery
         // probe. Bound both the raw floor PDU and its compressed OFDM payload.
-        let level = if self.floor_negotiated() {
+        let level = if floor_cut {
             1
         } else {
             self.core.speed_level()
@@ -1277,10 +2019,11 @@ fn parse_callsign(text: &str) -> Result<Callsign, LinkError> {
     })
 }
 
-/// One session data frame, as coppad's `session_data_frame`
-/// (`crates/coppa-daemon/src/event_loop.rs:240`): the transport ACK fields
-/// stay zero so a retransmission is byte-identical, and the transport
-/// `session_id` is 0.
+/// One session data frame, as coppad's `session_stream_frame` with stream 0
+/// (`crates/coppa-daemon/src/event_loop.rs`): the transport ACK fields stay
+/// zero so a retransmission is byte-identical, and the transport
+/// `session_id` is 0. `builders_emit_spec_21_vectors` pins it to SPEC §21,
+/// and `crates/coppa-daemon/tests/link_interop.rs` runs it against coppad.
 fn session_data_frame(session: &Session, seq: u8, data: &[u8]) -> Vec<u8> {
     let segment = TransportPdu::new_reliable(0, seq, 0, data.to_vec());
     MacPdu::new_data(
@@ -1293,7 +2036,9 @@ fn session_data_frame(session: &Session, seq: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// The session ACK frame for everything `rx` holds, as coppad's
-/// `session_ack_frame` (`crates/coppa-daemon/src/event_loop.rs:253`).
+/// `session_ack_frame` (`crates/coppa-daemon/src/event_loop.rs`).
+/// `builders_emit_spec_21_vectors` pins it to SPEC §21, and
+/// `crates/coppa-daemon/tests/link_interop.rs` runs it against coppad.
 fn session_ack_frame(session: &Session, rx: &ArqRx) -> Vec<u8> {
     let (ack_num, bitmap) = rx.ack_info();
     let ack = TransportPdu::new_ack(0, ack_num, bitmap);

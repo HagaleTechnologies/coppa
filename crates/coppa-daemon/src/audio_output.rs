@@ -108,6 +108,7 @@ impl PendingOutput {
 pub struct TxOutput {
     pending: PendingOutput,
     producer: Option<AudioRingProducer>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl TxOutput {
@@ -130,6 +131,9 @@ impl TxOutput {
         }
         let target = self.pending.push(samples);
         self.flush();
+        if !self.pending.is_empty() {
+            self.wake.notify_one();
+        }
         Some(target)
     }
 
@@ -147,6 +151,9 @@ impl TxOutput {
         let target = self.pending.push(samples);
         feedback.finish_through(target);
         self.flush();
+        if !self.pending.is_empty() {
+            self.wake.notify_one();
+        }
         Some(target)
     }
 
@@ -171,6 +178,10 @@ impl TxOutput {
     /// Samples not yet accepted by the ring.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.wake.clone()
     }
 
     /// The ring's overflow counter (always zero for paced TX).
@@ -417,22 +428,38 @@ impl OutputWorker {
     /// fails, sleeping briefly whenever nothing moved. Used by the daemon
     /// and TNC output threads, which own (create, start, stop and drop) the
     /// sink on that same thread.
+    ///
+    /// COP-304: on an output failure `on_failure` is called once with the
+    /// error, before `sink.stop()` (a pause on a vanished device is not
+    /// known to return promptly). coppad passes a closure that reports the
+    /// loss to the event loop; it is never called on shutdown.
     pub fn run<S: AudioSink>(
         mut self,
         mut outer: AudioRingConsumer,
         mut sink: S,
         progress: impl Fn(&S) -> Result<PlaybackProgress>,
         shutdown: Arc<AtomicBool>,
+        on_failure: impl FnOnce(&anyhow::Error),
     ) {
         loop {
             if shutdown.load(Ordering::Acquire) || outer.is_abandoned() {
                 break;
             }
             match self.step(&mut outer, &mut sink, &progress) {
-                Ok(0) => std::thread::sleep(Duration::from_millis(2)),
+                Ok(0) => {
+                    if self.offset == self.len
+                        && !self.sink_flush_pending
+                        && self.feedback.played() >= self.read_total
+                    {
+                        outer.wait_for_data(Duration::from_millis(100));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::error!(error = %e, "Audio output failed; TX output stopped");
+                    on_failure(&e);
                     break;
                 }
             }
@@ -670,6 +697,11 @@ pub(crate) mod test_support {
         pub write_limits: Vec<Option<usize>>,
         calls: usize,
         pub fail_writes: bool,
+        /// COP-304: when set, every write after the first `n` fails.
+        pub fail_after_writes: Option<usize>,
+        /// COP-304: when set, `stop` pushes `"stop"` into it, so a test can
+        /// order it against other recorded events.
+        pub stop_log: Option<Arc<std::sync::Mutex<Vec<String>>>>,
         /// Remaining presentation time reported for the last consumed sample.
         pub remaining: Duration,
         pub finish_calls: usize,
@@ -688,6 +720,8 @@ pub(crate) mod test_support {
                 write_limits: vec![None],
                 calls: 0,
                 fail_writes: false,
+                fail_after_writes: None,
+                stop_log: None,
                 remaining: Duration::ZERO,
                 finish_calls: 0,
                 flush_requested: false,
@@ -717,7 +751,7 @@ pub(crate) mod test_support {
 
     impl AudioSink for SimSink {
         fn write(&mut self, samples: &[f32]) -> Result<usize> {
-            if self.fail_writes {
+            if self.fail_writes || self.fail_after_writes.is_some_and(|n| self.calls >= n) {
                 anyhow::bail!("simulated output failure");
             }
             let limit = self.write_limits[self.calls % self.write_limits.len()];
@@ -735,6 +769,9 @@ pub(crate) mod test_support {
             Ok(())
         }
         fn stop(&mut self) -> Result<()> {
+            if let Some(log) = &self.stop_log {
+                log.lock().unwrap().push("stop".to_string());
+            }
             Ok(())
         }
         fn finish_input(&mut self) -> Result<()> {
@@ -904,6 +941,73 @@ mod tests {
         sink.fail_writes = true;
         assert!(worker.step(&mut cons, &mut sink, sim_progress).is_err());
         assert!(feedback.is_failed());
+    }
+
+    /// Run `worker` on a thread over `outer` and `sink`, recording an
+    /// `on_failure` call into `log`, and join it within 1 s.
+    fn run_logged(
+        worker: OutputWorker,
+        outer: AudioRingConsumer,
+        sink: SimSink,
+        shutdown: Arc<AtomicBool>,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let handle = std::thread::spawn(move || {
+            worker.run(outer, sink, sim_progress, shutdown, |e| {
+                log.lock().unwrap().push(format!("failure: {e:#}"));
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "run did not return within 1 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+    }
+
+    /// COP-304 AC5: a sink failure is reported once, before the sink is
+    /// stopped.
+    #[test]
+    fn run_reports_a_sink_failure_once_before_stopping_the_sink() {
+        let (mut prod, cons) = audio_ring(16_384);
+        assert_eq!(prod.write(&[0.25; 10_000]), 10_000);
+        let feedback = Arc::new(OutputFeedback::default());
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = SimSink::new(65_536);
+        sink.fail_after_writes = Some(2);
+        sink.stop_log = Some(log.clone());
+        run_logged(
+            OutputWorker::new(1024, 48_000, feedback.clone()),
+            cons,
+            sink,
+            Arc::new(AtomicBool::new(false)),
+            log.clone(),
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["failure: simulated output failure", "stop"]
+        );
+        assert!(feedback.is_failed());
+        drop(prod);
+    }
+
+    /// COP-304 AC5: a worker ended by shutdown stops the sink and reports
+    /// nothing.
+    #[test]
+    fn run_does_not_report_on_shutdown() {
+        let (prod, cons) = audio_ring(1024);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = SimSink::new(1024);
+        sink.stop_log = Some(log.clone());
+        run_logged(
+            OutputWorker::new(1024, 48_000, Arc::new(OutputFeedback::default())),
+            cons,
+            sink,
+            Arc::new(AtomicBool::new(true)),
+            log.clone(),
+        );
+        assert_eq!(*log.lock().unwrap(), ["stop"]);
+        drop(prod);
     }
 
     #[test]

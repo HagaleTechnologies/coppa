@@ -83,6 +83,16 @@ Dependabot PR #320 (head `fbbfcd44b947a5fdee606d8d23e77bd21c3a750f`), checked 20
 
 Keeping `dependabot[bot]` on the trusted list preserves this path.
 
+## COP-327: Dependabot review pass-through
+
+The request gate passes a Dependabot update through only when the triggering actor and PR
+author are both `dependabot[bot]` and the PR head belongs to this repository. A Dependabot
+event on another author's PR takes the normal review path. If `CODEX_REVIEW_PAT` is empty
+on that path, the request step uses the App token to fail the existing check with
+`Codex review not requested` and an explanation of the missing credential. Genuine
+Dependabot updates still complete the check successfully and dispatch full CI through
+the existing trusted-author rule.
+
 ## Test
 
 `tests/codex_gate_trusted_dispatch.rs` (root `coppa` package, so `cargo test --workspace`
@@ -91,7 +101,7 @@ the real `run:` bodies and runs them under `bash --noprofile --norc -e` against 
 mock `gh` — the same pre-merge evidence standard `tests/codex_gate_auto_resolve_head.rs`
 set for COP-141, for the same reason: this workflow runs from the base branch under
 `pull_request_target`/`issue_comment`, so a PR that edits it never exercises its own change.
-Sixteen cases pin: the twelve-row decision table (including deleted-fork, glob-look-alike
+The original sixteen COP-262 cases pin: the twelve-row decision table (including deleted-fork, glob-look-alike
 login, case-variant head repo), the one-fetch `pr-context` outputs, both dispatch sites
 blocking a fork head and still concluding success, the exact PR comment text, the trusted
 dispatch shape (`ref=<default branch>`, `inputs[head_sha]`, `inputs[is_dependabot]`), the

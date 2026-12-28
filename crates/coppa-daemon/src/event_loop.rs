@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use coppa_audio::{AudioRingConsumer, AudioRingProducer};
-use coppa_engine::{CoppaCore, EngineError, OfdmBand, StreamFrame, TransmitHalf};
+use coppa_engine::{CoppaCore, EngineError, FailedFrame, OfdmBand, StreamFrame, TransmitHalf};
 use coppa_host::vara::{
     queue_data, queue_response, DataQueued, Queued, RigCommand, VaraCommand, VaraResponse,
     COMMAND_QUEUE_DEPTH, DATA_QUEUE_DEPTH,
@@ -45,10 +45,15 @@ use crate::audio_output::{
 };
 use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
+<<<<<<< HEAD
 use crate::session_files::{
     next_segment_source, pull_file_data, AppItem, DataTurn, IncomingFileState, OutgoingFile, Source,
 };
 use crate::session_fragments::{self, Identity, Receive};
+=======
+use crate::monitor;
+use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
 #[cfg(feature = "ardop")]
@@ -56,6 +61,7 @@ use coppa_host::ardop::{
     queue_response as queue_ardop_response, ArdopCommand, ArdopResponse, Queued as ArdopQueued,
     COMMAND_QUEUE_DEPTH as ARDOP_COMMAND_QUEUE_DEPTH,
 };
+use coppa_protocol::floor_fragments::{self as session_fragments, Identity, Receive};
 use coppa_protocol::outer_code::{
     harq_key, max_segment_len, InsertOutcome, OuterBlockRx, OuterPacket,
 };
@@ -168,6 +174,10 @@ const VARA_KEEPALIVE_PERIOD: Duration = Duration::from_secs(60);
 /// in `transmit_samples` panicked before reporting.
 const PTT_BACKSTOP_GRACE: Duration = Duration::from_secs(2);
 
+/// COP-316: how long after a failed PTT release returns the running loop
+/// tries the release again.
+const PTT_RELEASE_RETRY: Duration = Duration::from_millis(500);
+
 const KISS_DATAGRAM_QUEUE_DEPTH: usize = 8;
 
 /// Largest datagram that fits a single frame, after the MAC header.
@@ -252,10 +262,34 @@ const RX_DRAIN_TICK: Duration = Duration::from_millis(5);
 /// Watterson-Good level-1 decodability returning (~480 s) by up to ~112 s,
 /// so 180 s covers the measured worst gap with margin; and it bounds a dead
 /// channel's cost to ~3 fallback frames (1.365 s airtime each) at the 60 s
-/// RTO cap. A peer that stays decodable in either direction holds the link
-/// indefinitely (the IONOS never-drop property); a dead one still ends in
-/// bounded time (worst case ~195 s + 180 s).
+/// RTO cap. A peer this station keeps hearing within the bound holds the
+/// link indefinitely (the IONOS never-drop property); a dead one still ends
+/// in bounded time (worst case ~195 s + 180 s).
+///
+/// COP-271 (ADR-015) also uses it as the idle bound
+/// (`end_idle_session_without_peer`): an idle established session ends after
+/// 180 s with no peer evidence. Both ends of an idle session key a keepalive
+/// every 30 s, so each side must hear the other within the bound.
 const SESSION_FALLBACK_NO_EVIDENCE: Duration = Duration::from_secs(180);
+
+/// COP-271 (ADR-015): how long after establishment a CONNECT_REQ from the
+/// session's own peer starts counting as that station restarting instead of
+/// a late copy of the request that opened the session. A CONNECT_REQ carries
+/// no nonce; every copy the caller keys precedes the CONNECT_ACK it hears, so
+/// after establishment a copy is late only by this station's receive lag.
+/// 30 s (the handshake timeout) is shorter than the default dial's 35.5 s, so
+/// a caller that restarts at once is still answered on its last request.
+const SESSION_RESTART_GUARD: Duration =
+    Duration::from_secs(coppa_protocol::session::HANDSHAKE_TIMEOUT_SECS);
+
+/// COP-271 (ADR-015): the least time after the peer's last data frame
+/// before the idle rule may end the session. A peer whose data stopped
+/// getting through may still be in its retransmit budget and COP-68 fade
+/// hold, which end at worst ~195 s + `SESSION_FALLBACK_NO_EVIDENCE` after it
+/// last heard us (see `SESSION_FALLBACK_NO_EVIDENCE`). Ending sooner would
+/// drop an inbound transfer that recovers inside the peer's hold.
+const SESSION_PEER_HOLD_BOUND: Duration =
+    Duration::from_secs(195 + SESSION_FALLBACK_NO_EVIDENCE.as_secs());
 
 /// COP-68: retransmit-budget grant per fade-hold event (entry and every
 /// peer-evidence refresh). At the 60 s RTO cap one grant spans >= 10 min,
@@ -419,6 +453,17 @@ struct SessionLink {
     /// refreshes it. Initialized at link creation (creation itself follows a
     /// decoded peer frame).
     last_peer_evidence: Instant,
+    /// COP-271 (ADR-015): when this link was built. A link is built at
+    /// establishment on both ends (`reset_session_link` from the initiator's
+    /// CONNECT_ACK and the responder's CONNECT_CFM), and nothing refreshes
+    /// it. The restart guard (`SESSION_RESTART_GUARD`) reads it.
+    established_at: Instant,
+    /// COP-271 (ADR-015): when the peer's last data frame (`Data`,
+    /// `OuterData` or a validated floor fragment) was decoded, set by
+    /// `note_peer_data`; `None` until one is. The idle rule waits
+    /// `SESSION_PEER_HOLD_BOUND` after it, so a peer still in its fade hold
+    /// keeps the session.
+    last_peer_data: Option<Instant>,
     /// One warning per link for a payload that is not a reliable
     /// `TransportPdu`, i.e. a pre-0.3.0 peer (D3).
     warned_legacy_payload: bool,
@@ -911,11 +956,22 @@ pub enum DaemonEvent {
     /// failure, no playback progress, or `max_tx_duration_s`). Feedback for
     /// any generation but the newest is stale and ignored.
     TxComplete { generation: u64, completed: bool },
+    /// COP-282: the TCI radio link dropped during a transmission.
+    RadioLinkLost { reason: String },
     /// Shutdown signal received.
     Shutdown,
     /// COP-85: a SIGHUP reload, carrying the re-read configuration file
     /// after `DaemonConfig::check_for_reload` accepted it.
     Reload(Box<DaemonConfig>),
+    /// COP-304: an audio stream failed after startup (the device was
+    /// unplugged or re-enumerated). The loop stops like on `Shutdown`,
+    /// releasing PTT first, and `run` returns an error naming the
+    /// direction, so `coppad` exits with status 1 and its service manager
+    /// restarts it.
+    AudioFailed {
+        direction: coppa_audio::Direction,
+        reason: String,
+    },
 }
 
 /// Lock the shared TX output, recovering from poisoning (its state is
@@ -966,6 +1022,40 @@ enum WaitCut {
     Shutdown,
 }
 
+/// What one receive decode job found (COP-278 added `failed` and
+/// `samples_pushed` for the recording log).
+#[derive(Default)]
+struct RxDecodeResult {
+    frames: Vec<StreamFrame>,
+    floor: Vec<Vec<u8>>,
+    failed: Vec<FailedFrame>,
+    /// The receiver's sample count after the job; `None` when no receive
+    /// half was available and nothing was decoded.
+    samples_pushed: Option<u64>,
+}
+
+/// CRC-32 (zlib/ISO-HDLC) of a payload, as the recording log writes it
+/// (COP-278), so a log can be matched to `coppa rx` output without carrying
+/// the payload itself.
+const RECORDING_CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+
+/// The recording log's name for a receiver band (COP-278).
+fn band_name(vhf: bool) -> &'static str {
+    if vhf {
+        "vhf"
+    } else {
+        "hf"
+    }
+}
+
+/// The recording log's name for a CP mode (COP-278).
+fn cp_mode_name(mode: CpMode) -> &'static str {
+    match mode {
+        CpMode::LongCp => "long",
+        CpMode::ShortCp => "short",
+    }
+}
+
 /// The main daemon event loop.
 pub struct EventLoop {
     config: DaemonConfig,
@@ -977,6 +1067,9 @@ pub struct EventLoop {
     /// before it reads `event_rx` again.
     deferred_events: VecDeque<DaemonEvent>,
     running: bool,
+    /// COP-304: the first fatal error (a lost audio device) that stopped
+    /// the loop; `run` returns it.
+    fatal: Option<anyhow::Error>,
     /// The audio-out ring and the TX samples retained ahead of it until it
     /// has room, shared with the feeder task `run` spawns so a frame larger
     /// than the ring is delivered whole instead of truncated.
@@ -1030,6 +1123,11 @@ pub struct EventLoop {
     /// each job's start, so transmissions queued behind an active one cannot
     /// push the forced unkey back. Cleared whenever PTT is released.
     tx_keyed_since: Option<tokio::time::Instant>,
+    /// COP-316: when the next attempt at a PTT release the backend refused
+    /// is due. `Some` from a failed release until a release succeeds; a
+    /// new key-down keeps it, but no retry runs while that transmission is
+    /// keyed (its own release resolves or reschedules it).
+    ptt_release_retry_at: Option<tokio::time::Instant>,
     /// Playback-progress record for the current continuous keyed interval,
     /// shared by every transmission queued in it so the no-progress bound is
     /// not restarted by each newer job. Cleared whenever PTT is released.
@@ -1260,8 +1358,14 @@ pub struct EventLoop {
     /// How often `run()` sends `IAMALIVE` to every command-port client;
     /// `VARA_KEEPALIVE_PERIOD` outside tests.
     vara_keepalive_period: Duration,
-    /// Whether we are listening for incoming connections.
+    /// Whether we are listening for incoming connections. Starts from
+    /// `[host] listen_on_start` (COP-270); hosts change it through
+    /// `set_listening`.
     listening: bool,
+    /// COP-270: the link holder last written to the WebSocket snapshot
+    /// (`publish_link_holder`), so the snapshot is written only on change.
+    #[cfg(feature = "websocket")]
+    published_link_holder: Option<String>,
     /// COP-84: whether a CW ID follows the DISCONNECT frame of each session
     /// this station ends (`with_closing_cw_id`). Daemon-wide: the last host
     /// to send `CWID ON|OFF` wins. Starts on only under
@@ -1303,6 +1407,17 @@ pub struct EventLoop {
     /// doc (Finding 1 fix, Phase 4 Task 3 review). Empty outside of a busy
     /// wait; no data is lost, decode is just deferred.
     pending_busy_wait_audio: Vec<f32>,
+    /// COP-278: the opt-in received-audio recorder (`[recording]`). Fed in
+    /// `observe_raw_rx`, so it gets every sample the receiver gets, in the
+    /// same order. `None` when recording is off (the default).
+    recording: Option<Recorder>,
+    /// COP-278: samples passed to `decode_and_dispatch_audio` so far. This
+    /// is the recorder's stream coordinate for the frames the receiver
+    /// reports, whatever receiver rebuilds happened in between.
+    rx_decoded_samples: u64,
+    /// COP-278: the receiver band (`true` for VHF) and CP mode last written
+    /// to the recording log, so a change is logged once.
+    recorded_receiver: Option<(bool, CpMode)>,
     /// Optional receive-job delay for deterministic ring-drain tests.
     rx_decode_stall: Option<Duration>,
     /// Optional transmit-encode-job delay for deterministic ring-drain tests
@@ -1329,6 +1444,13 @@ pub struct EventLoop {
     last_spectrum_broadcast: Instant,
 }
 
+#[cfg(not(feature = "tci"))]
+enum NoTci {}
+#[cfg(feature = "tci")]
+type MaybeTci = coppa_radio::tci::TciClient;
+#[cfg(not(feature = "tci"))]
+type MaybeTci = NoTci;
+
 impl EventLoop {
     /// Create a new event loop with the given configuration.
     ///
@@ -1338,12 +1460,24 @@ impl EventLoop {
     /// profile has no frequency source at or above 29.7 MHz -- see
     /// `check_frequency_gate_at_startup`.
     pub fn new(config: DaemonConfig) -> Result<Self> {
+        Self::build(config, None)
+    }
+
+    #[cfg(feature = "tci")]
+    pub fn with_tci(config: DaemonConfig, client: coppa_radio::tci::TciClient) -> Result<Self> {
+        Self::build(config, Some(client))
+    }
+
+    fn build(
+        config: DaemonConfig,
+        #[cfg_attr(not(feature = "tci"), allow(unused_variables))] tci: Option<MaybeTci>,
+    ) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let radio_frequency = config
             .radio
             .frequency_config()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut ptt = Self::create_ptt(&config)?;
+        let mut ptt = Self::create_ptt(&config, tci.as_ref())?;
         // COP-31: every backend assumes RX at construction; make the rig match, so
         // a restart un-keys a transmitter an earlier run left keyed (and a Linux
         // serial open's DTR assertion is undone). Before the frequency gate: even a
@@ -1360,9 +1494,11 @@ impl EventLoop {
             .radio
             .ptt_config()
             .map_err(|e| anyhow::anyhow!("invalid [radio] ptt_method: {e}"))?;
+        let tci_address = config.radio.tci_url().unwrap_or_default();
         let ptt_startup = crate::startup_report::PttStartup::new(
             configured,
             &config.radio.rigctld_address,
+            &tci_address,
             ptt.is_rigctld(),
             release,
             config.radio.ptt_invert,
@@ -1442,6 +1578,12 @@ impl EventLoop {
             describe_cw_id(config.station_id.cwid, cw_id_on, config.station_id.cwid_wpm)
         );
 
+        let recording = Self::start_recording(&config, &engine)?;
+        let listen_on_start = config.host.listen_on_start;
+        let recorded_receiver = recording
+            .as_ref()
+            .map(|_| (engine.on_vhf_profile(), engine.cp_mode()));
+
         Ok(Self {
             config,
             engine,
@@ -1449,6 +1591,7 @@ impl EventLoop {
             event_tx,
             deferred_events: VecDeque::new(),
             running: false,
+            fatal: None,
             tx_output: Arc::new(std::sync::Mutex::new(TxOutput::default())),
             audio_in: None,
             ptt,
@@ -1462,6 +1605,7 @@ impl EventLoop {
             output_feedback: None,
             tx_generation: 0,
             tx_keyed_since: None,
+            ptt_release_retry_at: None,
             tx_stall_clock: None,
             #[cfg(test)]
             panic_in_completion_task: false,
@@ -1536,7 +1680,9 @@ impl EventLoop {
             pending_dial: None,
             crossed_dial: None,
             vara_keepalive_period: VARA_KEEPALIVE_PERIOD,
-            listening: false,
+            listening: listen_on_start,
+            #[cfg(feature = "websocket")]
+            published_link_holder: None,
             cw_id_on,
             is_transmitting: false,
             tx_frame_count: 0,
@@ -1545,6 +1691,9 @@ impl EventLoop {
             last_id_time: None,
             last_beacon_time: clock_now(),
             pending_busy_wait_audio: Vec::new(),
+            recording,
+            rx_decoded_samples: 0,
+            recorded_receiver,
             rx_decode_stall: None,
             tx_encode_stall: None,
             #[cfg(feature = "websocket")]
@@ -1585,7 +1734,10 @@ impl EventLoop {
     /// serial PTT it is a startup error (COP-144, see
     /// `RadioConfig::ptt_invert_error`), and with any other method it only
     /// logs a warning.
-    fn create_ptt(config: &DaemonConfig) -> Result<PttBackend> {
+    fn create_ptt(
+        config: &DaemonConfig,
+        #[cfg_attr(not(feature = "tci"), allow(unused_variables))] tci: Option<&MaybeTci>,
+    ) -> Result<PttBackend> {
         let parsed = config
             .radio
             .ptt_config()
@@ -1599,6 +1751,25 @@ impl EventLoop {
         let inverted = config.radio.ptt_invert;
 
         match parsed {
+            crate::config::PttConfig::Tci => {
+                #[cfg(feature = "tci")]
+                {
+                    Ok(PttBackend::Other(Box::new(
+                        tci.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "PTT method 'tci' needs the TCI connection coppad opens at startup"
+                            )
+                        })?
+                        .ptt(),
+                    )))
+                }
+                #[cfg(not(feature = "tci"))]
+                {
+                    Err(anyhow::anyhow!(
+                        "PTT method 'tci' requires coppad to be built with --features tci"
+                    ))
+                }
+            }
             crate::config::PttConfig::None => Ok(PttBackend::Other(Box::new(NullPtt::new()))),
             crate::config::PttConfig::Vox => {
                 Ok(PttBackend::Other(Box::new(coppa_radio::VoxPtt::new())))
@@ -1969,8 +2140,10 @@ impl EventLoop {
                     );
                     return;
                 }
-                // A level change reconfigures the receiver (dropping a frame
-                // mid-decode), so an unchanged level is not re-applied.
+                // A level change that crosses the HF/VHF boundary reconfigures
+                // the receiver (dropping a frame mid-decode); within one
+                // profile it is free (COP-287). An unchanged level is not
+                // re-applied.
                 if self.engine.speed_level() != requested {
                     if let Err(e) = self.apply_speed_level(requested) {
                         tracing::warn!(level = requested, error = %e, "set_speed_level refused");
@@ -2017,6 +2190,27 @@ impl EventLoop {
         );
         if let Some(link) = self.session_link.as_mut() {
             link.tx.raise_rto_floor(floor);
+        }
+    }
+
+    /// COP-270: set the daemon-wide listening switch for every host (VARA
+    /// `LISTEN`, ARDOP `LISTEN`, the WebSocket `listen` request). Writes the
+    /// WebSocket snapshot first, then pushes `listening` to every WebSocket
+    /// client when the value changed (the COP-83 order).
+    async fn set_listening(&mut self, on: bool) {
+        #[cfg(feature = "websocket")]
+        let changed = self.listening != on;
+        self.listening = on;
+        #[cfg(feature = "websocket")]
+        {
+            if let Some(ref status) = self.ws_status {
+                status.lock().await.listening = Some(on);
+            }
+            if changed {
+                self.ws_push_reliable(coppa_host::websocket::WsServerMessage::Listening {
+                    state: on,
+                });
+            }
         }
     }
 
@@ -2114,7 +2308,9 @@ impl EventLoop {
                 snap.heard = Some(self.ws_heard.clone());
             }
             snap.link = link;
+            snap.listening = Some(self.listening);
         }
+        self.publish_link_holder().await;
         self.publish_speed_level().await;
         self.publish_phy_mode().await;
     }
@@ -2124,6 +2320,25 @@ impl EventLoop {
         self.publish_speed_level().await;
         self.publish_phy_mode().await;
     }
+
+    /// COP-270: write the station whose session would refuse a dial
+    /// (`dial_blocker`) to the WebSocket snapshot, so the WS task can refuse
+    /// a `connect` with the request's id. Writes only on change, and only
+    /// once a snapshot is attached.
+    #[cfg(feature = "websocket")]
+    async fn publish_link_holder(&mut self) {
+        let holder = self.dial_blocker().map(|call| call.to_string());
+        if holder == self.published_link_holder {
+            return;
+        }
+        if let Some(ref status) = self.ws_status {
+            status.lock().await.link_holder = holder.clone();
+            self.published_link_holder = holder;
+        }
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    async fn publish_link_holder(&mut self) {}
 
     /// COP-83: mark a busy-channel wait in the WebSocket snapshot. Each wait
     /// step also refreshes the heartbeat, because the wait blocks the 500 ms
@@ -2249,6 +2464,8 @@ impl EventLoop {
     #[cfg(feature = "websocket")]
     pub fn set_ws_status(&mut self, status: Arc<Mutex<coppa_host::websocket::WsStatus>>) {
         self.ws_status = Some(status);
+        // COP-270: the new snapshot has not seen a link holder yet.
+        self.published_link_holder = None;
     }
 
     /// COP-121: attach the chat history the WebSocket server answers
@@ -2671,6 +2888,13 @@ impl EventLoop {
         let disconnected = matches!(notice, SessionNotice::Disconnected);
         let session_over = (disconnected || matches!(notice, SessionNotice::PendingCancelled))
             && self.live_session_id().is_none();
+        if disconnected && session_over {
+            // COP-278: the recording starts a new file once the audio heard
+            // so far has been decoded.
+            if let Some(recorder) = self.recording.as_mut() {
+                recorder.request_roll(RollReason::SessionEnd);
+            }
+        }
         if session_over {
             tracing::debug!(
                 tx = ?self.phy_tx,
@@ -2783,6 +3007,9 @@ impl EventLoop {
         #[cfg(feature = "websocket")]
         {
             use coppa_host::websocket::{HeardStation, SessionState, WsServerMessage};
+            // COP-270: every session change passes here (a pending inbound
+            // attempt included), so the dial pre-check sees it at once.
+            self.publish_link_holder().await;
             let msg = match notice {
                 SessionNotice::Connected { remote, .. } => {
                     let call = remote.to_string();
@@ -2867,7 +3094,8 @@ impl EventLoop {
                     if let Ok((samples, mode)) = self.encode_session_frame(&ka_bytes, None).await {
                         // COP-46: `tools/pat-loop` counts these.
                         tracing::info!(session = id, "Sending session KEEPALIVE");
-                        if self.transmit_samples_keyed(&samples).await > 0 {
+                        let frames = self.monitor_tx(&ka_bytes, mode);
+                        if self.transmit_frames_keyed(&samples, frames).await > 0 {
                             self.phy_tx = Some(mode);
                         }
                     }
@@ -2931,6 +3159,49 @@ impl EventLoop {
             };
             self.notify_session(0, notice).await;
         }
+        self.end_idle_session_without_peer().await;
+    }
+
+    /// COP-271 (ADR-015): ends an idle established session (nothing in
+    /// flight, nothing queued, no fade hold, no host DISCONNECT draining it)
+    /// once this station has decoded nothing from the peer for
+    /// `SESSION_FALLBACK_NO_EVIDENCE` and no peer data frame for
+    /// `SESSION_PEER_HOLD_BOUND` (the peer may be in its own fade hold). A
+    /// session with data in flight stays with the COP-68 fade hold. `end_session` keys one best-effort
+    /// DISCONNECT, so a peer that is alive but unheard ends too, and tells
+    /// the host `DISCONNECTED`.
+    async fn end_idle_session_without_peer(&mut self) {
+        let now = clock_now();
+        let Some((id, silent_for)) = self.session_link.as_ref().and_then(|l| {
+            let silent_for = now.saturating_duration_since(l.last_peer_evidence);
+            (l.fallback.is_none()
+                && l.tx.in_flight() == 0
+                && !l.has_backlog()
+                && l.fragment_tx.is_none()
+                && silent_for >= SESSION_FALLBACK_NO_EVIDENCE
+                && l.last_peer_data
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SESSION_PEER_HOLD_BOUND))
+            .then_some((l.session_id, silent_for))
+        }) else {
+            return;
+        };
+        if !self
+            .session_mgr
+            .get(id)
+            .is_some_and(|s| s.state == SessionState::Established)
+            || self
+                .pending_disconnect
+                .as_ref()
+                .is_some_and(|p| p.session_id == id)
+        {
+            return;
+        }
+        tracing::warn!(
+            session_id = id,
+            ?silent_for,
+            "Idle session: nothing heard from the peer for 180 s; disconnecting"
+        );
+        self.end_session(id, 0).await;
     }
 
     /// COP-44: the sessions in `Accepting`, the inbound handshakes a host
@@ -3067,7 +3338,8 @@ impl EventLoop {
             Ok(samples) => {
                 tracing::info!(bytes, level, codewords, "Sending KISS datagram");
                 // PTT release drains this queue again through transmit_samples.
-                Box::pin(self.transmit_samples(&samples)).await;
+                let frames = self.monitor_tx(&pdu, LinkPhyMode::Ofdm { level });
+                Box::pin(self.transmit_frames(&samples, frames)).await;
             }
             Err(error) => tracing::warn!(%error, bytes, "KISS datagram encode failed; dropped"),
         }
@@ -3222,11 +3494,10 @@ impl EventLoop {
             // level, which the encoder must be kept in sync with for every
             // fresh send (not only when actually probing). Guarded against
             // the common case where `level` already matches the engine's
-            // current speed level -- `CoppaCore::set_speed_level` does a full
-            // `reconfigure` (rebuilds the transceiver and streaming receiver)
-            // every time, so calling it unconditionally on every fresh send
-            // is real, avoidable per-frame cost whenever the level hasn't
-            // actually changed.
+            // current speed level -- since COP-287 an in-profile
+            // `CoppaCore::set_speed_level` is free, but a level-derived
+            // engine crossing the HF/VHF boundary still rebuilds, so the
+            // guard stays.
             if self.engine.speed_level() != level {
                 if let Err(e) = self.apply_rate_loop_level(level) {
                     tracing::warn!(error = %e, "Failed to apply speed level for queued TX frame");
@@ -3355,7 +3626,8 @@ impl EventLoop {
             return false;
         }
         let generation = self.tx_generation;
-        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+        let frames = self.monitor_tx_burst(&addresses.0, &addresses.1, addresses.2, level);
+        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         if self.tx_generation == generation {
             self.session_tx_held_by_frequency_gate = true;
             return true;
@@ -3412,7 +3684,10 @@ impl EventLoop {
             Ok(samples) => {
                 let doubled = [samples.as_slice(), samples.as_slice()].concat();
                 let generation = self.tx_generation;
-                if Box::pin(self.transmit_samples_keyed(&doubled)).await > 0 {
+                // COP-275: two ACK copies on the air, two monitor records.
+                let mut frames = self.monitor_tx(&ack, LinkPhyMode::Ofdm { level });
+                frames.extend(self.monitor_tx(&ack, LinkPhyMode::Ofdm { level }));
+                if Box::pin(self.transmit_frames_keyed(&doubled, frames)).await > 0 {
                     self.phy_tx = Some(LinkPhyMode::Ofdm { level });
                 }
                 if self.tx_generation != generation {
@@ -3525,6 +3800,8 @@ impl EventLoop {
         }
         self.tx_frame_count = 0;
         self.note_peer_evidence();
+        // COP-271: the air path reaches here without `handle_mac_pdu`.
+        self.note_peer_data();
     }
 
     async fn drain_session_link(&mut self) {
@@ -3571,8 +3848,8 @@ impl EventLoop {
         // gets today's exact 1-codeword frames) and capped by `[session]
         // max_codewords_per_frame`. COP-110: the compressed frame, not the
         // raw backlog, decides the count. Compression can shrink a chunk
-        // (914 B of zeros become 53 B) or grow it (518 B of random data
-        // become 935 B at level 2), so the chunk is cut against the cap's
+        // (914 B of zeros become 53 B), and an incompressible chunk goes raw
+        // (COP-274), so the chunk is cut against the cap's
         // full budget first, may grow past the raw target while it still
         // fits (up to `SESSION_MAX_CHUNK_BYTES`), and the count is the
         // fewest codewords whose budget holds the encoded frame.
@@ -3691,7 +3968,8 @@ impl EventLoop {
         // cycle `try_drain_tx_queue` documents; one edge needs indirection
         // to give the compiler a finite-sized future.
         let generation = self.tx_generation;
-        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+        let frames = self.monitor_tx(&frame, mode);
+        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         if keyed > 0 {
             self.phy_tx = Some(mode);
             if let Some(link) = self.session_link.as_mut() {
@@ -3912,6 +4190,8 @@ impl EventLoop {
             warned_broken_app_stream: false,
             fallback: None,
             last_peer_evidence: clock_now(),
+            established_at: clock_now(),
+            last_peer_data: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
             tx_outer: None,
@@ -3954,9 +4234,11 @@ impl EventLoop {
     /// established beside the first would rebuild the link and drop the
     /// first session's backlog, in-flight segment and receive position
     /// without disconnecting it. That includes a second slot for the same
-    /// peer (a repeat CONNECT_REQ, or one on another SSID). A session
-    /// draining before a host DISCONNECT (COP-43) counts too: its link is
-    /// still sending, so an inbound CONNECT_REQ gets no answer during it.
+    /// peer (one on another SSID, or a repeat CONNECT_REQ inside the COP-271
+    /// restart guard; after the guard, `restartable_session` lets the peer's
+    /// own repeat end the old session and be answered). A session draining
+    /// before a host DISCONNECT (COP-43) counts too: its link is still
+    /// sending, so an inbound CONNECT_REQ gets no answer during it.
     fn active_session_remote(&self) -> Option<Callsign> {
         self.session_mgr
             .active_sessions()
@@ -3964,6 +4246,51 @@ impl EventLoop {
             .filter_map(|id| self.session_mgr.get(id))
             .find(|s| s.state != SessionState::Idle)
             .map(|s| s.remote.clone())
+    }
+
+    /// COP-270: the remote whose session would make the `ConnectRequest` arm
+    /// refuse a dial. `active_session_remote`, less a session that is going
+    /// away: the one draining before a host DISCONNECT (COP-43), which a dial
+    /// ends before the busy check, and any session already `Disconnecting`,
+    /// which `end_session` and `end_local_disconnect` remove once its
+    /// DISCONNECT frame has keyed, before a queued dial is handled. Erring
+    /// this way lets the WebSocket pre-check pass a dial the daemon then
+    /// refuses (the client gets the id-less `error`), never refuse one the
+    /// daemon would accept.
+    #[cfg(feature = "websocket")]
+    fn dial_blocker(&self) -> Option<Callsign> {
+        let draining = self.pending_disconnect.as_ref().map(|p| p.session_id);
+        self.session_mgr
+            .active_sessions()
+            .into_iter()
+            .filter(|&id| Some(id) != draining)
+            .filter_map(|id| self.session_mgr.get(id))
+            .find(|s| !matches!(s.state, SessionState::Idle | SessionState::Disconnecting))
+            .map(|s| s.remote.clone())
+    }
+
+    /// COP-271 (ADR-015): the session a CONNECT_REQ from the current peer
+    /// could restart, and its link's age. `Some` only when
+    /// `session_id_for_frame` names an `Established` session that no host
+    /// DISCONNECT is draining (COP-43) and the link belongs to that session.
+    fn restartable_session(&self, pdu: &MacPdu) -> Option<(u8, Duration)> {
+        let id = self.session_id_for_frame(pdu)?;
+        if !self
+            .session_mgr
+            .get(id)
+            .is_some_and(|s| s.state == SessionState::Established)
+            || self
+                .pending_disconnect
+                .as_ref()
+                .is_some_and(|p| p.session_id == id)
+        {
+            return None;
+        }
+        let link = self.session_link.as_ref().filter(|l| l.session_id == id)?;
+        Some((
+            id,
+            clock_now().saturating_duration_since(link.established_at),
+        ))
     }
 
     async fn set_local_callsigns(&mut self, calls: Vec<Callsign>) {
@@ -4050,6 +4377,101 @@ impl EventLoop {
     #[cfg(not(feature = "websocket"))]
     async fn publish_phy_mode(&mut self) {}
 
+    /// COP-275: report one decoded MAC frame to the channel monitor.
+    /// `snr_db` is the OFDM frame's S/N; floor frames have none.
+    #[cfg(feature = "websocket")]
+    fn monitor_rx(&self, pdu: &MacPdu, phy: LinkPhyMode, snr_db: Option<f32>) {
+        let Some(ref ws_tx) = self.ws_broadcast else {
+            return;
+        };
+        let frame = monitor::AirFrame::from_pdu(pdu, phy);
+        if let Some(message) = frame.to_ws(
+            coppa_host::websocket::MonitorDirection::Rx,
+            snr_db,
+            crate::ws_log::timestamp_ms(),
+        ) {
+            if let Ok(json) = serde_json::to_string(&message) {
+                let _ = ws_tx.send(json);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_rx(&self, _pdu: &MacPdu, _phy: LinkPhyMode, _snr_db: Option<f32>) {}
+
+    /// COP-275: the channel-monitor record of the MAC frame `bytes`, encoded
+    /// on `phy`, for [`Self::transmit_frames`]. Empty without a WebSocket
+    /// host, so a station nobody monitors builds no record.
+    #[cfg(feature = "websocket")]
+    fn monitor_tx(&self, bytes: &[u8], phy: LinkPhyMode) -> Vec<monitor::AirFrame> {
+        if self.ws_broadcast.is_none() {
+            return Vec::new();
+        }
+        let pdu = match phy {
+            LinkPhyMode::Floor => MacPdu::from_floor_bytes(bytes),
+            _ => MacPdu::from_bytes(bytes),
+        };
+        pdu.map(|pdu| vec![monitor::AirFrame::from_pdu(&pdu, phy)])
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_tx(&self, _bytes: &[u8], _phy: LinkPhyMode) -> Vec<monitor::AirFrame> {
+        Vec::new()
+    }
+
+    /// COP-275: the records of one fade-protection burst from `local` to
+    /// `remote` at `level`, under the rule of [`Self::monitor_tx`].
+    #[cfg(feature = "websocket")]
+    fn monitor_tx_burst(
+        &self,
+        remote: &Callsign,
+        local: &Callsign,
+        ssid: u8,
+        level: u8,
+    ) -> Vec<monitor::AirFrame> {
+        if self.ws_broadcast.is_none() {
+            return Vec::new();
+        }
+        monitor::AirFrame::outer_burst(remote, local, ssid, level)
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_tx_burst(
+        &self,
+        _remote: &Callsign,
+        _local: &Callsign,
+        _ssid: u8,
+        _level: u8,
+    ) -> Vec<monitor::AirFrame> {
+        Vec::new()
+    }
+
+    /// COP-275: report a committed transmission's frames as `tx`: the
+    /// prepended station ID first, then `frames`, all at one timestamp.
+    #[cfg(feature = "websocket")]
+    fn monitor_report_tx(&self, id: Option<MacPdu>, frames: Vec<monitor::AirFrame>) {
+        let Some(ref ws_tx) = self.ws_broadcast else {
+            return;
+        };
+        let timestamp_ms = crate::ws_log::timestamp_ms();
+        let id = id.map(|pdu| monitor::AirFrame::from_pdu(&pdu, LinkPhyMode::Ofdm { level: 1 }));
+        for frame in id.into_iter().chain(frames) {
+            if let Some(message) = frame.to_ws(
+                coppa_host::websocket::MonitorDirection::Tx,
+                None,
+                timestamp_ms,
+            ) {
+                if let Ok(json) = serde_json::to_string(&message) {
+                    let _ = ws_tx.send(json);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "websocket"))]
+    fn monitor_report_tx(&self, _id: Option<MacPdu>, _frames: Vec<monitor::AirFrame>) {}
+
     fn turnaround(&self) -> Duration {
         Duration::from_millis(self.config.radio.turnaround_ms)
     }
@@ -4092,7 +4514,7 @@ impl EventLoop {
     async fn station_id_allowance(&mut self) -> Duration {
         self.encode_id_beacon_frame()
             .await
-            .map_or(Duration::ZERO, |id| {
+            .map_or(Duration::ZERO, |(id, _)| {
                 Duration::from_secs_f64(id.len() as f64 / self.engine.config().sample_rate as f64)
             })
     }
@@ -4183,7 +4605,8 @@ impl EventLoop {
                         .map(|s| s.remote.to_string())
                         .unwrap_or_default();
 
-                    let sent = self.transmit_samples_keyed(&samples).await;
+                    let frames = self.monitor_tx(&dial.request, mode);
+                    let sent = self.transmit_frames_keyed(&samples, frames).await;
                     if sent == 0 {
                         self.pending_dial = Some(dial);
                         return;
@@ -4424,7 +4847,13 @@ impl EventLoop {
                     .await
                 {
                     Ok((samples, _)) => {
-                        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+                        let frames = self.monitor_tx_burst(
+                            &addresses.0,
+                            &addresses.1,
+                            addresses.2,
+                            outer.level,
+                        );
+                        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
                         if keyed > 0 {
                             self.phy_tx = Some(LinkPhyMode::Ofdm { level: outer.level });
                         }
@@ -4496,7 +4925,8 @@ impl EventLoop {
             match encoded {
                 Ok((samples, mode)) => {
                     tracing::debug!(seq, attempt, ?mode, "Retransmitting session frame");
-                    let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+                    let frames = self.monitor_tx(&frame, mode);
+                    let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
                     if keyed > 0 {
                         self.phy_tx = Some(mode);
                     }
@@ -4604,7 +5034,8 @@ impl EventLoop {
         let Ok(samples) = self.encode_session_mode(&frame, LinkPhyMode::Floor).await else {
             return;
         };
-        let keyed = Box::pin(self.transmit_samples_keyed(&samples)).await;
+        let frames = self.monitor_tx(&frame, LinkPhyMode::Floor);
+        let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         let now = clock_now();
         let own_id = Duration::from_secs_f64(
             keyed.saturating_sub(samples.len()) as f64 / self.engine.config().sample_rate as f64,
@@ -4719,6 +5150,7 @@ impl EventLoop {
             let ack = session_ack_frame(link);
             self.floor.received(LinkPhyMode::Floor);
             self.note_validated_fragment();
+            self.note_peer_data();
             self.send_floor_fragment_reply(ack).await;
             return;
         }
@@ -4735,6 +5167,7 @@ impl EventLoop {
                 }
                 self.floor.received(LinkPhyMode::Floor);
                 self.note_validated_fragment();
+                self.note_peer_data();
                 let reply = MacPdu::new(
                     MacFrameType::FloorFragmentAck,
                     pdu.src,
@@ -4747,6 +5180,8 @@ impl EventLoop {
             }
             Receive::Complete(segment) => {
                 self.note_validated_fragment();
+                // COP-271: `handle_session_data` below skips `handle_mac_pdu`.
+                self.note_peer_data();
                 // The ordinary data path owns stream routing, duplicate
                 // suppression, incomplete RS cleanup and the final ACK.
                 self.handle_session_data(MacPdu::new_data(
@@ -4817,7 +5252,8 @@ impl EventLoop {
 
     async fn send_floor_fragment_reply(&mut self, frame: Vec<u8>) {
         if let Ok(samples) = self.encode_session_mode(&frame, LinkPhyMode::Floor).await {
-            if Box::pin(self.transmit_samples_keyed(&samples)).await > 0 {
+            let frames = self.monitor_tx(&frame, LinkPhyMode::Floor);
+            if Box::pin(self.transmit_frames_keyed(&samples, frames)).await > 0 {
                 self.phy_tx = Some(LinkPhyMode::Floor);
             }
         }
@@ -4868,12 +5304,17 @@ impl EventLoop {
         if let Some(session) = self.session_mgr.get_mut(session_id) {
             match session.disconnect(clock_now()) {
                 Ok(disc_pdu) => {
+                    // COP-270: the session no longer holds the link for a
+                    // new dial; say so before the DISCONNECT (and any CW ID)
+                    // keys, which can take seconds.
+                    self.publish_link_holder().await;
                     let pdu_bytes = disc_pdu.to_bytes();
                     // COP-202: keyed in the shared controller's waveform.
                     match self.encode_session_frame(&pdu_bytes, None).await {
-                        Ok((samples, _)) => {
+                        Ok((samples, mode)) => {
                             let samples = self.with_closing_cw_id(samples, session_id);
-                            Box::pin(self.transmit_samples(&samples)).await
+                            let frames = self.monitor_tx(&pdu_bytes, mode);
+                            Box::pin(self.transmit_frames(&samples, frames)).await
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "Failed to encode DISCONNECT")
@@ -5172,14 +5613,20 @@ impl EventLoop {
     async fn end_local_disconnect(&mut self, pending: PendingDisconnect) {
         self.discard_session_tx(pending.session_id).await; // Drops the drained link.
 
+        // COP-270: as in `end_session`, the session no longer holds the link
+        // for a new dial; say so before the DISCONNECT (and any CW ID) keys,
+        // which can wait for a clear channel.
+        self.publish_link_holder().await;
+
         // COP-202: keyed in the shared controller's waveform.
         match self.encode_session_frame(&pending.pdu_bytes, None).await {
             // Boxed: `handle_ptt_change` -> `finish_drained_disconnect` ->
             // `transmit_samples` -> `handle_ptt_change` is the same async
             // call cycle `drain_session_link` documents.
-            Ok((samples, _)) => {
+            Ok((samples, mode)) => {
                 let samples = self.with_closing_cw_id(samples, pending.session_id);
-                Box::pin(self.transmit_samples(&samples)).await
+                let frames = self.monitor_tx(&pending.pdu_bytes, mode);
+                Box::pin(self.transmit_frames(&samples, frames)).await
             }
             Err(e) => tracing::warn!(error = %e, "Failed to encode DISCONNECT"),
         }
@@ -5262,19 +5709,43 @@ impl EventLoop {
         self.shutdown_flag.clone()
     }
 
+    /// The orderly stop shared by `Shutdown` and COP-304's `AudioFailed`:
+    /// release PTT if keyed (COP-31), tell the audio threads to stop, and
+    /// end the loop.
+    async fn stop_running(&mut self) {
+        if self.is_transmitting {
+            tracing::info!("Releasing PTT before shutdown");
+            self.force_release_ptt().await;
+        }
+        // E5: Signal audio threads to stop
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.running = false;
+    }
+
     /// One `event_rx` event (`None`: every sender is gone, which ends the
     /// loop like `Shutdown`).
     async fn dispatch_event(&mut self, event: Option<DaemonEvent>) {
         match event {
             Some(DaemonEvent::Shutdown) | None => {
                 tracing::info!("Shutdown signal received");
-                if self.is_transmitting {
-                    tracing::info!("Releasing PTT before shutdown");
-                    self.force_release_ptt().await;
+                self.stop_running().await;
+            }
+            Some(DaemonEvent::AudioFailed { direction, reason }) => {
+                tracing::error!(
+                    direction = %direction.label(),
+                    error = %reason,
+                    "Audio device lost; stopping coppad so its service manager can restart it"
+                );
+                if self.fatal.is_none() {
+                    self.fatal = Some(
+                        anyhow::anyhow!(reason)
+                            .context(format!("audio {} device lost", direction.label())),
+                    );
                 }
-                // E5: Signal audio threads to stop
-                self.shutdown_flag.store(true, Ordering::Release);
-                self.running = false;
+                self.stop_running().await;
+            }
+            Some(DaemonEvent::RadioLinkLost { reason }) => {
+                self.handle_radio_link_lost(reason).await;
             }
             Some(DaemonEvent::Reload(file)) => {
                 self.apply_reload(*file);
@@ -5303,6 +5774,18 @@ impl EventLoop {
         }
     }
 
+    /// Cancel the keyed interval after a radio link loss, leaving the daemon alive
+    /// so the TCI client can reconnect and release the radio.
+    async fn handle_radio_link_lost(&mut self, reason: String) {
+        if self.is_transmitting {
+            tracing::error!(%reason, "Radio connection lost during a transmission; failing it");
+            self.tx_generation += 1;
+            self.handle_tx_complete(self.tx_generation, false).await;
+        } else {
+            tracing::debug!(%reason, "Radio connection lost while idle");
+        }
+    }
+
     /// Run the event loop until shutdown.
     ///
     /// Polls the event channel and optionally reads audio input samples
@@ -5313,12 +5796,25 @@ impl EventLoop {
     /// Every 500 ms tick also runs the PTT backstop, which forces PTT off if
     /// a keyed interval has outlived `max_tx_duration_s` plus
     /// `PTT_BACKSTOP_GRACE` without the normal release path ending it.
+    ///
+    /// COP-304: an `AudioFailed` event stops the loop the same way as
+    /// `Shutdown` (PTT released first), and `run` then returns its error,
+    /// `audio <direction> device lost: <reason>`.
     pub async fn run(&mut self) -> Result<()> {
         self.running = true;
         tracing::info!(profile = %self.config.engine.profile, "Event loop started");
         self.publish_ws_snapshot().await;
+        if self.listening {
+            tracing::info!("Listening for incoming connections ([host] listen_on_start)");
+            if self.local_callsign.is_none() {
+                tracing::warn!(
+                    "[host] listen_on_start is on but no callsign is set; inbound calls are not \
+                     answered until [engine] callsign or a host's MYCALL sets one"
+                );
+            }
+        }
 
-        let mut audio_poll = tokio::time::interval(tokio::time::Duration::from_millis(20));
+        let audio_wake = self.audio_in.as_ref().map(|ring| ring.notifier());
         // E6: ARQ retransmit check interval (500ms)
         let mut retransmit_poll = tokio::time::interval(tokio::time::Duration::from_millis(500));
         // Session cleanup and keepalive interval (5s)
@@ -5332,10 +5828,18 @@ impl EventLoop {
         // is never starved mid-frame.
         let feeder = {
             let tx_output = self.tx_output.clone();
+            let wake = lock_tx_output(&tx_output).notifier();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(PROGRESS_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if lock_tx_output(&tx_output).pending_len() == 0 {
+                        notified.await;
+                        continue;
+                    }
                     tick.tick().await;
                     lock_tx_output(&tx_output).flush();
                 }
@@ -5351,22 +5855,78 @@ impl EventLoop {
             .clone()
             .map(|senders| spawn_vara_keepalive(senders, self.vara_keepalive_period));
 
+        /// What woke one turn of the loop below.
+        enum Wake {
+            Event(Option<DaemonEvent>),
+            AudioPoll,
+            Retransmit,
+            Beacon,
+            SessionCleanup,
+            PttReleaseRetry,
+        }
+
         while self.running {
+            // COP-270: keep the WebSocket dial pre-check in step with every
+            // session change, within one loop turn.
+            self.publish_link_holder().await;
+            // COP-316: a refused PTT release whose retry is due goes before
+            // anything else this turn could dispatch.
+            self.retry_pending_ptt_release();
             // COP-42: events a busy-channel wait set aside come first.
             if let Some(event) = self.deferred_events.pop_front() {
                 self.dispatch_event(Some(event)).await;
                 continue;
             }
-            tokio::select! {
-                event = self.event_rx.recv() => {
+            let audio_ready = !self.pending_busy_wait_audio.is_empty()
+                || self
+                    .audio_in
+                    .as_ref()
+                    .is_some_and(|ring| ring.available() > 0);
+            // COP-316: the retry wake wins when it and a normal source are
+            // ready together; the normal sources keep their fair (unbiased)
+            // order among themselves. Both selects only pick the wake source
+            // (every branch is cancel-safe), and the handlers run below, so
+            // the retry wake can never cancel a handler mid-flight.
+            let retry_at = self.ptt_release_retry_wake();
+            let wake = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(
+                    retry_at.unwrap_or_else(tokio::time::Instant::now)
+                ), if retry_at.is_some() => Wake::PttReleaseRetry,
+                wake = async {
+                    tokio::select! {
+                        event = self.event_rx.recv() => Wake::Event(event),
+                        _ = async {
+                            if audio_ready {
+                                return;
+                            }
+                            if let Some(wake) = &audio_wake {
+                                wake.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Wake::AudioPoll,
+                        _ = retransmit_poll.tick() => Wake::Retransmit,
+                        _ = beacon_poll.tick() => Wake::Beacon,
+                        _ = session_cleanup.tick() => Wake::SessionCleanup,
+                    }
+                } => wake,
+            };
+            match wake {
+                Wake::PttReleaseRetry => {
+                    self.retry_pending_ptt_release();
+                }
+                Wake::Event(event) => {
                     self.dispatch_event(event).await;
                 }
-                _ = audio_poll.tick() => {
+                Wake::AudioPoll => {
                     self.poll_audio_input().await;
                 }
-                _ = retransmit_poll.tick() => {
-                    // COP-31: first, so a stuck keyed interval is released
-                    // before anything else on this tick can extend it.
+                Wake::Retransmit => {
+                    // COP-316: a due release retry first, then COP-31's
+                    // backstop, so a stuck keyed interval is released before
+                    // anything else on this tick can extend it.
+                    self.retry_pending_ptt_release();
                     self.enforce_ptt_backstop().await;
                     // E6: Check for ARQ retransmits
                     self.check_arq_retransmits().await;
@@ -5383,10 +5943,10 @@ impl EventLoop {
                     // COP-83: heartbeat, limits, link stats, speed level.
                     self.publish_ws_snapshot().await;
                 }
-                _ = beacon_poll.tick() => {
+                Wake::Beacon => {
                     self.maybe_send_beacon().await;
                 }
-                _ = session_cleanup.tick() => {
+                Wake::SessionCleanup => {
                     self.reap_timed_out_sessions().await;
                     self.send_due_keepalives().await;
                 }
@@ -5397,7 +5957,7 @@ impl EventLoop {
         if let Some(keepalive) = keepalive {
             keepalive.abort();
         }
-        Ok(())
+        self.fatal.take().map_or(Ok(()), Err)
     }
 
     /// Drain whatever samples are currently available on the audio input
@@ -5427,6 +5987,15 @@ impl EventLoop {
                     cumulative_dropped = overflow,
                     "Audio input buffer overflow"
                 );
+                // COP-278: neither the receiver nor the recording has these
+                // samples; mark the join after the chunk just read.
+                if let Some(recorder) = self.recording.as_mut() {
+                    let chunk_len = chunk.as_ref().map_or(0, Vec::len) as u64;
+                    recorder.event(RecordEvent::RingOverflow {
+                        at: recorder.position() + chunk_len,
+                        dropped: overflow - self.audio_in_overflow_count,
+                    });
+                }
                 self.audio_in_overflow_count = overflow;
             }
         }
@@ -5494,7 +6063,9 @@ impl EventLoop {
     /// to run full dispatch again.
     async fn observe_busy_gate_from_audio_input(&mut self) {
         if let Some(buf) = self.drain_audio_input_ring() {
-            self.observe_raw_rx(&buf).await;
+            // Parked audio is not decoded yet, so a recording roll must not
+            // fall before it (COP-278).
+            self.observe_raw_rx(&buf, false).await;
             self.pending_busy_wait_audio.extend_from_slice(&buf);
         }
     }
@@ -5633,7 +6204,7 @@ impl EventLoop {
                 self.reply_vara(client_id, reply).await;
                 match command {
                     VaraCommand::Listen(on) => {
-                        self.listening = on;
+                        self.set_listening(on).await;
                         if on {
                             tracing::info!("Listening for incoming connections");
                         } else {
@@ -5840,6 +6411,21 @@ impl EventLoop {
                             });
                         }
                         self.reply_vara(client_id, VaraResponse::Disconnected).await;
+                        // COP-270: a WebSocket dial the WS task had already
+                        // acked (its snapshot was stale) hears the refusal
+                        // here. `push_to` is a no-op for a VARA client id.
+                        #[cfg(feature = "websocket")]
+                        if let Some(push) = &self.ws_push {
+                            push.push_to(
+                                client_id,
+                                &coppa_host::websocket::WsServerMessage::Error {
+                                    message: coppa_host::websocket::link_busy_message(
+                                        active.as_str(),
+                                    ),
+                                    id: None,
+                                },
+                            );
+                        }
                     }
                     return;
                 }
@@ -5870,6 +6456,10 @@ impl EventLoop {
                                         )
                                         .await;
                                     }
+                                    // COP-270: the new dial holds the link
+                                    // before its CONNECT_REQ is keyed,
+                                    // which may wait for a clear channel.
+                                    self.publish_link_holder().await;
                                     let pdu_bytes = req_pdu.to_bytes();
                                     match self.tx_encode_bytes(&pdu_bytes).await {
                                         Ok(samples) => {
@@ -5889,7 +6479,14 @@ impl EventLoop {
                                             } else {
                                                 0
                                             });
-                                            let sent = self.transmit_samples_keyed(&samples).await;
+                                            let frames = self.monitor_tx(
+                                                &pdu_bytes,
+                                                LinkPhyMode::Ofdm {
+                                                    level: self.engine.speed_level(),
+                                                },
+                                            );
+                                            let sent =
+                                                self.transmit_frames_keyed(&samples, frames).await;
                                             if sent > 0 {
                                                 self.phy_tx = Some(LinkPhyMode::Ofdm {
                                                     level: self.engine.speed_level(),
@@ -6178,10 +6775,10 @@ impl EventLoop {
                     .await;
             }
             ArdopCommand::Listen(on) => {
-                self.listening = on;
                 // COP-84: reply first, then the effects it causes.
                 self.reply_ardop(client_id, ArdopResponse::Echo(line.to_string()))
                     .await;
+                self.set_listening(on).await;
                 if on {
                     tracing::info!("Listening for incoming connections");
                 } else {
@@ -6250,10 +6847,11 @@ impl EventLoop {
                         .await;
                     return;
                 }
-                if let Some(samples) = self.encode_id_beacon_frame().await {
+                if let Some((samples, pdu)) = self.encode_id_beacon_frame().await {
                     let id_before = self.last_id_time.replace(clock_now());
                     let generation = self.tx_generation;
-                    self.transmit_samples(&samples).await;
+                    let frames = self.monitor_tx(&pdu.to_bytes(), LinkPhyMode::Ofdm { level: 1 });
+                    self.transmit_frames(&samples, frames).await;
                     if self.tx_generation == generation {
                         // Refused (nothing keyed, `tx_generation` alone): no
                         // ID went out, so an owed ID stays owed.
@@ -6352,7 +6950,10 @@ impl EventLoop {
     }
 
     async fn handle_audio_in(&mut self, samples: &[f32]) {
-        self.observe_raw_rx(samples).await;
+        // COP-278: a recording roll may fall before this chunk only when no
+        // parked audio is still waiting to be decoded.
+        let decoded_before = self.pending_busy_wait_audio.is_empty();
+        self.observe_raw_rx(samples, decoded_before).await;
         #[cfg(feature = "websocket")]
         self.maybe_broadcast_spectrum(samples);
         self.decode_and_dispatch_audio(samples).await;
@@ -6362,8 +6963,14 @@ impl EventLoop {
     /// and `observe_busy_gate_from_audio_input`). Each raw sample passes
     /// through exactly one of them, so everything here sees every sample
     /// exactly once; decode stays split out (Finding 1) and is not part of
-    /// this.
-    async fn observe_raw_rx(&mut self, samples: &[f32]) {
+    /// this. That includes the COP-278 recorder, so a recording holds every
+    /// sample the receiver gets, in order. `decoded_before` is `true` when
+    /// every earlier sample has been through the decoder, which is when the
+    /// recorder may start a new file before this chunk.
+    async fn observe_raw_rx(&mut self, samples: &[f32], decoded_before: bool) {
+        if let Some(recorder) = self.recording.as_mut() {
+            recorder.audio(samples, decoded_before);
+        }
         // Spectral-occupancy busy gate (decision 8): fed every incoming audio
         // block, regardless of whether it ends up containing a decodable frame.
         // Only emits telemetry on an actual BUSY ON/OFF transition.
@@ -6517,9 +7124,12 @@ impl EventLoop {
 
     /// Decode a chunk on the blocking pool while continuing to drain input.
     /// The completed frames dispatch before the next parked chunk is decoded.
-    async fn run_rx_decode_job(&mut self, samples: &[f32]) -> (Vec<StreamFrame>, Vec<Vec<u8>>) {
+    /// Also returns the frames whose header decoded but whose payload failed
+    /// and the receiver's own sample count after this chunk (COP-278), which
+    /// together place every frame on the recording's timeline.
+    async fn run_rx_decode_job(&mut self, samples: &[f32]) -> RxDecodeResult {
         let Some(mut rx) = self.engine.take_receive() else {
-            return (Vec::new(), Vec::new());
+            return RxDecodeResult::default();
         };
         let chunk: Arc<[f32]> = samples.into();
         let stall = self.rx_decode_stall;
@@ -6529,9 +7139,11 @@ impl EventLoop {
             }
             let frames = rx.push_samples(&chunk);
             let floor = rx.push_floor_samples(&chunk);
-            (rx, frames, floor)
+            let failed = rx.take_failed_frames();
+            let samples_pushed = rx.samples_pushed();
+            (rx, frames, floor, failed, samples_pushed)
         });
-        let (rx, frames, floor) = loop {
+        let (rx, frames, floor, failed, samples_pushed) = loop {
             match tokio::time::timeout(RX_DRAIN_TICK, &mut job).await {
                 Ok(Ok(done)) => break done,
                 Ok(Err(err)) => std::panic::resume_unwind(err.into_panic()),
@@ -6539,7 +7151,121 @@ impl EventLoop {
             }
         };
         self.engine.put_receive(rx);
-        (frames, floor)
+        RxDecodeResult {
+            frames,
+            floor,
+            failed,
+            samples_pushed: Some(samples_pushed),
+        }
+    }
+
+    /// COP-278: log a receiver band or CP change once, at the position the
+    /// next decoded chunk starts.
+    fn record_receiver_change(&mut self) {
+        let Some(recorder) = self.recording.as_mut() else {
+            return;
+        };
+        let now = (self.engine.on_vhf_profile(), self.engine.cp_mode());
+        if self.recorded_receiver != Some(now) {
+            self.recorded_receiver = Some(now);
+            recorder.event(RecordEvent::Receiver {
+                at: self.rx_decoded_samples,
+                band: band_name(now.0),
+                cp_mode: cp_mode_name(now.1),
+            });
+        }
+    }
+
+    /// COP-278: log what one decode job found at its place in the recording.
+    /// A frame's `frame_start` counts samples since its receiver was built;
+    /// `samples_pushed - frame_start` is how far before the end of this
+    /// chunk it began, which holds across receiver rebuilds.
+    fn record_decode_results(&mut self, result: &RxDecodeResult) {
+        let Some(recorder) = self.recording.as_mut() else {
+            return;
+        };
+        let decoded = self.rx_decoded_samples;
+        let at = |frame_start: u64| match result.samples_pushed {
+            Some(pushed) => decoded.saturating_sub(pushed.saturating_sub(frame_start)),
+            None => decoded,
+        };
+        for frame in &result.frames {
+            let (payload_len, payload_crc32, decompress_error) = match &frame.payload {
+                Ok(payload) => (payload.len(), Some(RECORDING_CRC.checksum(payload)), false),
+                Err(_) => (0, None, true),
+            };
+            recorder.event(RecordEvent::Frame {
+                at: at(frame.frame_start),
+                level: frame.speed_level,
+                snr_db: frame.snr_db,
+                cfo_hz: frame.cfo_hz,
+                payload_len,
+                payload_crc32,
+                decompress_error,
+            });
+        }
+        for failed in &result.failed {
+            recorder.event(RecordEvent::FrameFailed {
+                at: at(failed.frame_start),
+                level: failed.header.speed_level,
+                seq: failed.header.seq_num,
+                codewords: failed.header.codewords,
+                payload_len: failed.header.payload_len,
+                kind: failed.kind.as_str(),
+                snr_db: failed.snr_db,
+                cfo_hz: failed.cfo_hz,
+            });
+        }
+        for payload in &result.floor {
+            recorder.event(RecordEvent::FloorFrame {
+                at_end: decoded,
+                payload_len: payload.len(),
+                payload_crc32: RECORDING_CRC.checksum(payload),
+            });
+        }
+        // In production `decoded <= recorder.position()`: `observe_raw_rx`
+        // offers every sample to the recorder before it is decoded. Tests
+        // that call `decode_and_dispatch_audio` directly (the
+        // `connected_pair_configured` handshake) skip that tap, so this is
+        // not asserted.
+    }
+
+    /// The recording's control handle (COP-278): integration tests and tools
+    /// wait on it for the writer to catch up. `None` when recording is off.
+    pub fn recording_control(&self) -> Option<RecordingControl> {
+        self.recording.as_ref().map(Recorder::control)
+    }
+
+    /// COP-278: start the recorder when `[recording] enabled = true`. A
+    /// directory that cannot be used fails startup and names the section.
+    fn start_recording(config: &DaemonConfig, engine: &CoppaCore) -> Result<Option<Recorder>> {
+        let section = &config.recording;
+        if !section.enabled {
+            return Ok(None);
+        }
+        let header = RecordingHeader {
+            coppad_version: env!("CARGO_PKG_VERSION").to_string(),
+            git_sha: crate::build_info::GIT_SHA.to_string(),
+            profile: config.engine.profile.clone(),
+            band: band_name(engine.on_vhf_profile()).to_string(),
+            cp_mode: cp_mode_name(engine.cp_mode()).to_string(),
+            sample_rate: engine.config().sample_rate,
+        };
+        // The error already reads `[recording] directory "<dir>": <cause>`.
+        let recorder = Recorder::start(section, header)?;
+        let file = recorder
+            .first_file()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        tracing::info!(
+            directory = %section.directory,
+            file = %file,
+            max_total_mb = section.max_total_mb,
+            max_file_minutes = section.max_file_minutes,
+            "Recording received audio"
+        );
+        Ok(Some(recorder))
     }
 
     /// Encode on the blocking pool while continuing to drain input (COP-258),
@@ -6700,8 +7426,18 @@ impl EventLoop {
         // refreshed unconditionally (COP-38 D2: one link per daemon): worst
         // case a third station's decodable traffic DELAYS teardown -- it can
         // only delay, never corrupt delivery.
+        self.record_receiver_change();
         let header_only_before = self.engine.header_only_decodes();
-        let (frames, floor_payloads) = self.run_rx_decode_job(samples).await;
+        let result = self.run_rx_decode_job(samples).await;
+        self.rx_decoded_samples += samples.len() as u64;
+        // COP-278: logged before dispatch, so they precede any roll a
+        // dispatched frame triggers.
+        self.record_decode_results(&result);
+        let RxDecodeResult {
+            frames,
+            floor: floor_payloads,
+            ..
+        } = result;
         if self.engine.header_only_decodes() > header_only_before {
             self.note_peer_evidence();
         }
@@ -6865,6 +7601,16 @@ impl EventLoop {
 
                     // Try to parse as MAC PDU for session handling
                     if let Ok(mac_pdu) = MacPdu::from_bytes(decoded_bytes) {
+                        // COP-275: every decoded MAC frame, before any
+                        // routing, so frames between other stations,
+                        // ACKs and fade-protection shards are all listed.
+                        self.monitor_rx(
+                            &mac_pdu,
+                            LinkPhyMode::Ofdm {
+                                level: frame.speed_level,
+                            },
+                            Some(snr_db),
+                        );
                         self.phy_rx = Some(LinkPhyMode::Ofdm {
                             level: frame.speed_level,
                         });
@@ -7093,6 +7839,9 @@ impl EventLoop {
             let Ok(pdu) = MacPdu::from_floor_bytes(&payload) else {
                 continue;
             };
+            // COP-275: before the fragment check and the floor gate, which
+            // drop other stations' frames.
+            self.monitor_rx(&pdu, LinkPhyMode::Floor, None);
             if matches!(
                 pdu.frame_type,
                 MacFrameType::FloorFragment | MacFrameType::FloorFragmentAck
@@ -7353,7 +8102,14 @@ impl EventLoop {
     /// `NO_CALLSIGN_TX_REFUSAL` at `ERROR` for each attempt. This covers
     /// every caller, including `TUNE`, which no upstream feature gate sees.
     async fn transmit_samples(&mut self, samples: &[f32]) {
-        self.transmit_samples_keyed(samples).await;
+        self.transmit_frames_keyed(samples, Vec::new()).await;
+    }
+
+    /// [`Self::transmit_samples`] for a transmission that carries coppa MAC
+    /// frames: `frames` are the records of the frames `samples` encodes, in
+    /// air order, for the channel monitor (COP-275).
+    async fn transmit_frames(&mut self, samples: &[f32], frames: Vec<monitor::AirFrame>) {
+        self.transmit_frames_keyed(samples, frames).await;
     }
 
     /// [`Self::transmit_samples`], returning how many samples it keyed:
@@ -7361,7 +8117,22 @@ impl EventLoop {
     /// when it refused (no callsign, ABORT during the busy-channel wait, or
     /// the wideband gate). COP-111: a session sizes the retransmit timeout of
     /// the frame it just sent from this count, so a prepended ID is covered.
+    /// COP-275: every production caller carries MAC frames and calls
+    /// [`Self::transmit_frames_keyed`]; tests key raw samples through this.
+    #[cfg(test)]
     async fn transmit_samples_keyed(&mut self, samples: &[f32]) -> usize {
+        self.transmit_frames_keyed(samples, Vec::new()).await
+    }
+
+    /// [`Self::transmit_samples_keyed`] for a transmission that carries
+    /// coppa MAC frames. COP-275: once the transmission is committed (after
+    /// every refusal), the channel monitor reports a prepended station ID
+    /// and then `frames`, in air order, as `tx`.
+    async fn transmit_frames_keyed(
+        &mut self,
+        samples: &[f32],
+        frames: Vec<monitor::AirFrame>,
+    ) -> usize {
         if self
             .session_link
             .as_ref()
@@ -7464,10 +8235,12 @@ impl EventLoop {
         // needs to identify, so "no activity -> no ID" falls out of this
         // placement for free rather than needing separate bookkeeping.
         let combined;
+        let mut id_frame = None;
         let samples: &[f32] = if self.id_due() {
             match self.encode_id_beacon_frame().await {
-                Some(id_samples) => {
+                Some((id_samples, id_pdu)) => {
                     self.last_id_time = Some(clock_now());
+                    id_frame = Some(id_pdu);
                     let mut buf = id_samples;
                     buf.extend_from_slice(samples);
                     combined = buf;
@@ -7482,29 +8255,50 @@ impl EventLoop {
         // COP-65: the complete waveform about to play, after the gate (a
         // refused transmission returned above and reports nothing).
         self.report_tx_level(samples);
+        // COP-275: same rule for the channel monitor.
+        self.monitor_report_tx(id_frame, frames);
 
         // Assert PTT before transmitting
         self.handle_ptt_change(true).await;
         let keyed_since = *self
             .tx_keyed_since
             .get_or_insert_with(tokio::time::Instant::now);
+        // What is left of `max_tx_duration_s` for the continuous keyed
+        // interval this job joins. A job queued behind an active one gets
+        // only the remainder, so its watchdog fires no later than the active
+        // job's would have. COP-321: the pre-delay below is capped at it too.
+        let deadline =
+            keyed_since + std::time::Duration::from_secs(self.config.radio.max_tx_duration_s);
         let played_now = self.output_feedback.as_ref().map_or(0, |f| f.played());
         let stall_clock = self
             .tx_stall_clock
             .get_or_insert_with(|| Arc::new(StallClock::new(played_now, keyed_since)))
             .clone();
         // Enforce PTT pre-delay before writing audio. COP-258: a draining
-        // wait, not a plain sleep -- the pre-delay is unbounded in config
-        // (`ptt_pre_delay_ms` is reloadable), and a slow rig's lead longer
-        // than the 8,192-sample ring's 170 ms would otherwise overflow the
-        // input ring on every key-up. Same narrow drain helper
-        // `wait_for_rx_turnaround` uses (busy-gate observation only, no
-        // dispatch; the keyed samples' audio keeps its existing path to
-        // normal receive handling).
+        // wait, not a plain sleep -- a slow rig's lead longer than the
+        // 8,192-sample ring's 170 ms would otherwise overflow the input ring
+        // on every key-up. Same narrow drain helper `wait_for_rx_turnaround`
+        // uses (busy-gate observation only, no dispatch; the keyed samples'
+        // audio keeps its existing path to normal receive handling).
+        // COP-321: config validation keeps `ptt_pre_delay_ms +
+        // ptt_tail_delay_ms` below `max_tx_duration_s`, and the wait is also
+        // capped at the keyed interval's deadline, so a frame that joins late,
+        // or a config that bypassed validation, cannot hold PTT past the
+        // limit while this loop keeps `run()`'s backstop tick from running.
+        // After the cap, the playout watchdog cancels the frame.
         let pre_delay_ms = self.config.radio.ptt_pre_delay_ms;
         if pre_delay_ms > 0 {
-            let until =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(pre_delay_ms);
+            let now = tokio::time::Instant::now();
+            let pre_delay = std::time::Duration::from_millis(pre_delay_ms);
+            let remaining = deadline.saturating_duration_since(now);
+            if pre_delay > remaining {
+                tracing::warn!(
+                    pre_delay_ms,
+                    remaining_max_tx_ms = remaining.as_millis() as u64,
+                    "PTT pre-delay exceeds what is left of max TX; capping it"
+                );
+            }
+            let until = now + pre_delay.min(remaining);
             loop {
                 self.observe_busy_gate_from_audio_input().await;
                 let remaining = until.saturating_duration_since(tokio::time::Instant::now());
@@ -7532,12 +8326,8 @@ impl EventLoop {
         let generation = self.tx_generation;
         let target = self.tx_output().submitted();
         let tail = std::time::Duration::from_millis(self.config.radio.ptt_tail_delay_ms);
-        // What is left of `max_tx_duration_s` for the continuous keyed
-        // interval this job joins. A job queued behind an active one gets
-        // only the remainder, so its watchdog fires no later than the active
-        // job's would have.
-        let deadline =
-            keyed_since + std::time::Duration::from_secs(self.config.radio.max_tx_duration_s);
+        // `deadline` (bound right after keying) gives this job only what is
+        // left of the keyed interval's `max_tx_duration_s`.
         let max_tx = deadline.saturating_duration_since(tokio::time::Instant::now());
         // Whenever an output worker is wired, completion comes only from its
         // feedback -- even if its end of the ring is gone, so a failed or
@@ -7688,13 +8478,15 @@ impl EventLoop {
                     return Some(cut);
                 }
                 self.observe_busy_gate_from_audio_input().await;
-                tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                self.sleep_serving_ptt_release_retry(Duration::from_millis(hold_ms))
+                    .await;
                 self.release_overdue_ptt_while_waiting().await;
                 self.mark_clear_channel_wait(true).await;
             }
 
             let holdoff_secs: f32 = rand::rng().random_range(0.5f32..2.0f32);
-            tokio::time::sleep(Duration::from_secs_f32(holdoff_secs)).await;
+            self.sleep_serving_ptt_release_retry(Duration::from_secs_f32(holdoff_secs))
+                .await;
             self.release_overdue_ptt_while_waiting().await;
             self.mark_clear_channel_wait(true).await;
             self.observe_busy_gate_from_audio_input().await; // pick up anything that arrived during the holdoff
@@ -7715,7 +8507,8 @@ impl EventLoop {
     /// `ABORT` is among them while a session is live. With no live session
     /// `ABORT` does nothing, so it does not cut the wait either. COP-85: a
     /// `Shutdown` cuts it whether or not a session is live, and wins over an
-    /// `ABORT` set aside with it.
+    /// `ABORT` set aside with it. COP-304: an `AudioFailed` cuts it like a
+    /// stop request; with the input dead, nothing else would end the wait.
     fn abort_waiting(&mut self) -> Option<WaitCut> {
         while self.deferred_events.len() < EVENT_CHANNEL_CAPACITY {
             match self.event_rx.try_recv() {
@@ -7723,11 +8516,12 @@ impl EventLoop {
                 Err(_) => break,
             }
         }
-        if self
-            .deferred_events
-            .iter()
-            .any(|event| matches!(event, DaemonEvent::Shutdown))
-        {
+        if self.deferred_events.iter().any(|event| {
+            matches!(
+                event,
+                DaemonEvent::Shutdown | DaemonEvent::AudioFailed { .. }
+            )
+        }) {
             return Some(WaitCut::Shutdown);
         }
         let abort = self.live_session_id().is_some()
@@ -7746,10 +8540,35 @@ impl EventLoop {
     /// interval's own `TxComplete`) for as long as the channel reads busy.
     /// Releases without draining the TX queue: draining would recurse into
     /// `transmit_samples`, which called the wait this runs in.
+    ///
+    /// COP-316: also retries a refused PTT release whose deadline has passed
+    /// (`retry_pending_ptt_release`, backend only), since the wait holds the
+    /// loop's own retry wake too.
     async fn release_overdue_ptt_while_waiting(&mut self) {
+        self.retry_pending_ptt_release();
         if let Some(keyed) = self.ptt_backstop_overdue() {
             self.log_ptt_backstop(keyed);
             self.force_release_ptt().await;
+        }
+    }
+
+    /// COP-316: one sleep of `wait_until_channel_clear`, woken early at each
+    /// pending PTT release retry's deadline to serve it
+    /// (`release_overdue_ptt_while_waiting`) and then resumed until its
+    /// original end. The end is fixed once, so retries never stretch it.
+    async fn sleep_serving_ptt_release_retry(&mut self, duration: Duration) {
+        let end = tokio::time::Instant::now() + duration;
+        loop {
+            match self.ptt_release_retry_wake() {
+                Some(retry_at) if retry_at < end => {
+                    tokio::time::sleep_until(retry_at).await;
+                    self.release_overdue_ptt_while_waiting().await;
+                }
+                _ => {
+                    tokio::time::sleep_until(end).await;
+                    return;
+                }
+            }
         }
     }
 
@@ -7852,11 +8671,13 @@ impl EventLoop {
     /// without an ID rather than dropping the real payload it was about to
     /// send). COP-258: async, and the encode runs off the loop so the input
     /// ring keeps draining while an ID is built.
-    async fn encode_id_beacon_frame(&mut self) -> Option<Vec<f32>> {
+    async fn encode_id_beacon_frame(&mut self) -> Option<(Vec<f32>, MacPdu)> {
         let pdu = self.build_beacon_mac_pdu()?;
         let bytes = pdu.to_bytes();
         match self.tx_encode_bytes_at_level(&bytes, 1).await {
-            Ok(samples) => Some(samples),
+            // COP-275: the PDU goes with the samples so the channel monitor
+            // can report the beacon when it keys.
+            Ok(samples) => Some((samples, pdu)),
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to encode station-ID/beacon frame");
                 None
@@ -7887,13 +8708,14 @@ impl EventLoop {
         if self.busy_gate.current() {
             return;
         }
-        if let Some(samples) = self.encode_id_beacon_frame().await {
+        if let Some((samples, pdu)) = self.encode_id_beacon_frame().await {
             self.last_beacon_time = clock_now();
             // A beacon already fully identifies the station; avoid also
             // prepending a redundant separate ID frame to it.
             let id_before = self.last_id_time.replace(clock_now());
             let generation = self.tx_generation;
-            self.transmit_samples(&samples).await;
+            let frames = self.monitor_tx(&pdu.to_bytes(), LinkPhyMode::Ofdm { level: 1 });
+            self.transmit_frames(&samples, frames).await;
             if self.tx_generation == generation {
                 // Refused (the wideband gate keys nothing and leaves
                 // `tx_generation` alone): no ID went out, so an ID still
@@ -8722,6 +9544,18 @@ impl EventLoop {
         }
     }
 
+    /// COP-271 (ADR-015): the peer sent this station data, so it may sit in
+    /// its own fade hold after this; the idle rule waits
+    /// `SESSION_PEER_HOLD_BOUND` after the last call. Every receive path for
+    /// peer data calls it: `Data` and `OuterData` through `handle_mac_pdu`,
+    /// over-the-air `OuterData` in `handle_session_outer_data`, and each
+    /// validated floor fragment in `handle_floor_fragment`.
+    fn note_peer_data(&mut self) {
+        if let Some(link) = self.session_link.as_mut() {
+            link.last_peer_data = Some(clock_now());
+        }
+    }
+
     async fn handle_mac_pdu(&mut self, pdu: MacPdu) {
         // COP-68: every fully decoded MAC PDU from the session's peer is
         // evidence the link is alive -- ACK, KEEPALIVE, Data and
@@ -8734,6 +9568,9 @@ impl EventLoop {
             .is_some_and(|l| pdu.src == l.remote)
         {
             self.note_peer_evidence();
+            if matches!(pdu.frame_type, MacFrameType::Data | MacFrameType::OuterData) {
+                self.note_peer_data();
+            }
         }
         match pdu.frame_type {
             MacFrameType::ConnectReq => self.handle_incoming_connect(pdu).await,
@@ -8906,14 +9743,46 @@ impl EventLoop {
         };
 
         // COP-38: one session at a time (`active_session_remote`). While a
-        // session exists, a CONNECT_REQ, the current peer's included, gets
-        // no answer, so the caller's handshake times out.
+        // session exists, a CONNECT_REQ gets no answer, so the caller's
+        // handshake times out. COP-271 (ADR-015): the current peer's own
+        // request on the same SSID is refused inside the restart guard (a
+        // late copy of the request that opened the session) and, after it,
+        // means that station restarted: the old session ends and the request
+        // is answered as a new call.
         if let Some(active) = self.active_session_remote() {
+            let Some((id, age)) = self.restartable_session(&pdu) else {
+                tracing::info!(
+                    remote = %pdu.src, active = %active,
+                    "CONNECT_REQ refused: another session is active"
+                );
+                return;
+            };
+            if age < SESSION_RESTART_GUARD {
+                tracing::info!(
+                    remote = %pdu.src, session_id = id, ?age,
+                    "CONNECT_REQ from the session's peer inside the restart guard; ignoring it as a late copy"
+                );
+                return;
+            }
+            if LinkCapabilities::from_bytes(&pdu.payload).is_err() {
+                tracing::debug!(remote = %pdu.src, "Unreadable restart CONNECT_REQ; ignoring");
+                return;
+            }
             tracing::info!(
-                remote = %pdu.src, active = %active,
-                "CONNECT_REQ refused: another session is active"
+                remote = %pdu.src, session_id = id, ?age,
+                "CONNECT_REQ from the session's peer after the restart guard; ending the old session and answering"
             );
-            return;
+            // Two traps. No DISCONNECT frame goes out: the restarted peer's
+            // `handle_incoming_disconnect` would remove whatever session
+            // matches, its new dial included. And `notify_session` resets the
+            // floor and clears `phy_rx` once no session is live, so the
+            // waveform this request arrived on is saved and restored for the
+            // CONNECT_ACK below.
+            let rx_mode = self.phy_rx;
+            self.session_mgr.remove(id);
+            self.discard_session_tx(id).await;
+            self.notify_session(0, SessionNotice::Disconnected).await;
+            self.phy_rx = rx_mode;
         }
 
         let remote = pdu.src.clone();
@@ -8956,7 +9825,8 @@ impl EventLoop {
                             let ack_bytes = ack_pdu.to_bytes();
                             match self.encode_session_frame(&ack_bytes, rx_mode).await {
                                 Ok((samples, mode)) => {
-                                    if self.transmit_samples_keyed(&samples).await > 0 {
+                                    let frames = self.monitor_tx(&ack_bytes, mode);
+                                    if self.transmit_frames_keyed(&samples, frames).await > 0 {
                                         self.phy_tx = Some(mode);
                                     }
                                 }
@@ -9017,7 +9887,8 @@ impl EventLoop {
                     let cfm_bytes = cfm_pdu.to_bytes();
                     match self.encode_session_frame(&cfm_bytes, rx_mode).await {
                         Ok((samples, mode)) => {
-                            if self.transmit_samples_keyed(&samples).await > 0 {
+                            let frames = self.monitor_tx(&cfm_bytes, mode);
+                            if self.transmit_frames_keyed(&samples, frames).await > 0 {
                                 self.phy_tx = Some(mode);
                             }
                         }
@@ -9204,7 +10075,8 @@ impl EventLoop {
         };
         match encoded {
             Ok((samples, mode)) => {
-                if Box::pin(self.transmit_samples_keyed(&samples)).await > 0 {
+                let frames = self.monitor_tx(&ack, mode);
+                if Box::pin(self.transmit_frames_keyed(&samples, frames)).await > 0 {
                     self.phy_tx = Some(mode);
                 }
             }
@@ -9456,10 +10328,12 @@ impl EventLoop {
         }
     }
 
+    /// A keepalive is peer evidence (`handle_mac_pdu` stamped it before
+    /// dispatch) but does not reset this station's own keepalive timer, so
+    /// both ends of an idle session key one and each hears the other inside
+    /// `SESSION_FALLBACK_NO_EVIDENCE` (COP-271, ADR-015).
     fn handle_keepalive_rx(&mut self, pdu: MacPdu) {
-        let session_id = self.session_id_for_frame(&pdu);
-        if let Some(session) = session_id.and_then(|id| self.session_mgr.get_mut(id)) {
-            session.touch(clock_now());
+        if self.session_id_for_frame(&pdu).is_some() {
             self.note_validated_rx();
         }
     }
@@ -9488,28 +10362,42 @@ impl EventLoop {
     /// leaves the guardian armed. A new direct `self.ptt.set_ptt` call must
     /// report too, as the exit-only `release_ptt_for_forced_exit` (COP-85)
     /// does.
+    ///
+    /// COP-316: a release goes through `release_ptt_backend`, which keeps a
+    /// refused release pending so the running loop retries it every
+    /// `PTT_RELEASE_RETRY` (`retry_pending_ptt_release`). The software side
+    /// (`PTT OFF`, keyed-interval bookkeeping) still ends here, at the first
+    /// attempt.
     async fn set_ptt(&mut self, tx: bool) {
         let state = if tx { PttState::Tx } else { PttState::Rx };
+        // COP-278: transmit spans are marked in the recording, not muted.
+        if tx != self.is_transmitting {
+            if let Some(recorder) = self.recording.as_mut() {
+                let at = recorder.position();
+                recorder.event(if tx {
+                    RecordEvent::TxOn { at }
+                } else {
+                    RecordEvent::TxOff { at }
+                });
+            }
+        }
         if tx {
             if let Some(guardian) = self.ptt_guardian.as_mut() {
                 guardian.report(true);
             }
-        }
-        match self.ptt.set_ptt(state) {
-            Ok(()) => {
-                if !tx {
-                    if let Some(guardian) = self.ptt_guardian.as_mut() {
-                        guardian.report(false);
-                    }
-                }
+            if let Err(e) = self.ptt.set_ptt(state) {
+                tracing::warn!(error = %e, "PTT control error");
             }
-            Err(e) => tracing::warn!(error = %e, "PTT control error"),
+        } else {
+            self.release_ptt_backend();
         }
         tracing::info!(state = if tx { "TX" } else { "RX" }, "PTT state change");
         // COP-83: the level the frame being keyed was encoded at.
         self.publish_speed_level().await;
-        // Telemetry: VaraResponse::Ptt at the same moment physical PTT changes
-        // (decision 8), not a separately-timed emission.
+        // Telemetry: VaraResponse::Ptt right after the first attempt to change
+        // physical PTT (decision 8), not a separately-timed emission. COP-316:
+        // `PTT OFF` does not confirm the backend accepted the release; a
+        // refused one is retried without another `PTT OFF`.
         self.emit_vara(VaraResponse::Ptt(tx)).await;
         #[cfg(feature = "ardop")]
         self.emit_ardop(ArdopResponse::Ptt(tx)).await;
@@ -9527,6 +10415,59 @@ impl EventLoop {
             // played or been discarded (only the newest generation unkeys).
             self.tx_on_air_bytes = 0;
             self.report_buffer().await;
+        }
+    }
+
+    /// COP-316: drive the PTT backend to RX, the one release path shared by
+    /// `set_ptt(false)` and the running loop's retries. On success, tell the
+    /// guardian `R` and end any pending retry (logging the recovery at INFO
+    /// when one was pending). On failure, schedule the next attempt
+    /// `PTT_RELEASE_RETRY` after this one returned: the first failure of a
+    /// pending episode logs at ERROR, later ones at DEBUG.
+    fn release_ptt_backend(&mut self) {
+        match self.ptt.set_ptt(PttState::Rx) {
+            Ok(()) => {
+                if let Some(guardian) = self.ptt_guardian.as_mut() {
+                    guardian.report(false);
+                }
+                if self.ptt_release_retry_at.take().is_some() {
+                    tracing::info!("PTT release succeeded");
+                }
+            }
+            Err(e) => {
+                if self.ptt_release_retry_at.is_some() {
+                    tracing::debug!(error = %e, "PTT release retry failed");
+                } else {
+                    tracing::error!(
+                        error = %e,
+                        "PTT release failed. Transmitter may still be keyed"
+                    );
+                }
+                self.ptt_release_retry_at = Some(tokio::time::Instant::now() + PTT_RELEASE_RETRY);
+            }
+        }
+    }
+
+    /// COP-316: when the running loop should next wake to retry a refused
+    /// PTT release; `None` with nothing pending, or while a transmission is
+    /// keyed (its own release resolves or reschedules the pending one).
+    fn ptt_release_retry_wake(&self) -> Option<tokio::time::Instant> {
+        if self.is_transmitting {
+            return None;
+        }
+        self.ptt_release_retry_at
+    }
+
+    /// COP-316: retry a refused PTT release once its deadline has passed. The
+    /// one due check every wake path uses (`run`'s retry wake and 500 ms tick,
+    /// and `release_overdue_ptt_while_waiting`). Touches only the backend and
+    /// the guardian: no host telemetry, generation, audio or queue drain.
+    fn retry_pending_ptt_release(&mut self) {
+        if self
+            .ptt_release_retry_wake()
+            .is_some_and(|at| at <= tokio::time::Instant::now())
+        {
+            self.release_ptt_backend();
         }
     }
 
@@ -9714,6 +10655,15 @@ mod tests {
     /// COP-121: dashboard chat over a session (fixtures and tests).
     #[cfg(feature = "websocket")]
     mod chat;
+    #[cfg(feature = "websocket")]
+    mod listen;
+
+    /// COP-275: the channel monitor (fixtures and tests).
+    #[cfg(feature = "websocket")]
+    mod monitor;
+
+    /// COP-273: a library `Link` against this event loop (fast tier).
+    mod link_interop;
 
     #[cfg(feature = "websocket")]
     type WsClient = tokio_tungstenite::WebSocketStream<
@@ -10469,14 +11419,14 @@ mod tests {
     fn test_create_ptt_explicit_none_succeeds() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "none".to_string();
-        assert!(EventLoop::create_ptt(&config).is_ok());
+        assert!(EventLoop::create_ptt(&config, None).is_ok());
     }
 
     #[test]
     fn test_create_ptt_unknown_method_is_hard_error() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "carrier-pigeon".to_string();
-        let err = EventLoop::create_ptt(&config)
+        let err = EventLoop::create_ptt(&config, None)
             .err()
             .expect("unrecognized PTT method must be a hard error, not a silent NullPtt");
         assert!(err.to_string().contains("carrier-pigeon"));
@@ -10487,7 +11437,7 @@ mod tests {
     fn test_create_ptt_gpio_open_failure_names_the_os_error() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "gpio:999999".to_string();
-        let err = EventLoop::create_ptt(&config)
+        let err = EventLoop::create_ptt(&config, None)
             .err()
             .expect("an unexportable GPIO pin must be a startup error");
         let msg = err.to_string();
@@ -10551,7 +11501,7 @@ mod tests {
         let missing = HidrawStandIn::missing("no-such-hidraw");
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = missing.method();
-        let err = EventLoop::create_ptt(&config)
+        let err = EventLoop::create_ptt(&config, None)
             .err()
             .expect("a missing hidraw node must be a startup error");
         let msg = err.to_string();
@@ -10572,7 +11522,7 @@ mod tests {
         let stand_in = HidrawStandIn::new("keys");
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = stand_in.method();
-        let mut ptt = EventLoop::create_ptt(&config).unwrap();
+        let mut ptt = EventLoop::create_ptt(&config, None).unwrap();
         ptt.set_ptt(PttState::Tx).unwrap();
         assert_eq!(stand_in.read(), [0, 0, 4, 4, 0]);
         ptt.set_ptt(PttState::Rx).unwrap();
@@ -10615,7 +11565,7 @@ mod tests {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "none".to_string();
         config.radio.ptt_invert = true;
-        assert!(EventLoop::create_ptt(&config).is_ok());
+        assert!(EventLoop::create_ptt(&config, None).is_ok());
     }
 
     /// COP-144 option A: inverted serial PTT is refused before the port is
@@ -10625,7 +11575,7 @@ mod tests {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "serial:/dev/ttyUSB0:rts".to_string();
         config.radio.ptt_invert = true;
-        let Err(error) = EventLoop::create_ptt(&config) else {
+        let Err(error) = EventLoop::create_ptt(&config, None) else {
             panic!("inverted serial PTT must be a startup error");
         };
         let message = format!("{error:#}");
@@ -10648,7 +11598,7 @@ mod tests {
     fn create_ptt_chardev_with_no_such_chip_fails_naming_it() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "gpio:coppa-test-no-such-chip:3".to_string();
-        let msg = EventLoop::create_ptt(&config)
+        let msg = EventLoop::create_ptt(&config, None)
             .err()
             .expect("a missing GPIO chip must be a startup error")
             .to_string();
@@ -10684,7 +11634,7 @@ mod tests {
         // "serial:..." config must still fail loudly, not fall back silently.
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "serial:/dev/ttyUSB0:dtr".to_string();
-        let result = EventLoop::create_ptt(&config);
+        let result = EventLoop::create_ptt(&config, None);
         #[cfg(not(feature = "serial-ptt"))]
         assert!(
             result.is_err(),
@@ -12417,14 +13367,15 @@ mod tests {
         config.radio.ptt_pre_delay_ms = 0;
         config.radio.ptt_tail_delay_ms = 0;
         config.radio.turnaround_ms = turnaround_ms;
+        // COP-270: both stations listen through the config key, so a test
+        // that wants a station that does not answer sets it back to false.
+        config.host.listen_on_start = true;
         let mut a_config = config.clone();
         configure_a(&mut a_config);
         let mut a = EventLoop::new(a_config).unwrap();
         config.engine.callsign = "W1AW".into();
         configure_b(&mut config);
         let mut b = EventLoop::new(config).unwrap();
-        a.listening = true;
-        b.listening = true;
         let (a_producer, a_consumer) = coppa_audio::audio_ring(4_000_000);
         let (b_producer, b_consumer) = coppa_audio::audio_ring(4_000_000);
         a.set_audio_out(a_producer);
@@ -17094,7 +18045,8 @@ mod tests {
             .event_loop
             .encode_id_beacon_frame()
             .await
-            .expect("a configured callsign builds an ID frame");
+            .expect("a configured callsign builds an ID frame")
+            .0;
         let payload = rig.event_loop.engine.encode_bytes(b"payload").unwrap();
         rig.event_loop.transmit_samples(&payload).await;
         let mut expected = id_frame;
@@ -21161,10 +22113,13 @@ mod tests {
 
         /// COP-38: one session at a time. A CONNECT_REQ while a session is
         /// established (from another station, from the same peer on another
-        /// SSID, or a repeat from the peer itself) gets no session, so its
-        /// CFM cannot rebuild the established session's link (backlog,
-        /// in-flight segment, seq); a host dial is refused with
-        /// `DISCONNECTED`.
+        /// SSID, or a repeat from the peer itself inside the COP-271 restart
+        /// guard; after the guard the peer's own repeat is answered, see
+        /// `cop271_session_liveness`) gets no session, so its CFM cannot
+        /// rebuild the established session's link (backlog, in-flight
+        /// segment, seq); a host dial is refused with `DISCONNECTED`. This
+        /// test's link is brand new, so the peer's repeat lands inside the
+        /// guard.
         #[tokio::test]
         async fn a_second_session_is_refused_while_one_is_active() {
             let mut station = EventLoop::new(session_config()).unwrap();
@@ -21381,6 +22336,8 @@ mod tests {
                 warned_broken_app_stream: false,
                 fallback: None,
                 last_peer_evidence: Instant::now(),
+                established_at: Instant::now(),
+                last_peer_data: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
                 tx_outer: None,
@@ -22475,13 +23432,13 @@ mod tests {
             assert_eq!(transport.payload, data[..SESSION_MAX_CHUNK_BYTES]);
         }
 
-        /// COP-110: an incompressible write that grows past one codeword
-        /// once compressed goes out whole in the fewest codewords that hold
-        /// it, instead of a 1-codeword frame and a second frame for the rest.
+        /// COP-110: an incompressible write larger than one codeword goes
+        /// out whole in the fewest codewords that hold it, instead of a
+        /// 1-codeword frame and a second frame for the rest.
         #[tokio::test]
         async fn drain_session_link_sends_a_small_incompressible_write_in_one_frame() {
             let (mut event_loop, mut consumer) = cop69_station();
-            let data = cop69_incompressible(100);
+            let data = cop69_incompressible(200);
             let encoded = cop69_framed_len(&event_loop, &data);
             assert!(
                 encoded > max_payload_for_level(8).unwrap(),
@@ -22520,6 +23477,114 @@ mod tests {
             assert!(
                 link.backlog.is_empty(),
                 "the remainder goes out in one frame"
+            );
+        }
+
+        /// COP-274: a frozen 2,099-byte English passage; tests use 2,000 bytes.
+        const COP274_ENGLISH: &[u8] = include_bytes!("../tests/fixtures/cop274_english.txt");
+
+        /// What every sender before COP-274 emitted: always the envelope.
+        fn cop274_envelope(data: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFE];
+            out.extend(coppa_protocol::compression::lz4_compress(
+                &coppa_protocol::compression::HuffmanCodec::new().encode(data),
+            ));
+            out
+        }
+
+        /// COP-274 test rig: `a` writes `data` to an established HF_STANDARD
+        /// OFDM session (level 2, multi_frame_ack), one stop-and-wait frame
+        /// at a time. Returns each data frame's on-air payload (before any
+        /// decompression) and the bytes `b`'s host received.
+        async fn cop274_transfer(data: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
+            let (mut a, mut b, mut a_consumer, mut b_consumer) = connected_ofdm_pair(0).await;
+            assert!(
+                a.engine.config().compression_enabled,
+                "HF_STANDARD compresses"
+            );
+            let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+            b.set_response_tx(data_tx);
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: data.to_vec(),
+            })
+            .await;
+            let (mut frames, mut delivered) = (Vec::new(), Vec::new());
+            while delivered.len() < data.len() {
+                assert!(frames.len() < 64, "transfer did not finish");
+                let audio = take_leg(&mut a_consumer, "a data frame");
+                frames.push(cop69_decode(&audio).1);
+                unstick_decoder(&mut b);
+                b.decode_and_dispatch_audio(&audio).await;
+                for chunk in drain_data_out(&mut data_rx) {
+                    delivered.extend(chunk);
+                }
+                let ack = take_leg(&mut b_consumer, "b's ACK");
+                unstick_decoder(&mut a);
+                a.decode_and_dispatch_audio(&ack).await;
+                a.handle_ptt_change(false).await;
+                b.handle_ptt_change(false).await;
+            }
+            (frames, delivered)
+        }
+
+        /// COP-274 AC2: incompressible session data goes out raw and arrives
+        /// whole.
+        #[tokio::test]
+        async fn cop274_incompressible_session_write_goes_out_raw() {
+            let data = cop69_incompressible(4096);
+            assert_ne!(data[0], 0xFE);
+            let (frames, delivered) = cop274_transfer(&data).await;
+            let mut offset = 0;
+            for (i, on_air) in frames.iter().enumerate() {
+                assert_ne!(on_air[0], 0xFE, "frame {i}: no compression marker");
+                let mac = MacPdu::from_bytes(on_air).expect("a raw MAC frame");
+                let transport = TransportPdu::from_bytes(&mac.payload).expect("a transport PDU");
+                if i == 0 {
+                    // AC7: the session chunker fills 8 level-2 codewords (936 B).
+                    assert_eq!(transport.payload.len(), 915);
+                }
+                assert_eq!(
+                    transport.payload,
+                    data[offset..offset + transport.payload.len()]
+                );
+                offset += transport.payload.len();
+            }
+            assert_eq!(offset, data.len());
+            assert_eq!(delivered, data);
+        }
+
+        /// COP-274 AC3: English text costs no more on the wire than before.
+        /// Before figures: the same rig on 6c317cb (always-envelope rule).
+        #[tokio::test]
+        async fn cop274_english_text_costs_no_more_on_the_wire() {
+            let text = &COP274_ENGLISH[..2000];
+            let mut wires = Vec::new();
+            for (sample, before) in [(text.to_vec(), 2_307), (text.to_ascii_uppercase(), 1_213)] {
+                let (frames, delivered) = cop274_transfer(&sample).await;
+                for on_air in &frames {
+                    let mac = if on_air[0] == 0xFE {
+                        coppa_protocol::compression::HuffmanCodec::new().decode(
+                            &coppa_protocol::compression::lz4_decompress(&on_air[1..]).unwrap(),
+                        )
+                    } else {
+                        on_air.clone()
+                    };
+                    assert!(on_air.len() <= cop274_envelope(&mac).len());
+                }
+                let wire: usize = frames.iter().map(Vec::len).sum();
+                assert!(
+                    wire <= before,
+                    "{wire} on-air bytes, {before} before COP-274"
+                );
+                assert_eq!(delivered, sample);
+                wires.push(wire);
+            }
+            // Upper-cased text still shrinks below its own size, headers included.
+            assert!(
+                wires[1] < 2000,
+                "upper-cased text: {} on-air bytes",
+                wires[1]
             );
         }
 
@@ -23245,6 +24310,89 @@ mod tests {
                 1,
                 "{lines:?}"
             );
+        }
+
+        /// COP-270 (AC10): a session draining before a host DISCONNECT
+        /// (COP-43) does not hold the link for a new dial, because the
+        /// `ConnectRequest` arm ends the drain first. The WebSocket pre-check
+        /// must agree, or it would refuse a dashboard Call the daemon accepts.
+        #[cfg(feature = "websocket")]
+        #[tokio::test]
+        async fn cop270_a_draining_session_does_not_block_a_dashboard_dial() {
+            let (mut station, _consumer, _reader, _writer, _id) = draining_station().await;
+            let status = Arc::new(Mutex::new(coppa_host::websocket::WsStatus::default()));
+            station.set_ws_status(status.clone());
+            station.publish_link_holder().await;
+            assert!(
+                status.lock().await.link_holder.is_some(),
+                "an established session holds the link"
+            );
+
+            station
+                .handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+                .await;
+            assert!(station.pending_disconnect.is_some());
+            assert!(station.active_session_remote().is_some());
+            assert!(station.dial_blocker().is_none());
+            station.publish_link_holder().await;
+            assert_eq!(status.lock().await.link_holder, None);
+            assert_eq!(status.lock().await.check_connect(), Ok(()));
+
+            // The drain ending (`end_local_disconnect` takes the record and
+            // then keys the DISCONNECT frame) does not bring the holder back.
+            station.pending_disconnect = None;
+            assert!(station.active_session_remote().is_some());
+            assert!(station.dial_blocker().is_none());
+        }
+
+        /// COP-270 (PR #351 review): a host DISCONNECT of a session with
+        /// nothing queued goes straight to `end_local_disconnect`, whose
+        /// DISCONNECT frame can wait for a clear channel. The published link
+        /// holder is cleared before that wait, so the WebSocket pre-check
+        /// does not refuse a dashboard Call the daemon would accept once the
+        /// frame keys.
+        #[cfg(feature = "websocket")]
+        #[tokio::test]
+        async fn cop270_a_local_disconnect_waiting_for_a_clear_channel_frees_the_link() {
+            let mut config = session_config();
+            config.audio.sample_rate = 48_000;
+            config.station_id.busy_hold_ms = 10;
+            let mut station = EventLoop::new(config).unwrap();
+            let (producer, _consumer) = coppa_audio::audio_ring(4_000_000);
+            station.set_audio_out(producer);
+            let (_audio_in_tx, audio_in_rx) = coppa_audio::audio_ring(32_768);
+            station.set_audio_in(audio_in_rx);
+            let (_reader, _writer) = connect_mock_vara_client_ephemeral(&mut station).await;
+            seed_established(&mut station);
+            let status = Arc::new(Mutex::new(coppa_host::websocket::WsStatus::default()));
+            station.set_ws_status(status.clone());
+            station.publish_link_holder().await;
+            assert!(
+                status.lock().await.link_holder.is_some(),
+                "an established session holds the link"
+            );
+
+            let mut counter = 1u32;
+            for _ in 0..10 {
+                station.busy_gate.observe(&cop172_noise(0.01, &mut counter));
+            }
+            for _ in 0..busy_burst_blocks(&station.busy_gate) {
+                station.busy_gate.observe(&cop172_noise(0.5, &mut counter));
+            }
+            assert!(station.busy_gate.current());
+
+            let disconnect =
+                station.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 });
+            tokio::pin!(disconnect);
+            tokio::select! {
+                biased;
+                _ = &mut disconnect => panic!("the DISCONNECT frame must wait while the channel is busy"),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            let snapshot = status.lock().await.clone();
+            assert_eq!(snapshot.waiting_for_clear_channel, Some(true));
+            assert_eq!(snapshot.link_holder, None);
+            assert_eq!(snapshot.check_connect(), Ok(()));
         }
 
         /// COP-43 (PR #158 review): the draining peer's own CONNECT_REQ
@@ -23978,6 +25126,76 @@ mod tests {
             }
             assert!(!event_loop.running, "the deferred Shutdown stops the loop");
             assert!(event_loop.shutdown_flag.load(Ordering::Acquire));
+        }
+
+        /// COP-304 AC9: an audio loss sent while a frame waits for a clear
+        /// channel cuts the wait like a stop request (with the input dead,
+        /// nothing else would end it). The frame never keys, and
+        /// dispatching the set-aside event stops the loop with its error.
+        #[tokio::test(start_paused = true)]
+        async fn audio_loss_cuts_a_busy_channel_wait_and_the_waiting_frame_never_keys() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let mut config = config_with_callsign();
+            config.station_id.busy_hold_ms = 10;
+            let mut event_loop = EventLoop::new(config).unwrap();
+            mark_identified(&mut event_loop);
+            let (audio_out_tx, audio_out_rx) = coppa_audio::audio_ring(1_000_000);
+            event_loop.set_audio_out(audio_out_tx);
+            let (_audio_in_tx, audio_in_rx) = coppa_audio::audio_ring(1_000_000);
+            event_loop.set_audio_in(audio_in_rx);
+            let mut counter = 13u32;
+            for _ in 0..10 {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.01, &mut counter));
+            }
+            for _ in 0..busy_burst_blocks(&event_loop.busy_gate) {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.5, &mut counter));
+            }
+            assert!(event_loop.busy_gate.current());
+            assert!(event_loop.live_session_id().is_none());
+
+            event_loop
+                .event_tx
+                .send(DaemonEvent::AudioFailed {
+                    direction: coppa_audio::Direction::Input,
+                    reason: "input stream failed: device gone".into(),
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                event_loop.transmit_samples(&[0.25f32; 500]),
+            )
+            .await
+            .expect("an audio loss must cut the busy-channel wait");
+            assert_eq!(
+                audio_out_rx.available(),
+                0,
+                "the waiting frame must not key"
+            );
+            assert!(!event_loop.is_transmitting);
+            let contents = logs.contents();
+            assert!(
+                contents
+                    .contains("Shutdown during the busy-channel wait: dropping the waiting frame"),
+                "{contents}"
+            );
+
+            assert!(!event_loop.shutdown_flag.load(Ordering::Acquire));
+            event_loop.running = true;
+            while let Some(event) = event_loop.deferred_events.pop_front() {
+                event_loop.dispatch_event(Some(event)).await;
+            }
+            assert!(
+                !event_loop.running,
+                "the deferred AudioFailed stops the loop"
+            );
+            assert!(event_loop.shutdown_flag.load(Ordering::Acquire));
+            assert!(event_loop.fatal.is_some());
         }
 
         /// COP-42: with no live session `ABORT` does nothing, so it does not
@@ -26588,6 +27806,8 @@ mod tests {
         struct RecordingRig {
             addr: String,
             commands: Arc<std::sync::Mutex<Vec<String>>>,
+            /// COP-316: each answer, in the same order as `commands`.
+            replies: Arc<std::sync::Mutex<Vec<String>>>,
             ptt: Arc<std::sync::Mutex<String>>,
         }
 
@@ -26602,15 +27822,40 @@ mod tests {
         }
 
         fn recording_rigctld(initial_ptt: &str, freq: &str, refuse_ptt: bool) -> RecordingRig {
+            rigctld_refusing_releases(initial_ptt, freq, refuse_ptt, 0)
+        }
+
+        /// `recording_rigctld`, but the first `refusals` `T 0` commands that
+        /// arrive while the rig is keyed are answered `RPRT -5` and leave it
+        /// keyed (COP-316). A release while unkeyed (startup) is accepted.
+        fn rigctld_refusing_releases(
+            initial_ptt: &str,
+            freq: &str,
+            refuse_ptt: bool,
+            refusals: usize,
+        ) -> RecordingRig {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let replies = Arc::new(std::sync::Mutex::new(Vec::new()));
             let ptt = Arc::new(std::sync::Mutex::new(initial_ptt.to_string()));
-            let (log, state, freq) = (Arc::clone(&commands), Arc::clone(&ptt), freq.to_string());
+            let refusals = Arc::new(std::sync::Mutex::new(refusals));
+            let (log, answers, state, freq) = (
+                Arc::clone(&commands),
+                Arc::clone(&replies),
+                Arc::clone(&ptt),
+                freq.to_string(),
+            );
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { return };
-                    let (log, state, freq) = (Arc::clone(&log), Arc::clone(&state), freq.clone());
+                    let (log, answers, state, freq, refusals) = (
+                        Arc::clone(&log),
+                        Arc::clone(&answers),
+                        Arc::clone(&state),
+                        freq.clone(),
+                        Arc::clone(&refusals),
+                    );
                     std::thread::spawn(move || {
                         let mut writer = stream.try_clone().unwrap();
                         for line in BufReader::new(stream).lines() {
@@ -26620,6 +27865,13 @@ mod tests {
                             let reply = match cmd.as_str() {
                                 "f" => freq.clone(),
                                 "t" => state.lock().unwrap().clone(),
+                                "T 0"
+                                    if *state.lock().unwrap() == "1"
+                                        && *refusals.lock().unwrap() > 0 =>
+                                {
+                                    *refusals.lock().unwrap() -= 1;
+                                    "RPRT -5".to_string()
+                                }
                                 c if c.starts_with("T ") => {
                                     if refuse_ptt {
                                         "RPRT -1".to_string()
@@ -26630,6 +27882,7 @@ mod tests {
                                 }
                                 _ => "RPRT -1".to_string(),
                             };
+                            answers.lock().unwrap().push(reply.clone());
                             if writeln!(writer, "{reply}").is_err() {
                                 break;
                             }
@@ -26640,6 +27893,7 @@ mod tests {
             RecordingRig {
                 addr,
                 commands,
+                replies,
                 ptt,
             }
         }
@@ -26693,6 +27947,216 @@ mod tests {
                 .unwrap();
             event_loop.run().await.unwrap();
             assert!(rec.states().is_empty(), "{:?}", rec.states());
+        }
+
+        // ── COP-282: a lost radio connection ──
+
+        #[tokio::test]
+        async fn radio_link_lost_mid_transmission_cancels_it_and_releases_ptt() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let mut rig = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let mut vara = capture_vara(&mut rig.event_loop);
+            rig.event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(rig.event_loop.is_transmitting);
+            rig.event_loop
+                .dispatch_event(Some(DaemonEvent::RadioLinkLost {
+                    reason: "TCI connection to ws://127.0.0.1:9 lost: test".into(),
+                }))
+                .await;
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            assert_eq!(ptt_lines(&mut vara), [true, false]);
+            assert!(!rig.event_loop.is_transmitting);
+            assert_eq!(rig.event_loop.tx_output().pending_len(), 0);
+            assert!(!rig.event_loop.shutdown_flag.load(Ordering::Acquire));
+            let contents = logs.contents();
+            assert!(
+                contents.contains("Radio connection lost during a transmission; failing it"),
+                "{contents}"
+            );
+            assert!(
+                contents.contains("TCI connection to ws://127.0.0.1:9 lost: test"),
+                "{contents}"
+            );
+        }
+
+        #[tokio::test]
+        async fn radio_link_lost_while_idle_touches_nothing() {
+            let mut event_loop = EventLoop::new(tx_config()).unwrap();
+            let rec = RecordingPtt::default();
+            event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            event_loop
+                .dispatch_event(Some(DaemonEvent::RadioLinkLost {
+                    reason: "test".into(),
+                }))
+                .await;
+            assert!(rec.states().is_empty());
+            assert!(!event_loop.shutdown_flag.load(Ordering::Acquire));
+        }
+
+        // ── COP-304: a lost audio device ──
+
+        /// AC6: an input loss while keyed releases PTT (reporting `PTT
+        /// OFF`), stops the audio threads, logs at ERROR, and fails the run
+        /// so coppad exits 1.
+        #[tokio::test]
+        async fn audio_input_loss_mid_transmission_releases_ptt_and_fails_the_run() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let mut rig = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let mut vara = capture_vara(&mut rig.event_loop);
+            // Nothing pumps the output, so this stays keyed until the loss.
+            rig.event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(rig.event_loop.is_transmitting);
+
+            rig.event_loop
+                .event_sender()
+                .send(DaemonEvent::AudioFailed {
+                    direction: coppa_audio::Direction::Input,
+                    reason: "input stream failed: device gone".into(),
+                })
+                .await
+                .unwrap();
+            let err = rig.event_loop.run().await.unwrap_err();
+
+            assert_eq!(
+                format!("{err:#}"),
+                "audio input device lost: input stream failed: device gone"
+            );
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            assert_eq!(ptt_lines(&mut vara), [true, false]);
+            assert!(!rig.event_loop.is_transmitting);
+            assert_eq!(rig.event_loop.tx_output().pending_len(), 0);
+            assert!(rig.event_loop.shutdown_flag.load(Ordering::Acquire));
+            let contents = logs.contents();
+            assert!(
+                contents.lines().any(|line| line.contains("ERROR")
+                    && line.contains(
+                        "Audio device lost; stopping coppad so its service manager can restart it"
+                    )
+                    && line.contains("direction=input")),
+                "{contents}"
+            );
+        }
+
+        /// AC7: an output loss while idle fails the run and touches no PTT.
+        #[tokio::test]
+        async fn audio_output_loss_while_idle_fails_the_run_without_touching_ptt() {
+            let mut event_loop = EventLoop::new(tx_config()).unwrap();
+            let rec = RecordingPtt::default();
+            event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            event_loop
+                .event_sender()
+                .send(DaemonEvent::AudioFailed {
+                    direction: coppa_audio::Direction::Output,
+                    reason: "output stream failed".into(),
+                })
+                .await
+                .unwrap();
+            let err = event_loop.run().await.unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.starts_with("audio output device lost: "), "{text}");
+            assert!(rec.states().is_empty(), "{:?}", rec.states());
+            assert!(event_loop.shutdown_flag.load(Ordering::Acquire));
+        }
+
+        /// AC8a: end to end in process, the real input worker over a source
+        /// that fails after three reads ends a keyed run within 10 s, with
+        /// PTT released.
+        #[tokio::test]
+        async fn a_failing_input_source_ends_the_run_and_releases_ptt() {
+            let mut rig = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let (mut producer, consumer) = coppa_audio::audio_ring(1 << 16);
+            rig.event_loop.set_audio_in(consumer);
+            rig.event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(rig.event_loop.is_transmitting);
+
+            let event_tx = rig.event_loop.event_sender();
+            let shutdown = rig.event_loop.shutdown_flag();
+            let worker = tokio::task::spawn_blocking(move || {
+                let mut source = crate::audio_input::test_support::FailingSource::new(3);
+                crate::audio_input::run_input_worker(
+                    &mut source,
+                    &mut producer,
+                    &shutdown,
+                    &event_tx,
+                )
+            });
+            let err = tokio::time::timeout(Duration::from_secs(10), rig.event_loop.run())
+                .await
+                .expect("a lost input device must stop the loop within 10 s")
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.starts_with("audio input device lost: "), "{text}");
+            assert!(text.contains("simulated input failure"), "{text}");
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            assert!(matches!(
+                worker.await.unwrap(),
+                crate::audio_input::WorkerStop::Failed(_)
+            ));
+        }
+
+        /// AC8b: end to end in process, the real output worker over a sink
+        /// that fails after two writes, wired to the failure report as in
+        /// `main.rs`, ends a keyed run within 10 s with exactly one release.
+        #[tokio::test]
+        async fn a_failing_output_sink_ends_the_run_and_releases_ptt() {
+            let TxRig {
+                mut event_loop,
+                outer,
+                feedback,
+                ..
+            } = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let event_tx = event_loop.event_sender();
+            let flag = event_loop.shutdown_flag();
+            let report_flag = event_loop.shutdown_flag();
+            let mut sink = crate::audio_output::test_support::SimSink::new(8192);
+            sink.fail_after_writes = Some(2);
+            let worker = tokio::task::spawn_blocking(move || {
+                crate::audio_output::OutputWorker::new(1024, 48_000, feedback).run(
+                    outer,
+                    sink,
+                    crate::audio_output::test_support::sim_progress,
+                    flag,
+                    move |error| {
+                        crate::audio_input::report_audio_failure(
+                            &event_tx,
+                            &report_flag,
+                            coppa_audio::Direction::Output,
+                            error,
+                        );
+                    },
+                );
+            });
+            event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(event_loop.is_transmitting);
+
+            let err = tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                .await
+                .expect("a lost output device must stop the loop within 10 s")
+                .unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "audio output device lost: simulated output failure"
+            );
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            worker.await.unwrap();
         }
 
         #[test]
@@ -26877,6 +28341,120 @@ mod tests {
             assert!(log[1].1 < shutdown_at, "released before shutdown");
         }
 
+        // ── COP-321: the pre-delay never outlasts the keyed interval ──
+
+        const COP321_CAP_WARN: &str = "PTT pre-delay exceeds what is left of max TX; capping it";
+
+        /// `TxRig` with `max_tx_duration_s = 30` and a [`RecordingPtt`].
+        fn cop321_rig() -> (TxRig, RecordingPtt) {
+            let mut config = tx_config();
+            config.radio.max_tx_duration_s = 30;
+            let mut rig = TxRig::new(config);
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            (rig, rec)
+        }
+
+        /// Whether `elapsed` is the 30 s limit, within 50 ms.
+        fn at_the_limit(elapsed: Duration) -> bool {
+            let limit = Duration::from_secs(30);
+            elapsed >= limit && elapsed < limit + Duration::from_millis(50)
+        }
+
+        /// Drain completions until `generation`'s, returning it.
+        async fn completion_of(rig: &mut TxRig, generation: u64) -> bool {
+            loop {
+                let (got, completed) = rig.next_completion().await;
+                if got == generation {
+                    return completed;
+                }
+                assert!(got < generation, "generation {got} after {generation}");
+            }
+        }
+
+        /// Scenario 4: a frame that joins a keyed interval 29 s in, with a
+        /// 2 s pre-delay, has its pre-delay cut at the 30 s limit and is
+        /// cancelled there; PTT is released at 30 s, not 31 s.
+        #[tokio::test(start_paused = true)]
+        async fn cop321_joined_frame_pre_delay_ends_at_the_max_tx_deadline() {
+            let (mut rig, rec) = cop321_rig();
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            rig.event_loop.config.radio.ptt_pre_delay_ms = 2_000;
+            let samples = vec![0.25f32; 480];
+            let start = tokio::time::Instant::now();
+
+            rig.event_loop.transmit_samples(&samples).await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_secs(2),
+                "a pre-delay that fits is waited in full"
+            );
+            assert!(
+                !logs.contents().contains(COP321_CAP_WARN),
+                "{}",
+                logs.contents()
+            );
+
+            // The first frame's completion stays unconsumed, so the interval
+            // stays keyed.
+            tokio::time::sleep_until(start + Duration::from_secs(29)).await;
+            assert!(rig.event_loop.is_transmitting);
+
+            rig.event_loop.transmit_samples(&samples).await;
+            assert!(
+                at_the_limit(start.elapsed()),
+                "joined frame's pre-delay ended {:?} after keying; the limit is 30 s",
+                start.elapsed()
+            );
+            assert!(!completion_of(&mut rig, 2).await, "cancelled at the limit");
+            assert!(at_the_limit(start.elapsed()), "{:?}", start.elapsed());
+
+            rig.event_loop.handle_tx_complete(2, false).await;
+            let log = rec.log.lock().unwrap().clone();
+            let (last, at) = *log.last().expect("PTT was keyed");
+            assert_eq!(last, PttState::Rx, "{log:?}");
+            assert!(
+                at_the_limit(at - start),
+                "PTT released {:?} after keying",
+                at - start
+            );
+            assert_eq!(
+                log.iter().filter(|(s, _)| *s == PttState::Rx).count(),
+                1,
+                "nothing released PTT earlier: {log:?}"
+            );
+            assert_eq!(logs.contents().matches(COP321_CAP_WARN).count(), 1);
+        }
+
+        /// The cap holds even when validation is bypassed: a 45 s pre-delay
+        /// set straight on the event loop ends at the 30 s limit.
+        #[tokio::test(start_paused = true)]
+        async fn cop321_pre_delay_past_the_limit_ends_at_the_deadline() {
+            let (mut rig, rec) = cop321_rig();
+            rig.event_loop.config.radio.ptt_pre_delay_ms = 45_000;
+            let start = tokio::time::Instant::now();
+
+            rig.event_loop.transmit_samples(&vec![0.25f32; 480]).await;
+            assert!(
+                at_the_limit(start.elapsed()),
+                "pre-delay ended {:?} after keying; the limit is 30 s",
+                start.elapsed()
+            );
+            assert!(!completion_of(&mut rig, 1).await, "cancelled at the limit");
+            assert!(at_the_limit(start.elapsed()), "{:?}", start.elapsed());
+
+            rig.event_loop.handle_tx_complete(1, false).await;
+            let log = rec.log.lock().unwrap().clone();
+            assert_eq!(
+                log.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+                [PttState::Tx, PttState::Rx]
+            );
+            assert_eq!(log[0].1, start);
+            assert!(at_the_limit(log[1].1 - start), "{:?}", log[1].1 - start);
+            assert_eq!(rig.event_loop.tx_output().pending_len(), 0);
+        }
+
         /// Same busy-burst injection as `station_id`'s
         /// `test_transmit_deferred_while_busy_then_holdoff_applied`.
         fn noise_block(amplitude: f32, counter: &mut u32) -> Vec<f32> {
@@ -26969,6 +28547,427 @@ mod tests {
             assert_eq!(log, ["guardian:K", "ptt:Tx", "ptt:Rx", "guardian:R"]);
             assert_eq!(log.last().map(String::as_str), Some("guardian:R"));
         }
+
+        // ── COP-316: a refused release is retried while coppad runs ──
+
+        /// Every release attempt's Tokio time, refused or accepted.
+        type Releases = Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>;
+
+        /// PTT backend whose first `failures` releases fail at once with an
+        /// I/O error. Keys and accepted releases log `ptt:Tx`/`ptt:Rx`, and a
+        /// refused release `ptt:Rx refused`, into a [`SharedLog`]; every
+        /// release attempt's time also goes into a [`Releases`].
+        struct FlakyPtt {
+            log: SharedLog,
+            releases: Releases,
+            failures: usize,
+        }
+
+        impl PttControl for FlakyPtt {
+            fn set_ptt(&mut self, state: PttState) -> Result<()> {
+                if state == PttState::Rx {
+                    self.releases
+                        .lock()
+                        .unwrap()
+                        .push(tokio::time::Instant::now());
+                    if self.failures > 0 {
+                        self.failures -= 1;
+                        self.log.lock().unwrap().push("ptt:Rx refused".into());
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "PTT link lost",
+                        )
+                        .into());
+                    }
+                }
+                self.log.lock().unwrap().push(format!("ptt:{state:?}"));
+                Ok(())
+            }
+
+            fn get_ptt(&mut self) -> Result<PttState> {
+                Ok(PttState::Rx)
+            }
+        }
+
+        /// `tx_config` with no PTT pre- or tail delay.
+        fn prompt_ptt_config() -> DaemonConfig {
+            let mut config = tx_config();
+            config.radio.ptt_pre_delay_ms = 0;
+            config.radio.ptt_tail_delay_ms = 0;
+            config
+        }
+
+        /// An event loop on `config` whose PTT is a [`FlakyPtt`] refusing its
+        /// first `failures` releases, with a guardian in the same log. Its
+        /// station ID is already sent, so a keyed frame is the payload alone.
+        fn flaky_event_loop(
+            config: DaemonConfig,
+            failures: usize,
+        ) -> (EventLoop, SharedLog, Releases) {
+            let mut event_loop = EventLoop::new(config).unwrap();
+            mark_identified(&mut event_loop);
+            let log = SharedLog::default();
+            let releases = Releases::default();
+            event_loop.ptt = PttBackend::Other(Box::new(FlakyPtt {
+                log: log.clone(),
+                releases: releases.clone(),
+                failures,
+            }));
+            event_loop.set_ptt_guardian(PttGuardian::from_writer(Box::new(GuardianLink(
+                log.clone(),
+            ))));
+            (event_loop, log, releases)
+        }
+
+        /// Step Tokio time forward by `steps` 10 ms waits, so every retry
+        /// opportunity in between runs.
+        async fn step_10ms(steps: u32) {
+            for _ in 0..steps {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// Run `event_loop` for two seconds of Tokio time, then stop it.
+        /// Returns the `PTT ON`/`PTT OFF` lines hosts had received when the
+        /// first release attempt was seen, and those received after it.
+        async fn run_two_seconds(
+            event_loop: &mut EventLoop,
+            releases: &Releases,
+            mut vara: mpsc::Receiver<VaraResponse>,
+        ) -> (Option<Vec<bool>>, Vec<bool>) {
+            let events = event_loop.event_sender();
+            let watched = Arc::clone(releases);
+            let observer = tokio::spawn(async move {
+                let mut at_first_attempt = None;
+                for _ in 0..200 {
+                    step_10ms(1).await;
+                    if at_first_attempt.is_none() && watched.lock().unwrap().len() == 1 {
+                        at_first_attempt = Some(ptt_lines(&mut vara));
+                    }
+                }
+                events.send(DaemonEvent::Shutdown).await.unwrap();
+                (at_first_attempt, ptt_lines(&mut vara))
+            });
+            tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                .await
+                .expect("the run must stop when asked")
+                .unwrap();
+            observer.await.unwrap()
+        }
+
+        /// Captured lines at `level` carrying `message`.
+        fn lines_with(logs: &LogCapture, level: &str, message: &str) -> Vec<String> {
+            logs.contents()
+                .lines()
+                .filter(|line| line.contains(level) && line.contains(message))
+                .map(str::to_string)
+                .collect()
+        }
+
+        const RELEASE_FAILED: &str = "PTT release failed. Transmitter may still be keyed";
+        const RELEASE_SUCCEEDED: &str = "PTT release succeeded";
+
+        /// AC1: rigctld refuses the first two post-key `T 0`s with `RPRT -5`;
+        /// the running loop keeps sending `T 0` until one gets `RPRT 0`, and
+        /// then stops. The sequence is read inside `run()`, before shutdown
+        /// or drop cleanup could send another `T 0`.
+        #[tokio::test(start_paused = true)]
+        async fn rigctld_refusal_retries_until_accepted() {
+            let rig = rigctld_refusing_releases("0", "14074000", false, 2);
+            let mut event_loop = EventLoop::new(rigctld_config(&rig)).unwrap();
+            mark_identified(&mut event_loop);
+            assert_eq!(rig.commands(), ["T 0"], "startup release");
+            assert_eq!(*rig.replies.lock().unwrap(), ["RPRT 0"], "accepted");
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+            assert!(event_loop.is_transmitting);
+
+            let events = event_loop.event_sender();
+            let (commands, replies) = (Arc::clone(&rig.commands), Arc::clone(&rig.replies));
+            let observer = tokio::spawn(async move {
+                step_10ms(200).await;
+                let seen = commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .zip(replies.lock().unwrap().iter().cloned())
+                    .filter(|(command, _)| command.starts_with("T "))
+                    .map(|(command, reply)| format!("{command} -> {reply}"))
+                    .collect::<Vec<_>>();
+                events.send(DaemonEvent::Shutdown).await.unwrap();
+                seen
+            });
+            tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                .await
+                .expect("the run must stop when asked")
+                .unwrap();
+            let seen = observer.await.unwrap();
+
+            assert_eq!(
+                seen,
+                [
+                    "T 0 -> RPRT 0",
+                    "T 1 -> RPRT 0",
+                    "T 0 -> RPRT -5",
+                    "T 0 -> RPRT -5",
+                    "T 0 -> RPRT 0",
+                ],
+                "retried until accepted, then no further T 0"
+            );
+            assert_eq!(rig.ptt(), "0");
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+        }
+
+        /// AC2, AC4, AC5, AC6, AC8: a backend refusing two releases at once.
+        /// Each retry follows the failed attempt within 500 ms; one ERROR for
+        /// the episode, one INFO on recovery; the guardian hears `R` only
+        /// after the accepted release; hosts get one `PTT OFF`, at the first
+        /// attempt.
+        #[tokio::test(start_paused = true)]
+        async fn release_retry_is_due_within_500_ms() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let (mut event_loop, log, releases) = flaky_event_loop(prompt_ptt_config(), 2);
+            let vara = capture_vara(&mut event_loop);
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+            assert!(event_loop.is_transmitting);
+
+            let (at_first_attempt, later) = run_two_seconds(&mut event_loop, &releases, vara).await;
+
+            assert_eq!(
+                at_first_attempt,
+                Some(vec![true, false]),
+                "PTT OFF at the first release attempt"
+            );
+            assert!(later.is_empty(), "no PTT line for a retry: {later:?}");
+            let releases = releases.lock().unwrap().clone();
+            assert_eq!(releases.len(), 3, "two refused, one accepted: {releases:?}");
+            for pair in releases.windows(2) {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    gap > Duration::ZERO && gap <= PTT_RELEASE_RETRY,
+                    "retried {gap:?} after the failed attempt"
+                );
+            }
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "guardian:K",
+                    "ptt:Tx",
+                    "ptt:Rx refused",
+                    "ptt:Rx refused",
+                    "ptt:Rx",
+                    "guardian:R",
+                ]
+            );
+            let errors = lines_with(&logs, "ERROR", RELEASE_FAILED);
+            assert_eq!(errors.len(), 1, "{}", logs.contents());
+            assert!(errors[0].contains("PTT link lost"), "{}", errors[0]);
+            assert_eq!(
+                lines_with(&logs, "INFO", RELEASE_SUCCEEDED).len(),
+                1,
+                "{}",
+                logs.contents()
+            );
+            assert!(!logs.contents().contains("PTT control error"));
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+        }
+
+        /// AC3: the session's last frame (its DISCONNECT) is keyed, nothing
+        /// else is queued, and every release fails with an I/O error. In the
+        /// two seconds after the first attempt, with no new transmission, the
+        /// backend is asked to release at least three more times.
+        #[tokio::test(start_paused = true)]
+        async fn last_disconnect_retries_while_idle() {
+            let (mut event_loop, log, releases) =
+                flaky_event_loop(super::telemetry::session_config(), usize::MAX);
+            super::telemetry::seed_established(&mut event_loop);
+            let _vara = capture_vara(&mut event_loop);
+            let events = event_loop.event_sender();
+            events
+                .send(DaemonEvent::Host(HostEvent::DisconnectRequest {
+                    client_id: 1,
+                }))
+                .await
+                .unwrap();
+
+            let watched = Arc::clone(&releases);
+            let observer = tokio::spawn(async move {
+                let mut first = None;
+                for _ in 0..500 {
+                    step_10ms(1).await;
+                    first = watched.lock().unwrap().first().copied();
+                    if first.is_some() {
+                        break;
+                    }
+                }
+                let first = first.expect("the DISCONNECT frame's release was attempted");
+                step_10ms(200).await;
+                let more = watched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&at| at > first && at <= first + Duration::from_secs(2))
+                    .count();
+                events.send(DaemonEvent::Shutdown).await.unwrap();
+                more
+            });
+            tokio::time::timeout(Duration::from_secs(20), event_loop.run())
+                .await
+                .expect("the run must stop when asked")
+                .unwrap();
+            let more = observer.await.unwrap();
+
+            assert!(more >= 3, "{more} more release attempts in 2 s");
+            assert!(event_loop.session_mgr.active_sessions().is_empty());
+            assert!(event_loop.tx_queue.is_empty());
+            let log = log.lock().unwrap().clone();
+            assert_eq!(
+                log.iter().filter(|entry| *entry == "ptt:Tx").count(),
+                1,
+                "no new transmission: {log:?}"
+            );
+            assert!(!log.iter().any(|entry| entry == "guardian:R"), "{log:?}");
+        }
+
+        /// AC7, AC8: an accepted first release is the only one, and hosts
+        /// see one `PTT OFF` at it, as before COP-316.
+        #[tokio::test(start_paused = true)]
+        async fn first_release_success_never_retries() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let (mut event_loop, log, releases) = flaky_event_loop(prompt_ptt_config(), 0);
+            let vara = capture_vara(&mut event_loop);
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+
+            let (at_first_attempt, later) = run_two_seconds(&mut event_loop, &releases, vara).await;
+
+            assert_eq!(at_first_attempt, Some(vec![true, false]));
+            assert!(later.is_empty(), "{later:?}");
+            assert_eq!(releases.lock().unwrap().len(), 1, "exactly one release");
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["guardian:K", "ptt:Tx", "ptt:Rx", "guardian:R"]
+            );
+            assert!(lines_with(&logs, "", RELEASE_FAILED).is_empty());
+            assert!(lines_with(&logs, "", RELEASE_SUCCEEDED).is_empty());
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+        }
+
+        /// AC9: a release already pending gets its retry within 500 ms while
+        /// the next transmission waits out a 1.5 s busy-channel sleep.
+        #[tokio::test(start_paused = true)]
+        async fn busy_wait_services_pending_release() {
+            let mut config = prompt_ptt_config();
+            config.station_id.busy_hold_ms = 1_500;
+            let (mut event_loop, log, releases) = flaky_event_loop(config, 1);
+            event_loop.transmit_samples(&[0.25f32; 480]).await;
+            event_loop.handle_tx_complete(1, true).await;
+            let failed_at = releases.lock().unwrap()[0];
+            assert!(event_loop.ptt_release_retry_at.is_some(), "release pending");
+
+            let mut counter = 1u32;
+            for _ in 0..10 {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.01, &mut counter));
+            }
+            for _ in 0..busy_burst_blocks(&event_loop.busy_gate) {
+                event_loop
+                    .busy_gate
+                    .observe(&noise_block(0.5, &mut counter));
+            }
+            assert!(event_loop.busy_gate.current());
+
+            let waited = tokio::time::timeout(
+                Duration::from_millis(1_200),
+                event_loop.transmit_samples(&[0.25f32; 480]),
+            )
+            .await;
+            assert!(waited.is_err(), "still inside the first busy sleep");
+
+            let releases = releases.lock().unwrap().clone();
+            assert_eq!(releases.len(), 2, "{releases:?}");
+            assert!(releases[1] - failed_at <= PTT_RELEASE_RETRY);
+            assert_eq!(event_loop.ptt_release_retry_at, None);
+            assert!(!event_loop.is_transmitting, "the waiting frame never keyed");
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "guardian:K",
+                    "ptt:Tx",
+                    "ptt:Rx refused",
+                    "ptt:Rx",
+                    "guardian:R"
+                ]
+            );
+        }
+
+        /// AC10: a new key-down proceeds while a release is pending, and no
+        /// retry drives RX while it is keyed, even past the old deadline.
+        /// Its own release then ends the episode (accepted) or reschedules
+        /// it (refused, then accepted by the retry).
+        #[tokio::test(start_paused = true)]
+        async fn new_tx_defers_pending_release_until_its_completion() {
+            for failures in [1usize, 2] {
+                let logs = LogCapture::default();
+                let _guard = logs.install();
+                let (mut event_loop, log, releases) =
+                    flaky_event_loop(prompt_ptt_config(), failures);
+                event_loop.transmit_samples(&[0.25f32; 480]).await;
+                event_loop.handle_tx_complete(1, true).await;
+                assert!(event_loop.ptt_release_retry_at.is_some(), "release pending");
+
+                event_loop
+                    .transmit_samples(&vec![0.25f32; 48_000 * 10])
+                    .await;
+                assert!(event_loop.is_transmitting, "the new key-down proceeds");
+                let generation = event_loop.tx_generation;
+                assert_eq!(generation, 2);
+
+                let events = event_loop.event_sender();
+                let watched = Arc::clone(&releases);
+                let observer = tokio::spawn(async move {
+                    // Twice the old retry deadline, with the new frame keyed.
+                    step_10ms(100).await;
+                    let while_keyed = watched.lock().unwrap().len();
+                    events
+                        .send(DaemonEvent::TxComplete {
+                            generation,
+                            completed: true,
+                        })
+                        .await
+                        .unwrap();
+                    step_10ms(100).await;
+                    let after = watched.lock().unwrap().len();
+                    events.send(DaemonEvent::Shutdown).await.unwrap();
+                    (while_keyed, after)
+                });
+                tokio::time::timeout(Duration::from_secs(10), event_loop.run())
+                    .await
+                    .expect("the run must stop when asked")
+                    .unwrap();
+                let (while_keyed, after) = observer.await.unwrap();
+
+                assert_eq!(while_keyed, 1, "no retry while the new frame is keyed");
+                assert_eq!(after, failures + 1, "failures {failures}");
+                assert_eq!(event_loop.ptt_release_retry_at, None);
+                let mut expected = vec!["guardian:K", "ptt:Tx", "ptt:Rx refused"];
+                expected.extend(["guardian:K", "ptt:Tx"]);
+                if failures == 2 {
+                    expected.push("ptt:Rx refused");
+                }
+                expected.extend(["ptt:Rx", "guardian:R"]);
+                assert_eq!(*log.lock().unwrap(), expected, "failures {failures}");
+                assert_eq!(
+                    lines_with(&logs, "ERROR", RELEASE_FAILED).len(),
+                    1,
+                    "one pending episode: {}",
+                    logs.contents()
+                );
+                assert_eq!(lines_with(&logs, "INFO", RELEASE_SUCCEEDED).len(), 1);
+            }
+        }
     }
 
     // ── COP-60: replies wait out the peer's PTT tail before keying ───────
@@ -26983,7 +28982,7 @@ mod tests {
 
         /// PTT backend recording every edge with its (virtual) time.
         #[derive(Clone, Default)]
-        struct PttLog(Edges);
+        pub(super) struct PttLog(Edges);
 
         impl PttControl for PttLog {
             fn set_ptt(&mut self, state: PttState) -> anyhow::Result<()> {
@@ -27021,7 +29020,7 @@ mod tests {
             }
         }
 
-        fn install_ptt_log(station: &mut EventLoop) -> PttLog {
+        pub(super) fn install_ptt_log(station: &mut EventLoop) -> PttLog {
             let log = PttLog::default();
             station.ptt = PttBackend::Other(Box::new(log.clone()));
             log
@@ -27029,7 +29028,7 @@ mod tests {
 
         /// A real ARQ data frame from a peer `CoppaCore`, padded for the
         /// streaming receiver.
-        fn peer_data_frame() -> Vec<f32> {
+        pub(super) fn peer_data_frame() -> Vec<f32> {
             let peer = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
             let pdu = TransportPdu::new_reliable(5, 0, 0, b"hello coppa".to_vec());
             with_lead_and_trail(&peer.encode_bytes(&pdu.to_bytes()).unwrap())
@@ -27037,7 +29036,7 @@ mod tests {
 
         /// ARQ on, with `TEST_CALLSIGN` (COP-37) so the station may
         /// transmit at all.
-        fn arq_config() -> DaemonConfig {
+        pub(super) fn arq_config() -> DaemonConfig {
             let mut config = tx_config();
             config.engine.arq_enabled = true;
             config
@@ -27416,7 +29415,8 @@ mod tests {
             let id = station
                 .encode_id_beacon_frame()
                 .await
-                .expect("the ID frame rebuilds");
+                .expect("the ID frame rebuilds")
+                .0;
             let mut whole = id;
             whole.extend_from_slice(&payload);
             let mut played = vec![0.0f32; out_consumer.available()];
@@ -27430,7 +29430,7 @@ mod tests {
 
         /// A `tracing` layer that records WARN events as the console line's
         /// `message key=value` text (COP-258 AC4's warning capture).
-        struct WarnLines(Arc<std::sync::Mutex<Vec<String>>>);
+        pub(super) struct WarnLines(pub(super) Arc<std::sync::Mutex<Vec<String>>>);
 
         impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnLines {
             fn on_event(
@@ -28620,6 +30620,693 @@ mod tests {
                     "pinned={pinned}: still alive after key-up + 30 s"
                 );
             }
+        }
+    }
+
+    /// COP-271 (ADR-015): a restarted caller gets back in, an idle session
+    /// with a silent peer ends, a healthy idle one stays up, and a late copy
+    /// of the opening request changes nothing. Paused clock throughout; the
+    /// keepalive ticks mirror the run loop's 5 s `session_cleanup` arm.
+    mod cop271_session_liveness {
+        use super::*;
+
+        /// Every host response queued on `rx`, in order: a status line as
+        /// is, delivered data as `DATA <text>`.
+        fn host_lines(rx: &mut mpsc::UnboundedReceiver<coppa_host::HostResponse>) -> Vec<String> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|resp| match resp {
+                    coppa_host::HostResponse::StatusUpdate { status, .. } => status,
+                    coppa_host::HostResponse::DataOut { data, .. } => {
+                        format!("DATA {}", String::from_utf8_lossy(&data))
+                    }
+                })
+                .collect()
+        }
+
+        /// How many samples `ring` holds; reads them all.
+        fn keyed_samples(ring: &mut coppa_audio::AudioRingConsumer) -> usize {
+            let mut buf = vec![0.0f32; 65_536];
+            let mut total = 0;
+            loop {
+                let read = ring.read(&mut buf);
+                if read == 0 {
+                    return total;
+                }
+                total += read;
+            }
+        }
+
+        /// One pass of the run loop's `session_cleanup` arm. Returns whether
+        /// the station keyed, and releases its PTT when it did.
+        async fn cleanup_tick(
+            station: &mut EventLoop,
+            ring: &mut coppa_audio::AudioRingConsumer,
+        ) -> bool {
+            station.reap_timed_out_sessions().await;
+            station.send_due_keepalives().await;
+            let keyed = keyed_samples(ring) > 0;
+            if keyed {
+                station.handle_ptt_change(false).await;
+            }
+            keyed
+        }
+
+        /// How long since the station last heard its peer, on the paused
+        /// clock (`clock_now`, never std `Instant::now`).
+        fn evidence_age(station: &EventLoop) -> Option<Duration> {
+            station
+                .session_link
+                .as_ref()
+                .map(|l| clock_now().saturating_duration_since(l.last_peer_evidence))
+        }
+
+        /// A CONNECT_REQ from `src` on `ssid` to W1AW, as a fresh caller keys
+        /// it (the `a_second_session_is_refused_while_one_is_active` pattern).
+        fn peer_connect_req(src: &str, ssid: u8, caps: LinkCapabilities) -> MacPdu {
+            coppa_protocol::session::Session::new(
+                0,
+                Callsign::new(src).unwrap(),
+                Callsign::new("W1AW").unwrap(),
+                ssid,
+                caps,
+                std::time::Instant::now(),
+            )
+            .initiate(std::time::Instant::now())
+            .unwrap()
+        }
+
+        /// 5 s steps of `cleanup_tick` on both stations, each keyed keepalive
+        /// handed to the other station on the MAC path.
+        async fn healthy_idle(
+            a: &mut EventLoop,
+            b: &mut EventLoop,
+            a_ring: &mut coppa_audio::AudioRingConsumer,
+            b_ring: &mut coppa_audio::AudioRingConsumer,
+            steps: usize,
+        ) {
+            for _ in 0..steps {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                if cleanup_tick(a, a_ring).await {
+                    keepalive_from_peer(b).await;
+                }
+                if cleanup_tick(b, b_ring).await {
+                    keepalive_from_peer(a).await;
+                }
+            }
+        }
+
+        /// AC5: the peer's keepalive is evidence, not activity, so it does
+        /// not defer this station's own keepalive.
+        #[tokio::test(start_paused = true)]
+        async fn receiving_a_keepalive_does_not_defer_our_own() {
+            let (_a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            keepalive_from_peer(&mut b).await;
+            tokio::time::advance(Duration::from_secs(11)).await;
+            b.send_due_keepalives().await;
+            assert!(
+                keyed_samples(&mut b_ring) > 0,
+                "31 s after establishment B keys its own keepalive, though it heard A's at 20 s"
+            );
+        }
+
+        /// AC2 (scenario 2): B stops after 120 s of healthy idle. A ends the
+        /// session 180 s after the last frame it heard from B, keys one
+        /// DISCONNECT on that tick and nothing afterwards.
+        #[tokio::test(start_paused = true)]
+        async fn an_idle_session_with_a_silent_peer_ends() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            let mut b_last = clock_now();
+            let mut ended: Option<(Instant, bool)> = None;
+            let mut keyed_after_end = 0;
+            // 120 steps of 5 s: 600 s. B is ticked for the first 24 (120 s).
+            for step in 1..=120 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let a_keyed = cleanup_tick(&mut a, &mut a_ring).await;
+                if ended.is_some() {
+                    keyed_after_end += usize::from(a_keyed);
+                } else if a.session_link.is_none() {
+                    ended = Some((clock_now(), a_keyed));
+                }
+                if step <= 24 {
+                    if a_keyed {
+                        keepalive_from_peer(&mut b).await;
+                    }
+                    if cleanup_tick(&mut b, &mut b_ring).await {
+                        keepalive_from_peer(&mut a).await;
+                        b_last = clock_now();
+                    }
+                }
+            }
+            assert_eq!(host_lines(&mut a_host), vec!["DISCONNECTED".to_string()]);
+            let (ended_at, ended_tick_keyed) = ended.expect("A ends the idle session");
+            let gap = ended_at.saturating_duration_since(b_last);
+            assert!(
+                gap >= SESSION_FALLBACK_NO_EVIDENCE && gap < Duration::from_secs(185),
+                "A ends the session 180 to 185 s after it last heard B, not {gap:?}"
+            );
+            assert!(ended_tick_keyed, "the ending tick keys the DISCONNECT");
+            assert_eq!(keyed_after_end, 0, "A keys nothing after the session ended");
+            assert!(a.session_mgr.active_sessions().is_empty());
+        }
+
+        /// AC3 (scenario 3): 30 minutes of idle with keepalives getting
+        /// through both ways. Both stations key their own keepalive, each
+        /// hears the other well inside 180 s, and no host hears a line.
+        #[tokio::test(start_paused = true)]
+        async fn a_healthy_idle_session_stays_up_for_30_minutes() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            let (mut a_ka, mut b_ka) = (0usize, 0usize);
+            let (mut a_max, mut b_max) = (Duration::ZERO, Duration::ZERO);
+            for _ in 0..360 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                if cleanup_tick(&mut a, &mut a_ring).await {
+                    a_ka += 1;
+                    keepalive_from_peer(&mut b).await;
+                }
+                if cleanup_tick(&mut b, &mut b_ring).await {
+                    b_ka += 1;
+                    keepalive_from_peer(&mut a).await;
+                }
+                a_max = a_max.max(evidence_age(&a).expect("A keeps its link"));
+                b_max = b_max.max(evidence_age(&b).expect("B keeps its link"));
+            }
+            assert!(host_lines(&mut a_host).is_empty(), "A's host hears nothing");
+            assert!(host_lines(&mut b_host).is_empty(), "B's host hears nothing");
+            assert_eq!(
+                (
+                    a.session_mgr.active_sessions().len(),
+                    b.session_mgr.active_sessions().len()
+                ),
+                (1, 1)
+            );
+            assert!(a.session_link.is_some() && b.session_link.is_some());
+            assert!(
+                a_ka >= 55 && b_ka >= 55,
+                "both stations key keepalives: A {a_ka}, B {b_ka}"
+            );
+            assert!(
+                a_max < Duration::from_secs(60) && b_max < Duration::from_secs(60),
+                "each hears the other well inside 180 s: A {a_max:?}, B {b_max:?}"
+            );
+        }
+
+        /// AC9: with a segment in flight and no fade hold, the idle rule
+        /// stays out of the way; COP-68 owns that session.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_leaves_data_in_flight_to_the_fade_hold() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"lost".to_vec(),
+            })
+            .await;
+            take_leg(&mut a_ring, "the data frame that is lost");
+            a.handle_ptt_change(false).await;
+            for _ in 0..40 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(&mut a, &mut a_ring).await;
+            }
+            assert_eq!(a.session_mgr.active_sessions().len(), 1);
+            let link = a.session_link.as_ref().expect("A keeps its link");
+            assert_eq!(link.tx.in_flight(), 1);
+            let lines = host_lines(&mut a_host);
+            assert!(
+                !lines.iter().any(|l| l == "DISCONNECTED"),
+                "the idle rule must not end a session with data in flight: {lines:?}"
+            );
+        }
+
+        /// After the peer's data stops getting through (a two-way fade), the
+        /// idle rule waits out the peer's worst-case COP-68 hold, so a
+        /// transfer that recovers inside that hold still finds the session.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_data() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            b.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"inbound".to_vec(),
+            })
+            .await;
+            unstick_decoder(&mut a);
+            a.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's data frame"))
+                .await;
+            b.handle_ptt_change(false).await;
+            // A's ACK is lost in the fade, and B is never heard again.
+            assert!(keyed_samples(&mut a_ring) > 0, "A keys its ACK");
+            a.handle_ptt_change(false).await;
+            let last_data = clock_now();
+            let mut ended_at = None;
+            for _ in 0..90 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(&mut a, &mut a_ring).await;
+                if ended_at.is_none() && a.session_link.is_none() {
+                    ended_at = Some(clock_now());
+                }
+            }
+            let gap = ended_at
+                .expect("A ends the session within 450 s")
+                .saturating_duration_since(last_data);
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its data: {gap:?}"
+            );
+            assert_eq!(host_lines(&mut a_host), ["DATA inbound", "DISCONNECTED"]);
+        }
+
+        /// Ticks `station` alone (its peer is never heard again) for 450 s
+        /// and returns how long after `last_data` it ended the session.
+        async fn idle_end_after(
+            station: &mut EventLoop,
+            ring: &mut coppa_audio::AudioRingConsumer,
+            last_data: Instant,
+        ) -> Duration {
+            let mut ended_at = None;
+            for _ in 0..90 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                cleanup_tick(station, ring).await;
+                if ended_at.is_none() && station.session_link.is_none() {
+                    ended_at = Some(clock_now());
+                }
+            }
+            ended_at
+                .expect("the station ends the session within 450 s")
+                .saturating_duration_since(last_data)
+        }
+
+        /// The rs12-6 variant: over the air an `OuterData` packet goes from
+        /// `decode_and_dispatch_audio` straight to `handle_session_outer_data`,
+        /// never through `handle_mac_pdu`, and still starts the peer-hold wait.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_outer_data() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            let (session_id, local, remote, ssid) = {
+                let link = a.session_link.as_ref().unwrap();
+                (
+                    link.session_id,
+                    link.local.clone(),
+                    link.remote.clone(),
+                    link.ssid,
+                )
+            };
+            let caps = a
+                .session_mgr
+                .get_mut(session_id)
+                .unwrap()
+                .negotiated
+                .as_mut()
+                .unwrap();
+            caps.outer_code_rx = true;
+            caps.outer_code_req = true;
+            let transport = TransportPdu::new_reliable(0, 0, 0, b"outer".to_vec()).to_bytes();
+            let packets = coppa_protocol::outer_code::encode_block(0, &transport, 99).unwrap();
+            for packet in &packets[..6] {
+                a.handle_session_outer_data(
+                    MacPdu::new(
+                        MacFrameType::OuterData,
+                        local.clone(),
+                        remote.clone(),
+                        ssid,
+                        packet.to_bytes().unwrap(),
+                    ),
+                    2,
+                )
+                .await;
+            }
+            assert_eq!(a.session_link.as_ref().unwrap().rx.recv_base(), 1);
+            let last_data = clock_now();
+            // The retransmit poll keys A's delayed block ACK, which is lost
+            // in the fade, and B is never heard again.
+            tokio::time::advance(Duration::from_secs(30)).await;
+            a.check_session_retransmits().await;
+            assert!(keyed_samples(&mut a_ring) > 0, "A keys its block ACK");
+            a.handle_ptt_change(false).await;
+            let gap = idle_end_after(&mut a, &mut a_ring, last_data).await;
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its RS block: {gap:?}"
+            );
+            assert_eq!(host_lines(&mut a_host), ["DATA outer", "DISCONNECTED"]);
+        }
+
+        /// The floor-fragment variant: `dispatch_floor_payloads` hands a
+        /// fragment to `handle_floor_fragment`, and a completed segment goes
+        /// to `handle_session_data`, both outside `handle_mac_pdu`.
+        #[tokio::test(start_paused = true)]
+        async fn the_idle_rule_waits_out_the_peers_fade_hold_after_its_floor_fragments() {
+            let (mut a, _b, mut a_ring, _b_ring) = connected_pair(0).await;
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            keyed_samples(&mut a_ring);
+            let (local, remote, ssid) = {
+                let link = a.session_link.as_ref().unwrap();
+                (link.local.clone(), link.remote.clone(), link.ssid)
+            };
+            let host = b"floor fragments, reply lost".to_vec();
+            let transport = TransportPdu::new_reliable(0, 0, 0, host.clone()).to_bytes();
+            let id = Identity::new(&transport, 0).unwrap();
+            let count = transport.len().div_ceil(session_fragments::CHUNK);
+            assert!(count > 1, "the segment needs several fragments");
+            for index in 0..count {
+                let mut payload = id.header(index as u8);
+                let start = index * session_fragments::CHUNK;
+                payload.extend_from_slice(
+                    &transport[start..(start + session_fragments::CHUNK).min(transport.len())],
+                );
+                let frame = MacPdu::new(
+                    MacFrameType::FloorFragment,
+                    local.clone(),
+                    remote.clone(),
+                    ssid,
+                    payload,
+                );
+                a.dispatch_floor_payloads(vec![frame.to_bytes()]).await;
+                // A's fragment ACK, and at the end its final ACK, are lost.
+                assert!(keyed_samples(&mut a_ring) > 0, "A answers fragment {index}");
+                a.handle_ptt_change(false).await;
+            }
+            assert_eq!(a.session_link.as_ref().unwrap().rx.recv_base(), 1);
+            let gap = idle_end_after(&mut a, &mut a_ring, clock_now()).await;
+            assert!(
+                gap >= SESSION_PEER_HOLD_BOUND
+                    && gap < SESSION_PEER_HOLD_BOUND + Duration::from_secs(5),
+                "A holds the session for the peer's fade hold after its fragments: {gap:?}"
+            );
+            assert_eq!(
+                host_lines(&mut a_host),
+                [
+                    format!("DATA {}", String::from_utf8_lossy(&host)),
+                    "DISCONNECTED".to_string()
+                ]
+            );
+        }
+
+        /// AC1 (scenario 1): after 60 s of healthy idle A's coppad restarts
+        /// and dials B. B's host hears DISCONNECTED, PENDING, CONNECTED, and
+        /// three writes from the new A arrive once each, in order.
+        #[tokio::test(start_paused = true)]
+        async fn a_restarted_caller_gets_back_in() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = connected_pair(0).await;
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut a_ring);
+            keyed_samples(&mut b_ring);
+            healthy_idle(&mut a, &mut b, &mut a_ring, &mut b_ring, 12).await;
+            drop(a);
+            drop(a_ring);
+
+            let (mut a2, _, mut a2_ring, _) = unconnected_pair(0, |_| {}, |_| {});
+            a2.handle_host_event(HostEvent::ConnectRequest {
+                client_id: 1,
+                source: "VK3ABC".into(),
+                destination: "W1AW".into(),
+            })
+            .await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&take_leg(&mut a2_ring, "the restarted CONNECT_REQ"))
+                .await;
+            unstick_decoder(&mut a2);
+            a2.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's CONNECT_ACK"))
+                .await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&take_leg(&mut a2_ring, "the CONNECT_CFM"))
+                .await;
+            a2.handle_ptt_change(false).await;
+            b.handle_ptt_change(false).await;
+
+            for word in ["first", "second", "third"] {
+                a2.handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: word.as_bytes().to_vec(),
+                })
+                .await;
+                unstick_decoder(&mut b);
+                b.decode_and_dispatch_audio(&take_leg(&mut a2_ring, word))
+                    .await;
+                unstick_decoder(&mut a2);
+                a2.decode_and_dispatch_audio(&take_leg(&mut b_ring, "B's ACK"))
+                    .await;
+                a2.handle_ptt_change(false).await;
+                b.handle_ptt_change(false).await;
+            }
+            assert_eq!(
+                host_lines(&mut b_host),
+                [
+                    "DISCONNECTED",
+                    "PENDING",
+                    "CONNECTED VK3ABC",
+                    "DATA first",
+                    "DATA second",
+                    "DATA third"
+                ]
+            );
+            assert_eq!(b.session_mgr.active_sessions().len(), 1);
+        }
+
+        /// AC4 (scenario 4): 5 s after establishment B decodes the same
+        /// audio of the CONNECT_REQ that opened the session. Nothing
+        /// changes, and B's unacknowledged data still arrives once.
+        #[tokio::test(start_paused = true)]
+        async fn a_late_copy_of_the_opening_request_does_not_reset_the_session() {
+            let (mut a, mut b, mut a_ring, mut b_ring) = unconnected_pair(0, |_| {}, |_| {});
+            let (a_tx, mut a_host) = mpsc::unbounded_channel();
+            a.set_response_tx(a_tx);
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            a.handle_host_event(HostEvent::ConnectRequest {
+                client_id: 1,
+                source: "VK3ABC".into(),
+                destination: "W1AW".into(),
+            })
+            .await;
+            let req = take_leg(&mut a_ring, "CONNECT_REQ");
+            b.decode_and_dispatch_audio(&req).await;
+            a.decode_and_dispatch_audio(&take_leg(&mut b_ring, "CONNECT_ACK"))
+                .await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&take_leg(&mut a_ring, "CONNECT_CFM"))
+                .await;
+            a.handle_ptt_change(false).await;
+            b.handle_ptt_change(false).await;
+            assert!(a.session_link.is_some() && b.session_link.is_some());
+            host_lines(&mut a_host);
+            host_lines(&mut b_host);
+
+            b.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"queued".to_vec(),
+            })
+            .await;
+            let data = take_leg(&mut b_ring, "B's data frame");
+            b.handle_ptt_change(false).await;
+            let id = b.session_link.as_ref().unwrap().session_id;
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&req).await;
+            assert_eq!(
+                evidence_age(&b),
+                Some(Duration::ZERO),
+                "B decoded the late copy"
+            );
+            assert_eq!(
+                keyed_samples(&mut b_ring),
+                0,
+                "B keys nothing for a late copy"
+            );
+            assert!(host_lines(&mut b_host).is_empty(), "B's host hears nothing");
+            let link = b.session_link.as_ref().expect("B keeps its link");
+            assert_eq!(
+                (
+                    link.session_id,
+                    link.tx.in_flight(),
+                    b.buffered_tx_bytes(),
+                    b.session_mgr.get(id).map(|s| s.state)
+                ),
+                (id, 1, 6, Some(SessionState::Established))
+            );
+
+            unstick_decoder(&mut a);
+            a.decode_and_dispatch_audio(&data).await;
+            assert_eq!(host_lines(&mut a_host), ["DATA queued"]);
+            let ack = take_leg(&mut a_ring, "A's ACK");
+            unstick_decoder(&mut b);
+            b.decode_and_dispatch_audio(&ack).await;
+            assert_eq!(b.buffered_tx_bytes(), 0, "A's ACK drains B's buffer");
+        }
+
+        /// AC6: the guard runs from establishment. The peer's request at a
+        /// link age of 29 s is ignored; at 30 s it ends the old session and
+        /// is answered.
+        #[tokio::test(start_paused = true)]
+        async fn the_restart_guard_runs_from_establishment() {
+            let (_a, mut b, _a_ring, mut b_ring) = connected_pair(0).await;
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut b_ring);
+            let (id, est) = {
+                let link = b.session_link.as_ref().unwrap();
+                (link.session_id, link.established_at)
+            };
+            tokio::time::advance(
+                Duration::from_secs(29).saturating_sub(clock_now().saturating_duration_since(est)),
+            )
+            .await;
+            b.handle_mac_pdu(peer_connect_req("VK3ABC", 0, LinkCapabilities::default()))
+                .await;
+            assert!(host_lines(&mut b_host).is_empty(), "no line at 29 s");
+            assert_eq!(keyed_samples(&mut b_ring), 0, "no answer at 29 s");
+            assert_eq!(b.session_mgr.active_sessions(), vec![id]);
+            assert_eq!(
+                b.session_mgr.get(id).map(|s| s.state),
+                Some(SessionState::Established)
+            );
+            assert_eq!(b.session_link.as_ref().map(|l| l.session_id), Some(id));
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            b.handle_mac_pdu(peer_connect_req("VK3ABC", 0, LinkCapabilities::default()))
+                .await;
+            assert_eq!(host_lines(&mut b_host), ["DISCONNECTED", "PENDING"]);
+            assert!(
+                keyed_samples(&mut b_ring) > 0,
+                "B keys a CONNECT_ACK at 30 s"
+            );
+            let ids = b.session_mgr.active_sessions();
+            assert_eq!(ids.len(), 1);
+            assert_eq!(
+                b.session_mgr.get(ids[0]).map(|s| s.state),
+                Some(SessionState::Accepting)
+            );
+        }
+
+        /// AC7: past the guard, the old rules still refuse: another
+        /// station, the peer on another SSID, an unreadable request, a
+        /// station with `LISTEN OFF`, and a session a host DISCONNECT drains.
+        #[tokio::test(start_paused = true)]
+        async fn the_old_rules_still_refuse_a_restart() {
+            for case in [
+                "another station",
+                "another SSID",
+                "unreadable capabilities",
+                "LISTEN OFF",
+                "host DISCONNECT draining",
+            ] {
+                let (_a, mut b, _a_ring, mut b_ring) = connected_pair(0).await;
+                let (b_tx, mut b_host) = mpsc::unbounded_channel();
+                b.set_response_tx(b_tx);
+                let id = b.session_link.as_ref().unwrap().session_id;
+                tokio::time::advance(Duration::from_secs(60)).await;
+                keyed_samples(&mut b_ring);
+                let peer = || peer_connect_req("VK3ABC", 0, LinkCapabilities::default());
+                let pdu = match case {
+                    "another station" => peer_connect_req("K1ABC", 0, LinkCapabilities::default()),
+                    "another SSID" => peer_connect_req("VK3ABC", 5, LinkCapabilities::default()),
+                    "unreadable capabilities" => MacPdu::new(
+                        MacFrameType::ConnectReq,
+                        Callsign::new("W1AW").unwrap(),
+                        Callsign::new("VK3ABC").unwrap(),
+                        0,
+                        vec![0; 3],
+                    ),
+                    "LISTEN OFF" => {
+                        b.listening = false;
+                        peer()
+                    }
+                    _ => {
+                        b.handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: vec![0x44; 20],
+                        })
+                        .await;
+                        take_leg(&mut b_ring, "the data leg, never delivered");
+                        b.handle_ptt_change(false).await;
+                        b.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+                            .await;
+                        peer()
+                    }
+                };
+                keyed_samples(&mut b_ring);
+                host_lines(&mut b_host);
+                let before = (
+                    b.session_mgr.get(id).map(|s| s.state),
+                    b.session_link.as_ref().map(|l| l.session_id),
+                );
+                b.handle_mac_pdu(pdu).await;
+                assert_eq!(keyed_samples(&mut b_ring), 0, "{case}: B keys nothing");
+                assert!(
+                    host_lines(&mut b_host).is_empty(),
+                    "{case}: B's host hears nothing"
+                );
+                assert_eq!(b.session_mgr.active_sessions(), vec![id], "{case}");
+                assert_eq!(
+                    (
+                        b.session_mgr.get(id).map(|s| s.state),
+                        b.session_link.as_ref().map(|l| l.session_id),
+                    ),
+                    before,
+                    "{case}"
+                );
+                if case == "host DISCONNECT draining" {
+                    assert_eq!(before.0, Some(SessionState::Disconnecting));
+                    assert!(b.pending_disconnect.is_some(), "the drain continues");
+                    assert_eq!(b.buffered_tx_bytes(), 20);
+                } else {
+                    assert_eq!(before.0, Some(SessionState::Established), "{case}");
+                }
+            }
+        }
+
+        /// AC8: a restart request that arrives on the floor is answered on
+        /// the floor; `notify_session` clearing `phy_rx` must not move the
+        /// CONNECT_ACK onto OFDM.
+        #[tokio::test(start_paused = true)]
+        async fn a_restart_on_the_floor_is_answered_on_the_floor() {
+            let (_a, mut b, _a_ring, mut b_ring) = connected_pair(0).await;
+            let (b_tx, mut b_host) = mpsc::unbounded_channel();
+            b.set_response_tx(b_tx);
+            keyed_samples(&mut b_ring);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let (mut a2, _, _a2_ring, _) = unconnected_pair(0, |_| {}, |_| {});
+            let bytes = peer_connect_req("VK3ABC", 0, a2.advertised_link_caps(true)).to_bytes();
+            let floor = a2
+                .encode_session_mode(&bytes, LinkPhyMode::Floor)
+                .await
+                .expect("a floor CONNECT_REQ");
+            let mut audio = vec![0.0f32; 48_000];
+            audio.extend(floor);
+            audio.extend(vec![0.0f32; 96_000]);
+            b.decode_and_dispatch_audio(&audio).await;
+            assert_eq!(host_lines(&mut b_host), ["DISCONNECTED", "PENDING"]);
+            assert_eq!(b.phy_tx, Some(LinkPhyMode::Floor));
+            let keyed = keyed_samples(&mut b_ring);
+            assert!(
+                keyed > 300_000,
+                "a floor CONNECT_ACK is far longer than an OFDM one: {keyed} samples"
+            );
         }
     }
 
@@ -30208,6 +32895,49 @@ mod tests {
                 config.engine.callsign = callsign.to_string();
                 config.radio.ptt_pre_delay_ms = 0;
                 config.radio.ptt_tail_delay_ms = 0;
+                Self::from_config(
+                    config,
+                    seed,
+                    direction,
+                    reference_power,
+                    Some(SnrProfile::constant(snr_db)),
+                )
+            }
+
+            /// COP-294: a `VHF_FAST` station whose receive cable adds
+            /// Gaussian noise of RMS `noise_rms` (full scale 1.0). At 0 dB
+            /// the channel's noise standard deviation is
+            /// `sqrt(reference * (fs / 2) / HF_NOISE_BW_HZ)`, so this
+            /// reference power makes it exactly `noise_rms`.
+            fn vhf_fast(callsign: &str, seed: u64, direction: u8, noise_rms: f32) -> Self {
+                let mut config = DaemonConfig::default();
+                config.engine.callsign = callsign.to_string();
+                config.engine.profile = "VHF_FAST".into();
+                // COP-40: a wideband (VHF) profile needs a frequency source.
+                config.radio.band = Some("2m".into());
+                config.radio.ptt_pre_delay_ms = 0;
+                config.radio.ptt_tail_delay_ms = 0;
+                let reference_power =
+                    noise_rms * noise_rms * coppa_channel::HF_NOISE_BW_HZ / (SAMPLE_RATE / 2.0);
+                Self::from_config(
+                    config,
+                    seed,
+                    direction,
+                    reference_power,
+                    Some(SnrProfile::constant(0.0)),
+                )
+            }
+
+            /// The rings and channel shared by every station builder: an
+            /// `EventLoop` on `config`, listening, with its audio rings and
+            /// this station's transmit-direction channel.
+            fn from_config(
+                config: DaemonConfig,
+                seed: u64,
+                direction: u8,
+                reference_power: f32,
+                snr: Option<SnrProfile>,
+            ) -> Self {
                 let mut station = EventLoop::new(config).unwrap();
                 station.listening = true;
                 let (out_producer, air_out) = coppa_audio::audio_ring(8_000_000);
@@ -30217,7 +32947,7 @@ mod tests {
                 let channel = PersistentChannel::new(
                     SAMPLE_RATE,
                     None,
-                    Some(SnrProfile::constant(snr_db)),
+                    snr,
                     reference_power,
                     seed,
                     direction,
@@ -31050,6 +33780,160 @@ mod tests {
             }
         }
 
+        /// What one COP-294 `VHF_FAST` transfer produced.
+        struct VhfTransfer {
+            /// Bytes B's host received.
+            delivered: Vec<u8>,
+            /// Bytes A's host wrote.
+            payload: Vec<u8>,
+            /// Each station's `phy_tx` at every key-up (A, then B).
+            key_ups: [Vec<Option<LinkPhyMode>>; 2],
+            /// Whether each station's floor controller was ever active.
+            floor_ever: [bool; 2],
+        }
+
+        /// COP-294 scenario 2: two `VHF_FAST` daemons on a cable with
+        /// Gaussian noise of RMS 0.003 (-50.5 dBFS). After `lead_in` of idle
+        /// audio, A dials B; once both ends confirm, A's host writes 3000
+        /// incompressible bytes. Runs until B's host has them all and A has
+        /// nothing in flight, or 60 s of virtual time after the dial. The
+        /// paused clock runs ahead of audio time during turnaround awaits, so
+        /// it only bounds the run and never measures stream position.
+        async fn vhf_fast_transfer(lead_in: Duration) -> VhfTransfer {
+            const NOISE_RMS: f32 = 0.003;
+            const WRITE_LEN: usize = 3000;
+            let mut a = FloorStation::vhf_fast("VK3ABC", SEED_BASE, 0, NOISE_RMS);
+            let mut b = FloorStation::vhf_fast("W1AW", SEED_BASE, 1, NOISE_RMS);
+            let (host_tx, mut b_host) = mpsc::unbounded_channel();
+            b.station.set_response_tx(host_tx);
+            let mut x = 0x2545_f491_u32 ^ SEED_BASE as u32;
+            let payload: Vec<u8> = (0..WRITE_LEN)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            let start = tokio::time::Instant::now();
+            let mut clock = PairClock::new(start);
+            let (mut tx_a, mut tx_b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            while start.elapsed() < lead_in {
+                step_pair(&mut a, &mut b, &mut clock, &mut tx_a, &mut tx_b, false).await;
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            let mut generations = [a.station.tx_generation, b.station.tx_generation];
+            let mut key_ups: [Vec<Option<LinkPhyMode>>; 2] = [Vec::new(), Vec::new()];
+            let mut floor_ever = [false, false];
+            let mut record = |a: &FloorStation, b: &FloorStation| {
+                for (k, station) in [&a.station, &b.station].into_iter().enumerate() {
+                    if station.tx_generation != generations[k] {
+                        generations[k] = station.tx_generation;
+                        key_ups[k].push(station.phy_tx);
+                    }
+                    floor_ever[k] |= station.floor.floor_active();
+                }
+            };
+            dial(&mut a.station).await;
+            record(&a, &b);
+            let dialed = tokio::time::Instant::now();
+            let mut connected = false;
+            let mut delivered = Vec::new();
+            while dialed.elapsed() < Duration::from_secs(60) {
+                step_stations(&mut a, &mut b, &mut clock).await;
+                record(&a, &b);
+                move_block(&mut a, &mut b, &mut tx_a, &mut tx_b, false);
+                if !connected && both_confirmed(&a.station, &b.station, "W1AW", "VK3ABC") {
+                    connected = true;
+                    a.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: payload.clone(),
+                        })
+                        .await;
+                    record(&a, &b);
+                }
+                drain_host_data(&mut b_host, &mut delivered);
+                if delivered.len() >= WRITE_LEN
+                    && a.station
+                        .session_link
+                        .as_ref()
+                        .is_some_and(|l| l.tx.in_flight() == 0 && !l.has_backlog())
+                {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            let floor_key_ups = key_ups
+                .iter()
+                .map(|k| k.iter().filter(|m| **m == Some(LinkPhyMode::Floor)).count())
+                .collect::<Vec<_>>();
+            println!(
+                "COP-294 VHF_FAST lead-in {:?}: connected={connected} delivered {} of {} \
+                 at {:.1} s after the dial, floor key-ups {floor_key_ups:?}, \
+                 key-ups A {} B {}, floor ever {floor_ever:?}",
+                lead_in,
+                delivered.len(),
+                WRITE_LEN,
+                dialed.elapsed().as_secs_f32(),
+                key_ups[0].len(),
+                key_ups[1].len(),
+            );
+            VhfTransfer {
+                delivered,
+                payload,
+                key_ups,
+                floor_ever,
+            }
+        }
+
+        /// The COP-294 scenario 2 assertions: every byte arrives, every
+        /// key-up of both stations is OFDM, and neither floor controller was
+        /// ever active.
+        fn assert_vhf_transfer_on_ofdm(t: &VhfTransfer) {
+            assert_eq!(
+                t.delivered.len(),
+                t.payload.len(),
+                "B's host got {} of {} bytes; key-ups {:?}",
+                t.delivered.len(),
+                t.payload.len(),
+                t.key_ups
+            );
+            assert_eq!(t.delivered, t.payload, "B's host got the write in order");
+            for (name, keys) in ["A", "B"].into_iter().zip(&t.key_ups) {
+                assert!(!keys.is_empty(), "{name} keyed at least once");
+                assert!(
+                    keys.iter()
+                        .all(|m| matches!(m, Some(LinkPhyMode::Ofdm { .. }))),
+                    "every key-up of {name} is OFDM: {keys:?}"
+                );
+            }
+            assert_eq!(
+                t.floor_ever,
+                [false, false],
+                "neither station used the floor"
+            );
+        }
+
+        /// COP-294 AC2: after 5 s of idle noise, a strong-signal `VHF_FAST`
+        /// session moves 3000 bytes on OFDM with no floor frame. Before
+        /// COP-294 the long-lived receivers dropped about half the clean
+        /// frames and both stations fell back to the floor.
+        #[tokio::test(start_paused = true)]
+        async fn vhf_fast_pair_moves_3000_bytes_on_ofdm_after_idle_lead_in() {
+            let t = vhf_fast_transfer(Duration::from_secs(5)).await;
+            assert_vhf_transfer_on_ofdm(&t);
+        }
+
+        /// COP-294 AC2: the same transfer with no idle lead-in.
+        #[tokio::test(start_paused = true)]
+        async fn vhf_fast_pair_moves_3000_bytes_on_ofdm_from_a_fresh_start() {
+            let t = vhf_fast_transfer(Duration::ZERO).await;
+            assert_vhf_transfer_on_ofdm(&t);
+        }
+
         async fn cop222_probe_then_fade(write_len: usize, horizon: u64) {
             let (mut a, mut b, mut b_host, reference_power) = delivery_pair(SEED_BASE);
             let mut x = 0x2545_f491_u32;
@@ -31184,8 +34068,10 @@ mod tests {
             }
             assert!(connected && clean && faded, "session probed and faded");
             let first = first_ofdm.expect("post-probe data first keyed on OFDM");
-            assert_eq!(first.segment_len, write_len - 48);
-            assert_eq!(first.frame_len, if write_len == 300 { 273 } else { 29 });
+            // COP-274: six 19-byte raw segments (seq 0 to 5, floor frames
+            // and the level-1 probe) precede the first level-2 frame.
+            assert_eq!(first.segment_len, write_len - 114);
+            assert_eq!(first.frame_len, if write_len == 300 { 207 } else { 29 });
             assert!(first.outer, "the first send used the negotiated outer code");
             // AC1/AC3: B's receive base passed the target on a validated
             // floor frame. A frame over one floor PDU can only arrive on the
@@ -31224,7 +34110,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn cop222_outer_segment_delivered_on_floor() {
-            cop222_probe_then_fade(56, 700).await;
+            cop222_probe_then_fade(122, 700).await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -32003,6 +34889,23 @@ mod tests {
                 let block = i * BLOCK..(i + 1) * BLOCK;
                 play(&mut a, &mut b, &mut tx_a, &to_b[block.clone()]);
                 play(&mut b, &mut a, &mut tx_b, &to_a[block]);
+                // COP-271 (ADR-015): the replay passes only because the floor
+                // CONNECT_REQ reaches B inside the restart guard; one arriving
+                // later is a restart and would end B's session.
+                if !b_dispatched_floor && b.station.phy_rx == Some(LinkPhyMode::Floor) {
+                    let age = clock_now().saturating_duration_since(
+                        b.station
+                            .session_link
+                            .as_ref()
+                            .expect("B's session link")
+                            .established_at,
+                    );
+                    assert!(
+                        age < SESSION_RESTART_GUARD,
+                        "the replayed floor CONNECT_REQ reached B {age:?} after its link was \
+                         built; at or past {SESSION_RESTART_GUARD:?} it is a restart under ADR-015"
+                    );
+                }
                 b_dispatched_floor |= b.station.phy_rx == Some(LinkPhyMode::Floor);
                 drain(&mut a_host, &mut a_data, &mut a_lines);
                 drain(&mut b_host, &mut b_data, &mut b_lines);
@@ -32054,6 +34957,523 @@ mod tests {
             for station in [&a.station, &b.station] {
                 assert_eq!(station.session_mgr.active_sessions().len(), 1);
             }
+        }
+    }
+
+    /// COP-278: the opt-in received-audio recorder, wired into the event loop.
+    mod cop278_recording {
+        use super::cop60_turnaround::{arq_config, install_ptt_log, peer_data_frame, WarnLines};
+        use super::*;
+        use crate::recording::parse_recording_name;
+        use coppa_engine::profiles::get_profile;
+        use std::path::{Path, PathBuf};
+        use tracing_subscriber::prelude::*;
+
+        const WAIT: Duration = Duration::from_secs(10);
+
+        /// A per-test scratch directory, removed when dropped.
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new(tag: &str) -> Self {
+                static NEXT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("cop278-el-{tag}-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                Self(dir)
+            }
+
+            /// Where the recordings go; not created beforehand.
+            fn recordings(&self) -> PathBuf {
+                self.0.join("recordings")
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn enable(config: &mut DaemonConfig, dir: &Path) {
+            config.recording.enabled = true;
+            config.recording.directory = dir.to_string_lossy().into_owned();
+        }
+
+        fn recording_config(dir: &Path) -> DaemonConfig {
+            let mut config = tx_config();
+            enable(&mut config, dir);
+            config
+        }
+
+        fn sync(station: &EventLoop) {
+            let control = station.recording_control().expect("recording is on");
+            assert!(control.sync(WAIT), "the recording writer must catch up");
+        }
+
+        /// Every `(wav, jsonl)` pair in `dir`, lowest sequence first.
+        fn pairs(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+            let mut seqs: Vec<u64> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                    parse_recording_name(&name).map(|(seq, _)| seq)
+                })
+                .collect();
+            seqs.sort_unstable();
+            seqs.dedup();
+            seqs.into_iter()
+                .map(|seq| {
+                    let stem = std::fs::read_dir(dir)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.extension().is_some_and(|ext| ext == "wav")
+                                && parse_recording_name(
+                                    &path.file_name().unwrap().to_string_lossy(),
+                                )
+                                .is_some_and(|(s, _)| s == seq)
+                        })
+                        .expect("every recording has a WAV");
+                    let log = stem.with_extension("jsonl");
+                    assert!(log.exists(), "{} has no log", stem.display());
+                    (stem, log)
+                })
+                .collect()
+        }
+
+        fn log_lines(path: &Path) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+                .collect()
+        }
+
+        fn events<'a>(lines: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+            lines.iter().filter(|line| line["event"] == kind).collect()
+        }
+
+        fn wav_samples(path: &Path) -> Vec<i16> {
+            let mut reader = hound::WavReader::open(path).unwrap();
+            let spec = reader.spec();
+            assert_eq!(
+                (spec.channels, spec.sample_rate, spec.bits_per_sample),
+                (1, 48_000, 16)
+            );
+            reader.samples::<i16>().map(Result::unwrap).collect()
+        }
+
+        fn pcm16(samples: &[f32]) -> Vec<i16> {
+            samples
+                .iter()
+                .map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        }
+
+        /// Deterministic low-level audio, so misordered samples show.
+        fn texture(len: usize, seed: usize) -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7919 + seed * 104_729) % 2001) as f32 - 1000.0) * 1e-5)
+                .collect()
+        }
+
+        fn crc32(bytes: &[u8]) -> String {
+            format!("{:08x}", RECORDING_CRC.checksum(bytes))
+        }
+
+        /// A `tracing` layer keeping INFO events as `message key=value` text.
+        struct InfoLines(Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for InfoLines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() != tracing::Level::INFO {
+                    return;
+                }
+                struct Visit(String);
+                impl tracing::field::Visit for Visit {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0.insert_str(0, &format!("{value:?}"));
+                        } else {
+                            self.0.push_str(&format!(" {}={value:?}", field.name()));
+                        }
+                    }
+                }
+                let mut visit = Visit(String::new());
+                event.record(&mut visit);
+                self.0.lock().unwrap().push(visit.0);
+            }
+        }
+
+        #[test]
+        fn recording_is_off_by_default() {
+            let station = EventLoop::new(DaemonConfig::default()).unwrap();
+            assert!(station.recording.is_none());
+            assert!(station.recording_control().is_none());
+        }
+
+        #[test]
+        fn recording_with_an_unusable_directory_fails_startup() {
+            let scratch = Scratch::new("unusable");
+            std::fs::create_dir_all(&scratch.0).unwrap();
+            let file = scratch.0.join("a-file");
+            std::fs::write(&file, b"not a directory").unwrap();
+            let config = recording_config(&file.join("recordings"));
+            let err = EventLoop::new(config).err().expect("startup must fail");
+            let text = err.to_string();
+            assert!(text.starts_with("[recording] directory \""), "{text}");
+            assert_eq!(
+                text.matches("[recording]").count(),
+                1,
+                "the section is named once: {text}"
+            );
+        }
+
+        #[test]
+        fn recording_start_logs_the_directory_and_file() {
+            let scratch = Scratch::new("start-log");
+            let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            keep_tracing_in_multi_dispatch_mode();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(InfoLines(Arc::clone(&captured))),
+            );
+            let station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            drop(guard);
+            let lines = captured.lock().unwrap().clone();
+            let line = lines
+                .iter()
+                .find(|line| line.starts_with("Recording received audio"))
+                .unwrap_or_else(|| panic!("no start line in {lines:?}"));
+            let file = station
+                .recording
+                .as_ref()
+                .unwrap()
+                .first_file()
+                .to_path_buf();
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(line.contains(&format!("file={name}")), "{line}");
+            assert!(
+                line.contains(&format!("directory={}", scratch.recordings().display())),
+                "{line}"
+            );
+            assert!(line.contains("max_total_mb=1000"), "{line}");
+            assert!(line.contains("max_file_minutes=10"), "{line}");
+            assert!(file.exists());
+        }
+
+        /// AC7: audio parked while a slow decode runs is recorded too, in
+        /// the order the receiver gets it.
+        #[tokio::test(start_paused = true)]
+        async fn recording_holds_every_sample_including_audio_parked_during_a_decode() {
+            const CHUNK: usize = 960;
+            let scratch = Scratch::new("parked");
+            let mut config = arq_config();
+            config.radio.ptt_pre_delay_ms = 0;
+            enable(&mut config, &scratch.recordings());
+            let mut station = EventLoop::new(config).unwrap();
+            install_ptt_log(&mut station);
+            station.rx_decode_stall = Some(Duration::from_millis(400));
+            let (mut producer, consumer) = coppa_audio::audio_ring(8192);
+            station.set_audio_in(consumer);
+            let frame = peer_data_frame();
+            let filler = texture(27 * CHUNK, 1);
+            let next = peer_data_frame();
+            let mut expected = frame.clone();
+            expected.extend_from_slice(&filler);
+            expected.extend_from_slice(&next);
+            let writer = async {
+                for chunk in filler.chunks(CHUNK).chain(next.chunks(CHUNK)) {
+                    producer.write(chunk);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let total = filler.len() + next.len();
+            let driver = async {
+                for _ in 0..((total.div_ceil(CHUNK) as u64) * 4 + 8) {
+                    tokio::time::advance(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(station.handle_audio_in(&frame), writer, driver);
+            assert!(
+                !station.pending_busy_wait_audio.is_empty(),
+                "the slow decode parked audio"
+            );
+            station.rx_decode_stall = None;
+            for _ in 0..64 {
+                station.poll_audio_input().await;
+                let available = station
+                    .audio_in
+                    .as_ref()
+                    .map_or(0, |input| input.available());
+                if station.pending_busy_wait_audio.is_empty() && available == 0 {
+                    break;
+                }
+            }
+            assert_eq!(station.audio_in.as_ref().unwrap().overflow_count(), 0);
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(wav_samples(&pairs[0].0), pcm16(&expected));
+            assert!(events(&log_lines(&pairs[0].1), "gap").is_empty());
+        }
+
+        /// AC10: decoded frames are logged at their offset in the WAV.
+        #[tokio::test]
+        async fn recording_logs_decoded_frames_at_their_wav_offset() {
+            let scratch = Scratch::new("frames");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let mut audio = peer_data_frame();
+            audio.extend(std::iter::repeat_n(0.0f32, 20_000));
+            audio.extend_from_slice(&peer_data_frame());
+            for chunk in audio.chunks(960) {
+                station.handle_audio_in(chunk).await;
+            }
+            sync(&station);
+
+            let mut reference = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
+            let mut expected = Vec::new();
+            for chunk in audio.chunks(960) {
+                expected.extend(reference.push_samples(chunk));
+            }
+            assert_eq!(expected.len(), 2, "both peer frames decode");
+
+            let pairs = pairs(&scratch.recordings());
+            assert_eq!(pairs.len(), 1);
+            let lines = log_lines(&pairs[0].1);
+            let frames = events(&lines, "frame");
+            assert_eq!(frames.len(), expected.len(), "{lines:?}");
+            for (line, frame) in frames.iter().zip(&expected) {
+                let payload = frame.payload.as_ref().unwrap();
+                let sample = line["sample"].as_i64().unwrap();
+                assert!(
+                    (sample - frame.frame_start as i64).abs() <= 48,
+                    "logged {sample}, receiver {}",
+                    frame.frame_start
+                );
+                assert_eq!(line["level"], u64::from(frame.speed_level));
+                assert_eq!(line["payload_len"], payload.len() as u64);
+                assert_eq!(line["payload_crc32"], crc32(payload));
+            }
+            assert_eq!(wav_samples(&pairs[0].0), pcm16(&audio));
+        }
+
+        /// AC3: a frame whose header decoded and payload failed is logged
+        /// once, with its offset, failure kind and S/N, under a start line
+        /// naming the version, profile and sample rate.
+        #[tokio::test]
+        async fn recording_logs_a_failed_payload_with_offset_kind_and_snr() {
+            let scratch = Scratch::new("failed");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let peer = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
+            let pdu = TransportPdu::new_reliable(5, 0, 0, b"hello coppa".to_vec());
+            let mut raw = peer.encode_bytes(&pdu.to_bytes()).unwrap();
+            corrupt_after_header(&mut raw);
+            let audio = with_lead_and_trail(&raw);
+            for chunk in audio.chunks(960) {
+                station.handle_audio_in(chunk).await;
+            }
+            sync(&station);
+
+            let mut reference = CoppaCore::from_profile(get_profile("HF_STANDARD").unwrap());
+            let mut decoded = Vec::new();
+            for chunk in audio.chunks(960) {
+                decoded.extend(reference.push_samples(chunk));
+            }
+            assert!(decoded.is_empty());
+            let failed = reference.take_failed_frames();
+            assert_eq!(failed.len(), 1, "{failed:?}");
+
+            let pairs = pairs(&scratch.recordings());
+            assert_eq!(pairs.len(), 1);
+            let lines = log_lines(&pairs[0].1);
+            let start = &lines[0];
+            assert_eq!(start["event"], "start");
+            assert_eq!(start["coppad_version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(start["profile"], "HF_STANDARD");
+            assert_eq!(start["sample_rate"], 48_000);
+            assert!(events(&lines, "frame").is_empty(), "{lines:?}");
+            let entries = events(&lines, "frame_failed");
+            assert_eq!(entries.len(), 1, "{lines:?}");
+            let entry = entries[0];
+            assert_eq!(
+                entry["sample"].as_i64().unwrap(),
+                failed[0].frame_start as i64
+            );
+            let kind = entry["kind"].as_str().unwrap();
+            assert!(
+                kind == "ldpc_not_converged" || kind == "crc_mismatch",
+                "{kind}"
+            );
+            assert!(
+                entry["snr_db"].as_f64().is_some_and(f64::is_finite),
+                "{entry}"
+            );
+        }
+
+        /// AC10: a floor PDU is logged with the position its decode ended.
+        #[tokio::test]
+        async fn recording_logs_floor_frames_with_their_end_position() {
+            let scratch = Scratch::new("floor");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let core = CoppaCore::new();
+            let floor = core.floor().encode(b"cop278 floor").unwrap();
+            // The floor detector tries one window per second of audio.
+            let mut audio = with_lead_and_trail(&floor);
+            audio.extend(std::iter::repeat_n(0.0f32, 48_000));
+            for chunk in audio.chunks(48_000) {
+                station.handle_audio_in(chunk).await;
+            }
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            let lines = log_lines(&pairs[0].1);
+            let entries = events(&lines, "floor_frame");
+            assert_eq!(entries.len(), 1, "{lines:?}");
+            assert_eq!(entries[0]["payload_len"], 12);
+            assert_eq!(entries[0]["payload_crc32"], crc32(b"cop278 floor"));
+            let end = entries[0]["sample_end"].as_i64().unwrap();
+            assert!(end >= (8192 + floor.len()) as i64, "{end}");
+        }
+
+        /// AC9: keying marks the log and keeps the audio.
+        #[tokio::test]
+        async fn recording_marks_transmit_spans_without_muting() {
+            let scratch = Scratch::new("ptt");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            install_ptt_log(&mut station);
+            let ramp: Vec<f32> = (0..28_800).map(|i| i as f32 / 28_800.0 * 0.5).collect();
+            station.handle_audio_in(&ramp[..9_600]).await;
+            station.set_ptt(true).await;
+            station.handle_audio_in(&ramp[9_600..19_200]).await;
+            station.set_ptt(false).await;
+            station.handle_audio_in(&ramp[19_200..]).await;
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            let lines = log_lines(&pairs[0].1);
+            let on = events(&lines, "tx_on");
+            let off = events(&lines, "tx_off");
+            assert_eq!(on.len(), 1, "{lines:?}");
+            assert_eq!(off.len(), 1, "{lines:?}");
+            assert_eq!(on[0]["sample"], 9_600);
+            assert_eq!(off[0]["sample"], 19_200);
+            assert_eq!(wav_samples(&pairs[0].0), pcm16(&ramp));
+        }
+
+        /// AC10: a ring overflow is marked with the number of samples lost.
+        #[tokio::test(start_paused = true)]
+        async fn recording_marks_a_ring_overflow() {
+            const CHUNK: usize = 960;
+            let scratch = Scratch::new("overflow");
+            let mut station = EventLoop::new(recording_config(&scratch.recordings())).unwrap();
+            let (mut producer, consumer) = coppa_audio::audio_ring(8192);
+            station.set_audio_in(consumer);
+            for _ in 0..12 {
+                producer.write(&[0.0; CHUNK]);
+            }
+            station.observe_busy_gate_from_audio_input().await;
+            sync(&station);
+            let pairs = pairs(&scratch.recordings());
+            let lines = log_lines(&pairs[0].1);
+            let entries = events(&lines, "ring_overflow");
+            assert_eq!(entries.len(), 1, "{lines:?}");
+            assert_eq!(entries[0]["dropped"], 3_328);
+            assert_eq!(entries[0]["sample"], 8_192);
+        }
+
+        /// AC11: the end of a session starts a new pair.
+        #[tokio::test]
+        async fn recording_starts_a_new_file_when_the_session_ends() {
+            let scratch = Scratch::new("session-end");
+            let dir = scratch.recordings();
+            let (mut a, mut b, mut a_consumer, _b_consumer) =
+                connected_pair_configured(0, |_| {}, |b| enable(b, &dir)).await;
+            a.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+                .await;
+            a.handle_ptt_change(false).await;
+            a.flush_pending_audio_out();
+            let leg = take_leg(&mut a_consumer, "the disconnect frame");
+            for chunk in leg.chunks(960) {
+                b.handle_audio_in(chunk).await;
+            }
+            assert!(b.live_session_id().is_none(), "b's session ended");
+            b.handle_audio_in(&[0.0; 960]).await;
+            sync(&b);
+            let pairs = pairs(&dir);
+            assert_eq!(pairs.len(), 2, "{pairs:?}");
+            let first = log_lines(&pairs[0].1);
+            let end = first.last().unwrap();
+            assert_eq!(end["event"], "end", "{first:?}");
+            assert_eq!(end["reason"], "session_end");
+            assert_eq!(log_lines(&pairs[1].1)[0]["event"], "start");
+        }
+
+        /// AC6: a recording that cannot write does not stop delivery, and
+        /// warns once.
+        #[tokio::test]
+        async fn recording_write_failure_delivers_the_frame_and_warns_once() {
+            let scratch = Scratch::new("write-fault");
+            let dir = scratch.recordings();
+            let (mut a, mut b, mut a_consumer, _b_consumer) =
+                connected_pair_configured(0, |_| {}, |b| enable(b, &dir)).await;
+            let header = RecordingHeader {
+                coppad_version: env!("CARGO_PKG_VERSION").to_string(),
+                git_sha: "test".to_string(),
+                profile: "HF_STANDARD".to_string(),
+                band: "hf".to_string(),
+                cp_mode: "long".to_string(),
+                sample_rate: 48_000,
+            };
+            b.recording =
+                Some(Recorder::start_with_write_fault(&b.config.recording, header).unwrap());
+            let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+            b.set_response_tx(data_tx);
+
+            let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            keep_tracing_in_multi_dispatch_mode();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(WarnLines(Arc::clone(&captured))),
+            );
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: b"hello".to_vec(),
+            })
+            .await;
+            a.handle_ptt_change(false).await;
+            let leg = take_leg(&mut a_consumer, "data frame");
+            for chunk in leg.chunks(960) {
+                b.handle_audio_in(chunk).await;
+            }
+            assert_eq!(drain_data_out(&mut data_rx), vec![b"hello".to_vec()]);
+
+            let recorder_stopped = || b.recording.as_ref().unwrap().is_stopped();
+            for _ in 0..500 {
+                if recorder_stopped() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(recorder_stopped(), "the write fault stops the recording");
+            for _ in 0..3 {
+                b.handle_audio_in(&[0.0; 960]).await;
+            }
+            let lines = captured.lock().unwrap().clone();
+            let stopped: Vec<_> = lines
+                .iter()
+                .filter(|line| line.starts_with("Recording stopped"))
+                .collect();
+            assert_eq!(stopped.len(), 1, "{lines:?}");
+            assert_eq!(b.recording.as_ref().unwrap().queued_samples(), 0);
         }
     }
 }

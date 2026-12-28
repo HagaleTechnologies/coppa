@@ -5,10 +5,12 @@ use coppa_codec::BpskModem;
 use coppa_dsp::agc::AdaptiveAgc;
 use coppa_dsp::fft::FftProcessor;
 use coppa_dsp::filter::RrcFilter;
+use coppa_dsp::fir::{design_bandpass, design_hilbert, DecimatingFir, Fir, StreamingFir};
 use coppa_protocol::fec::convolutional::{ConvEncoder, ViterbiDecoder};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use num_complex::Complex32;
 use std::hint::black_box;
+use std::num::NonZeroUsize;
 
 #[path = "support/engine_cases.rs"]
 mod engine_cases;
@@ -59,6 +61,44 @@ fn bench_rrc_filter(c: &mut Criterion) {
     c.bench_function("rrc_filter_4096", |b| {
         b.iter(|| {
             let _ = filter.filter(black_box(&samples));
+        });
+    });
+}
+
+/// COP-284: the three FIR kernels on one level-4 frame's worth of audio
+/// (37,800 samples), each in isolation.
+fn bench_fir(c: &mut Criterion) {
+    let samples: Vec<f32> = (0..37_800)
+        .map(|i| (i as f32 * 0.13).sin() + 0.3 * (i as f32 * 0.021).cos())
+        .collect();
+
+    let bandpass = Fir::new(design_bandpass(601, 48_000.0, 250.0, 2850.0));
+    c.bench_function("fir_bandpass_601_37800", |b| {
+        b.iter(|| {
+            let _ = bandpass.filter_block(black_box(&samples));
+        });
+    });
+
+    let hilbert = StreamingFir::new(design_hilbert(129));
+    c.bench_function("streaming_fir_hilbert129_37800", |b| {
+        b.iter(|| {
+            let mut fir = hilbert.clone();
+            let mut out = Vec::with_capacity(samples.len());
+            fir.process(black_box(&samples), &mut out);
+            out
+        });
+    });
+
+    let decimating = DecimatingFir::new(
+        design_bandpass(121, 48_000.0, 250.0, 2850.0),
+        NonZeroUsize::new(4).expect("4 is non-zero"),
+    );
+    c.bench_function("decimating_fir_121x4_37800", |b| {
+        b.iter(|| {
+            let mut fir = decimating.clone();
+            let mut out = Vec::with_capacity(samples.len() / 4 + 1);
+            fir.process(black_box(&samples), &mut out);
+            out
         });
     });
 }
@@ -144,6 +184,7 @@ criterion_group!(
     bench_engine,
     bench_agc,
     bench_rrc_filter,
+    bench_fir,
     bench_fft,
     bench_conv_encode,
     bench_viterbi_decode,

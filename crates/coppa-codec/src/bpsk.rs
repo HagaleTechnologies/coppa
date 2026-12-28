@@ -58,6 +58,16 @@ impl ConstellationMapper for BpskMapper {
         // a factor-of-2 mismatch against the header path.
         vec![4.0 * symbol.re / nv]
     }
+
+    fn demap_soft_into(&self, symbol: Complex32, noise_variance: f32, out: &mut Vec<f32>) {
+        // Same expressions, in the same order, as `demap_soft` above.
+        let nv = if noise_variance > 1e-10 {
+            noise_variance
+        } else {
+            1e-10
+        };
+        out.push(4.0 * symbol.re / nv);
+    }
 }
 
 /// Full BPSK modem with DSP chain.

@@ -1,0 +1,272 @@
+//! COP-290: per-frame allocation guard.
+//!
+//! Installs a counting global allocator and counts allocation events on the
+//! calling thread: `alloc`, `alloc_zeroed` and `realloc` each count one. That
+//! rule reproduces the ticket's baseline (367 encode and 3138 decode events
+//! measured on aarch64; 361 and 3204 here on x86-64 with debug assertions on).
+//! Counting per thread keeps the harness's other test threads out.
+//!
+//! `coppa-bench` keeps its own `[lints]` table with `unsafe_code = "deny"`
+//! (not the workspace's `forbid`) so that this one file can opt in below.
+#![allow(unsafe_code)]
+
+use coppa_audio::resampler::{ResamplingSink, ResamplingSource};
+use coppa_audio::{AudioSink, AudioSource, PlaybackProgress};
+use coppa_codec::ofdm::frame::{CoppaFrameType, CoppaHeader};
+use coppa_codec::ofdm::CoppaProfile;
+use coppa_protocol::modem::speed_levels::max_payload_for_level;
+use coppa_protocol::modem::transceiver::CoppaTransceiver;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::time::Duration;
+
+struct Counting;
+
+thread_local! {
+    static EVENTS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn count() {
+    let _ = EVENTS.try_with(|n| n.set(n.get() + 1));
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged and only bumps a thread-local counter, so `Counting` upholds
+// exactly the guarantees `System` does.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: forwarded unchanged; the caller upholds the contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count();
+        // SAFETY: forwarded unchanged; the caller upholds the contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded unchanged; the caller upholds the contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn events<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let before = EVENTS.with(Cell::get);
+    let out = f();
+    (out, EVENTS.with(Cell::get) - before)
+}
+
+const ENCODE_BUDGET: u64 = 40;
+const DECODE_BUDGET: u64 = 300;
+
+/// One warm level 4 frame on `hf_standard`: (encode events, decode events).
+fn level4_frame() -> (u64, u64) {
+    let tx = CoppaTransceiver::new(CoppaProfile::hf_standard(), 1);
+    let len = max_payload_for_level(4).expect("level 4 exists");
+    let header = CoppaHeader {
+        version: 1,
+        phy_mode: 0,
+        frame_type: CoppaFrameType::Data,
+        bandwidth: tx.profile().bandwidth_id,
+        fec_type: 0,
+        speed_level: 4,
+        seq_num: 0,
+        payload_len: len as u16,
+        codewords: 1,
+    };
+    let payload: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+    // Warm call first: scratch held across calls is sized here.
+    tx.transmit(&header, &payload).expect("warm transmit");
+    let (clean, encode) = events(|| tx.transmit(&header, &payload).expect("transmit"));
+    // The exact transmitted length: trailing audio adds one more payload symbol.
+    let rx = coppa_channel::awgn_ref_seeded(
+        &clean,
+        12.0,
+        coppa_channel::mean_power(&clean),
+        48_000.0,
+        99,
+    );
+    // `receive` also succeeds when a turbo retry rescues a failed first LDPC
+    // pass, so a zero `turbo_attempts()` is what proves each pass was first.
+    let (_, warm, _) = tx
+        .receive(&rx)
+        .expect("warm receive decodes on the first pass");
+    assert_eq!(
+        tx.turbo_attempts(),
+        0,
+        "warm receive needed a turbo retry, not the first LDPC pass"
+    );
+    assert_eq!(warm[..len], payload[..]);
+    tx.harq_evict(0);
+    let (result, decode) = events(|| tx.receive(&rx));
+    let (_, got, _) = result.expect("receive decodes on the first pass");
+    assert_eq!(
+        tx.turbo_attempts(),
+        0,
+        "measured receive needed a turbo retry, not the first LDPC pass"
+    );
+    assert_eq!(got[..len], payload[..]);
+    tx.harq_evict(0);
+    (encode, decode)
+}
+
+#[test]
+fn level4_encode_makes_fewer_than_40_allocations() {
+    let (encode, _) = level4_frame();
+    println!("level 4 encode: {encode} allocation events, budget < {ENCODE_BUDGET}");
+    assert!(
+        encode < ENCODE_BUDGET,
+        "level 4 encode made {encode} allocation events; budget < {ENCODE_BUDGET}"
+    );
+}
+
+#[test]
+fn level4_decode_makes_fewer_than_300_allocations() {
+    let (_, decode) = level4_frame();
+    println!("level 4 decode: {decode} allocation events, budget < {DECODE_BUDGET}");
+    assert!(
+        decode < DECODE_BUDGET,
+        "level 4 decode made {decode} allocation events; budget < {DECODE_BUDGET}"
+    );
+}
+
+/// 44.1 kHz noise for the capture side.
+struct Noise(u64);
+impl AudioSource for Noise {
+    fn read(&mut self, buf: &mut [f32]) -> anyhow::Result<usize> {
+        for s in buf.iter_mut() {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            *s = ((self.0 >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.1;
+        }
+        Ok(buf.len())
+    }
+    fn sample_rate(&self) -> u32 {
+        44_100
+    }
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A 44.1 kHz device that accepts everything.
+struct Discard;
+impl AudioSink for Discard {
+    fn write(&mut self, s: &[f32]) -> anyhow::Result<usize> {
+        Ok(s.len())
+    }
+    fn sample_rate(&self) -> u32 {
+        44_100
+    }
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn resamplers_allocate_nothing_in_steady_state() {
+    for chunk in [480usize, 960, 4096] {
+        let mut source = ResamplingSource::new(Noise(0x1234_5678), 48_000).expect("source");
+        let mut buf = vec![0.0f32; chunk];
+        let mut read_seconds = |source: &mut ResamplingSource<Noise>, seconds: usize| {
+            let mut got = 0;
+            while got < seconds * 48_000 {
+                got += source.read(&mut buf).expect("read");
+            }
+        };
+        read_seconds(&mut source, 1);
+        let ((), capture) = events(|| read_seconds(&mut source, 10));
+
+        let mut sink = ResamplingSink::new(Discard, 48_000).expect("sink");
+        sink.start().expect("start");
+        let block = vec![0.01f32; chunk];
+        // Poll progress after each write as the cpal backend does; the
+        // conversion ledger is drained only by that poll.
+        let all_played = PlaybackProgress {
+            consumed_samples: u64::MAX,
+            remaining: Duration::ZERO,
+        };
+        let write_seconds = |sink: &mut ResamplingSink<Discard>, seconds: usize| {
+            for _ in 0..seconds * 48_000 / chunk {
+                let mut off = 0;
+                while off < chunk {
+                    off += sink.write(&block[off..]).expect("write");
+                }
+                let _ = sink.progress_from_hardware(all_played);
+            }
+        };
+        write_seconds(&mut sink, 1);
+        let ((), playback) = events(|| write_seconds(&mut sink, 10));
+        println!(
+            "chunk {chunk}: capture {capture} and playback {playback} allocation events in 10 s"
+        );
+        assert_eq!(
+            (capture, playback),
+            (0, 0),
+            "chunk {chunk}: resamplers allocated in steady state"
+        );
+    }
+}
+
+/// Prints the warm encode and decode counts of the other frames the
+/// benchmark record tables (COP-290): level 1 at 8 dB, level 6 with 8
+/// codewords at 20 dB and VHF level 9 at 30 dB. Not a guard.
+#[test]
+#[ignore]
+fn report_other_frames() {
+    for (name, profile, level, codewords, snr) in [
+        ("level 1", CoppaProfile::hf_standard(), 1u8, 1u8, 8.0f32),
+        ("level 6 x8", CoppaProfile::hf_standard(), 6, 8, 20.0),
+        ("level 9 vhf_wide", CoppaProfile::vhf_wide(), 9, 1, 30.0),
+    ] {
+        let tx = CoppaTransceiver::new(profile, 1);
+        let len = max_payload_for_level(level).expect("level exists") * usize::from(codewords);
+        let header = CoppaHeader {
+            version: 1,
+            phy_mode: 0,
+            frame_type: CoppaFrameType::Data,
+            bandwidth: tx.profile().bandwidth_id,
+            fec_type: 0,
+            speed_level: level,
+            seq_num: 0,
+            payload_len: len as u16,
+            codewords,
+        };
+        let payload: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+        tx.transmit(&header, &payload).expect("warm transmit");
+        let (clean, encode) = events(|| tx.transmit(&header, &payload).expect("transmit"));
+        let rx = coppa_channel::awgn_ref_seeded(
+            &clean,
+            snr,
+            coppa_channel::mean_power(&clean),
+            48_000.0,
+            99,
+        );
+        let warm = tx.receive(&rx);
+        tx.harq_evict(0);
+        let (result, decode) = events(|| tx.receive(&rx));
+        tx.harq_evict(0);
+        println!(
+            "{name}: encode {encode} and decode {decode} allocation events \
+             (warm ok={}, ok={}, turbo retries={})",
+            warm.is_ok(),
+            result.is_ok(),
+            tx.turbo_attempts()
+        );
+    }
+}

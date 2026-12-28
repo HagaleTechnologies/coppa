@@ -6,6 +6,7 @@ use std::time::Duration;
 use coppa_audio::{AudioRingConsumer, AudioRingProducer};
 use coppa_daemon::config::DaemonConfig;
 use coppa_daemon::event_loop::{forward_data_out, EventLoop};
+use coppa_daemon::recording::RecordingControl;
 use coppa_daemon::vara_wiring::serve_vara;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -44,6 +45,17 @@ pub(super) struct StationAudio {
 
 /// Build, wire and start one station inside the current `LocalSet`.
 pub(super) async fn station(call: &'static str) -> (Station, StationAudio) {
+    let (station, audio, _) = station_with(call, |_| {}).await;
+    (station, audio)
+}
+
+/// [`station`], with `configure` applied to the config before the event loop
+/// is built. Also returns the recording's control handle when `configure`
+/// turned `[recording]` on (COP-278).
+pub(super) async fn station_with(
+    call: &'static str,
+    configure: impl FnOnce(&mut DaemonConfig),
+) -> (Station, StationAudio, Option<RecordingControl>) {
     let cmd_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let data_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let cmd_addr = cmd_listener.local_addr().unwrap();
@@ -55,12 +67,14 @@ pub(super) async fn station(call: &'static str) -> (Station, StationAudio) {
     config.host.vara_enabled = true;
     config.host.vara_command_port = cmd_addr.port();
     config.host.vara_data_port = data_addr.port();
+    configure(&mut config);
     let host = config.host.clone();
 
     let (in_producer, in_consumer) = coppa_audio::audio_ring(config.audio.buffer_size);
     let (out_producer, out_consumer) = coppa_audio::audio_ring(config.audio.buffer_size);
 
     let mut event_loop = EventLoop::new(config).unwrap();
+    let recording = event_loop.recording_control();
     let (response_tx, response_rx) = tokio::sync::mpsc::unbounded_channel();
     event_loop.set_response_tx(response_tx);
     event_loop.set_audio_in(in_consumer);
@@ -105,6 +119,7 @@ pub(super) async fn station(call: &'static str) -> (Station, StationAudio) {
             input: in_producer,
             output: out_consumer,
         },
+        recording,
     )
 }
 

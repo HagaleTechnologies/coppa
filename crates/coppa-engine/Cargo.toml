@@ -10,6 +10,7 @@ rust-version.workspace = true
 coppa-dsp = { path = "../coppa-dsp" }
 coppa-codec = { path = "../coppa-codec" }
 coppa-protocol = { path = "../coppa-protocol" }
+coppa-ml = { path = "../coppa-ml" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
@@ -17,6 +18,7 @@ coppa-channel = { path = "../coppa-channel" }
 approx = { workspace = true }
 rand = { workspace = true }
 num-complex = { workspace = true }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

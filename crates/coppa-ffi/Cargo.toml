@@ -12,6 +12,9 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 coppa-engine = { path = "../coppa-engine" }
 
+[dev-dependencies]
+coppa-ml = { path = "../coppa-ml" }
+
 [build-dependencies]
 cbindgen = "0.29"
 

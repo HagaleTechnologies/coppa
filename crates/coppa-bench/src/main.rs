@@ -15,6 +15,11 @@ use coppa_bench::compare::runner::{csv_path, pending_trials, run_plan, Plan};
 use coppa_bench::compare::trial::read_csv;
 
 use coppa_bench::report::{to_csv, to_markdown};
+
+// COP-283: `efficiency` counts allocations per window through this allocator.
+#[global_allocator]
+static GLOBAL: coppa_bench::efficiency::alloc::ScopedCounting =
+    coppa_bench::efficiency::alloc::ScopedCounting;
 use coppa_bench::runner::run_scenario;
 use coppa_bench::scenario::{mode_for_level, ChannelSpec, ModeInfo, Scenario, MODES};
 
@@ -65,11 +70,84 @@ struct Args {
     ssb: bool,
 }
 
+// Parsed once per process, so the size gap between `Compare`'s many flags
+// and `Efficiency`'s two costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Cmd {
     /// Run coppa through the WGN/MPG/MPP grid of the 2020 Winlink comparison
     /// and print one Markdown table per channel and transfer size.
     Compare(CompareArgs),
+    /// Measure CPU per second of audio, allocations per frame and peak
+    /// transient heap for every in-process workload (COP-283).
+    Efficiency(EfficiencyArgs),
+}
+
+#[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct EfficiencyArgs {
+    #[command(subcommand)]
+    sub: Option<EfficiencyCmd>,
+    /// Measure one workload (for example hf-decode-l4); omitted measures all.
+    #[arg(long)]
+    workload: Option<String>,
+    /// Measured repetitions of each per-frame workload, after one warm call.
+    #[arg(long, default_value_t = coppa_bench::efficiency::DEFAULT_REPS, value_parser = parse_reps)]
+    reps: usize,
+}
+
+#[derive(Debug, Subcommand)]
+enum EfficiencyCmd {
+    /// Measure release daemon and TNC processes on the Linux ALSA cable.
+    Process {
+        /// Release coppad binary, required for the HF cases.
+        #[arg(long)]
+        coppad: Option<std::path::PathBuf>,
+        /// Release coppa binary, required for the TNC case.
+        #[arg(long)]
+        coppa: Option<std::path::PathBuf>,
+        /// One case: coppad-idle, coppad-session or tnc-idle.
+        #[arg(long)]
+        workload: Option<String>,
+    },
+}
+
+fn run_efficiency(args: &EfficiencyArgs) -> anyhow::Result<()> {
+    match &args.sub {
+        None => coppa_bench::efficiency::run_report(
+            args.workload.as_deref(),
+            args.reps,
+            std::io::stdout().lock(),
+        )
+        .map_err(anyhow::Error::msg),
+        Some(EfficiencyCmd::Process {
+            coppad,
+            coppa,
+            workload,
+        }) => {
+            #[cfg(all(target_os = "linux", feature = "cpal-backend"))]
+            {
+                coppa_bench::compare::blackbox::efficiency::run(
+                    workload.as_deref(),
+                    coppad.as_deref(),
+                    coppa.as_deref(),
+                    std::io::stdout().lock(),
+                )
+            }
+            #[cfg(not(all(target_os = "linux", feature = "cpal-backend")))]
+            {
+                let _ = (coppad, coppa, workload);
+                anyhow::bail!("efficiency process requires Linux and a coppa-bench build with --features cpal-backend");
+            }
+        }
+    }
+}
+
+fn parse_reps(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(n) if (1..=1000).contains(&n) => Ok(n),
+        _ => Err(format!("{s} is not a repetition count from 1 to 1000")),
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -123,6 +201,8 @@ enum CompareCmd {
     BlackboxProbe,
     /// Measure the Watterson channel presets at audio sample rate.
     ChannelCheck(ChannelCheckArgs),
+    /// Drive two running coppad stations wired through an external channel simulator, one grid cell per run
+    Hardware(coppa_bench::compare::hardware::HardwareArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -374,6 +454,15 @@ fn selected_modes(level: Option<u8>) -> impl Iterator<Item = &'static ModeInfo> 
 
 fn main() {
     let args = Args::parse();
+    if let Some(Cmd::Efficiency(eff)) = &args.cmd {
+        match run_efficiency(eff) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(Cmd::Compare(compare)) = &args.cmd {
         let result = if let Some(sub) = &compare.sub {
             match sub {
@@ -381,6 +470,7 @@ fn main() {
                 CompareCmd::BlackboxProbe => {
                     coppa_bench::compare::blackbox::probe_child().map(|()| 0)
                 }
+                CompareCmd::Hardware(args) => coppa_bench::compare::hardware::run(args).map(|()| 0),
                 CompareCmd::ChannelCheck(args) => {
                     let out_dir = args
                         .out_dir
@@ -461,6 +551,7 @@ mod tests {
             .to_string();
         assert!(help.contains("blackbox"), "{help}");
         assert!(help.contains("channel-check"), "{help}");
+        assert!(help.contains("hardware"), "{help}");
     }
 
     #[test]
@@ -483,6 +574,113 @@ mod tests {
                 ..
             }))
         ));
+        let args = Args::try_parse_from(HARDWARE_CELL).unwrap();
+        let Some(Cmd::Compare(CompareArgs {
+            sub: Some(CompareCmd::Hardware(hardware)),
+            ..
+        })) = args.cmd
+        else {
+            panic!("hardware command did not parse")
+        };
+        assert_eq!(hardware.channel, Channel::Mpg);
+        assert_eq!(hardware.snr, 20);
+        assert_eq!(hardware.size, 2048);
+        assert_eq!(hardware.trials, 3);
+        assert_eq!(hardware.seed_base, SEED_BASE);
+        assert_eq!(hardware.settle_s, 10);
+        assert_eq!(hardware.station_a, "127.0.0.1:8300");
+        assert!(hardware.station_a_data.is_none());
+        assert!(hardware.out_dir.is_none());
+    }
+
+    /// A complete `compare hardware` invocation for one cell.
+    const HARDWARE_CELL: [&str; 15] = [
+        "coppa-bench",
+        "compare",
+        "hardware",
+        "--setup",
+        "bench/ionos-1.toml",
+        "--station-a",
+        "127.0.0.1:8300",
+        "--station-b",
+        "127.0.0.1:8310",
+        "--channel",
+        "mpg",
+        "--snr",
+        "20",
+        "--size",
+        "2048",
+    ];
+
+    #[test]
+    fn hardware_cell_flags_are_required() {
+        let help = Args::command()
+            .find_subcommand_mut("compare")
+            .unwrap()
+            .find_subcommand_mut("hardware")
+            .unwrap()
+            .render_help()
+            .to_string();
+        for flag in [
+            "--setup",
+            "--station-a",
+            "--station-a-data",
+            "--station-b",
+            "--station-b-data",
+            "--channel",
+            "--snr",
+            "--size",
+            "--trials",
+            "--seed-base",
+            "--settle-s",
+            "--out-dir",
+        ] {
+            assert!(help.contains(flag), "{flag} missing from {help}");
+        }
+        // Each required flag, left out, is a usage error naming it.
+        for (flag_at, flag) in [
+            (3, "--setup"),
+            (5, "--station-a"),
+            (7, "--station-b"),
+            (9, "--channel"),
+            (11, "--snr"),
+            (13, "--size"),
+        ] {
+            let mut argv = HARDWARE_CELL.to_vec();
+            argv.drain(flag_at..flag_at + 2);
+            let error = Args::try_parse_from(argv).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+            assert_eq!(error.exit_code(), 2, "{flag}");
+            assert!(error.to_string().contains(flag), "{flag}: {error}");
+        }
+    }
+
+    #[test]
+    fn hardware_cell_must_be_on_the_grid() {
+        for (at, value, allowed) in [
+            (10, "hf", "wgn, mpg or mpp"),
+            (12, "12", "[30, 25, 20, 15, 10, 5, 0]"),
+            (14, "4096", "[2048, 16384]"),
+        ] {
+            let mut argv = HARDWARE_CELL.to_vec();
+            argv[at] = value;
+            let error = Args::try_parse_from(argv).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains(allowed), "{error}");
+        }
+        for (flag, value) in [("--trials", "0"), ("--settle-s", "601")] {
+            let mut argv = HARDWARE_CELL.to_vec();
+            argv.extend([flag, value]);
+            assert!(Args::try_parse_from(argv).is_err(), "{flag} {value}");
+        }
+        let mut argv = HARDWARE_CELL.to_vec();
+        argv.extend(["--seed-base", "0x10", "--trials", "8", "--settle-s", "0"]);
+        assert!(Args::try_parse_from(argv).is_ok());
     }
 
     #[cfg(not(all(feature = "cpal-backend", target_os = "linux")))]

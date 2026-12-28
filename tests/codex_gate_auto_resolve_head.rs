@@ -74,6 +74,11 @@ const BASELINE_EXPRESSIONS: [&str; 2] = [
 /// first thread. `FLIP_AFTER_RESOLVES=<n>` moves it after the n-th resolve.
 /// `LOOKUP_MODE=fail_with_body` makes every head lookup behave like real `gh api`
 /// on an HTTP error: the JSON error body on stdout, a message on stderr, exit 1.
+///
+/// Every thread is a P2 finding. Since COP-326 the step blocks on, and never
+/// auto-resolves, a Codex thread badged P0 or P1 or with no readable badge, so
+/// these auto-resolve cases need a low-severity thread. Like the real API, the
+/// mock returns the `firstComment` body only when the query asks for it.
 const MOCK_GH: &str = r##"#!/usr/bin/env bash
 set -u
 S="$MOCK_STATE"
@@ -116,12 +121,17 @@ if [ "$2" = graphql ]; then
   q=$(arg_val query "$@"); id=$(arg_val id "$@")
   case "$q" in
     *"reviewThreads(first: 100"*)
-      jq -n --rawfile ids "$S/ids" --rawfile p "$S/paths" --arg f "$(cat "$S/finding")" '
+      fc=null
+      case "$q" in
+        *"firstComment: comments(first: 1) { nodes { body } }"*) fc='{"nodes":[{"body":"![P2 Badge](x) Title"}]}';;
+      esac
+      jq -n --rawfile ids "$S/ids" --rawfile p "$S/paths" --arg f "$(cat "$S/finding")" --argjson fc "$fc" '
         [($ids | split("\n") | map(select(length > 0))), ($p | split("\n") | map(select(length > 0)))]
         | transpose
         | map({id: .[0], isResolved: false, path: .[1],
                comments: {nodes: [{author: {login: "chatgpt-codex-connector"},
-                                   createdAt: "2026-11-01T10:00:00Z", originalCommit: {oid: $f}}]}})
+                                   createdAt: "2026-11-01T10:00:00Z", originalCommit: {oid: $f}}]}}
+              + (if $fc == null then {} else {firstComment: $fc} end))
         | {data: {repository: {pullRequest: {reviewThreads: {pageInfo: {hasNextPage: false, endCursor: "x"}, nodes: .}}}}}'
       exit 0;;
     *addPullRequestReviewThreadReply*)

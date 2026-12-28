@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::frame::{encode_tnc_frame, read_host_frame, ARQ_TAG};
+use crate::web_guard::WebGuard;
 use crate::HostEvent;
 
 /// Payloads each data-port client's queue holds. A payload that finds the
@@ -59,7 +60,10 @@ pub async fn handle_client(
     event_tx: mpsc::Sender<HostEvent>,
     mut data_rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), HostError> {
-    let (mut reader, mut writer) = stream.into_split();
+    let peer = stream.peer_addr().ok();
+    let (reader, mut writer) = stream.into_split();
+    // COP-269: a connection that starts like a web request is refused.
+    let mut reader = WebGuard::new(reader, "ARDOP data", peer);
 
     let event_tx_clone = event_tx.clone();
     let (read_done_tx, mut read_done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -226,6 +230,49 @@ mod tests {
         assert!(
             rx.recv().await.is_none(),
             "partial payload must never be delivered"
+        );
+    }
+
+    /// A browser's `POST` would announce a 20,559-byte frame (`PO`) whose
+    /// payload a 21,000-byte body completes. The web check closes the
+    /// connection first, and nothing reaches the daemon.
+    #[tokio::test]
+    async fn web_post_closes_the_data_connection_and_forwards_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (events, mut rx) = mpsc::channel(4);
+        let (_data_tx, data_rx) = data_channel();
+        let handler = tokio::spawn(handle_client(server, 1, events, data_rx));
+        let body = vec![b'x'; 21_000];
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\
+             Origin: http://evil.example\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&body);
+        // The server may reset the socket before it has taken every byte.
+        let _ = client.write_all(&request).await;
+        let mut buf = [0u8; 64];
+        match tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("the refused data connection must close")
+        {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected the connection to close, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("the handler must return")
+            .unwrap()
+            .unwrap();
+        assert!(
+            rx.recv().await.is_none(),
+            "a refused request reached the daemon"
         );
     }
 

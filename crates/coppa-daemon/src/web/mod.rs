@@ -26,7 +26,14 @@ mod tests {
         "set_speed_level",
         "chat",
         "chat_history",
+        "monitor",
     ];
+
+    /// COP-281: the Files tab's requests, sent through `request()` like
+    /// every other. COP-280 adds them to the WebSocket protocol; until its
+    /// schema lists them, `page_sends_every_request_through_one_function`
+    /// requires that it lists none, and from then on that it lists all.
+    const FILE_REQUEST_TYPES: &[&str] = &["file_offer", "file_accept", "file_decline"];
 
     const WORDING: &[&str] = &[
         "Coppa operator dashboard",
@@ -107,6 +114,50 @@ mod tests {
         "Delivered means the other station's coppad received the message. It does not mean someone read it.",
         // COP-210: the Speed level card names the low-rate floor.
         "floor",
+        // COP-275: the Monitor tab.
+        "Monitor",
+        "Every coppa frame this station decodes or sends, oldest first. The page keeps the newest 200 while it is open; a reload starts empty.",
+        "Listening. No frames heard yet.",
+        "The frames below were heard before the connection dropped.",
+        " since this page opened.",
+        "Showing the newest 200 of ",
+        "binary",
+        "S/N ",
+        " → ",
+        "all",
+        "level ",
+        // COP-281: the Files tab.
+        "Files",
+        "Files (1 offer)",
+        "File to send",
+        "Send file",
+        "Limit 64 KB",
+        "No transfers yet.",
+        "No session. Call a station on the Station tab to send files.",
+        "Checking whether the peer accepts files…",
+        "This peer does not accept application messages. Files are unavailable.",
+        "Preparing file…",
+        "Waiting for the peer to accept…",
+        " bytes delivered",
+        "Time left: estimating",
+        "Time left: about ",
+        "Estimated airtime: about ",
+        " min at a reference link rate.",
+        "Accept",
+        "Decline",
+        "Answering offer…",
+        "Receiving file…",
+        " bytes received",
+        "Ready to download.",
+        "Download file",
+        "Accepted in another client.",
+        "File exceeds the 64 KB limit.",
+        "Choose a file with at least 1 byte.",
+        "Could not read the selected file.",
+        "Could not answer the offer: ",
+        "Declined.",
+        "Transfer ended: ",
+        "The received file could not be read.",
     ];
 
     #[test]
@@ -186,7 +237,7 @@ mod tests {
             1,
             "only request() may call .send("
         );
-        for request_type in REQUEST_TYPES {
+        for request_type in REQUEST_TYPES.iter().chain(FILE_REQUEST_TYPES) {
             let call = format!("request(\"{request_type}\"");
             assert!(INDEX_HTML.contains(&call), "page never sends {call}");
         }
@@ -203,6 +254,46 @@ mod tests {
                 "schema has no {request_type:?} message type"
             );
         }
+        let file_types_in_schema = FILE_REQUEST_TYPES
+            .iter()
+            .filter(|request_type| literals.iter().any(|l| l == *request_type))
+            .count();
+        assert!(
+            file_types_in_schema == 0 || file_types_in_schema == FILE_REQUEST_TYPES.len(),
+            "the schema lists some but not all of {FILE_REQUEST_TYPES:?}"
+        );
+    }
+
+    /// COP-281: a received file reaches the operator only as a generic
+    /// download made after Accept, and the size limit is checked before the
+    /// bytes are read.
+    #[test]
+    fn page_downloads_received_files_as_generic_blobs_only() {
+        let complete = page_function("applyFileComplete");
+        for line in [
+            "!slot.consent",
+            "slot.url !== null",
+            "new Blob([bytes], { type: \"application/octet-stream\" })",
+            "link.download = slot.name;",
+        ] {
+            assert!(complete.contains(line), "applyFileComplete lacks {line:?}");
+        }
+        let decode = page_function("decodeFile");
+        let bound = decode
+            .find("Math.ceil(size / 3) * 4")
+            .expect("decodeFile bounds the base64 length");
+        let atob = decode.find("atob(").expect("decodeFile decodes base64");
+        assert!(
+            bound < atob,
+            "decodeFile decodes before it bounds the length"
+        );
+        assert!(INDEX_HTML.contains("const FILE_MAX_BYTES = 65536;"));
+        let pick = page_function("checkPick");
+        assert!(pick.contains("file.size > FILE_MAX_BYTES"));
+        assert!(!pick.contains("arrayBuffer"), "checkPick reads the file");
+        let reset = page_function("resetFiles");
+        assert!(reset.contains("URL.revokeObjectURL(f.in.url)"));
+        assert!(page_function("resetLive").contains("resetFiles();"));
     }
 
     /// The code of the page's top-level `function {name}(`, up to the next
@@ -337,7 +428,7 @@ mod tests {
                 &INDEX_HTML[open..=close]
             })
             .collect();
-        assert_eq!(tabs.len(), 2, "page must have exactly two tabs");
+        assert_eq!(tabs.len(), 4, "page must have exactly four tabs");
         for tag in tabs {
             assert!(tag.starts_with("<button"), "tab is not a button: {tag}");
             assert!(
@@ -346,7 +437,7 @@ mod tests {
             );
         }
         let body = &INDEX_HTML[INDEX_HTML.find("</style>").expect("stylesheet ends")..];
-        assert_eq!(body.matches("role=\"tabpanel\"").count(), 2);
+        assert_eq!(body.matches("role=\"tabpanel\"").count(), 4);
     }
 
     /// A socket loss keeps the messages on screen and waits for the next
@@ -378,6 +469,70 @@ mod tests {
             INDEX_HTML.contains("case \"phy_mode\":"),
             "handle ignores the phy_mode push"
         );
+    }
+
+    /// COP-275: every `hello` (first connect and every reconnect) opts in to
+    /// the `monitor` stream, whichever tab is open, so the Monitor tab holds
+    /// the frames heard while the operator looked at another tab.
+    #[test]
+    fn page_subscribes_to_the_monitor_on_every_hello() {
+        assert!(
+            page_function("onHello").contains("request(\"monitor\", { enabled: true })"),
+            "onHello never opts in to the monitor stream"
+        );
+        assert!(
+            INDEX_HTML.contains("case \"monitor\": addMonitor(msg); break;"),
+            "handle ignores the monitor message"
+        );
+    }
+
+    /// COP-275: a `monitor` row carries text off the air from any station.
+    /// `addMonitor` builds every part as its own element set with
+    /// `textContent`, and `monitorText` replaces tab, CR and LF with a space
+    /// and every other control, bidirectional-override and line-separator
+    /// character with U+FFFD before the text is shown.
+    #[test]
+    fn page_writes_monitor_rows_as_text_only() {
+        let add = page_function("addMonitor");
+        assert!(
+            add.contains("element.textContent = text;"),
+            "addMonitor sets its parts some other way than textContent"
+        );
+        assert_eq!(
+            add.matches("part(\"monitor-").count(),
+            8,
+            "addMonitor builds the eight row parts through its textContent helper"
+        );
+        assert_eq!(
+            add.matches(".textContent").count(),
+            1,
+            "addMonitor writes text only through its part helper"
+        );
+        for call in [
+            "monitorText(msg.text)",
+            "monitorText(msg.source)",
+            "monitorText(msg.destination)",
+        ] {
+            assert!(add.contains(call), "addMonitor lacks {call}");
+        }
+        assert!(add.contains("list.childElementCount > MONITOR_CAP"));
+        assert!(INDEX_HTML.contains("const MONITOR_CAP = 200;"));
+
+        let text = page_function("monitorText");
+        for pattern in [
+            r#".replace(/[\t\r\n]/g, " ")"#,
+            r"\u0000-\u001f\u007f-\u009f",
+            r"\u061c",
+            r"\u200e\u200f",
+            r"\u202a-\u202e",
+            r"\u2066-\u2069",
+            r"\u2028\u2029",
+            r#""\ufffd""#,
+            "MONITOR_TEXT_CHARS",
+        ] {
+            assert!(text.contains(pattern), "monitorText lacks {pattern:?}");
+        }
+        assert!(INDEX_HTML.contains("const MONITOR_TEXT_CHARS = 80;"));
     }
 
     #[test]

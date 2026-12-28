@@ -431,22 +431,33 @@ an UNAUTHENTICATED control plane to the network. Anyone who can reach this
 host could key your transmitter."
 
 Optional, on a trusted, firewalled LAN: to open the operator page from a phone
-or laptop as `coppad.local`, set under `[host]`:
+or laptop as `coppad.local`, merge these keys into `[host]` (replace the
+placeholder with the output of `openssl rand -hex 32`):
 
 ```toml
-bind_address = "0.0.0.0"
+[host]
+bind_address = "127.0.0.1"
+vara_enabled = true
+vara_command_port = 8300
+vara_data_port = 8301
 websocket_enabled = true
+websocket_bind_address = "0.0.0.0"
+websocket_port = 8400
 websocket_token = "paste the output of openssl rand -hex 32 here"
 websocket_allowed_origins = ["http://coppad.local:8400"]
 mdns_enabled = true
 ```
 
-Restart coppad, then open `http://coppad.local:8400/` (or probe
-`http://coppad.local:8400/health`). `bind_address` applies to every listener,
-so with `vara_enabled = true` the VARA-style ports become reachable too. Allow
-UDP port 5353 through any firewall. A Linux client needs nss-mdns to resolve
-`.local` names. See
-[OPERATING.md](../OPERATING.md#monitoring-and-discovery) for the details.
+`websocket_bind_address` puts only the WebSocket listener on the LAN.
+`bind_address` keeps the VARA-style, ARDOP and KISS ports, which have no
+authentication, on loopback, so Pat still connects to `127.0.0.1`. Restart
+coppad, then open `http://coppad.local:8400/` (or probe
+`http://coppad.local:8400/health`), enter the token and press **Connect**.
+Over plain `ws://` the token crosses the LAN in clear text. Allow TCP port
+8400 and UDP port 5353 through any firewall. A Linux client needs nss-mdns to
+resolve `.local` names. See
+[OPERATING.md](../OPERATING.md#finding-coppad-on-the-network-mdns) for the
+full recipe.
 
 ## 9. Change the configuration
 
@@ -475,9 +486,10 @@ on VHF), use the template unit `contrib/coppad@.service`; see
   USB sound card is missing when it starts), systemd starts it again every
   10 s and never gives up, so it comes up by itself once the card appears.
   The cost is that a config error logs one failure every 10 s until you fix
-  it. Unplugging the card while coppad is running does **not** make it exit:
-  it keeps running without audio (and may log `RX audio input is silent`), so
-  run `sudo systemctl restart coppad` after plugging the card back in.
+  it. Unplugging the card while coppad is running makes it release PTT, log
+  `audio input device lost: ...` and exit with status 1; systemd starts it
+  again every 10 s until the card is back (COP-304, see
+  [OPERATING.md](../OPERATING.md#when-the-sound-card-disappears)).
 - **Stop:** `systemctl stop` sends SIGTERM to coppad, which releases PTT, logs
   `Releasing PTT before shutdown`, and exits.
 - **A stop that hangs:** after `TimeoutStopSec=20`, systemd SIGKILLs coppad.
@@ -529,9 +541,11 @@ on VHF), use the template unit `contrib/coppad@.service`; see
 | `Failed to connect to rigctld; PTT is disabled ...`, then `Daemon running degraded` | rigctld was not listening when coppad started | Start rigctld, add the drop-in from step 7, restart coppad |
 | `status=216/GROUP` in `systemctl status` | A group in `SupplementaryGroups` does not exist | Remove it from the unit (step 10) |
 | `RX audio input is silent: ...` | No audio is reaching the card | Check the cable, the ALSA mixer (`alsamixer`) and any mute switch |
+| `audio input device lost: input stream failed: ...` | The USB card was unplugged, lost power or re-enumerated while coppad ran | Check the cable and the hub's power; systemd restarts coppad every 10 s and it starts once the card is back |
 
-The GPIO, serial, CM108, `216/GROUP` and silent-input rows describe what the
-code and systemd print, but have not been reproduced on a Pi.
+The GPIO, serial, CM108, `216/GROUP`, silent-input and device-lost rows
+describe what the code and systemd print, but have not been reproduced on a
+Pi.
 
 Whatever the PTT method, turn on your rig's TX time-out timer, set a little
 longer than `max_tx_duration_s`, as [OPERATING.md](../OPERATING.md) explains.

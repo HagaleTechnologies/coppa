@@ -550,6 +550,23 @@ impl std::fmt::Debug for CoppaTransceiver {
     }
 }
 
+/// A caller-vouched preamble anchor for
+/// [`CoppaTransceiver::receive_with_metrics_detailed_hinted`] (COP-285):
+/// `timing_offset`/`cfo_hz` in the modem's coordinate frame — after the RX
+/// band-pass `receive_core` itself applies (HF: add the 601-tap filter's 300
+/// sample group delay) and after the `SYNC_LEAD_MARGIN` pad
+/// `CoppaModem::demodulate_frame_with_sync` prepends (VHF). `pub(crate)`:
+/// the public `receive*` contracts stay search-based; only
+/// `StreamingReceiver`, which located the frame with its own long-lived
+/// detector, passes one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SyncHint {
+    /// The frame start a search over `samples` would have found.
+    pub timing_offset: usize,
+    /// The CFO estimate a search over `samples` would have returned.
+    pub cfo_hz: f32,
+}
+
 /// Why [`CoppaTransceiver::receive`] returned no payload. Each variant names
 /// the pipeline stage that failed, in pipeline order.
 #[derive(Debug)]
@@ -637,6 +654,19 @@ impl std::fmt::Display for TransmitError {
 }
 
 impl std::error::Error for TransmitError {}
+
+/// Frame S/N estimate (dB) from the equalizer's per-carrier noise variances:
+/// `10*log10(1 / mean(noise_vars))`, with a mean of 1.0 (0 dB) when the slice is
+/// empty and the variance floored at 1e-6. Shared by the success paths and the
+/// pre-FEC estimate a failed decode reports (COP-278), so they cannot diverge.
+fn snr_db_from_noise_vars(noise_vars: &[f32]) -> f32 {
+    let mean_nv = if noise_vars.is_empty() {
+        1.0
+    } else {
+        noise_vars.iter().sum::<f32>() / noise_vars.len() as f32
+    };
+    10.0 * (1.0 / mean_nv.max(1e-6)).log10()
+}
 
 /// Median of the per-carrier noise-variance estimates, used as the fallback
 /// noise variance for carriers with a missing or degenerate (near-zero)
@@ -951,10 +981,11 @@ impl CoppaTransceiver {
     /// delegating to [`CoppaModem::demodulate_header`] — see that method's doc for
     /// why no CFO correction is applied here.
     ///
-    /// Unlike [`Self::receive_with_metrics`] (which re-derives its own timing via a
-    /// fresh internal `SyncDetector::detect_all`, so tolerates arbitrary leading
-    /// margin/silence before the frame), this takes an explicit `data_start` and
-    /// does no timing search of its own — so the caller must ensure `samples`
+    /// Unlike [`Self::receive_with_metrics`] (whose default is a fresh internal
+    /// `SyncDetector` search, so it tolerates arbitrary leading
+    /// margin/silence before the frame; COP-285's hinted variant excepted),
+    /// this takes an explicit `data_start` and does no timing search of its
+    /// own — so the caller must ensure `samples`
     /// includes enough leading context before the header for this transceiver's
     /// one-shot block RX filter to settle before `data_start` (its group delay is
     /// 300 samples for the 601-tap HF filter; a slice starting exactly at the
@@ -981,8 +1012,9 @@ impl CoppaTransceiver {
     /// receiver feeds this back to the sender on the ACK (`TransportPdu::
     /// new_ack_with_rate`); the sender applies it via `coppa_ml::RateLoop`.
     pub fn receive(&self, samples: &[f32]) -> Result<(CoppaHeader, Vec<u8>, u8), ReceiveError> {
-        self.receive_core(samples)
+        self.receive_core(samples, None)
             .map(|(h, p, _snr, level, _delay_spread_ms)| (h, p, level))
+            .map_err(|(e, _)| e)
     }
 
     /// Core IR-HARQ combining + decode step (Phase 3 Task 3).
@@ -1146,18 +1178,60 @@ impl CoppaTransceiver {
         &self,
         samples: &[f32],
     ) -> Result<(CoppaHeader, Vec<u8>, f32, u8, f32), ReceiveError> {
-        self.receive_core(samples)
+        self.receive_core(samples, None).map_err(|(e, _)| e)
     }
 
-    /// Core decode pipeline shared by [`Self::receive`] and [`Self::receive_with_metrics`]:
+    /// Like [`Self::receive_with_metrics`], but a failure also carries the
+    /// frame's pre-FEC S/N estimate (dB), from the same
+    /// `10*log10(1 / mean(noise_vars))` formula the success path uses, taken
+    /// from the equalizer's noise variances before any LDPC decode or turbo
+    /// re-estimation. It is `None` only for [`ReceiveError::SyncFailed`],
+    /// where no frame was demodulated. Used by `StreamingReceiver` to report
+    /// failed frames (COP-278).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn receive_with_metrics_detailed(
+        &self,
+        samples: &[f32],
+    ) -> Result<(CoppaHeader, Vec<u8>, f32, u8, f32), (ReceiveError, Option<f32>)> {
+        self.receive_core(samples, None)
+    }
+
+    /// COP-285: like [`Self::receive_with_metrics_detailed`], but the frame's
+    /// preamble sync is taken from `hint` instead of a fresh internal
+    /// `SyncDetector` search. Used by `StreamingReceiver` to decode a frame
+    /// it already located with its own long-lived detector, so no second
+    /// preamble search runs over the frame (the ticket's third scenario).
+    /// `hint` carries `timing_offset`/`cfo_hz` in the modem's coordinate
+    /// frame — after the RX band-pass this method itself applies (HF) and
+    /// after the `SYNC_LEAD_MARGIN` pad `demodulate_frame_with_sync` adds
+    /// (VHF) — mirroring the constants `StreamingReceiver::header_peek`
+    /// already uses. Callers that cannot vouch for the anchor pass `None`
+    /// and get the ordinary full-search decode.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn receive_with_metrics_detailed_hinted(
+        &self,
+        samples: &[f32],
+        hint: Option<&SyncHint>,
+    ) -> Result<(CoppaHeader, Vec<u8>, f32, u8, f32), (ReceiveError, Option<f32>)> {
+        self.receive_core(samples, hint)
+    }
+
+    /// Core decode pipeline shared by [`Self::receive`],
+    /// [`Self::receive_with_metrics`] and [`Self::receive_with_metrics_detailed`]:
     /// returns header, CRC-verified payload, SNR, recommendation and delay spread.
     /// Recommendation computation is shared so the public wrappers cannot diverge.
-    /// LDPC noise and SNR telemetry retain their original meaning.
+    /// LDPC noise and SNR telemetry retain their original meaning. An error
+    /// carries the pre-FEC S/N (`None` for `SyncFailed`, `Some` otherwise).
+    ///
+    /// COP-285: `hint` (see [`SyncHint`]) skips the modem's internal preamble
+    /// search in favor of a caller-supplied trusted anchor; `None` keeps the
+    /// ordinary search-based decode.
     #[allow(clippy::type_complexity)]
     fn receive_core(
         &self,
         samples: &[f32],
-    ) -> Result<(CoppaHeader, Vec<u8>, f32, u8, f32), ReceiveError> {
+        hint: Option<&SyncHint>,
+    ) -> Result<(CoppaHeader, Vec<u8>, f32, u8, f32), (ReceiveError, Option<f32>)> {
         // 0. RX bandpass: reject out-of-passband noise/interference before demod, mirroring
         // the TX bandpass already applied at modulate time (HF profiles only).
         let filtered;
@@ -1176,16 +1250,28 @@ impl CoppaTransceiver {
         // (before the codeword dispatch below) and reattached to whichever result that
         // dispatch produces, since neither `receive_single_codeword` nor
         // `receive_multi_codeword` need to know about it.
-        let (header, eq_symbols, noise_vars, delay_spread_ms) = self
-            .modem
-            .demodulate_frame(samples)
-            .ok_or(ReceiveError::SyncFailed)?;
+        //
+        // COP-285: a trusted-sync hint decodes from the caller's anchor
+        // (CoppaModem::demodulate_frame_with_sync) instead of re-searching the
+        // preamble; without a hint this is the ordinary search-based decode.
+        let demodulated = match hint {
+            Some(hint) => {
+                self.modem
+                    .demodulate_frame_with_sync(samples, hint.timing_offset, hint.cfo_hz)
+            }
+            None => self.modem.demodulate_frame(samples),
+        };
+        let (header, eq_symbols, noise_vars, delay_spread_ms) =
+            demodulated.ok_or((ReceiveError::SyncFailed, None))?;
+        // Pre-FEC S/N for failure reports (COP-278): the equalizer's own noise
+        // variances, before LDPC or turbo re-estimation touch them.
+        let pre_fec_snr_db = snr_db_from_noise_vars(&noise_vars);
 
         // A header claiming more than MAX_CODEWORDS is not one this codec would ever
         // legitimately produce (`transmit` rejects it) -- treat as corruption rather
         // than decode against an unbounded interleaving/symbol-count assumption.
         if header.codewords > MAX_CODEWORDS {
-            return Err(ReceiveError::HeaderCorrupt);
+            return Err((ReceiveError::HeaderCorrupt, Some(pre_fec_snr_db)));
         }
 
         // Phase 3 Task 5 dispatch: a single-codeword frame (`codewords <= 1`, every frame
@@ -1199,10 +1285,12 @@ impl CoppaTransceiver {
         } else {
             self.receive_multi_codeword(header, eq_symbols, noise_vars)
         };
-        result.map(|(h, p, snr, nv)| {
-            let level = coppa_ml::recommend_speed_level(&nv, h.speed_level);
-            (h, p, snr, level, delay_spread_ms)
-        })
+        result
+            .map(|(h, p, snr, nv)| {
+                let level = coppa_ml::recommend_speed_level(&nv, h.speed_level);
+                (h, p, snr, level, delay_spread_ms)
+            })
+            .map_err(|e| (e, Some(pre_fec_snr_db)))
     }
 
     /// Pre-Task-5 single-codeword decode path (unchanged): resolves speed-level
@@ -1246,7 +1334,7 @@ impl CoppaTransceiver {
                 Some(&v) if v > 1e-6 => v,
                 _ => fallback_nv,
             };
-            llrs.extend(comp.mapper.demap_soft(sym, nv));
+            comp.mapper.demap_soft_into(sym, nv, &mut llrs);
         }
         llrs.truncate(coded_bits_needed);
         llrs.resize(coded_bits_needed, 0.0);
@@ -1336,7 +1424,7 @@ impl CoppaTransceiver {
                         Some(&v) if v > 1e-6 => v,
                         _ => fallback_nv2,
                     };
-                    llrs2.extend(comp.mapper.demap_soft(sym, nv));
+                    comp.mapper.demap_soft_into(sym, nv, &mut llrs2);
                 }
                 llrs2.truncate(coded_bits_needed);
                 llrs2.resize(coded_bits_needed, 0.0);
@@ -1421,12 +1509,7 @@ impl CoppaTransceiver {
         self.harq_record_success(seq);
 
         // SNR estimate from the same per-carrier noise variances used for LLR scaling.
-        let mean_nv = if noise_vars.is_empty() {
-            1.0
-        } else {
-            noise_vars.iter().sum::<f32>() / noise_vars.len() as f32
-        };
-        let snr_db = 10.0 * (1.0 / mean_nv.max(1e-6)).log10();
+        let snr_db = snr_db_from_noise_vars(&noise_vars);
 
         Ok((header, payload, snr_db, noise_vars))
     }
@@ -1480,7 +1563,7 @@ impl CoppaTransceiver {
                     Some(&v) if v > 1e-6 => v,
                     _ => fallback_nv,
                 };
-                llrs.extend(comp.mapper.demap_soft(sym, nv));
+                comp.mapper.demap_soft_into(sym, nv, &mut llrs);
             }
             llrs.truncate(CODED_BLOCK_LEN);
             llrs.resize(CODED_BLOCK_LEN, 0.0);
@@ -1644,12 +1727,7 @@ impl CoppaTransceiver {
             self.harq_evict(seq);
         }
 
-        let mean_nv = if noise_vars.is_empty() {
-            1.0
-        } else {
-            noise_vars.iter().sum::<f32>() / noise_vars.len() as f32
-        };
-        let snr_db = 10.0 * (1.0 / mean_nv.max(1e-6)).log10();
+        let snr_db = snr_db_from_noise_vars(&noise_vars);
 
         Ok((header, payload, snr_db, noise_vars))
     }

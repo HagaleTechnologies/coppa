@@ -7,7 +7,10 @@
 //! the orderly shutdown. Any later one forces the exit: the daemon releases
 //! PTT itself and exits [`FORCED_EXIT_STATUS`], and if that cannot finish
 //! within [`FORCED_EXIT_GRACE`] the process exits anyway. On Unix, SIGHUP
-//! asks for a configuration reload instead of killing the process.
+//! asks for a configuration reload instead of killing the process. When the
+//! event loop stops on an error (COP-304: a lost audio device),
+//! [`arm_exit_backstop`] bounds the exit the same way, after
+//! [`ERROR_EXIT_GRACE`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +26,27 @@ pub const FORCED_EXIT_STATUS: i32 = 130;
 
 /// How long a forced exit may take before the process exits regardless.
 pub const FORCED_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// COP-304: how long `coppad` may take to exit after its event loop stopped
+/// on an error before [`arm_exit_backstop`] ends the process. PTT is
+/// already released by then.
+pub const ERROR_EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// COP-304: run `on_expiry` after `grace` unless the process exits first.
+/// `coppad` arms this when its event loop returns an error, with an
+/// `on_expiry` that logs and calls `std::process::exit(1)`: dropping the
+/// tokio runtime waits without a timeout for blocking audio workers, and a
+/// worker dropping a stream on a vanished device is not known to return.
+/// A plain thread, not a tokio task: no task runs during runtime teardown.
+pub fn arm_exit_backstop(
+    grace: Duration,
+    on_expiry: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(grace);
+        on_expiry();
+    })
+}
 
 /// What a stop request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +262,20 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// COP-304 AC10: the backstop fires after its grace, not before.
+    #[test]
+    fn exit_backstop_runs_after_its_grace_and_not_before() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = arm_exit_backstop(Duration::from_millis(200), move || {
+            let _ = tx.send(());
+        });
+        assert!(rx.try_recv().is_err(), "ran before its grace");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the backstop must run once its grace has passed");
+        handle.join().unwrap();
+        assert_eq!(ERROR_EXIT_GRACE, Duration::from_secs(5));
+    }
 
     #[test]
     fn the_first_stop_request_is_graceful_and_every_later_one_forces() {

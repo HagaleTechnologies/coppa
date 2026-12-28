@@ -28,16 +28,27 @@ keeps the report private until a fix is available.
 Coppa is a **reference implementation**, not a hardened production modem. The
 most security-relevant surfaces are:
 
-- The host servers in `coppa-host` (VARA-style TCP, WebSocket, KISS datagram, AFSK TNC and AGWPE). These
-  default to binding `127.0.0.1`. The WebSocket server requires a shared-secret
+- The host servers in `coppa-host` (VARA-style TCP, ARDOP, WebSocket, KISS datagram, AFSK TNC and AGWPE). These
+  default to binding `127.0.0.1`. In `coppad`, `[host] bind_address` sets the
+  address of the VARA-style, ARDOP and OFDM KISS ports. The WebSocket listener
+  uses `[host] websocket_bind_address` when it is set, else `bind_address`
+  (COP-303), so the dashboard can be reached from the LAN while the
+  unauthenticated ports stay on loopback. A config that sets only
+  `bind_address = "0.0.0.0"` still exposes every enabled listener. The packet
+  TNC's AFSK KISS and AGWPE ports use its own `--bind-address` (default
+  loopback); it has no WebSocket listener. The WebSocket server requires a shared-secret
   token (`[host] websocket_token`) on every handshake and refuses browser pages
-  whose origin is not in `[host] websocket_allowed_origins` (COP-53). The
-  VARA-style ports and both KISS ports (OFDM datagrams 8100, AFSK TNC 8001) and the AGWPE port have **no authentication**. Loopback
-  binding stops other hosts, not local processes, and a web page can reach the
-  VARA command port with a cross-protocol HTTP request (tracked as a
-  follow-up). Exposing any of them on a network is at the operator's risk.
+  whose origin is not in `[host] websocket_allowed_origins` (COP-53). Over
+  plain `ws://` that token crosses the network in clear text; there is no TLS. The
+  VARA-style ports, the ARDOP ports, both KISS ports (OFDM datagrams 8100, AFSK TNC 8001) and the AGWPE port have **no authentication**. Loopback
+  binding stops other hosts, not local processes. Each of these ports closes a
+  connection that starts like a web request, so a page in the operator's
+  browser cannot reach them (COP-269). Exposing any of them on a network is at
+  the operator's risk.
 - The C FFI in `coppa-ffi`.
 - The frame/decode path, which parses untrusted over-the-air data.
+
+Gated CI fuzzes production over-the-air parsers and the KISS, AGWPE, VARA and ARDOP host-port parsers; see `fuzz/README.md`.
 
 Reports against these surfaces are especially welcome.
 

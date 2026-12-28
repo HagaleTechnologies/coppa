@@ -36,8 +36,15 @@ Every table below was checked against coppad 0.3.0 at commit `b9fdb8d` (see
 | KISS (AFSK 1200 or G3RUH 9600 TNC mode) | 8001 | `coppad --tnc`, or `coppa tnc --port N --baud 9600` for G3RUH | `kiss-tnc` (and `cpal-backend` for audio) | none |
 
 - Every `[host]` server is off by default and binds `bind_address`, which defaults to
-  `127.0.0.1`. The keys and their defaults are in [coppad.toml.example](../coppad.toml.example);
-  `coppad --print-default-config` prints them too.
+  `127.0.0.1`. The one exception is WebSocket: when `[host] websocket_bind_address` is set
+  (COP-303), the WebSocket listener (the dashboard, `/ws` and `/health`) binds that address
+  instead, and the VARA-style, ARDOP and OFDM KISS ports stay on `bind_address`. Unset, WebSocket
+  uses `bind_address`, so an older config with only `bind_address = "0.0.0.0"` still exposes
+  every enabled listener. Both keys are restart-only. The keys and their defaults are in
+  [coppad.toml.example](../coppad.toml.example); `coppad --print-default-config` prints them too.
+- The packet TNC (`coppad --tnc` and `coppa tnc`) does not read `[host]`. Its AFSK KISS and
+  AGWPE listeners share their own address, `coppa tnc --bind-address` (default loopback), and
+  it has no WebSocket listener, so `websocket_bind_address` does not apply to it.
 - `cargo build -p coppa-daemon` with no features has the VARA-style ports only. A config that
   enables WebSocket, ARDOP or KISS in a build without that feature stops coppad at startup with an
   error naming the feature, for example `[host] websocket_enabled = true is set, but this coppad
@@ -50,11 +57,10 @@ Every table below was checked against coppad 0.3.0 at commit `b9fdb8d` (see
 
 ## Try it with nc
 
-**Security first.** The VARA-style ports have no authentication. Any program on this machine,
-and a web page in your own browser (with an HTTP `POST` whose body is a command line), can key
-your transmitter through them. Keep `bind_address = "127.0.0.1"`, and do not browse untrusted
-sites on a machine whose coppad has `vara_enabled = true`
-([OPERATING.md](OPERATING.md#what-this-does-not-cover)).
+**Security first.** The VARA-style ports have no authentication. Any program on this machine
+can key your transmitter through them. Keep `bind_address = "127.0.0.1"`. A web page in your
+browser cannot use them, because coppad closes a connection that starts like a web request
+([Security](#security)).
 
 To try it with no radio or sound card, build coppad without `cpal-backend`
 (`cargo build -p coppa-daemon --bin coppad`). It moves no audio but still answers commands and
@@ -145,14 +151,14 @@ on a fixed delay.
 | `MYCALL <call> [<call> ...]` | `OK` for one to five valid callsigns, otherwise `WRONG` | replaces the daemon-wide list; first identifies transmissions, all answer inbound calls; CONNECTED names the dialled call |
 | `RETRIES <n>` or `RETRIES=<n>` | `OK` for 0-20, otherwise `WRONG` | per-client count of additional connect requests on later dials; resets on client disconnect. Unset, a dial makes 3 additional requests while the speed level is automatic, so it can fall back to the low-rate floor; with a pinned speed level it makes none |
 | `BUSY` | `BUSY ON` or `BUSY OFF` | reliable reply with the current channel state |
-| `LISTEN ON` / `LISTEN OFF` | `OK`; `WRONG` for any other argument | answer inbound calls, or stop; coppad starts with listening off. A crossed call is still answered (below) |
+| `LISTEN ON` / `LISTEN OFF` | `OK`; `WRONG` for any other argument | answer inbound calls, or stop; coppad starts with listening off unless `[host] listen_on_start = true`. Every WebSocket client gets a `listening` message when the switch changes. A crossed call is still answered (below) |
 | `CONNECT <me> <target> [via ...]` | `OK`, then `CONNECTED <caller> <callee> <bw>` or `DISCONNECTED` | dials `<target>`; `<me>` and `via` are ignored, the daemon's own callsign is used; one argument gets `WRONG` |
 | `DISCONNECT` | `OK`, then `DISCONNECTED` once queued data is acknowledged | ends the session; with no session, `OK` and nothing else |
 | `ABORT` | `OK`, then `DISCONNECTED` at once | ends the session or a pending dial, drops queued data, sends no DISCONNECT frame; with no session, `OK` and nothing else |
 | `BW500`, `BW2300`, `BW2750`, `COMPRESSION <anything>` | `OK` | none; `[engine] profile` sets the waveform |
 | `TUNE [seconds]` | `OK`, then `PTT ON`, `PTT OFF` | coppa extension: two-tone calibration, default 10 s; still `OK` when coppad cannot transmit (it logs why) |
 | `CWID ON` / `CWID OFF` | `OK`; `WRONG` when `[station_id] cwid` locks the state (`"always"` refuses `OFF`, `"never"` refuses `ON`), or for any other argument | turns the closing Morse ID on or off for the whole daemon; the ID follows the DISCONNECT frame of a session this station ends; [OPERATING.md](OPERATING.md#morse-cw-id-at-session-end) has the exceptions |
-| `FREQ` / `FREQ <hz>` | `FREQ <hz>`, a fresh reading from the rig; `WRONG` with no rigctld backend, no clean answer, or a refused set | coppa extension, needs `[radio] ptt_method = "rigctld"`: reads the rig's frequency; `<hz>` (decimal Hz) sets it first. Sets are off unless `[radio] host_rig_control = true`; [OPERATING.md](OPERATING.md#rig-frequency-and-mode-from-a-host-freq-mode) lists every refusal |
+| `FREQ` / `FREQ <hz>` | `FREQ <hz>`, a fresh reading from the rig; `WRONG` with no rigctld or TCI frequency source, no clean answer, or a refused set | coppa extension, needs `[radio] ptt_method = "rigctld"` or `"tci"` for reads; `<hz>` (decimal Hz) sets it first. Sets require rigctld and are off unless `[radio] host_rig_control = true`; [OPERATING.md](OPERATING.md#rig-frequency-and-mode-from-a-host-freq-mode) lists every refusal |
 | `MODE` / `MODE <name>` | `MODE <token>`, the rig's own token (`USB`, `PKTLSB`, `CW`, ...); `WRONG` as for `FREQ` | coppa extension: reads the rig's mode; `<name>` is `USB`, `LSB`, `PKTUSB` or `PKTLSB` (any case) and sets it first under the same rules as `FREQ <hz>`; any other name gets `WRONG` |
 | anything else, including `PUBLIC`, `CHAT`, `CQFRAME`, `WINLINK SESSION`, `P2P SESSION`, `CLEANTXBUFFER`, `BW9999` | `WRONG` | none |
 
@@ -328,11 +334,17 @@ start; `BUSY` and `SNR` lines are left out.
 - **One session at a time.** While one exists, a dial from any host is refused and other
   stations' connect requests go unanswered (a crossed call from the station being dialled is
   answered; see [Commands](#commands))
-  ([OPERATING.md](OPERATING.md#connected-sessions-delivery-and-buffer)). An idle session does
-  not time out; a host must send `DISCONNECT`.
-- **Listening starts off.** Only VARA `LISTEN ON` or ARDOP `LISTEN TRUE` turns it on. There is
-  no config key and no WebSocket request for it. Until a host turns it on, coppad ignores every
-  connect request except a crossed call ([Commands](#commands)).
+  ([OPERATING.md](OPERATING.md#connected-sessions-delivery-and-buffer)). A connect request from
+  the connected station itself, 30 s or more after the session connected, means that station
+  restarted: the host gets `DISCONNECTED`, then `PENDING`, then `CONNECTED`. An idle session
+  ends with `DISCONNECTED` once coppad has heard nothing from the other station for 180 s, and
+  no data from it for 375 s ([ADR-015](adr/015-cop271-session-restart-and-idle-liveness.md)).
+- **Listening starts off** unless `[host] listen_on_start = true`. VARA `LISTEN ON`, ARDOP
+  `LISTEN TRUE` or the WebSocket `listen` request turns it on. It is one switch for the whole
+  daemon, and the last host to change it wins. A value set by a host lasts until coppad
+  restarts, which returns to `listen_on_start`. Calls are answered only while a callsign is set.
+  While listening is off, coppad ignores every connect request except a crossed call
+  ([Commands](#commands)).
 - **VARA and ARDOP share the session.** A dial from one surface is refused while the other
   holds the link ([ARDOP.md](ARDOP.md#busy-semantics-one-transmitter-two-interfaces)).
 - **Delivery.** Connected-session data is acknowledged and resent if lost; the other host gets
@@ -362,6 +374,7 @@ JavaScript can only use the query form). The path is not checked.
 | Upgrade with no token, or a wrong one | `401 Unauthorized`, `www-authenticate: Bearer` |
 | Upgrade with the token given twice, once wrong (`?token=<good>&token=bad`) | `401` |
 | Upgrade with the right token and an `Origin` not in `websocket_allowed_origins` | `403 Forbidden` |
+| Upgrade with the right token and an `Origin` equal to the address and port the connection reached, with `[host] websocket_allow_address_origin = true` | `101 Switching Protocols` |
 | Upgrade with the right token and no `Origin` (a script) | `101 Switching Protocols` |
 | Plain `GET /` or `GET /index.html` | `200` with the operator page, no token needed |
 | Plain `GET /nope` | `404 Not Found` |
@@ -391,26 +404,32 @@ silently.
 | Request | Reply | Notes |
 |---|---|---|
 | `{"type":"mycall","callsign":"N1CALL","id":1}` | `{"type":"ack","id":1}` | becomes the line `MYCALL N1CALL`; the ack does not mean the callsign is valid (coppad checks it later and only logs a warning) |
-| `{"type":"connect","source":"N1CALL","destination":"N0CALL","id":2}` | `ack` | `source` is ignored; the outcome arrives as a `session` message, except when the dial is refused because another session already holds the link: that refusal sends a WebSocket client nothing, so check `status` |
+| `{"type":"connect","source":"N1CALL","destination":"N0CALL","id":2}` | `ack` | `source` is ignored; the outcome arrives as a `session` message. From 0.20.0, a dial refused because another session holds the link gets an `error` with this `id` in place of the `ack`, naming the station that holds it: `{"type":"error","message":"The link is busy: a session with W1AW holds it; disconnect first","id":2}`. If the link was taken between that check and the dial, the `ack` arrives and then the same `error` without an `id` |
 | `{"type":"disconnect","id":3}` | `ack` | then `session` with `"state":"disconnected"` if a session existed; with none, only the `ack` |
 | `{"type":"send","data":"hello","id":4}` | `ack` | `encoding` is `utf8` (the default) or `base64`; bad base64 gets `error`; with no session the bytes are dropped after the ack |
+<<<<<<< HEAD
 | `{"type":"status","id":5}` | `{"type":"status","id":5,"connected":false,"cp_desync_episodes":0}` | `remote_call` appears while a session exists; `snr`, `level` and `cfo` describe the last decoded frame and stay after a session ends; `short_cp_ok` appears when `[engine] cp_gate_enabled` is on; from 0.17.0, `phy_mode` is `{"tx":..,"rx":..}`, each `null`, `"floor"` or `"ofdm:<level>"`: the waveform of the last session frame keyed and of the last session frame a session handler accepted, both `null` with no session; from 0.19.0, `files` lists live file transfers and is absent when there are none (see [Files](#files)) |
+=======
+| `{"type":"status","id":5}` | `{"type":"status","id":5,"connected":false,"cp_desync_episodes":0}` | `remote_call` appears while a session exists; `snr`, `level` and `cfo` describe the last decoded frame and stay after a session ends; `short_cp_ok` appears when `[engine] cp_gate_enabled` is on; from 0.17.0, `phy_mode` is `{"tx":..,"rx":..}`, each `null`, `"floor"` or `"ofdm:<level>"`: the waveform of the last session frame keyed and of the last session frame a session handler accepted, both `null` with no session; from 0.20.0, `listening` is `true` while coppad answers inbound calls (absent means unknown, not `false`) |
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 | `{"type":"spectrum","enabled":true,"id":6}` | `ack` | opt in to (or, with `false`, out of) `spectrum` messages |
 | `{"type":"audio_level","enabled":true,"id":7}` | `ack` | the same for `audio_level` |
 | `{"type":"log","enabled":true,"id":8}` | `ack` | the same for `log` |
 | `{"type":"chat","text":"hello","id":9}` | `ack` | 1 to 512 UTF-8 bytes with at least one non-space character; needs a session whose peer accepts chat; the message itself arrives as a `chat` push with `"state":"sending"` |
 | `{"type":"chat_history","id":10}` | `{"type":"chat_history","id":10,"messages":[...]}` | the last 100 chat messages since coppad started, oldest first |
+<<<<<<< HEAD
 | `{"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}` | `ack` | from 0.19.0; `data` is always base64, 1 to 65,536 bytes once decoded (at most 87,384 base64 characters); coppad computes the size and SHA-256 and sanitises `name`; needs a session whose peer accepts chat and no other outgoing transfer; the offer arrives as a `file_offer` push with `"state":"offered"` |
 | `{"type":"file_accept","transfer_id":4,"id":5}` | `ack` | from 0.19.0; accepts an incoming offer that is still waiting |
 | `{"type":"file_decline","transfer_id":4,"id":6}` | `ack` | from 0.19.0; declines an incoming offer that is still waiting |
 | `{"type":"file_cancel","transfer_id":1,"id":7}` | `ack` | from 0.19.0; stops a live transfer in either direction or withdraws this station's own offer; on a waiting incoming offer it acts as `file_decline` |
+=======
+| `{"type":"monitor","enabled":true,"id":11}` | `ack` | opt in to (or, with `false`, out of) `monitor` messages; from 0.19.0, see [Channel monitor](#channel-monitor) |
+| `{"type":"listen","enabled":true,"id":12}` | `ack` | from 0.20.0; turns answering inbound calls on or off for the whole daemon, as VARA `LISTEN ON`/`OFF` does. `false` also ends a pending inbound attempt (VARA hosts get `CANCELPENDING`, ARDOP hosts `DISCONNECTED` and `NEWSTATE DISC `). Every client, the requester included, then gets a `listening` message; repeating the current value gets only the `ack` |
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 
 Anything else gets an `error`, with the request's `id` if it had one, for example
 `{"type":"error","message":"Invalid message: unknown variant ...","id":9}`. Binary frames are
-ignored. There is **no `listen` request**: a station driven only over WebSocket can dial but
-cannot answer a call (see [Session rules](#session-rules-for-every-interface) and
-[LIMITATIONS.md](LIMITATIONS.md)). A dial refused because another session holds the link is
-also silent on WebSocket, as noted in the `connect` row.
+ignored.
 
 ### Messages coppad sends
 
@@ -425,16 +444,23 @@ also silent on WebSocket, as noted in the `connect` row.
 | `heard` | a full snapshot of up to 32 recent stations: session peers plus stations whose station-ID beacons were received (with the beacon's grid, when it carried one) | reliable |
 | `chat` | a message this station queued (`"direction":"out"`) or received (`"direction":"in"`) | reliable |
 | `chat_receipt` | an outgoing message's `"state"` became `delivered` or `failed` (`reason` with `failed`) | reliable |
+<<<<<<< HEAD
 | `file_offer` | from 0.19.0, this station queued an offer (`"direction":"out"`), refused a `file_offer` request after its `ack` (`"state":"failed"` with `reason`), or received an offer (`"direction":"in"`) | reliable |
 | `file_state` | a transfer became `accepted` or reached a final state: `delivered` (sender), `complete` (receiver), `declined`, `unanswered`, `cancelled` or `failed` (`reason` with every final state except `delivered` and `complete`) | reliable |
 | `file_progress` | the sender's peer acknowledged more file bytes (`"direction":"out"`), or the receiver got more (`"direction":"in"`); at most one per segment | reliable |
 | `file_complete` | the receiver has every byte and the SHA-256 matches; carries the whole file as base64 | reliable |
 | `spectrum`, `audio_level`, `log` | only after the client opts in | lossy |
+=======
+| `listening` | from 0.20.0, the daemon-wide listening switch changed, by any host (VARA, ARDOP or WebSocket), e.g. `{"type":"listening","state":true}` | reliable |
+| `error` without `id` | from 0.20.0, a `connect` this client sent was acked and then refused because the link was taken in between; only that client gets it | reliable |
+| `spectrum`, `audio_level`, `log`, `monitor` | only after the client opts in | lossy |
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 | `decode_fail` | a cumulative count, at most every 500 ms | lossy |
 
 Part of a two-station session driven only over WebSocket: two release coppads on the repo's
 audio loop at `b9fdb8d`, with `ptt`, `busy`, `snr`, `level` and `heard` messages left out. B had
-sent `LISTEN ON` on its VARA command port first, since WebSocket cannot.
+sent `LISTEN ON` on its VARA command port first. This run predates the WebSocket `listen`
+request (0.20.0); a dashboard-only station now sends `{"type":"listen","enabled":true}` instead.
 
 ```text
 A -> {"type":"connect","source":"N1CALL","destination":"N0CALL","id":3}
@@ -465,6 +491,7 @@ A <- {"type":"chat_history","id":17,"messages":[{"message_id":7,"direction":"out
 still unacknowledged when the session ends gets `"state":"failed"` with a `reason`. The refusal
 and failure reasons are listed in [OPERATING.md](OPERATING.md#chat).
 
+<<<<<<< HEAD
 #### Files
 
 File transfer (COP-280) needs coppad 0.19.0 or later with `[host] websocket_enabled = true` on
@@ -514,6 +541,76 @@ Limits:
 
 The request errors, the states and every final-state `reason` are listed in
 [OPERATING.md](OPERATING.md#files).
+=======
+### Channel monitor
+
+From 0.19.0, a client that sends `{"type":"monitor","enabled":true}` gets one `monitor` message
+for every coppa frame this station decodes (`"direction":"rx"`) or keys (`"direction":"tx"`).
+That includes frames sent between two other stations, so a client can follow a net and tell a
+busy frequency from a dead one. Monitoring is per client: a client that has not opted in gets no
+`monitor` message, and `{"type":"monitor","enabled":false}` stops the stream for that client only.
+coppad transmits nothing because of it.
+
+```text
+-> {"type":"monitor","enabled":true,"id":11}
+<- {"type":"ack","id":11}
+<- {"type":"monitor","direction":"rx","timestamp_ms":1766612531000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":26,"payload_bytes":5,"text":"hello"}
+<- {"type":"monitor","direction":"rx","timestamp_ms":1766612533400,"source":"W1AW","destination":"VK3ABC","ssid":0,"kind":"ack","waveform":"ofdm","speed_level":2,"snr_db":25,"payload_bytes":7}
+-> {"type":"monitor","enabled":false,"id":12}
+<- {"type":"ack","id":12}
+```
+
+More examples:
+
+```text
+20 bytes that are not UTF-8 (no "text" key):
+{"type":"monitor","direction":"rx","timestamp_ms":1766612540000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"data","waveform":"ofdm","speed_level":2,"snr_db":24,"payload_bytes":20,"base64":"gIGCg4SFhoeIiYqLjI2Oj5CRkpM="}
+
+This station's own station ID, prepended to a transmission:
+{"type":"monitor","direction":"tx","timestamp_ms":1766612529000,"source":"N0CCC","destination":"N0CCC","ssid":0,"kind":"beacon","waveform":"ofdm","speed_level":1,"payload_bytes":8}
+
+A floor keepalive between two other stations (no S/N, no level):
+{"type":"monitor","direction":"rx","timestamp_ms":1766612600000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"keepalive","waveform":"floor","payload_bytes":0}
+
+A broadcast KISS datagram:
+{"type":"monitor","direction":"rx","timestamp_ms":1766612642000,"source":"KD9XYZ","destination":"","ssid":0,"kind":"datagram","waveform":"ofdm","speed_level":3,"snr_db":18,"payload_bytes":2,"base64":"gsA="}
+
+One of the 12 frames of a fade-protected burst this station sent:
+{"type":"monitor","direction":"tx","timestamp_ms":1766612710000,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"outer_data","waveform":"ofdm","speed_level":2,"payload_bytes":103}
+```
+
+| Field | Meaning |
+|---|---|
+| `direction` | `rx`: this station decoded the frame. `tx`: this station keyed it. |
+| `timestamp_ms` | Unix epoch ms when coppad decoded the frame (`rx`) or keyed the transmission that carries it (`tx`). |
+| `source`, `destination` | The MAC header callsigns. `destination` is `""` for a broadcast datagram. A beacon names its sender in both. |
+| `ssid` | The MAC header SSID, 0 to 15. |
+| `kind` | `data`, `ack`, `connect_req`, `connect_ack`, `connect_cfm`, `disconnect`, `beacon`, `keepalive`, `relay`, `datagram`, `outer_data` (one RS(12,6) fade-protection frame), `floor_fragment` or `floor_fragment_ack`. A client must ignore a kind it does not know. |
+| `waveform` | `ofdm` or `floor`. A client must ignore a value it does not know. |
+| `speed_level` | OFDM frames only: the level the transmitting station encoded at. Absent for floor frames. |
+| `snr_db` | Received OFDM frames only: S/N in whole dB, rounded the way the `snr` push rounds it. Absent for `tx` and for floor frames. |
+| `payload_bytes` | The bytes after the 14-byte MAC header. For `data`, the 7-byte transport header is excluded too, so the value equals the bytes the sending host wrote. |
+| `text` or `base64` | Only on `data` and `datagram` with a non-empty payload. `text` when the payload is valid UTF-8, otherwise `base64`. Never both. The payload is the same bytes `payload_bytes` counts. |
+
+There is one message per frame on the air. A retransmission is a new message, a fade-protected
+burst is 12 `outer_data` messages, and this station's own station ID shows as a `tx` `beacon`
+before the frames it was prepended to. For a fade-protected frame the message reports the frame
+only; coppad does not rebuild another pair's block.
+
+Not listed: frames with no MAC header (sessionless ARQ data and ACKs, CP-control frames, raw
+non-ARQ chunks, TUNE and CW-ID tones) and frames whose payload failed to decode.
+
+Delivery is lossy, like `spectrum`: a slow client skips messages and is never disconnected for
+it. A client sees only frames decoded or keyed after it opts in; there is no history. A coppad
+older than 0.19.0 answers the request with an `error` whose message starts with
+`Invalid message:`.
+
+In Rust (`coppa-host`, feature `websocket`) the request is `WsClientMessage::Monitor { enabled }`
+and the message is `WsServerMessage::Monitor(MonitorFrame)`. `MonitorFrame` uses
+`MonitorDirection`, `MonitorFrameKind` (non-exhaustive) and `MonitorWaveform` (non-exhaustive).
+`MonitorFrame::set_content` fills `text` or `base64` from payload bytes. The schema is in
+`docs/schema/websocket-protocol-v1.json`.
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 
 ### Delivery and limits
 
@@ -521,6 +618,9 @@ The request errors, the states and every final-state `reason` are listed in
   disconnected; it never silently misses a state or data message. After a reconnect, send
   `status`.
 - **Lossy** messages share a 64-message broadcast channel that skips them for a slow client.
+- A fade-protected burst is 12 `monitor` messages at once, and they share the 64-message
+  broadcast channel with `spectrum`, `audio_level` and `log`. A client that also takes
+  `spectrum` should read promptly, or it may skip some of a burst.
 - `busy` and `snr` are reliable here but may be dropped on the VARA command port.
 - 16 clients at once; 1 MiB per message; 256 KiB per frame.
 - A file is at most 65,536 bytes (87,384 base64 characters in `file_offer`), one transfer each way
@@ -545,8 +645,11 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
 
 - Standard KISS framing: `FEND` (`0xC0`) around each frame, `FESC TFEND` and `FESC TFESC` for
   escaped bytes.
-- Only command byte `0x00` (port 0, data) carries frames. TXDELAY, persistence and slot time
-  are parsed and ignored.
+- Only command byte `0x00` (port 0, data) carries frames. Commands `0x01` (TXDELAY), `0x02`
+  (persistence), `0x03` (slot time) and `0x05` (full duplex) set the TNC's channel access for
+  port 0; the most recent value from any client wins. See
+  [TNC.md](TNC.md#channel-access). The OFDM datagram port (`[host] kiss_enabled`) accepts and
+  ignores them.
 - Send complete AX.25 frames without FCS. Ordinary AX.25 adds it on transmit,
   checks and strips it on receive. IL2P never adds or strips AX.25 FCS.
 - AX.25 and Direwolf 1.7 IL2P are received automatically. `coppa tnc --il2p`
@@ -555,12 +658,24 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
   up to 1023 information bytes in lossless type-1 UI frames, or 1023 total AX.25
   bytes in transparent type 0. Invalid or oversized IL2P requests are dropped
   before PTT with `TNC frame cannot be encoded as IL2P; dropping frame`.
+- A data frame longer than 1024 bytes (AX.25 without FCS) is dropped before PTT with
+  `TNC host frame is longer than 1024 bytes; dropped before PTT`. The connection stays open.
+  The AGWPE port has the same 1024-byte ceiling. The 1024 counts the whole frame, so a
+  two-address type-1 UI frame carries at most 1008 information bytes through these ports;
+  the IL2P figures above are the codec's own limits.
+- PTT stays keyed for at most 30 s per frame, the PTT tail included. A frame still playing
+  at 30 s is cut with
+  `TNC key-down reached the 30 s limit; rest of frame dropped` at ERROR and a PTT release
+  attempted at the deadline, and one that finishes playing at the deadline attempts the
+  release then. A refused release is logged at ERROR and retried every 5 ms; frames wait
+  until it is accepted (COP-319, see [TNC.md](TNC.md#ptt-failures)).
 - Direwolf 1.7 IL2P has Reed-Solomon FEC but no trailing CRC. Beyond-bound
   corruption is not always detectable. See [the interop record](testing/tnc-direwolf-il2p.md).
 - Every client gets each decoded frame, unless it falls more than 64 frames behind: then it
   silently skips the oldest. Up to 16 clients.
 - A frame whose pending bytes exceed 64 KiB is disconnected.
-- No authentication. Keep it on loopback.
+- No authentication. Keep it on loopback. A connection that starts like a web request is
+  closed ([Security](#security)).
 
 TCP read boundaries do not delimit KISS frames. The streaming server decoder holds a partial
 frame, including an escape sequence split across reads, and forwards it only after its closing
@@ -587,13 +702,57 @@ frame, including an escape sequence split across reads, and forwards it only aft
 
 - The VARA-style, ARDOP, AGWPE and both KISS ports have **no authentication**. Anything that can open a TCP
   connection to them can key your transmitter. `bind_address` defaults to `127.0.0.1`; change it
-  only on a trusted, firewalled network.
-- A web page in your own browser can still send a command line to the VARA-style command port
-  in the body of a no-CORS `POST`, and coppad runs it. Until that is fixed, do not browse
-  untrusted sites on a machine whose coppad has `vara_enabled = true`
-  ([LIMITATIONS.md](LIMITATIONS.md), [OPERATING.md](OPERATING.md#what-this-does-not-cover)).
-- The WebSocket port needs the token on every `bind_address`. Over `ws://` on a non-loopback
-  address the token crosses the network in clear text.
+  only on a trusted, firewalled network. To reach the dashboard from another host, set
+  `websocket_bind_address` instead and leave `bind_address` on loopback (COP-303). The AFSK KISS
+  and AGWPE ports use the packet TNC's own `--bind-address`.
+- A web page cannot use these ports (COP-269). Each one closes a connection whose first bytes
+  are `GET `, `HEAD `, `POST ` or `OPTIONS ` followed by a space, or `0x16 0x03` (a TLS
+  handshake), before coppad acts on any byte of it, and logs
+  `Refused a web request; closing the connection` with the port's name. These are the only
+  requests a browser sends to a server that has not answered it.
+- The WebSocket port needs the token on every handshake, whatever address it binds
+  (`websocket_bind_address`, else `bind_address`). Over `ws://` on a non-loopback address the
+  token crosses the network in clear text; coppad has no TLS.
+
+A browser sends `GET`, `HEAD` or `POST` without the server's permission. For any other method
+it first sends an `OPTIONS` preflight. These ports refuse `OPTIONS`, so no preflight succeeds
+and `PUT`, `DELETE` or `PATCH` never arrives. A page's WebSocket opens with `GET`. An `https://`
+URL pointed at a port sends a TLS handshake, which starts `0x16 0x03`.
+
+The check reads only the first bytes of a connection, at most 8. It never sets a timer, so a
+host can stay silent as long as it likes. A method must be uppercase and followed by a space.
+`CONNECT W5AU K7XYZ`, `post 1`, `POSTX` and `GET` at the end of a line all pass. A KISS frame
+(`0xC0`) or an AGWPE header (`0x00`) passes at its first byte. A refused connection gets no
+reply. The VARA command port has already sent its `VERSION` greeting by then, because it sends
+it on connect.
+
+coppad logs one line for each refused connection. The line never holds the request's bytes:
+
+```text
+WARN coppa_host::web_guard: Refused a web request; closing the connection port="VARA command" kind="HTTP" peer=127.0.0.1:39540
+```
+
+- `port` is `VARA command`, `VARA data`, `ARDOP command`, `ARDOP data`, `KISS` or `AGWPE`. The
+  OFDM datagram port and the AFSK TNC port both log `KISS`.
+- `kind` is `HTTP` or `TLS`.
+- `peer` is the client's address, or `unknown` when the socket cannot report it.
+
+What the check does not cover:
+
+- The VARA data port is a raw byte stream. A host whose first bytes on a new data connection
+  are `GET`, `HEAD`, `POST` or `OPTIONS` followed by a space, or `0x16 0x03`, is refused. Send
+  something else first. Later bytes are never checked.
+- The ARDOP data port reads a 2-byte length first. A first frame of exactly 5,635 bytes (length
+  `0x1603`) is refused. So is a first frame of 18,245, 18,501, 20,304 or 20,559 bytes whose
+  payload begins `"T "`, `"AD "`, `"TIONS "` or `"ST "`.
+- Until the first bytes rule a connection in or out, coppad holds up to 7 of them. A data-port
+  host whose first write is exactly `P`, `GE`, `OPTION` or `0x16` has those bytes forwarded
+  when its next byte arrives. No command port is affected, because a command runs only after
+  its line ends.
+- Any program on this machine can still connect and send commands. The ports still have no
+  password.
+
+No real browser was run against these ports. The tests send requests shaped like a browser's.
 
 ## How this was verified
 
@@ -645,6 +804,7 @@ Configure the mode with `[session] fade_protection`; no host command changes it.
 It is disabled by default. `--bind-address` selects both listeners' address,
 defaulting to loopback. See [TNC setup and verification](TNC.md#optional-connectionless-agwpe).
 There is no authentication. Reachable clients can key the transmitter.
+A connection that starts like a web request is closed ([Security](#security)).
 
 Packets have a 36-byte header followed by exactly DataLen body bytes. Offsets:
 port at 0, ASCII command at 4, PID at 6, NUL-padded source callsign at 8..18,

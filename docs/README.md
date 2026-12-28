@@ -8,6 +8,9 @@ When you add a file under `docs/`, add a line here.
 
 - [tutorials/getting-started.md](tutorials/getting-started.md): build coppa, run a loopback test, encode and decode a WAV file, and check your station.
 - [tutorials/raspberry-pi-install.md](tutorials/raspberry-pi-install.md): run coppad as a service on a Raspberry Pi 4.
+- [tutorials/digipi.md](tutorials/digipi.md): install coppa on a DigiPi, start it from the DigiPi menu and connect Pat to it.
+- [tutorials/x6100.md](tutorials/x6100.md): build coppa into the X6100 Buildroot image (receive only) and open its dashboard from a phone.
+- [tutorials/upstream-packages.md](tutorials/upstream-packages.md): the DigiPi and X6100 upstream pull requests, what holds them and their outcome.
 - [tutorials/embedding.md](tutorials/embedding.md): call the modem from your own Rust program.
 - [OPERATING.md](OPERATING.md): field operation, including the startup report, PTT and TX level calibration.
 
@@ -38,6 +41,7 @@ When you add a file under `docs/`, add a line here.
 - [DECISIONS/2026-11-02-public-rust-api-semver-gate.md](DECISIONS/2026-11-02-public-rust-api-semver-gate.md): a public Rust API break bumps the minor version.
 - [DECISIONS/2026-11-03-c-abi-versioning.md](DECISIONS/2026-11-03-c-abi-versioning.md): how the C ABI version is numbered, apart from the crate version.
 - [DECISIONS/2026-11-03-codex-gate-auto-resolve-head-check.md](DECISIONS/2026-11-03-codex-gate-auto-resolve-head-check.md): the Codex review gate stops auto-resolving once the PR head moves.
+- [DECISIONS/2026-12-25-codex-gate-high-severity-findings.md](DECISIONS/2026-12-25-codex-gate-high-severity-findings.md): an open P0, P1 or unreadable-severity Codex finding fails the Codex review gate and is never auto-resolved.
 - [DECISIONS/2026-11-09-clean-room-and-licensing-policy.md](DECISIONS/2026-11-09-clean-room-and-licensing-policy.md): work from public documentation only, and get the owner's approval before copying any code.
 - [DECISIONS/2026-11-09-release-binaries-and-versioning.md](DECISIONS/2026-11-09-release-binaries-and-versioning.md): tagged pre-1.0 releases with prebuilt binaries.
 - [DECISIONS/2026-11-14-github-repository-metadata.md](DECISIONS/2026-11-14-github-repository-metadata.md): the GitHub description, topics, homepage, Discussions and social preview, and the command an admin runs to apply them.
@@ -58,6 +62,7 @@ When you add a file under `docs/`, add a line here.
 - [testing/daemon-lib-durations.md](testing/daemon-lib-durations.md): the slowest coppa-daemon lib tests and their wall times (COP-239).
 - [testing/c-abi-check.md](testing/c-abi-check.md): the C ABI compatibility check (COP-178).
 - [testing/cable-loop-turnaround.md](testing/cable-loop-turnaround.md): the cable-loop turnaround acceptance record (H-090 stage d).
+- [testing/hardware-matrix.md](testing/hardware-matrix.md): the run book for the IONOS hardware-simulator matrix, the VHF-FM two-rig test and the HF NVIS test (COP-136, H-107).
 - [testing/pat-session.md](testing/pat-session.md): a Pat Winlink session over coppa (COP-46).
 - [testing/bpq-session.md](testing/bpq-session.md): a LinBPQ session over coppa (COP-172).
 - [testing/tnc-direwolf-wa8lmf.md](testing/tnc-direwolf-wa8lmf.md): the AFSK 1200 TNC against Direwolf on the WA8LMF test CD (COP-112, COP-113).

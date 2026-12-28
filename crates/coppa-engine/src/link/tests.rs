@@ -8,6 +8,8 @@ const TICK: Duration = Duration::from_millis(20);
 /// the other's previous block (960 samples = 20 ms at 48 kHz). `drop_a`/
 /// `drop_b` list 0-based frame indices (`Link::frames_transmitted()` before
 /// the frame keyed) whose samples the cable replaces with silence.
+/// `damage_a` lists A's frames, by the same index, of which the cable keeps
+/// only the first 30 percent and silences the rest (COP-308).
 struct Cable {
     a: Link,
     b: Link,
@@ -19,8 +21,11 @@ struct Cable {
     b_out: Vec<f32>,
     drop_a: Vec<u64>,
     drop_b: Vec<u64>,
+    damage_a: Vec<u64>,
     a_dropping: bool,
     b_dropping: bool,
+    /// Samples of A's damaged frame still to pass intact, while one plays.
+    a_keep: Option<usize>,
 }
 
 impl Cable {
@@ -39,8 +44,10 @@ impl Cable {
             b_out: vec![0.0; BLOCK],
             drop_a: Vec::new(),
             drop_b: Vec::new(),
+            damage_a: Vec::new(),
             a_dropping: false,
             b_dropping: false,
+            a_keep: None,
         }
     }
 
@@ -86,7 +93,24 @@ impl Cable {
             let mut out = vec![0.0; BLOCK];
             c.process(now, &b_in, &mut out);
         }
+        let a_before = self.a.frames_transmitted();
         self.a_out = Self::step(&mut self.a, now, &a_in, &self.drop_a, &mut self.a_dropping);
+        if self.a.frames_transmitted() > a_before && self.damage_a.contains(&a_before) {
+            // The frame is longer than one block, so `tx_samples` still holds
+            // all of it right after `process`.
+            self.a_keep = Some(self.a.tx_samples.len() * 3 / 10);
+        }
+        if let Some(keep) = self.a_keep {
+            if keep >= BLOCK {
+                self.a_keep = Some(keep - BLOCK);
+            } else {
+                self.a_out[keep..].fill(0.0);
+                self.a_keep = Some(0);
+            }
+            if !self.a.is_transmitting() {
+                self.a_keep = None;
+            }
+        }
         self.b_out = Self::step(&mut self.b, now, &b_in, &self.drop_b, &mut self.b_dropping);
         self.t += TICK;
     }
@@ -294,6 +318,7 @@ fn retries_exhausted_ends_the_link() {
     );
     // REQ, CFM, data, CFM + data (the one retransmission), DISCONNECT.
     assert_eq!(c.a.frames_transmitted(), 6);
+    assert_eq!(c.a.stats().frames_retransmitted, 1, "max_retransmit is 1");
 }
 
 #[test]
@@ -340,9 +365,11 @@ fn keepalive_is_sent_when_idle() {
     c.b.set_listening(true);
     c.connect();
     let (a0, b0) = (c.a.frames_transmitted(), c.b.frames_received());
+    let b_tx0 = c.b.frames_transmitted();
     // Run well past the session timeout with no data: the keepalives keep
-    // both ends connected (a received keepalive refreshes the peer's
-    // session, a sent one refreshes the sender's, as in coppad).
+    // both ends connected. Each end keys its own keepalive: a sent one
+    // refreshes the sender's session, and a received one does not reset the
+    // receiver's timer (coppad since COP-271, ADR-015 decision 6).
     assert!(!c.run_until(Duration::from_secs(20), |a, b| a.state()
         != LinkState::Connected
         || b.state() != LinkState::Connected));
@@ -351,6 +378,12 @@ fn keepalive_is_sent_when_idle() {
         "A sent no keepalives: {} -> {}",
         a0,
         c.a.frames_transmitted()
+    );
+    assert!(
+        c.b.frames_transmitted() >= b_tx0 + 2,
+        "B sent no keepalives: {} -> {}",
+        b_tx0,
+        c.b.frames_transmitted()
     );
     assert!(c.b.frames_received() > b0, "B heard none of them");
     assert_eq!(c.a.state(), LinkState::Connected);
@@ -369,6 +402,109 @@ fn frames_for_other_stations_are_ignored() {
     assert_eq!(observer.state(), LinkState::Idle);
     assert_eq!(observer.frames_transmitted(), 0);
     assert!(observer.poll_event().is_none());
+    assert!(observer.stats().last_frame.is_some(), "C heard A's frames");
+}
+
+#[test]
+fn stats_idle_link_has_heard_nothing() {
+    let mut link = Link::new(LinkConfig::new("N0AAA")).expect("config");
+    assert_eq!(link.stats(), LinkStats::default());
+    assert!(link.stats().last_frame.is_none());
+    assert_eq!(link.stats().frames_retransmitted, 0);
+    assert_eq!(link.stats().frames_failed, 0);
+    link.connect("N0BBB", Instant::now()).expect("connect");
+    assert_eq!(link.stats(), LinkStats::default());
+    assert!(link.stats().last_frame.is_none());
+}
+
+#[test]
+fn stats_report_the_last_decoded_frame() {
+    let mut c = Cable::pair();
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    let a = c.a.stats();
+    let frame = a.last_frame.expect("A decoded B's frames");
+    assert_eq!(frame.speed_level, 1);
+    assert!(
+        frame.snr_db > 15.0,
+        "SNR {} dB on a clean cable",
+        frame.snr_db
+    );
+    assert!(frame.cfo_hz.abs() < 1.0, "offset {} Hz", frame.cfo_hz);
+    assert!(c.b.stats().last_frame.is_some(), "B decoded A's frames");
+    for s in [a, c.b.stats()] {
+        assert_eq!(s.frames_retransmitted, 0);
+        assert_eq!(s.frames_failed, 0);
+    }
+}
+
+#[test]
+fn stats_count_one_retransmission_for_a_lost_data_frame() {
+    let mut c = Cable::pair();
+    c.drop_a = vec![2];
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    assert_eq!(c.a.stats().frames_retransmitted, 1);
+    // Silence has no header to fail.
+    assert_eq!(c.b.stats().frames_failed, 0);
+}
+
+#[test]
+fn stats_count_a_damaged_frame_as_failed() {
+    let mut c = Cable::pair();
+    // A third, idle station hears the same damaged frame.
+    c.observer = Some(Link::new(LinkConfig::new("N0CCC")).expect("config"));
+    c.damage_a = vec![2];
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    assert_eq!(c.b.stats().frames_failed, 1);
+    assert_eq!(c.a.stats().frames_retransmitted, 1);
+    let observer = c.observer.as_ref().expect("observer").stats();
+    assert!(observer.last_frame.is_some(), "C heard A's frames");
+    assert_eq!(observer.frames_failed, 0, "an idle link counts no failures");
+}
+
+#[test]
+fn stats_counters_restart_with_each_session() {
+    let mut c = Cable::pair();
+    c.damage_a = vec![2];
+    c.connect();
+    let data = payload(20);
+    assert_eq!(deliver(&mut c, &data, Duration::from_secs(60)), data);
+    c.a.disconnect(c.now()).expect("disconnect");
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| a.state() == LinkState::Idle
+            && b.state() == LinkState::Idle),
+        "the session did not end"
+    );
+    // The counters survive the session's end.
+    assert_eq!(c.a.stats().frames_retransmitted, 1);
+    assert_eq!(c.b.stats().frames_failed, 1);
+    let a_last = c.a.stats().last_frame;
+    let b_last = c.b.stats().last_frame;
+    assert!(a_last.is_some() && b_last.is_some());
+
+    c.damage_a.clear();
+    c.a.connect("N0BBB", c.now()).expect("second connect");
+    assert_eq!(c.a.stats().frames_retransmitted, 0);
+    assert_eq!(c.a.stats().frames_failed, 0);
+    assert_eq!(
+        c.a.stats().last_frame,
+        a_last,
+        "last_frame is never cleared"
+    );
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| {
+            a.state() == LinkState::Connected && b.state() == LinkState::Connected
+        }),
+        "second handshake did not complete"
+    );
+    assert_eq!(c.b.stats().frames_retransmitted, 0);
+    assert_eq!(c.b.stats().frames_failed, 0);
+    assert!(c.b.stats().last_frame.is_some());
 }
 
 #[test]
@@ -700,7 +836,8 @@ fn floor_rto_covers_configured_turnaround() {
         QueuedFrame {
             kind: FrameKind::Data,
             bytes: vec![0; 21],
-            mode: None
+            mode: None,
+            retransmit: false,
         },
         now
     ));
@@ -966,8 +1103,1360 @@ fn floor_probe_chunk_fits_level_one_after_compression() {
         QueuedFrame {
             kind: FrameKind::Data,
             bytes: frame,
-            mode: None
+            mode: None,
+            retransmit: false,
         },
         now
     ));
+}
+
+// ── COP-293: full-size segments on a floor session, fragments at fallback ──
+
+/// A floor-capable pair at `level` with compression off; B listens.
+fn floor_pair(level: u8, robust_floor: bool) -> Cable {
+    let mut cable = Cable::pair();
+    for link in [&mut cable.a, &mut cable.b] {
+        let mut config = link.config().clone();
+        config.engine.speed_level = level;
+        config.engine.compression_enabled = false;
+        config.robust_floor = robust_floor;
+        *link = Link::new(config).unwrap();
+    }
+    cable.b.set_listening(true);
+    cable
+}
+
+/// One cable tick that then erases every block a station played while its
+/// last keyed frame was not on the floor: OFDM is lost, the floor survives
+/// (the rule `pump(.., erase_ofdm: true)` uses in `tests/floor_session.rs`).
+fn tick_erasing_ofdm(c: &mut Cable) {
+    c.tick();
+    if c.a.phy_mode().0 != Some(LinkPhyMode::Floor) {
+        c.a_out.fill(0.0);
+    }
+    if c.b.phy_mode().0 != Some(LinkPhyMode::Floor) {
+        c.b_out.fill(0.0);
+    }
+}
+
+/// Incompressible xorshift bytes.
+fn xorshift_bytes(len: usize) -> Vec<u8> {
+    let mut x: u32 = 0x9E37_79B9;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+/// A link at `level` (compression off) with an established session to
+/// N0BBB that negotiated `caps`.
+fn established_link(level: u8, caps: LinkCapabilities) -> Link {
+    let mut config = LinkConfig::new("N0AAA");
+    config.engine.speed_level = level;
+    config.engine.compression_enabled = false;
+    let mut link = Link::new(config).unwrap();
+    let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+    session.negotiated = Some(caps);
+    link.session = Some(session);
+    link.established();
+    link
+}
+
+fn floor_caps(fragments: bool) -> LinkCapabilities {
+    LinkCapabilities {
+        robust_floor: true,
+        floor_fragments: fragments,
+        ..Default::default()
+    }
+}
+
+/// Run clean until A has cut its whole backlog and one segment is in flight.
+fn run_until_in_flight(c: &mut Cable) {
+    assert!(
+        c.run_until(Duration::from_secs(30), |a, _| {
+            a.backlog.is_empty() && a.arq.as_ref().is_some_and(|q| q.tx.in_flight() == 1)
+        }),
+        "segment never went in flight"
+    );
+}
+
+#[test]
+fn floor_clean_transfer_keeps_full_size_segments() {
+    let data = xorshift_bytes(2000);
+    let mut runs = Vec::new();
+    for robust_floor in [true, false] {
+        let mut c = floor_pair(4, robust_floor);
+        let start = c.t;
+        let mut floor_keyed = false;
+        c.a.connect("N0BBB", c.now()).unwrap();
+        let limit = c.t + Duration::from_secs(600);
+        let mut sent = false;
+        loop {
+            assert!(c.t < limit, "floor {robust_floor}: transfer did not finish");
+            c.tick();
+            floor_keyed |= c.a.phy_mode().0 == Some(LinkPhyMode::Floor)
+                || c.b.phy_mode().0 == Some(LinkPhyMode::Floor);
+            if !sent && c.a.state() == LinkState::Connected && c.b.state() == LinkState::Connected {
+                c.a.send(&data).unwrap();
+                sent = true;
+            }
+            if sent && c.b.received_len() == data.len() && c.a.pending_tx_bytes() == 0 {
+                break;
+            }
+        }
+        assert_eq!(Cable::recv_all(&mut c.b), data);
+        c.a.disconnect(c.now()).unwrap();
+        while c.a.state() != LinkState::Idle {
+            assert!(
+                c.t < limit,
+                "floor {robust_floor}: disconnect did not finish"
+            );
+            c.tick();
+            floor_keyed |= c.a.phy_mode().0 == Some(LinkPhyMode::Floor)
+                || c.b.phy_mode().0 == Some(LinkPhyMode::Floor);
+        }
+        let session = c.t - start;
+        eprintln!(
+            "level 4, floor {robust_floor}: session {:.2} s, frames A {} B {}",
+            session.as_secs_f64(),
+            c.a.frames_transmitted(),
+            c.b.frames_transmitted()
+        );
+        if robust_floor {
+            assert!(
+                !floor_keyed,
+                "a clean floor-enabled transfer keyed a floor frame"
+            );
+        }
+        runs.push(session.as_secs_f64());
+    }
+    assert!(
+        runs[0] <= 1.25 * runs[1],
+        "floor on took {:.2} s against {:.2} s with it off",
+        runs[0],
+        runs[1]
+    );
+}
+
+#[test]
+fn floor_lost_ofdm_segment_is_delivered_by_fragments() {
+    let data = xorshift_bytes(150);
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&data).unwrap();
+    run_until_in_flight(&mut c);
+    let arq = &c.a.arq.as_ref().unwrap().tx;
+    assert_eq!(
+        arq.get_segment_data(arq.send_base()).map(<[u8]>::len),
+        Some(150),
+        "the whole send must travel as one OFDM-sized segment"
+    );
+    let mut highest = None;
+    let end = c.t + Duration::from_secs(400);
+    while c.t < end {
+        tick_erasing_ofdm(&mut c);
+        if let Some(tx) = c.a.fragment_tx.as_ref() {
+            highest = highest.max(Some(tx.index));
+        }
+    }
+    assert_eq!(
+        highest,
+        Some(8),
+        "a 157-byte transport PDU takes nine fragments"
+    );
+    assert_eq!(Cable::recv_all(&mut c.b), data);
+    assert_eq!(c.a.pending_tx_bytes(), 0);
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+    assert_eq!(c.b.received_len(), 0, "the segment was delivered twice");
+}
+
+#[test]
+fn floor_fragment_of_delivered_segment_gets_the_ordinary_ack() {
+    let data = xorshift_bytes(150);
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&data).unwrap();
+    assert!(c.run_until(Duration::from_secs(30), |_, b| b.received_len() == 150));
+    assert_eq!(Cable::recv_all(&mut c.b), data);
+    // B's OFDM ACK is still behind its turnaround hold: erase it.
+    let mut highest = None;
+    let end = c.t + Duration::from_secs(200);
+    while c.t < end {
+        tick_erasing_ofdm(&mut c);
+        if let Some(tx) = c.a.fragment_tx.as_ref() {
+            highest = highest.max(Some(tx.index));
+        }
+    }
+    assert_eq!(
+        highest,
+        Some(0),
+        "the first fragment must be answered by the ACK"
+    );
+    assert_eq!(c.a.pending_tx_bytes(), 0);
+    assert_eq!(c.b.received_len(), 0, "the segment was delivered twice");
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+    assert_eq!(
+        c.a.stats().frames_retransmitted,
+        2,
+        "one OFDM retry, then the first fragment"
+    );
+}
+
+#[test]
+fn floor_chunk_cut_follows_controller_and_fragment_capability() {
+    let none = LinkCapabilities::default();
+    for (caps, on_floor, expected) in [
+        (floor_caps(true), false, 156),
+        (floor_caps(true), true, 19),
+        (floor_caps(false), false, 19),
+        (floor_caps(false), true, 19),
+        (none, false, 156),
+    ] {
+        let mut link = established_link(4, caps.clone());
+        if on_floor {
+            link.floor.received(LinkPhyMode::Floor);
+        }
+        link.backlog.extend(xorshift_bytes(400));
+        assert_eq!(
+            link.fit_chunk_len(0),
+            expected,
+            "robust_floor {}, floor_fragments {}, on floor {on_floor}",
+            caps.robust_floor,
+            caps.floor_fragments
+        );
+    }
+}
+
+#[test]
+fn floor_oversized_data_without_fragments_keys_ofdm() {
+    let mut link = established_link(4, floor_caps(false));
+    link.floor.received(LinkPhyMode::Floor);
+    let frame = session_data_frame(link.session.as_ref().unwrap(), 0, &[7; 60]);
+    assert!(frame.len() > coppa_protocol::modem::floor::MAX_PAYLOAD);
+    assert!(link.key(
+        QueuedFrame {
+            kind: FrameKind::Data,
+            bytes: frame,
+            mode: None,
+            retransmit: false,
+        },
+        Instant::now()
+    ));
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert_eq!(link.state(), LinkState::Connected);
+    assert!(link.fragment_tx.is_none());
+}
+
+#[test]
+fn floor_link_advertises_fragments_with_robust_floor() {
+    for robust_floor in [true, false] {
+        let mut config = LinkConfig::new("N0AAA");
+        config.robust_floor = robust_floor;
+        let link = Link::new(config).unwrap();
+        let session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+        assert_eq!(session.local_caps.robust_floor, robust_floor);
+        assert_eq!(session.local_caps.floor_fragments, robust_floor);
+    }
+}
+
+#[test]
+fn floor_fragment_frames_need_bit7_and_the_peer() {
+    for (bit7, source, reply) in [
+        (true, "N0BBB", true),
+        (false, "N0BBB", false),
+        (true, "N0CCC", false),
+    ] {
+        let mut link = Link::new(LinkConfig::new("N0AAA")).unwrap();
+        let now = Instant::now();
+        let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, now);
+        session.negotiated = Some(floor_caps(bit7));
+        link.session = Some(session);
+        link.established();
+        let transport = TransportPdu::new_reliable(0, 0, 0, vec![3; 40]).to_bytes();
+        let id = Identity::new(&transport, 0).unwrap();
+        let mut payload = id.header(0);
+        payload.extend_from_slice(&transport[..floor_fragments::CHUNK]);
+        let frame = MacPdu::new(
+            MacFrameType::FloorFragment,
+            Callsign::new("N0AAA").unwrap(),
+            Callsign::new(source).unwrap(),
+            0,
+            payload,
+        )
+        .to_bytes();
+        let mut audio = CoppaCore::new().floor().encode(&frame).unwrap();
+        audio.extend(std::iter::repeat_n(0.0, 2 * 48_000));
+        let mut out = vec![0.0; BLOCK];
+        let mut t = now;
+        for block in audio.chunks(BLOCK) {
+            link.process(t, block, &mut out);
+            t += TICK;
+        }
+        let case = format!("bit 7 {bit7}, from {source}");
+        assert_eq!(link.frames_transmitted(), u64::from(reply), "{case}");
+        if reply {
+            assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor), "{case}");
+            assert_eq!(link.rx_mode, Some(LinkPhyMode::Floor), "{case}");
+        } else {
+            assert_eq!(link.rx_mode, None, "{case}");
+        }
+        assert_eq!(link.received_len(), 0, "{case}");
+    }
+}
+
+#[test]
+fn floor_dead_fragment_exchange_ends_with_retries_exhausted() {
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&xorshift_bytes(150)).unwrap();
+    run_until_in_flight(&mut c);
+    let limit = c.t + Duration::from_secs(300);
+    while !c.a.fragment_tx.as_ref().is_some_and(|tx| tx.keyed) {
+        assert!(c.t < limit, "A never started a fragment exchange");
+        tick_erasing_ofdm(&mut c);
+    }
+    // From the first fragment key-up on, both stations hear only silence.
+    let start = c.t;
+    let silence = vec![0.0; BLOCK];
+    let mut seen = Vec::new();
+    let mut cfm_replayed = false;
+    loop {
+        assert!(
+            c.t - start <= Duration::from_secs(300),
+            "the dead exchange did not end the session"
+        );
+        let now = c.now();
+        let before = c.a.frames_transmitted();
+        let mut out = vec![0.0; BLOCK];
+        c.a.process(now, &silence, &mut out);
+        c.b.process(now, &silence, &mut out);
+        c.t += TICK;
+        if c.a.fragment_tx.is_some() {
+            let queued = |kind| {
+                c.a.queue
+                    .iter()
+                    .any(|f| MacPdu::from_bytes(&f.bytes).is_ok_and(|p| p.frame_type == kind))
+            };
+            assert!(
+                !queued(MacFrameType::Keepalive),
+                "a keepalive was queued during the exchange"
+            );
+        }
+        if c.a.frames_transmitted() > before && c.a.state() == LinkState::Connected {
+            assert_eq!(c.a.phy_mode().0, Some(LinkPhyMode::Floor));
+            // A is the caller and its first segment is unacknowledged, so a
+            // fragment retry first replays the CONNECT_CFM, as a Data retry
+            // does: the frame just keyed went ahead of a queued fragment.
+            cfm_replayed |=
+                c.a.awaiting_first_ack && c.a.queue.iter().any(|f| f.kind == FrameKind::Fragment);
+        }
+        seen.extend(events(&mut c.a));
+        if seen
+            .iter()
+            .any(|e| matches!(e, LinkEvent::Disconnected { .. }))
+        {
+            break;
+        }
+    }
+    assert!(
+        seen.contains(&disconnected("N0BBB", DisconnectReason::RetriesExhausted)),
+        "{seen:?}"
+    );
+    assert!(
+        cfm_replayed,
+        "no CONNECT_CFM replay before a fragment retry"
+    );
+    assert_eq!(
+        c.a.stats().frames_retransmitted,
+        u64::from(c.a.config().max_retransmit)
+    );
+}
+
+#[test]
+fn floor_fragment_exchange_follows_the_controller() {
+    let mut link = established_link(4, floor_caps(true));
+    let data = xorshift_bytes(150);
+    link.backlog.extend(data.iter().copied());
+    let now = Instant::now();
+    link.key_new_chunk(now);
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Ofdm { level: 4 }));
+    let seq = link.arq.as_ref().unwrap().tx.send_base();
+    let original = TransportPdu::new_reliable(0, seq, 0, data).to_bytes();
+    link.tx_samples.clear();
+    link.tx_pos = 0;
+
+    // On the floor, the expired slot's retry becomes a fragment exchange.
+    link.floor.received(LinkPhyMode::Floor);
+    link.run_retransmits(now + Duration::from_secs(21));
+    link.key_up(now + Duration::from_secs(21));
+    assert!(link.fragment_tx.is_some(), "no exchange on the floor");
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor));
+    link.tx_samples.clear();
+    link.tx_pos = 0;
+
+    // The peer is heard on OFDM: the exchange stops.
+    link.floor.received(LinkPhyMode::Ofdm { level: 4 });
+    link.run_retransmits(now + Duration::from_secs(22));
+    assert!(link.fragment_tx.is_none());
+    assert!(!link.queue.iter().any(|f| f.kind == FrameKind::Fragment));
+
+    // A second unanswered window returns to the floor: restart at index 0.
+    link.run_retransmits(now + Duration::from_secs(82));
+    link.key_up(now + Duration::from_secs(82));
+    let tx = link
+        .fragment_tx
+        .as_ref()
+        .expect("no exchange after fallback");
+    assert_eq!(tx.index, 0);
+    assert_eq!(tx.data, original);
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor));
+    assert_eq!(link.state(), LinkState::Connected);
+}
+
+/// COP-274 AC7: with compression on, an incompressible backlog fills the
+/// optimistic chunk (budget - 22) at levels 2, 4 and 6 (44, 79, 44 before).
+#[test]
+fn cop274_incompressible_backlog_fills_the_optimistic_chunk() {
+    for (level, expected) in [(2u8, 95usize), (4, 156), (6, 95)] {
+        let mut config = LinkConfig::new("N0AAA");
+        config.engine.compression_enabled = true;
+        config.engine.speed_level = level;
+        let mut link = Link::new(config).unwrap();
+        let session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+        link.session = Some(session);
+        link.established();
+        let mut x: u32 = 0x9E37_79B9;
+        link.backlog = (0..2000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let seq = link.arq.as_ref().unwrap().tx.next_seq();
+        let budget = coppa_protocol::modem::max_payload_for_level(level).unwrap();
+        assert_eq!(
+            expected,
+            budget - MacPdu::HEADER_SIZE - TRANSPORT_HEADER_SIZE - 1
+        );
+        assert_eq!(link.fit_chunk_len(seq), expected, "level {level}");
+    }
+}
+
+// ── COP-272: restarted peer, lost CONNECT_CFM, silent peer ──
+
+/// The two pairs COP-272 checks: the v1 pair, and the floor-enabled pair
+/// with the default config that C and Python use (level 1, compression off).
+fn cop272_pairs() -> Vec<(&'static str, Cable)> {
+    vec![("v1", Cable::pair()), ("floor", floor_pair(1, true))]
+}
+
+/// Destroy the caller without disconnecting and build it again with the
+/// same config, as an app that was killed and restarted.
+fn restart_caller(c: &mut Cable) {
+    c.a = Link::new(c.a.config().clone()).expect("caller config");
+    c.a_out.fill(0.0);
+    c.a_dropping = false;
+}
+
+/// Run until the caller emits an event, recording the virtual time of each
+/// frame it decodes into `last_decode`. Returns the time of the event and
+/// the events, or `None` after `limit` past the last decode.
+fn run_until_caller_event(
+    c: &mut Cable,
+    last_decode: &mut Duration,
+    limit: Duration,
+) -> Option<(Duration, Vec<LinkEvent>)> {
+    loop {
+        let at = c.t;
+        let decoded = c.a.frames_received();
+        c.tick();
+        if c.a.frames_received() > decoded {
+            *last_decode = at;
+        }
+        let got = events(&mut c.a);
+        if !got.is_empty() {
+            return Some((at, got));
+        }
+        if at.saturating_sub(*last_decode) > limit {
+            return None;
+        }
+    }
+}
+
+/// Call B from A by hand, recording when A last decoded a frame, until both
+/// connect. Returns that time.
+fn connect_recording_decodes(c: &mut Cable) -> Duration {
+    let now = c.now();
+    c.a.connect("N0BBB", now).expect("connect");
+    let mut last_decode = Duration::ZERO;
+    let end = c.t + Duration::from_secs(60);
+    while c.t < end {
+        let at = c.t;
+        let decoded = c.a.frames_received();
+        c.tick();
+        if c.a.frames_received() > decoded {
+            last_decode = at;
+        }
+        if c.a.state() == LinkState::Connected && c.b.state() == LinkState::Connected {
+            return last_decode;
+        }
+    }
+    panic!("handshake did not complete");
+}
+
+#[test]
+fn cop272_a_restarted_caller_reconnects_after_the_guard() {
+    for (name, mut c) in cop272_pairs() {
+        c.connect();
+        events(&mut c.a);
+        events(&mut c.b);
+        c.run_until(Duration::from_secs(25), |_, _| false);
+        restart_caller(&mut c);
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        // The new caller is connecting until the ACK, and the listener from
+        // the restart until the CFM, so this cannot hold early.
+        assert!(
+            c.run_until(Duration::from_secs(60), |a, b| {
+                a.state() == LinkState::Connected && b.state() == LinkState::Connected
+            }),
+            "{name}: the restarted caller did not reconnect: A {}, B {}",
+            c.a.state(),
+            c.b.state()
+        );
+        assert_eq!(
+            events(&mut c.b),
+            vec![
+                disconnected("N0AAA", DisconnectReason::Remote),
+                connected("N0AAA")
+            ],
+            "{name}"
+        );
+        assert_eq!(events(&mut c.a), vec![connected("N0BBB")], "{name}");
+        assert_eq!(c.b.remote(), Some("N0AAA"), "{name}");
+        let data = payload(200);
+        assert_eq!(
+            deliver(&mut c, &data, Duration::from_secs(60)),
+            data,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn cop272_a_restart_inside_the_guard_or_while_not_listening_is_ignored() {
+    for (name, listening, wait) in [
+        ("inside the guard", true, Duration::ZERO),
+        ("not listening", false, Duration::from_secs(25)),
+    ] {
+        let mut c = Cable::pair();
+        c.connect();
+        events(&mut c.a);
+        events(&mut c.b);
+        c.b.set_listening(listening);
+        c.run_until(wait, |_, _| false);
+        restart_caller(&mut c);
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        assert!(
+            c.run_until(Duration::from_secs(60), |a, _| a.state() == LinkState::Idle),
+            "{name}: the new caller is still {}",
+            c.a.state()
+        );
+        assert_eq!(
+            events(&mut c.a),
+            vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)],
+            "{name}"
+        );
+        assert_eq!(events(&mut c.b), vec![], "{name}");
+        assert_eq!(c.b.state(), LinkState::Connected, "{name}");
+    }
+}
+
+#[test]
+fn cop272_a_lost_cfm_with_nothing_to_send_still_connects() {
+    for (name, mut c) in cop272_pairs() {
+        c.drop_a = vec![1];
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        c.run_until(Duration::from_secs(60), |_, _| false);
+        assert_eq!(c.a.state(), LinkState::Connected, "{name}");
+        assert_eq!(c.b.state(), LinkState::Connected, "{name}");
+        assert_eq!(events(&mut c.a), vec![connected("N0BBB")], "{name}");
+        assert_eq!(events(&mut c.b), vec![connected("N0AAA")], "{name}");
+        // REQ, CFM (dropped), up to three CFM replays, one keepalive.
+        assert!(
+            c.a.frames_transmitted() <= 6,
+            "{name}: the caller keyed {} frames",
+            c.a.frames_transmitted()
+        );
+    }
+}
+
+#[test]
+fn cop272_timed_cfm_replays_are_bounded_and_stop_when_the_answerer_is_heard() {
+    // Nobody sends: REQ, CFM and three timed replays, then no more.
+    let mut c = Cable::pair();
+    c.connect();
+    c.run_until(Duration::from_secs(20), |_, _| false);
+    assert_eq!(c.a.frames_transmitted(), 5);
+
+    // The answerer sends at once: its data proves it took the CFM, so the
+    // caller keys only REQ, CFM and its ACK.
+    let mut c = Cable::pair();
+    c.connect();
+    let data = payload(24);
+    c.b.send(&data).expect("send");
+    c.run_until(Duration::from_secs(20), |_, _| false);
+    assert_eq!(c.a.frames_transmitted(), 3);
+    assert_eq!(c.a.received_len(), 24);
+    assert_eq!(Cable::recv_all(&mut c.a), data);
+}
+
+#[test]
+fn cop272_a_silent_peer_ends_the_link_with_timeout() {
+    for (name, mut c) in cop272_pairs() {
+        let mut last_decode = connect_recording_decodes(&mut c);
+        events(&mut c.a);
+        events(&mut c.b);
+        let k = c.b.frames_transmitted();
+        c.drop_b = (k..k + 1_000).collect();
+        let (at, got) = run_until_caller_event(&mut c, &mut last_decode, Duration::from_secs(190))
+            .unwrap_or_else(|| panic!("{name}: the caller never noticed the silent peer"));
+        assert_eq!(
+            got,
+            vec![disconnected("N0BBB", DisconnectReason::Timeout)],
+            "{name}"
+        );
+        let silent = at - last_decode;
+        assert!(
+            silent >= Duration::from_secs(180) && silent <= Duration::from_secs(185),
+            "{name}: ended {silent:?} after the last decode"
+        );
+    }
+}
+
+#[test]
+fn cop272_a_restarted_listener_is_noticed_and_redialled() {
+    let mut c = Cable::pair();
+    let mut last_decode = connect_recording_decodes(&mut c);
+    events(&mut c.a);
+    events(&mut c.b);
+    let mut b = Link::new(c.b.config().clone()).expect("listener config");
+    b.set_listening(true);
+    c.b = b;
+    c.b_out.fill(0.0);
+    let (at, got) = run_until_caller_event(&mut c, &mut last_decode, Duration::from_secs(190))
+        .expect("the caller never noticed the restarted listener");
+    assert_eq!(got, vec![disconnected("N0BBB", DisconnectReason::Timeout)]);
+    let silent = at - last_decode;
+    assert!(
+        silent >= Duration::from_secs(180) && silent <= Duration::from_secs(185),
+        "ended {silent:?} after the last decode"
+    );
+    let now = c.now();
+    c.a.connect("N0BBB", now).expect("redial");
+    assert!(c.run_until(Duration::from_secs(30), |a, b| {
+        a.state() == LinkState::Connected && b.state() == LinkState::Connected
+    }));
+}
+
+#[test]
+fn cop272_the_idle_rule_waits_180_s_and_375_s_after_peer_data() {
+    for (peer_data, hold) in [(false, 180.0), (true, 375.0)] {
+        let mut link = established_link(1, LinkCapabilities::default());
+        let t0 = Instant::now();
+        link.last_peer_frame = Some(t0);
+        if peer_data {
+            link.last_peer_data = Some(t0);
+        }
+        let mut tx = vec![0.0; 8 * 48_000];
+        let mut at = |link: &mut Link, secs: f64| {
+            link.process(t0 + Duration::from_secs_f64(secs), &[], &mut tx);
+            link.state()
+        };
+        if peer_data {
+            assert_eq!(at(&mut link, 179.9), LinkState::Connected);
+            assert_eq!(at(&mut link, 180.0), LinkState::Connected);
+        }
+        assert_eq!(at(&mut link, hold - 0.1), LinkState::Connected, "{hold}");
+        assert_ne!(at(&mut link, hold), LinkState::Connected, "{hold}");
+        assert_eq!(
+            events(&mut link),
+            vec![
+                connected("N0BBB"),
+                disconnected("N0BBB", DisconnectReason::Timeout)
+            ],
+            "{hold}"
+        );
+    }
+}
+
+#[test]
+fn cop272_an_idle_pair_keys_keepalives_both_ways_and_stays_connected() {
+    for ((name, mut c), least) in cop272_pairs().into_iter().zip([8, 6]) {
+        c.connect();
+        events(&mut c.a);
+        events(&mut c.b);
+        let (a0, b0) = (c.a.frames_transmitted(), c.b.frames_transmitted());
+        assert!(
+            !c.run_until(Duration::from_secs(300), |a, b| {
+                a.state() != LinkState::Connected || b.state() != LinkState::Connected
+            }),
+            "{name}: the idle pair ended: A {}, B {}",
+            c.a.state(),
+            c.b.state()
+        );
+        assert_eq!(events(&mut c.a), vec![], "{name}");
+        assert_eq!(events(&mut c.b), vec![], "{name}");
+        let (a_keyed, b_keyed) = (c.a.frames_transmitted() - a0, c.b.frames_transmitted() - b0);
+        assert!(
+            a_keyed >= least && b_keyed >= least,
+            "{name}: A keyed {a_keyed}, B keyed {b_keyed}, want at least {least} each"
+        );
+    }
+}
+
+/// COP-273: the Link's data and ACK builders against SPEC §21 rows P04 to
+/// P07, the literals coppad's `session_builders_emit_spec_21_vectors` pins.
+/// VK3ABC sends the data; W1AW (callsigns swapped) ACKs it.
+#[test]
+fn builders_emit_spec_21_vectors() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let now = Instant::now();
+    let vk = Callsign::new("VK3ABC").unwrap();
+    let w1 = Callsign::new("W1AW").unwrap();
+    let caller = Session::new(
+        0,
+        vk.clone(),
+        w1.clone(),
+        0,
+        LinkCapabilities::default(),
+        now,
+    );
+    let callee = Session::new(0, w1, vk, 0, LinkCapabilities::default(), now);
+    let mut rx = ArqRx::new(SESSION_ARQ_WINDOW);
+    assert_eq!(
+        hex(&session_data_frame(&caller, 0, b"HELLO")),
+        "105dc05700000058b781083000000100000000000048454c4c4f"
+    );
+    rx.receive(0, b"HELLO".to_vec());
+    assert_eq!(
+        hex(&session_ack_frame(&callee, &rx)),
+        "1158b7810830005dc0570000000002000100000000"
+    );
+    assert_eq!(
+        hex(&session_data_frame(&caller, 1, b"73")),
+        "105dc05700000058b78108300000010100000000003733"
+    );
+    rx.receive(1, b"73".to_vec());
+    assert_eq!(
+        hex(&session_ack_frame(&callee, &rx)),
+        "1158b7810830005dc0570000000002000200000000"
+    );
+}
+
+// ── busy-channel wait (COP-309) ───────────────────────────────────────
+
+/// One level-1 CONNECT_REQ from an unrelated caller (N0XXX to N0ZZZ, floor
+/// off): the other station's signal the busy-channel tests put on the air.
+fn other_station_frame() -> &'static [f32] {
+    static FRAME: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    FRAME.get_or_init(|| {
+        let mut config = LinkConfig::new("N0XXX");
+        config.robust_floor = false;
+        let mut other = Link::new(config).expect("other station");
+        let base = Instant::now();
+        other.connect("N0ZZZ", base).expect("connect");
+        let (mut frame, mut out, mut t) = (Vec::new(), vec![0.0; BLOCK], Duration::ZERO);
+        loop {
+            let n = other.process(base + t, &[], &mut out);
+            frame.extend_from_slice(&out[..n]);
+            t += TICK;
+            if !other.is_transmitting() {
+                break;
+            }
+        }
+        assert!(frame.len() > 20 * BLOCK, "frame is {} samples", frame.len());
+        frame
+    })
+}
+
+/// Samples at 48 kHz in `ms` milliseconds.
+fn samples_in(ms: u64) -> usize {
+    (ms * 48) as usize
+}
+
+/// Receive audio for one station: a seeded quiet noise bed plus copies of
+/// [`other_station_frame`] starting at the given sample offsets.
+struct Air {
+    starts: Vec<usize>,
+    pos: usize,
+    rng: u32,
+}
+
+impl Air {
+    /// The bed alone.
+    fn quiet() -> Self {
+        Self::with_frames(Vec::new())
+    }
+
+    fn with_frames(starts: Vec<usize>) -> Self {
+        Self {
+            starts,
+            pos: 0,
+            rng: 0x2545_F491,
+        }
+    }
+
+    /// The frame from `first_ms`, repeated with a 600 ms gap after each copy
+    /// for as long as a copy starts before `until_ms`.
+    fn repeating(first_ms: u64, until_ms: u64) -> Self {
+        let period = other_station_frame().len() + samples_in(600);
+        let starts = (samples_in(first_ms)..samples_in(until_ms))
+            .step_by(period)
+            .collect();
+        Self::with_frames(starts)
+    }
+
+    /// The next 20 ms block.
+    fn block(&mut self) -> Vec<f32> {
+        let frame = other_station_frame();
+        let mut out: Vec<f32> = (0..BLOCK)
+            .map(|_| {
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 17;
+                self.rng ^= self.rng << 5;
+                // Uniform in [-0.017, 0.017]: rms about 0.01.
+                (self.rng as f32 / u32::MAX as f32 - 0.5) * 0.034
+            })
+            .collect();
+        for &start in &self.starts {
+            for (i, sample) in out.iter_mut().enumerate() {
+                let at = self.pos + i;
+                if at >= start && at - start < frame.len() {
+                    *sample += frame[at - start];
+                }
+            }
+        }
+        self.pos += BLOCK;
+        out
+    }
+}
+
+/// One link fed [`Air`] in lockstep 20 ms ticks; its own audio goes nowhere.
+struct Solo {
+    link: Link,
+    air: Air,
+    base: Instant,
+    /// Time of the next tick.
+    t: Duration,
+}
+
+impl Solo {
+    fn new(link: Link, air: Air) -> Self {
+        Self {
+            link,
+            air,
+            base: Instant::now(),
+            t: Duration::ZERO,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.base + self.t
+    }
+
+    /// Process one block at [`Self::now`]; returns the signal length played.
+    fn tick(&mut self) -> usize {
+        let rx = self.air.block();
+        let mut out = vec![0.0; BLOCK];
+        let now = self.now();
+        let n = self.link.process(now, &rx, &mut out);
+        assert!(out[n..].iter().all(|&s| s == 0.0));
+        self.t += TICK;
+        n
+    }
+
+    /// Tick until the next tick is at `t`; returns the samples played.
+    fn run_to(&mut self, t: Duration) -> usize {
+        let mut played = 0;
+        while self.t < t {
+            played += self.tick();
+        }
+        played
+    }
+}
+
+/// A floor-off link for N0AAA waiting up to `busy_wait` for a clear channel.
+fn waiting_link(busy_wait: Duration) -> Link {
+    let mut config = LinkConfig::new("N0AAA");
+    config.robust_floor = false;
+    config.busy_wait = busy_wait;
+    Link::new(config).expect("link")
+}
+
+const WAIT: Duration = Duration::from_secs(60);
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+#[test]
+fn busy_channel_reports_receive_transitions() {
+    // The reading does not depend on the wait setting.
+    for busy_wait in [Duration::ZERO, WAIT] {
+        let mut s = Solo::new(
+            waiting_link(busy_wait),
+            Air::with_frames(vec![samples_in(3000)]),
+        );
+        assert!(!s.link.channel_busy(), "starts clear");
+        let mut transitions = Vec::new();
+        let mut busy = false;
+        while s.t < ms(8000) {
+            let at = s.t;
+            assert_eq!(s.tick(), 0, "an idle link keys nothing");
+            if s.link.channel_busy() != busy {
+                busy = s.link.channel_busy();
+                transitions.push((at, busy));
+            }
+        }
+        let frame_end = ms(3000) + ms(other_station_frame().len() as u64 / 48);
+        assert_eq!(transitions.len(), 2, "{transitions:?}");
+        let (busy_at, became_busy) = transitions[0];
+        let (clear_at, became_clear) = transitions[1];
+        assert!(became_busy && !became_clear, "{transitions:?}");
+        assert!(busy_at > ms(3000) && busy_at < frame_end, "{transitions:?}");
+        assert!(
+            clear_at > frame_end && clear_at < frame_end + ms(600),
+            "{transitions:?}"
+        );
+        assert_eq!(s.link.state(), LinkState::Idle);
+        assert_eq!(s.link.frames_received(), 1, "the frame decoded too");
+    }
+}
+
+#[test]
+fn busy_channel_holds_connect_until_clear() {
+    let mut s = Solo::new(waiting_link(WAIT), Air::repeating(3000, 12_000));
+    // Inside the other station's second frame.
+    assert_eq!(s.run_to(ms(5400)), 0);
+    assert!(s.link.channel_busy(), "the other station is on the air");
+    let dial = s.now();
+    s.link.connect("N0BBB", dial).expect("connect");
+    let mut transitions = Vec::new();
+    let mut busy = true;
+    let mut keyed_at = None;
+    while s.t < ms(20_000) {
+        let at = s.t;
+        let n = s.tick();
+        if s.link.channel_busy() != busy {
+            busy = s.link.channel_busy();
+            transitions.push((at, busy));
+        }
+        if n > 0 {
+            keyed_at = Some(at);
+            break;
+        }
+        assert_eq!(s.link.state(), LinkState::Connecting);
+        assert!(events(&mut s.link).is_empty());
+    }
+    let keyed_at = keyed_at.expect("the request never keyed");
+    // A short clear window between the other station's frames, then busy
+    // again, before the final clear interval.
+    let clear_then_busy = transitions
+        .windows(2)
+        .any(|w| !w[0].1 && w[1].1 && w[1].0 - w[0].0 < ms(1000));
+    assert!(clear_then_busy, "{transitions:?}");
+    let &(last_clear, became_busy) = transitions.last().expect("transitions");
+    assert!(!became_busy, "{transitions:?}");
+    // Keyed on the first tick once clear for turnaround + 500 ms.
+    assert_eq!(keyed_at, last_clear + ms(1000), "{transitions:?}");
+    assert_eq!(s.link.frames_transmitted(), 1);
+    assert_eq!(s.link.req_attempts, 1);
+}
+
+#[test]
+fn busy_channel_wait_expires_before_turnaround() {
+    let mut s = Solo::new(waiting_link(WAIT), Air::repeating(3000, 75_000));
+    // Find the other station's frame period by its decodes, then dial so the
+    // bound ends about 100 ms after one of them: the turnaround would hold
+    // any key-up at expiry.
+    let mut decodes = Vec::new();
+    while decodes.len() < 2 {
+        let at = s.t;
+        let before = s.link.frames_received();
+        assert_eq!(s.tick(), 0);
+        if s.link.frames_received() > before {
+            decodes.push(at);
+        }
+    }
+    assert!(decodes[1] - decodes[0] < ms(2100));
+    // The exact period of the copies; decodes land on 20 ms ticks.
+    let period =
+        Duration::from_secs_f64((other_station_frame().len() + samples_in(600)) as f64 / 48_000.0);
+    let periods = (WAIT.as_secs_f64() / period.as_secs_f64()) as u32 + 1;
+    let target = decodes[1] + period * periods + ms(200) - WAIT;
+    s.run_to(target);
+    let dial_at = s.t;
+    let dial = s.now();
+    s.link.connect("N0BBB", dial).expect("connect");
+    let mut last_decode = decodes[1];
+    while s.t < dial_at + WAIT {
+        let at = s.t;
+        let before = s.link.frames_received();
+        assert_eq!(s.tick(), 0, "keyed at {at:?} while the channel was busy");
+        if s.link.frames_received() > before {
+            last_decode = at;
+        }
+        assert_eq!(s.link.state(), LinkState::Connecting, "at {at:?}");
+        assert!(events(&mut s.link).is_empty(), "at {at:?}");
+    }
+    assert!(
+        dial_at + WAIT - last_decode < s.link.config().turnaround,
+        "the turnaround holds key-up at expiry"
+    );
+    assert_eq!(s.tick(), 0, "nothing keyed at expiry");
+    assert_eq!(s.link.state(), LinkState::Idle);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::ChannelBusy)]
+    );
+    assert_eq!(s.run_to(dial_at + WAIT + ms(5000)), 0, "no later key-up");
+    assert!(events(&mut s.link).is_empty());
+    assert_eq!(s.link.frames_transmitted(), 0);
+}
+
+#[test]
+fn busy_channel_disabled_keys_on_next_process() {
+    assert_eq!(LinkConfig::new("N0AAA").busy_wait, Duration::ZERO);
+    let default_off = {
+        let mut config = LinkConfig::new("N0AAA");
+        config.robust_floor = false;
+        Link::new(config).expect("link")
+    };
+    let explicit_zero = waiting_link(Duration::ZERO);
+    let mut set_to_zero = waiting_link(WAIT);
+    set_to_zero.set_busy_wait(Duration::ZERO);
+    for link in [default_off, explicit_zero, set_to_zero] {
+        let mut s = Solo::new(link, Air::with_frames(vec![samples_in(3000)]));
+        while !s.link.channel_busy() {
+            assert_eq!(s.tick(), 0);
+            assert!(s.t < ms(5000), "the frame never read busy");
+        }
+        // Still inside the frame, before it has decoded: no turnaround.
+        assert_eq!(s.link.frames_received(), 0);
+        let now = s.now();
+        s.link.connect("N0BBB", now).expect("connect");
+        assert_eq!(s.tick(), BLOCK, "keyed on the next process call");
+        assert!(s.link.channel_busy());
+    }
+}
+
+#[test]
+fn busy_channel_clear_dial_has_no_extra_hold() {
+    let mut s = Solo::new(waiting_link(WAIT), Air::quiet());
+    assert_eq!(s.run_to(ms(3000)), 0);
+    assert!(!s.link.channel_busy());
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    assert_eq!(s.tick(), BLOCK, "no busy reading: no hold");
+}
+
+/// Dial at 4 s on `air` with `busy_wait`, one request and a 30 s RTO, and
+/// nobody answering. Returns (first key-up, end) times and the end event.
+fn unanswered_call(busy_wait: Duration, air: Air) -> (Duration, Duration, Vec<LinkEvent>) {
+    let mut config = LinkConfig::new("N0AAA");
+    config.robust_floor = false;
+    config.connect_retries = 0;
+    config.initial_rto = Duration::from_secs(30);
+    config.busy_wait = busy_wait;
+    let mut s = Solo::new(Link::new(config).expect("link"), air);
+    s.run_to(ms(4000));
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    let mut keyed_at = None;
+    while s.link.state() != LinkState::Idle {
+        let at = s.t;
+        if s.tick() > 0 && keyed_at.is_none() {
+            keyed_at = Some(at);
+        }
+        assert!(s.t < ms(200_000), "the call never ended");
+    }
+    let keyed_at = keyed_at.expect("never keyed");
+    (keyed_at, s.t - TICK, events(&mut s.link))
+}
+
+#[test]
+fn busy_channel_handshake_clock_starts_at_first_key() {
+    // Control: the same call on a quiet channel keys at once.
+    let (control_key, control_end, control_events) = unanswered_call(Duration::ZERO, Air::quiet());
+    assert_eq!(control_key, ms(4000));
+    assert_eq!(
+        control_events,
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+    // Busy until about 37 s after the dial; the request keys after the
+    // 30 s handshake timeout would have run from the dial.
+    let (keyed_at, end, got) = unanswered_call(WAIT, Air::repeating(3000, 41_000));
+    assert!(
+        keyed_at - ms(4000) > Duration::from_secs(30),
+        "keyed at {keyed_at:?}"
+    );
+    assert!(keyed_at < ms(4000) + WAIT);
+    assert_eq!(
+        got,
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+    assert_eq!(
+        end - keyed_at,
+        Duration::from_secs(30),
+        "first key-up + 30 s"
+    );
+    assert_eq!(
+        end - keyed_at,
+        control_end - control_key,
+        "the usual timing from key-up"
+    );
+}
+
+#[test]
+fn busy_channel_retry_uses_original_bound() {
+    let bound = Duration::from_secs(12);
+    // Quiet at the dial (3 s); the other station starts 2.5 s later, after
+    // the first request has played and before its retry is due.
+    let mut s = Solo::new(waiting_link(bound), Air::repeating(5500, 40_000));
+    s.run_to(ms(3000));
+    let dial = s.t;
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    assert_eq!(
+        s.tick(),
+        BLOCK,
+        "the first request keys on the clear channel"
+    );
+    while s.link.is_transmitting() {
+        s.tick();
+    }
+    let mut retry_held = false;
+    while s.link.state() != LinkState::Idle {
+        let at = s.t;
+        assert_eq!(s.tick(), 0, "keyed at {at:?}");
+        if s.link.state() == LinkState::Idle {
+            assert_eq!(at, dial + bound, "ended by the dial's bound");
+            break;
+        }
+        if s.link
+            .queue
+            .front()
+            .is_some_and(|f| f.kind == FrameKind::Req)
+        {
+            assert!(s.link.channel_busy() || s.link.busy_cleared_at.is_some());
+            retry_held = true;
+        }
+        assert!(at < dial + bound, "bound did not end the call");
+    }
+    assert!(retry_held, "the retry was queued and held");
+    assert_eq!(s.link.frames_transmitted(), 1);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+}
+
+/// A link fed 3 s of the bed and then the start of another station's frame
+/// until it reads busy, before that frame can decode.
+fn busy_solo(link: Link) -> Solo {
+    let mut s = Solo::new(link, Air::with_frames(vec![samples_in(3000)]));
+    while !s.link.channel_busy() {
+        assert_eq!(s.tick(), 0);
+        assert!(s.t < ms(5000), "the frame never read busy");
+    }
+    assert_eq!(s.link.frames_received(), 0);
+    s
+}
+
+fn pdu(bytes: &[u8]) -> MacPdu {
+    MacPdu::from_bytes(bytes).expect("pdu")
+}
+
+#[test]
+fn busy_channel_does_not_hold_replies() {
+    // CONNECT_ACK: a wait-enabled answerer replies while it reads busy.
+    {
+        let mut config = LinkConfig::new("N0BBB");
+        config.robust_floor = false;
+        config.busy_wait = WAIT;
+        let mut b = busy_solo(Link::new(config).expect("b"));
+        b.link.set_listening(true);
+        let mut a = waiting_link(Duration::ZERO);
+        a.connect("N0BBB", b.now()).expect("connect");
+        let req = a.req_frame.clone().expect("req");
+        let now = b.now();
+        b.link.handle_pdu(pdu(&req), now);
+        assert_eq!(b.link.state(), LinkState::Connecting);
+        assert_eq!(b.tick(), BLOCK, "CONNECT_ACK keyed at the turnaround");
+        assert!(b.link.channel_busy());
+    }
+    // Data ACK: a wait-enabled caller, connected, acknowledges while busy.
+    {
+        let mut a = busy_solo(waiting_link(WAIT));
+        let mut b = Link::new(LinkConfig {
+            robust_floor: false,
+            ..LinkConfig::new("N0BBB")
+        })
+        .expect("b");
+        b.set_listening(true);
+        let now = a.now();
+        a.link.connect("N0BBB", now).expect("connect");
+        let req = a.link.req_frame.clone().expect("req");
+        b.handle_pdu(pdu(&req), now);
+        let ack = b.queue.pop_front().expect("CONNECT_ACK").bytes;
+        a.link.handle_pdu(pdu(&ack), now);
+        assert_eq!(a.link.state(), LinkState::Connected);
+        assert_eq!(a.tick(), BLOCK, "CONNECT_CFM keyed while busy");
+        assert!(a.link.queue.is_empty(), "the CONNECT_CFM left the queue");
+        while a.link.is_transmitting() {
+            a.tick();
+        }
+        assert!(a.link.channel_busy(), "kept while transmitting");
+        // The answerer's first data frame.
+        let seq = b.arq.as_ref().map_or(0, |q| q.tx.next_seq());
+        let data = session_data_frame(b.session.as_ref().expect("session"), seq, b"hi");
+        let now = a.now();
+        a.link.handle_pdu(pdu(&data), now);
+        assert!(a
+            .link
+            .queue
+            .front()
+            .is_some_and(|f| f.kind == FrameKind::Ack));
+        assert_eq!(a.tick(), BLOCK, "data ACK keyed while busy");
+        assert!(a.link.channel_busy());
+    }
+    // A late CONNECT_ACK while a retry is held: the retry drops and the
+    // CONNECT_CFM keys at the turnaround.
+    {
+        let mut s = Solo::new(waiting_link(WAIT), Air::repeating(5000, 30_000));
+        s.run_to(ms(3000));
+        let now = s.now();
+        s.link.connect("N0BBB", now).expect("connect");
+        assert_eq!(s.tick(), BLOCK);
+        while s.link.is_transmitting() {
+            s.tick();
+        }
+        let mut b = Link::new(LinkConfig {
+            robust_floor: false,
+            ..LinkConfig::new("N0BBB")
+        })
+        .expect("b");
+        b.set_listening(true);
+        b.handle_pdu(pdu(&s.link.req_frame.clone().expect("req")), now);
+        let ack = b.queue.pop_front().expect("CONNECT_ACK").bytes;
+        let turnaround = s.link.config().turnaround;
+        loop {
+            assert_eq!(s.tick(), 0);
+            let now = s.now();
+            let held = s.link.req_attempts == 1
+                && s.link
+                    .queue
+                    .front()
+                    .is_some_and(|f| f.kind == FrameKind::Req);
+            let past_turnaround = s
+                .link
+                .last_decode
+                .is_none_or(|d| now.saturating_duration_since(d) >= turnaround);
+            if held && s.link.channel_busy() && past_turnaround {
+                break;
+            }
+            assert!(
+                s.t < ms(30_000),
+                "the retry was never held on a busy channel"
+            );
+        }
+        let now = s.now();
+        s.link.handle_pdu(pdu(&ack), now);
+        assert!(s.link.queue.iter().all(|f| f.kind != FrameKind::Req));
+        assert_eq!(s.tick(), BLOCK, "CONNECT_CFM keyed while busy");
+        assert!(s.link.channel_busy());
+        assert_eq!(s.link.state(), LinkState::Connected);
+    }
+}
+
+#[test]
+fn busy_channel_cancel_allows_redial() {
+    let mut s = Solo::new(
+        waiting_link(Duration::from_secs(2)),
+        Air::repeating(3000, 25_000),
+    );
+    s.run_to(ms(4000));
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    s.run_to(ms(4500));
+    // The setter changes the next dial only.
+    s.link.set_busy_wait(Duration::from_secs(10));
+    assert_eq!(s.run_to(ms(6000)), 0);
+    assert_eq!(s.link.state(), LinkState::Connecting);
+    assert_eq!(s.tick(), 0);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::ChannelBusy)]
+    );
+    // Redial, then cancel while held.
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("redial");
+    assert_eq!(s.run_to(ms(7020)), 0);
+    let now = s.now();
+    s.link.disconnect(now).expect("cancel");
+    assert_eq!(s.link.state(), LinkState::Idle);
+    assert!(s.link.queue.is_empty(), "the held request is discarded");
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::Local)]
+    );
+    // A fresh dial gets a fresh 10 s deadline.
+    let redial = s.t;
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("fresh dial");
+    assert_eq!(s.run_to(redial + Duration::from_secs(10)), 0);
+    assert_eq!(s.link.state(), LinkState::Connecting);
+    assert!(events(&mut s.link).is_empty());
+    assert_eq!(s.tick(), 0);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::ChannelBusy)]
+    );
+    assert_eq!(s.link.frames_transmitted(), 0);
+}
+
+#[test]
+fn busy_channel_turnaround_hold_stays_bounded() {
+    // A first request held only by the turnaround (frames decoding without
+    // end, the detector reading clear) still ends: the handshake timeout
+    // runs from the end of the busy-wait bound.
+    let bound = Duration::from_secs(2);
+    let mut s = Solo::new(waiting_link(bound), Air::quiet());
+    s.run_to(ms(3000));
+    let dial = s.t;
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    while s.link.state() != LinkState::Idle {
+        let at = s.t;
+        s.link.last_decode = Some(s.now());
+        assert_eq!(s.tick(), 0, "the turnaround holds every tick");
+        assert!(!s.link.channel_busy());
+        assert!(at <= dial + bound + Duration::from_secs(60), "never ended");
+    }
+    assert_eq!(s.t - TICK, dial + bound + Duration::from_secs(30));
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
 }

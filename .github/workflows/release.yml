@@ -1,9 +1,14 @@
 name: Release
 
-# COP-47: prebuilt coppa and coppad for five targets.
+# COP-47: prebuilt coppa and coppad for five targets. COP-277: the C library
+# (header, shared and static libcoppa_ffi, coppa.pc) for the three Linux
+# targets, as coppa-dev-<version>-<target>.tar.gz. COP-171: the same C library
+# for phones, as coppa-ffi-<version>-ios.xcframework.zip (static, arm64 device
+# and arm64 simulator) and coppa-ffi-<version>-android.aar (shared, arm64-v8a
+# and x86_64).
 #
 # - A v0.MINOR.PATCH tag on main builds, smoke-tests and publishes a GitHub
-#   Release (five archives, SHA256SUMS, build-provenance attestations).
+#   Release (ten archives, SHA256SUMS, build-provenance attestations).
 # - A pull request that touches the release machinery, and a manual
 #   workflow_dispatch run, build and smoke-test the same bytes and publish
 #   nothing.
@@ -25,6 +30,8 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'tools/release/**'
+      - 'tools/ffi/**'
+      - 'crates/coppa-ffi/**'
       - 'about.toml'
   workflow_dispatch: {}
 
@@ -41,7 +48,7 @@ env:
   # One feature list for every OS, package-qualified (decision D4). A unit
   # test in tools/release/test_release.py fails when coppad gains a feature
   # that is neither listed here nor excluded on purpose.
-  RELEASE_FEATURES: coppa-cli/cpal-backend,coppa-cli/kiss-tnc,coppa-daemon/cpal-backend,coppa-daemon/websocket,coppa-daemon/serial-ptt,coppa-daemon/gpio-ptt,coppa-daemon/kiss-tnc,coppa-daemon/ardop,coppa-daemon/mdns
+  RELEASE_FEATURES: coppa-cli/cpal-backend,coppa-cli/kiss-tnc,coppa-daemon/cpal-backend,coppa-daemon/websocket,coppa-daemon/serial-ptt,coppa-daemon/gpio-ptt,coppa-daemon/kiss-tnc,coppa-daemon/ardop,coppa-daemon/mdns,coppa-daemon/tci
 
 jobs:
   verify:
@@ -205,6 +212,17 @@ jobs:
         run: tools/release/debian-sysroot.sh "$DEB_ARCH" "$RUNNER_TEMP/runtime" --runtime
       - name: Run the binaries on Debian 11's glibc and ALSA
         run: tools/release/smoke-linux.sh run "$TARGET" "target/$TARGET/release" "$RUNNER_TEMP/runtime" "$VERSION"
+      # COP-277: the same install script a developer runs, at the same floor.
+      # Its own target directory keeps the SONAME'd library apart from the
+      # binaries' build.
+      - name: Build and stage the C library (glibc 2.31 floor)
+        run: |
+          tools/ffi/install.sh --prefix "$RUNNER_TEMP/coppa-dev" --relocatable \
+            --cargo cargo-zigbuild --target "$TARGET.2.31"
+      - name: Inspect the C library (architecture, glibc floor, SONAME, exports)
+        run: tools/release/smoke-linux.sh inspect-lib "$TARGET" "$RUNNER_TEMP/coppa-dev"
+      - name: Link and run the C example on Debian 11's glibc
+        run: tools/release/smoke-linux.sh run-lib "$TARGET" "$RUNNER_TEMP/coppa-dev" "$RUNNER_TEMP/runtime"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
@@ -217,6 +235,14 @@ jobs:
           python3 tools/release/release.py package --version "$VERSION" --target "$TARGET" \
             --bin-dir "target/$TARGET/release" --notices notices/THIRD-PARTY-LICENSES.txt --out dist
           tar -tzvf "dist/$(python3 tools/release/release.py asset-name --version "$VERSION" --target "$TARGET")"
+      - name: Package the developer archive
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          python3 tools/release/release.py package-dev --version "$VERSION" --target "$TARGET" \
+            --stage "$RUNNER_TEMP/coppa-dev" --notices notices/THIRD-PARTY-LICENSES.txt --out dist
+          tar -tzvf "dist/$(python3 tools/release/release.py asset-name --dev --version "$VERSION" --target "$TARGET")"
       - name: Build Debian candidate
         run: |
           set -euo pipefail
@@ -386,7 +412,7 @@ jobs:
             wait "$pid" 2>/dev/null || true
             head -n 1 "$tmp/coppad.log"
             head -n 1 "$tmp/coppad.log" | grep -qF "version=\"$VERSION\""
-            head -n 1 "$tmp/coppad.log" | grep -qF 'features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,websocket'
+            head -n 1 "$tmp/coppad.log" | grep -qF 'features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,tci,websocket'
           }
           smoke arm64
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
@@ -413,9 +439,96 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # COP-171: coppa-ffi as static libraries for iOS devices and the arm64
+  # simulator, checked by tools/ffi/mobile.py and assembled with xcodebuild.
+  ios:
+    name: Build the iOS XCFramework
+    needs: [verify, notices]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Build, check and assemble CoppaFFI.xcframework
+        run: |
+          set -euo pipefail
+          tools/ffi/package-ios.sh --out "$RUNNER_TEMP/ios"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: notices
+      - name: Package
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          python3 tools/release/release.py package-ios --version "$VERSION" \
+            --xcframework "$RUNNER_TEMP/ios/CoppaFFI.xcframework" \
+            --notices notices/THIRD-PARTY-LICENSES.txt --out dist
+          unzip -l "dist/$(python3 tools/release/release.py asset-name --version "$VERSION" --mobile ios)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-ios
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # COP-171: coppa-ffi as shared libraries for Android with the pinned NDK r30
+  # (API 24, SONAME libcoppa_ffi.so, 16 KB pages), packed into an AAR by
+  # release.py so the release bytes come only from pinned tools.
+  android:
+    name: Build the Android AAR
+    needs: [verify, notices]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install the pinned Android NDK
+        run: |
+          set -euo pipefail
+          ndk=$(tools/ffi/install-android-ndk.sh "$RUNNER_TEMP/ndk")
+          echo "COPPA_NDK=$ndk" >> "$GITHUB_ENV"
+      - name: Build and check the Android libraries
+        run: |
+          set -euo pipefail
+          tools/ffi/package-android.sh --ndk "$COPPA_NDK" --stage "$RUNNER_TEMP/jni"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: notices
+      - name: Package
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          python3 tools/release/release.py package-android --version "$VERSION" \
+            --jni "$RUNNER_TEMP/jni" --notices notices/THIRD-PARTY-LICENSES.txt --out dist
+          unzip -l "dist/$(python3 tools/release/release.py asset-name --version "$VERSION" --mobile android)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-android
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish the GitHub Release
-    needs: [verify, linux, windows, macos]
+    needs: [verify, linux, windows, macos, ios, android]
     if: needs.verify.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -445,15 +558,15 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
-      - name: Exactly the five archives
+      - name: Exactly the ten archives
         run: |
           set -euo pipefail
-          expected=$(for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf x86_64-pc-windows-msvc universal-apple-darwin; do
-            python3 tools/release/release.py asset-name --version "$VERSION" --target "$t"
-          done | sort)
+          # Five program archives, three Linux developer archives (COP-277)
+          # and the iOS and Android libraries (COP-171).
+          expected=$(python3 tools/release/release.py assets --version "$VERSION" | sort)
           actual=$(find dist -maxdepth 1 -type f -printf '%f\n' | sort)
           if [ "$expected" != "$actual" ]; then
-            echo "::error::dist/ does not hold exactly the five release archives"
+            echo "::error::dist/ does not hold exactly the ten release archives (release.py assets)"
             diff <(echo "$expected") <(echo "$actual") || true
             exit 1
           fi

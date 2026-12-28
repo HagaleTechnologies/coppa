@@ -1,0 +1,154 @@
+# The library Link against coppad: interop record (COP-273)
+
+This records how CI runs the library link (`coppa_engine::link::Link`) against coppad's event
+loop, what those tests leave out, and the one-sided wire change that proves they name the side
+that broke. Every failure message starts with the direction whose transfer broke,
+`link to coppad:` or `coppad to link:`.
+
+## What runs where
+
+| Test | File | CI job | What it proves |
+|---|---|---|---|
+| `the_library_calls_the_daemon` | `crates/coppa-daemon/tests/link_interop.rs` | ci-full `daemon-integration` (`--test '*'`) | The Link dials a listening coppad and sends 2,048 bytes; coppad's VARA data port delivers them; `Link::disconnect` ends both sides cleanly (`DISCONNECTED`, `Disconnected { Local }`). |
+| `the_daemon_calls_the_library` | same | ci-full `daemon-integration` | A host tells coppad to dial a listening Link and writes 2,048 bytes; the Link returns them; coppad's `BUFFER` reaches 0; the host's `DISCONNECT` gives `Disconnected { Remote }`. |
+| `optional_features_negotiate_down` | same | ci-full `daemon-integration` | coppad with the WebSocket API, `fade_protection = "request"` and automatic speed dials a Link with `robust_floor = false`. The handshake on the cable shows coppad offering floor, fragments, multi-codeword frames, the outer code and (in a `websocket` build) app messages, and both the Link's CONNECT_ACK and coppad's CONNECT_CFM carry flags `0x00`. Then 1,024 bytes go each way, one direction after the other. |
+| `event_loop::tests::link_interop::link_and_coppad_exchange_bytes_both_ways` | `crates/coppa-daemon/src/event_loop/tests/link_interop.rs` | ci-full `daemon-unit`; ci.yml `test-features` and the three `platform` jobs | The Link dials coppad, 64 bytes go up and 48 bytes come down, coppad's buffered bytes reach 0, and the Link's disconnect is clean. It has no feature gate. |
+
+Both sides' builders are also pinned to the SPEC §21 vectors P04 to P07:
+`builders_emit_spec_21_vectors` in `crates/coppa-engine/src/link/tests.rs` for the Link, and
+`session_builders_emit_spec_21_vectors` in `crates/coppa-daemon/src/event_loop.rs` for coppad.
+When an interop test goes red, the side whose vector test also fails disagrees with
+`docs/SPEC.md`.
+
+## Settings both ends share
+
+- Profile `HF_STANDARD` (level 2, compression on). `LinkConfig::new` defaults to level 1 with
+  compression off, so the tests set `config.engine = EngineConfig::from_profile(&HF_STANDARD)`.
+  A receiver with compression off cannot read a compressed frame (SPEC §15.5).
+- Turnaround 500 ms. The tests assert that the Link's turnaround equals
+  `DaemonConfig::default().radio.turnaround_ms`, so a default changed on one side fails setup
+  instead of failing a transfer in a confusing way.
+- One clock. coppad reads tokio's clock (`event_loop::clock_now`), and the tests pass the same
+  clock to `Link::process`, so `start_paused` moves both ends' timers together.
+
+## Rules the tests follow
+
+- **Watch the floor.** On a clean cable neither side should fall back to the floor. The tests
+  read the Link's `phy_mode()` every 20 ms tick and fail at once, naming the direction, if
+  either waveform is ever `Floor`. Floor fragments carry no MAC frame type, so without this
+  watch a one-sided data frame type change can still deliver through the floor.
+- **Fail early on an ended session.** A `Disconnected` event during a connect or delivery wait
+  fails the test at once. Without it, a Link that gave up left the test waiting 300 s of
+  virtual time.
+- **One direction at a time.** Simultaneous writes stall the stop-and-wait session: two coppad
+  stations whose hosts each wrote 2,048 bytes at the same moment delivered 0 bytes either way
+  in 600 s of virtual time (planning probe, `vara_loop`). That is the collision ADR-010 records,
+  not a Link and coppad mismatch, so `docs/LIMITATIONS.md` (COP-38 bullet) records it.
+- **Send a compressible half.** The slow tests' payloads are half xorshift noise (several
+  segments) and half repeated text, so both raw and compressed frames cross the cable. In a
+  planning probe, the same coppad-to-Link transfer with the Link's compression off fell back
+  to the floor after 17 frames, which shows the text half travels compressed.
+- **No idle stretch near coppad's 180 s idle end.** The tests never sit idle long enough for
+  coppad's COP-271 idle timeout to end the session.
+
+## What they leave out
+
+A clean simulated cable only: no noise, no fading, no floor session between the two, no lost
+CONNECT_CFM, no restart CONNECT_REQ, and no simultaneous writes. The C and Python bindings are
+not run against coppad.
+
+## How to run them
+
+```bash
+# The three slow tests, as ci-full's daemon-integration group builds them
+RUSTC_BOOTSTRAP=1 cargo test --locked --profile ci -p coppa-daemon \
+  --features cpal-backend,websocket,ardop,mdns,kiss-tnc --test link_interop \
+  -- --test-threads 2 -Z unstable-options --report-time
+
+# The fast-tier test, as ci-full's daemon-unit group builds it
+RUSTC_BOOTSTRAP=1 cargo test --locked --profile ci -p coppa-daemon \
+  --features cpal-backend,websocket,ardop,mdns,kiss-tnc --lib link_interop \
+  -- -Z unstable-options --report-time
+```
+
+`RUSTC_BOOTSTRAP=1` only enables `--report-time`; drop both for a plain run.
+
+## Measured time
+
+2026-12-25, one 32-core Linux container, `ci` profile, features
+`cpal-backend,websocket,ardop,mdns,kiss-tnc`, on `f5acf4c` plus this change:
+
+| Test | Time |
+|---|---|
+| `the_daemon_calls_the_library` | 5.982 s |
+| `the_library_calls_the_daemon` | 7.529 s |
+| `optional_features_negotiate_down` | 7.872 s |
+| `link_and_coppad_exchange_bytes_both_ways` | 1.367 s |
+| Sum | 22.750 s |
+
+The integration binary finished in 13.51 s with two test threads. With default features in the
+`test` profile (what `cargo test --workspace` builds) the three slow tests took 6.595 s,
+7.815 s and 8.486 s, and the fast-tier test 1.401 s.
+
+## The one-sided wire change check
+
+Each patch flips byte 0 of a session data frame on one side only. Byte 0 of a MAC PDU is
+`(version << 4) | frame_type` (`crates/coppa-protocol/src/mac.rs`), so the flip turns a `Data`
+frame into an `Ack` frame. Editing the shared `MacPdu::new_data` would change both sides and
+prove nothing. **These patches are scratch evidence and are never merged.**
+
+M1, the Link only, in `crates/coppa-engine/src/link.rs`, `session_data_frame`:
+
+```diff
+     let segment = TransportPdu::new_reliable(0, seq, 0, data.to_vec());
+-    MacPdu::new_data(
++    let mut bytes = MacPdu::new_data(
+         session.remote.clone(),
+         session.local.clone(),
+         session.ssid,
+         segment.to_bytes(),
+     )
+-    .to_bytes()
++    .to_bytes();
++    bytes[0] ^= 0x01; // COP-273 scratch M1: Data (0) becomes Ack (1)
++    bytes
+ }
+```
+
+M2, coppad only, in `crates/coppa-daemon/src/event_loop.rs`, `session_stream_frame` (the
+production builder):
+
+```diff
+     let segment = TransportPdu::new_reliable(stream, seq, 0, data.to_vec());
+-    MacPdu::new_data(
++    let mut bytes = MacPdu::new_data(
+         link.remote.clone(),
+         link.local.clone(),
+         link.ssid,
+         segment.to_bytes(),
+     )
+-    .to_bytes()
++    .to_bytes();
++    bytes[0] ^= 0x01; // COP-273 scratch M2: Data (0) becomes Ack (1)
++    bytes
+ }
+```
+
+Both were run on 2026-12-25 with the two commands under "How to run them", plus each side's
+vector test, then reverted. The first line of each failure message:
+
+| Mutation | Test | Result |
+|---|---|---|
+| M1 | `the_library_calls_the_daemon` | FAILED: `link to coppad: the session fell back to the floor on a clean cable (link tx/rx (Some(Floor), Some(Ofdm { level: 2 })))` |
+| M1 | `optional_features_negotiate_down` | FAILED: `link to coppad: the session ended early; link state IDLE, ... events [Connected { remote: "N0GW" }, Disconnected { remote: "N0GW", reason: RetriesExhausted }]` |
+| M1 | `the_daemon_calls_the_library` | ok |
+| M1 | `link_and_coppad_exchange_bytes_both_ways` | FAILED: `link to coppad: the session fell back to the floor on a clean cable (link tx/rx (Some(Floor), Some(Ofdm { level: 2 })))` |
+| M1 | `builders_emit_spec_21_vectors` (Link) | FAILED: P04 is `115dc057...`, expected `105dc057...` |
+| M2 | `the_daemon_calls_the_library` | FAILED: `coppad to link: the session fell back to the floor on a clean cable (link tx/rx (Some(Ofdm { level: 2 }), Some(Floor)))` |
+| M2 | `optional_features_negotiate_down` | FAILED: `coppad to link: the link returning 1024 bytes not seen in 300s; ...` |
+| M2 | `the_library_calls_the_daemon` | ok |
+| M2 | `link_and_coppad_exchange_bytes_both_ways` | FAILED: `coppad to link: the session fell back to the floor on a clean cable (link tx/rx (Some(Ofdm { level: 2 }), Some(Floor)))` |
+| M2 | `session_builders_emit_spec_21_vectors` (coppad) | FAILED: P04 is `115dc057...`, expected `105dc057...` |
+
+Every failure names the mutated side, the other direction's slow test passes, and the mutated
+side's vector test fails as well.
