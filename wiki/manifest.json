@@ -891,7 +891,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:de8a8ca94196a3c6ac30c5a732d7a6b618e3ebde99a544d23aff67ec239c511e",
+      "hash": "sha256:f9915e7fd0700e2e8f4607366ad634b8b940a17619bcc3c58b2bf6dbd70ebd2a",
       "id": "session-chat-streams",
       "kind": "gotcha",
       "links": [
@@ -905,8 +905,10 @@
       "sources": [
         "docs/SPEC.md",
         "docs/adr/013-cop121-session-app-messages.md",
+        "docs/adr/016-cop280-session-file-transfer.md",
         "crates/coppa-protocol/src/app_stream.rs",
         "crates/coppa-daemon/src/event_loop.rs",
+        "crates/coppa-daemon/src/session_files.rs",
         "crates/coppa-daemon/src/web/index.html",
         "crates/coppa-daemon/tests/dashboard_touch.rs"
       ],

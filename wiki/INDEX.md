@@ -39,7 +39,7 @@
 - [What will bite you about the 9600 baud G3RUH TNC?](pages/tnc-g3ruh-9600.md) — Discriminator wiring, duplicate window and fixed phases.
 - [What will bite you about the packet TNC's key-down cap?](pages/tnc-key-down-cap.md) — Completion beats the watchdog, the no-output arm caps itself, and the 1024-byte check covers host frames only.
 - [What will bite you about session fade protection?](pages/session-fade-protection.md) — HARQ keys, delayed ACKs and the burst-duration guard.
-- [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; chat bytes stay out of BUFFER.
+- [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; track every stream 1 byte; pull file DATA just in time.
 - [What will bite you adding a WebSocket request the daemon can refuse?](pages/websocket-request-replies.md) — The ack leaves first; refuse from the snapshot, push_to for the race.
 - [What will bite you when building or installing coppa release binaries?](pages/release-binaries.md) — glibc 2.39 trap, no libudev, binstall needs @version.
 - [What will bite you when LinBPQ drives coppa as a VARA-style TNC?](pages/linbpq-gateway.md) — Callsign lists, retries, scanner holds and the i386 runtime.

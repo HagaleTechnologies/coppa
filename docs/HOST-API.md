@@ -407,12 +407,16 @@ silently.
 | `{"type":"connect","source":"N1CALL","destination":"N0CALL","id":2}` | `ack` | `source` is ignored; the outcome arrives as a `session` message. From 0.20.0, a dial refused because another session holds the link gets an `error` with this `id` in place of the `ack`, naming the station that holds it: `{"type":"error","message":"The link is busy: a session with W1AW holds it; disconnect first","id":2}`. If the link was taken between that check and the dial, the `ack` arrives and then the same `error` without an `id` |
 | `{"type":"disconnect","id":3}` | `ack` | then `session` with `"state":"disconnected"` if a session existed; with none, only the `ack` |
 | `{"type":"send","data":"hello","id":4}` | `ack` | `encoding` is `utf8` (the default) or `base64`; bad base64 gets `error`; with no session the bytes are dropped after the ack |
-| `{"type":"status","id":5}` | `{"type":"status","id":5,"connected":false,"cp_desync_episodes":0}` | `remote_call` appears while a session exists; `snr`, `level` and `cfo` describe the last decoded frame and stay after a session ends; `short_cp_ok` appears when `[engine] cp_gate_enabled` is on; from 0.17.0, `phy_mode` is `{"tx":..,"rx":..}`, each `null`, `"floor"` or `"ofdm:<level>"`: the waveform of the last session frame keyed and of the last session frame a session handler accepted, both `null` with no session; from 0.20.0, `listening` is `true` while coppad answers inbound calls (absent means unknown, not `false`) |
+| `{"type":"status","id":5}` | `{"type":"status","id":5,"connected":false,"cp_desync_episodes":0}` | `remote_call` appears while a session exists; `snr`, `level` and `cfo` describe the last decoded frame and stay after a session ends; `short_cp_ok` appears when `[engine] cp_gate_enabled` is on; from 0.17.0, `phy_mode` is `{"tx":..,"rx":..}`, each `null`, `"floor"` or `"ofdm:<level>"`: the waveform of the last session frame keyed and of the last session frame a session handler accepted, both `null` with no session; from 0.20.0, `listening` is `true` while coppad answers inbound calls (absent means unknown, not `false`); from 0.22.0, `files` lists live file transfers and is absent when there are none (see [Files](#files)) |
 | `{"type":"spectrum","enabled":true,"id":6}` | `ack` | opt in to (or, with `false`, out of) `spectrum` messages |
 | `{"type":"audio_level","enabled":true,"id":7}` | `ack` | the same for `audio_level` |
 | `{"type":"log","enabled":true,"id":8}` | `ack` | the same for `log` |
 | `{"type":"chat","text":"hello","id":9}` | `ack` | 1 to 512 UTF-8 bytes with at least one non-space character; needs a session whose peer accepts chat; the message itself arrives as a `chat` push with `"state":"sending"` |
 | `{"type":"chat_history","id":10}` | `{"type":"chat_history","id":10,"messages":[...]}` | the last 100 chat messages since coppad started, oldest first |
+| `{"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}` | `ack` | from 0.22.0; `data` is always base64, 1 to 65,536 bytes once decoded (at most 87,384 base64 characters); coppad computes the size and SHA-256 and sanitises `name`; needs a session whose peer accepts chat and no other outgoing transfer; the offer arrives as a `file_offer` push with `"state":"offered"` |
+| `{"type":"file_accept","transfer_id":4,"id":5}` | `ack` | from 0.22.0; accepts an incoming offer that is still waiting |
+| `{"type":"file_decline","transfer_id":4,"id":6}` | `ack` | from 0.22.0; declines an incoming offer that is still waiting |
+| `{"type":"file_cancel","transfer_id":1,"id":7}` | `ack` | from 0.22.0; stops a live transfer in either direction or withdraws this station's own offer; on a waiting incoming offer it acts as `file_decline` |
 | `{"type":"monitor","enabled":true,"id":11}` | `ack` | opt in to (or, with `false`, out of) `monitor` messages; from 0.19.0, see [Channel monitor](#channel-monitor) |
 | `{"type":"listen","enabled":true,"id":12}` | `ack` | from 0.20.0; turns answering inbound calls on or off for the whole daemon, as VARA `LISTEN ON`/`OFF` does. `false` also ends a pending inbound attempt (VARA hosts get `CANCELPENDING`, ARDOP hosts `DISCONNECTED` and `NEWSTATE DISC `). Every client, the requester included, then gets a `listening` message; repeating the current value gets only the `ack` |
 
@@ -433,6 +437,10 @@ ignored.
 | `heard` | a full snapshot of up to 32 recent stations: session peers plus stations whose station-ID beacons were received (with the beacon's grid, when it carried one) | reliable |
 | `chat` | a message this station queued (`"direction":"out"`) or received (`"direction":"in"`) | reliable |
 | `chat_receipt` | an outgoing message's `"state"` became `delivered` or `failed` (`reason` with `failed`) | reliable |
+| `file_offer` | from 0.22.0, this station queued an offer (`"direction":"out"`), refused a `file_offer` request after its `ack` (`"state":"failed"` with `reason`), or received an offer (`"direction":"in"`) | reliable |
+| `file_state` | a transfer became `accepted` or reached a final state: `delivered` (sender), `complete` (receiver), `declined`, `unanswered`, `cancelled` or `failed` (`reason` with every final state except `delivered` and `complete`) | reliable |
+| `file_progress` | the sender's peer acknowledged more file bytes (`"direction":"out"`), or the receiver got more (`"direction":"in"`); at most one per segment | reliable |
+| `file_complete` | the receiver has every byte and the SHA-256 matches; carries the whole file as base64 | reliable |
 | `listening` | from 0.20.0, the daemon-wide listening switch changed, by any host (VARA, ARDOP or WebSocket), e.g. `{"type":"listening","state":true}` | reliable |
 | `error` without `id` | from 0.20.0, a `connect` this client sent was acked and then refused because the link was taken in between; only that client gets it | reliable |
 | `spectrum`, `audio_level`, `log`, `monitor` | only after the client opts in | lossy |
@@ -471,6 +479,61 @@ A <- {"type":"chat_history","id":17,"messages":[{"message_id":7,"direction":"out
 `delivered` means the peer's coppad acknowledged the message, not that someone read it. A message
 still unacknowledged when the session ends gets `"state":"failed"` with a `reason`. The refusal
 and failure reasons are listed in [OPERATING.md](OPERATING.md#chat).
+
+#### Files
+
+File transfer (COP-280) needs coppad 0.22.0 or later with `[host] websocket_enabled = true` on
+both stations, the same condition as chat: `status.chat` is `true`. A station sends one file of
+1 to 65,536 bytes to its session peer, and the peer's client accepts or declines it. Transfer ids
+are per station, like chat's `message_id`: A's `transfer_id` 1 and B's `transfer_id` 4 below are
+the same file. An accepted transfer between VK3ABC (A) and W1AW (B):
+
+```text
+A -> {"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}
+A <- {"type":"ack","id":20}
+A <- {"type":"file_offer","request_id":20,"transfer_id":1,"direction":"out","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"W1AW","timestamp_ms":1766455200000,"state":"offered"}
+B <- {"type":"file_offer","transfer_id":4,"direction":"in","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","timestamp_ms":1766455202400,"state":"offered"}
+B -> {"type":"file_accept","transfer_id":4,"id":5}
+B <- {"type":"ack","id":5}
+B <- {"type":"file_state","transfer_id":4,"direction":"in","state":"accepted","timestamp_ms":1766455210000}
+A <- {"type":"file_state","transfer_id":1,"direction":"out","state":"accepted","timestamp_ms":1766455213100}
+B <- {"type":"file_progress","transfer_id":4,"direction":"in","bytes":13,"size":13}
+B <- {"type":"file_complete","transfer_id":4,"name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","data":"NzMgZGUgVkszQUJDCg==","encoding":"base64","remote_call":"VK3ABC","timestamp_ms":1766455216000}
+B <- {"type":"file_state","transfer_id":4,"direction":"in","state":"complete","timestamp_ms":1766455216000}
+A <- {"type":"file_progress","transfer_id":1,"direction":"out","bytes":13,"size":13}
+A <- {"type":"file_state","transfer_id":1,"direction":"out","state":"delivered","timestamp_ms":1766455218500}
+```
+
+If a `file_offer` request includes an `id`, the same client sees it as `request_id` on the
+outgoing `file_offer` push, including a `failed` push for a refusal after the `ack`. Use it to
+find the `transfer_id` for subsequent messages. Other clients and incoming peer offers omit
+`request_id`, as do pushes for requests without an `id`.
+
+Every transfer ends with exactly one `file_state` in a final state. `delivered` means the peer's
+coppad acknowledged every byte; the SHA-256 check happens on the receiving station only.
+`file_complete` goes once, to the clients connected at that moment, and coppad keeps no copy and
+writes nothing to disk. The receiver shows the offered name after a fixed sanitising rule (SPEC
+§23.9.2), never as a path.
+
+`status` gains an optional `files` array while a transfer is live, so a client that connects
+after an offer arrived can still answer it:
+
+```text
+B <- {"type":"status","id":9,"connected":true,"remote_call":"VK3ABC","cp_desync_episodes":0,"chat":true,"files":[{"transfer_id":4,"direction":"in","name":"report.txt","size":3000,"sha256":"<64 hex digits>","remote_call":"VK3ABC","state":"offered","bytes":0}]}
+```
+
+Limits:
+
+- 65,536 bytes per file once decoded; a `file_offer` with more than 87,384 base64 characters is
+  refused before decoding.
+- One transfer each way per session at a time.
+- An offer nobody answers ends as `unanswered` after 120 s on both stations. A 0.11.0 to 0.21.0
+  peer skips file records without a word, so this timeout is the only sign of one.
+- Any connected client can answer an offer. The first answer coppad processes wins, and a later
+  one gets `No file offer with transfer_id 4 is waiting`.
+
+The request errors, the states and every final-state `reason` are listed in
+[OPERATING.md](OPERATING.md#files).
 
 ### Channel monitor
 
@@ -552,6 +615,8 @@ and the message is `WsServerMessage::Monitor(MonitorFrame)`. `MonitorFrame` uses
   `spectrum` should read promptly, or it may skip some of a burst.
 - `busy` and `snr` are reliable here but may be dropped on the VARA command port.
 - 16 clients at once; 1 MiB per message; 256 KiB per frame.
+- A file is at most 65,536 bytes (87,384 base64 characters in `file_offer`), one transfer each way
+  per session; an unanswered offer ends after 120 s. See [Files](#files).
 
 The field-by-field description, with more examples, is in
 [OPERATING.md](OPERATING.md#dashboard-protocol-v1).
