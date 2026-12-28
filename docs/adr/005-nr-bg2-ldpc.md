@@ -119,6 +119,15 @@ Coppa's speed ladder needs; BG1 targets larger transport blocks Coppa has no use
   bug this same investigation caught and fixed: an alpha value calibrated at level 2 only broke
   real convergence at level 10's very different operating point, caught by existing tests, not the
   new codec's own; the shipped default (0.75) is the value validated across the whole ladder.
+
+  **COP-291 update (2026-12-28):** the layered decoder's row update now gathers each edge's
+  extrinsic once, keeps the two minima and the sign product for 8 lanes at a time in registers,
+  and writes messages and posteriors in constant-length loops. The compiler vectorises it (NEON
+  on aarch64, SSE2 on x86-64), and every posterior bit, iteration count and convergence flag is
+  unchanged. A level 4 frame that fails after 30 iterations decodes in 0.254-0.267 of the previous
+  time on x86-64. The COP-6 sentence above about reusable decoder scratch buffers has now been
+  measured on x86-64: no effect, so they were not adopted. The COP-6 ratio table stays as the
+  historical record. See `docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md`.
 - **Negative / accepted trade-off**: this is a wire-format break (decision 3). Old and new frames
   are not interoperable, exactly like Phase 1's waveform break -- there is no in-band
   version-negotiation or dual-decode fallback in this codebase, so a deployed old-codec peer cannot

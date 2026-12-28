@@ -268,14 +268,17 @@ release_alloc_limit = 397
 linux_x86_64_cpu_ratio_baseline = 1.1214
 linux_x86_64_cpu_ratio_limit = 2.2428
 
+# COP-291 re-recorded this row on 2026-12-28 at 2a24419 after the LDPC decoder
+# restructure (docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md); every
+# other row keeps its 0329926 recording.
 [workload.hf-decode-l6-watterson]
 test_alloc_baseline = 468
 ci_alloc_baseline = 468
 release_alloc_baseline = 412
 debug_alloc_limit = 935
 release_alloc_limit = 823
-linux_x86_64_cpu_ratio_baseline = 5.9955
-linux_x86_64_cpu_ratio_limit = 11.9910
+linux_x86_64_cpu_ratio_baseline = 3.4082
+linux_x86_64_cpu_ratio_limit = 6.8164
 
 [workload.hf-decode-l6-awgn]
 test_alloc_baseline = 237
