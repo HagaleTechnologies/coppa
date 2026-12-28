@@ -1182,11 +1182,14 @@ of the station's wall window as audio. Method and results:
 `docs/benchmarks/2026-12-28-cop-283-efficiency.md`.
 
 - **A stall in a window's last 0.34 s is not caught.** The relay drops a block
-  only when a station's capture FIFO is full, and the 64 KiB pipe buffer holds
-  about 0.34 s of 48 kHz f32 audio. A receiver that stops reading in the last
+  only when a station's capture FIFO is full. The FIFO keeps the kernel's
+  default pipe size of 16 pages, which with 4 KiB pages is 64 KiB, about
+  0.34 s of 48 kHz f32 audio. A receiver that stops reading in the last
   0.34 s of a window fills the buffer without a drop, so the case passes. The
   window then counts up to 0.34 s of audio the station never read, and CPU per
-  audio second reads up to about 1.7% low on a 20 s idle window.
+  audio second reads up to about 1.7% low on a 20 s idle window. With 16 KiB
+  pages, the Raspberry Pi 5 kernel's default, the pipe holds 256 KiB, so the
+  gap grows to about 1.37 s and the error to about 6.8%.
 - **The 90% rule assumes the relay keeps its 20 ms cadence.** A relay thread
   that runs late skips the periods it missed instead of catching up, so it
   delivers fewer blocks than the wall clock allows. On a host loaded enough to
