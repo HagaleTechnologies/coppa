@@ -44,6 +44,8 @@ pub struct DaemonConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
+    /// Audio transport. TCI uses the radio's WebSocket stream.
+    pub backend: AudioBackend,
     /// Input device name (empty = default).
     pub input_device: String,
     /// Output device name (empty = default).
@@ -62,6 +64,15 @@ pub struct AudioConfig {
     pub buffer_size: usize,
 }
 
+/// Audio transport selected at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioBackend {
+    #[default]
+    Cpal,
+    Tci,
+}
+
 /// Radio control configuration section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -76,6 +87,8 @@ pub struct RadioConfig {
     pub ptt_method: String,
     /// rigctld address (e.g., "127.0.0.1:4532").
     pub rigctld_address: String,
+    /// Address of the SDR program's TCI WebSocket server.
+    pub tci_address: Option<String>,
     /// Delay in ms after asserting PTT before transmitting audio. With the
     /// other delay, less than `max_tx_duration_s` x 1000 (COP-321).
     pub ptt_pre_delay_ms: u64,
@@ -135,6 +148,7 @@ pub enum PttConfig {
     None,
     Vox,
     Rigctld,
+    Tci,
     Serial {
         port: String,
         line: PttSerialLine,
@@ -226,6 +240,7 @@ impl PttConfig {
             ("" | "none", None) => Ok(PttConfig::None),
             ("vox", None) => Ok(PttConfig::Vox),
             ("rigctld", None) => Ok(PttConfig::Rigctld),
+            ("tci", None) => Ok(PttConfig::Tci),
             ("serial", Some(rest)) => {
                 let (port, line) = rest.rsplit_once(':').ok_or_else(|| {
                     PttConfigError(format!(
@@ -284,7 +299,7 @@ impl PttConfig {
                 })
             }
             _ => Err(PttConfigError(format!(
-                "unknown PTT method {s:?}; expected one of \"none\", \"vox\", \"rigctld\", \
+                "unknown PTT method {s:?}; expected one of \"none\", \"vox\", \"rigctld\", \"tci\", \
                  \"serial:<port>:<dtr|rts>\", \"gpio:<chip>:<line>\", \
                  \"cm108:<hidraw-path>[:<gpio 1-8>]\""
             ))),
@@ -316,6 +331,35 @@ impl std::fmt::Display for PttConfigError {
 impl std::error::Error for PttConfigError {}
 
 impl RadioConfig {
+    /// Normalized, non-TLS TCI address.
+    pub fn tci_url(&self) -> Result<String, String> {
+        let address = self.tci_address.as_deref().unwrap_or("").trim();
+        if address.starts_with("wss://") {
+            return Err(format!(
+                "[radio] tci_address = {address:?} uses TLS, which coppad's TCI client does not support; use ws://host:port or host:port"
+            ));
+        }
+        let url = if address.starts_with("ws://") {
+            address.to_string()
+        } else {
+            format!("ws://{address}")
+        };
+        let authority = url
+            .strip_prefix("ws://")
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if authority
+            .rsplit_once(':')
+            .is_none_or(|(host, port)| host.is_empty() || port.parse::<u16>().is_err())
+        {
+            return Err(format!(
+                "[radio] tci_address = {address:?} is not host:port or a ws:// URL"
+            ));
+        }
+        Ok(url)
+    }
     /// Parse [`Self::ptt_method`] into a [`PttConfig`].
     pub fn ptt_config(&self) -> Result<PttConfig, PttConfigError> {
         PttConfig::parse(&self.ptt_method)
@@ -829,6 +873,7 @@ impl Default for DaemonConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            backend: AudioBackend::Cpal,
             input_device: String::new(),
             output_device: String::new(),
             input_device_id: String::new(),
@@ -846,6 +891,7 @@ impl Default for RadioConfig {
         Self {
             ptt_method: "none".to_string(),
             rigctld_address: "127.0.0.1:4532".to_string(),
+            tci_address: None,
             ptt_pre_delay_ms: 50,
             ptt_tail_delay_ms: 200,
             max_tx_duration_s: 30,
@@ -1321,6 +1367,7 @@ impl DaemonConfig {
     /// not through `check_sample_rate`'s fallback rate. The build checks read
     /// this binary's own features. `--check` does not call it.
     pub fn check_for_run(&self) -> Result<(), String> {
+        self.check_tci(cfg!(feature = "tci"))?;
         self.check_profile()?;
         self.check_buffer_size()?;
         self.check_sample_rate()?;
@@ -1335,7 +1382,60 @@ impl DaemonConfig {
         self.check_ardop_built(cfg!(feature = "ardop"))?;
         self.check_kiss_built(cfg!(feature = "kiss-tnc"))?;
         self.check_mdns(cfg!(feature = "mdns"))?;
-        self.check_devices_built(cfg!(feature = "cpal-backend"))
+        if self.audio.backend == AudioBackend::Tci {
+            Ok(())
+        } else {
+            self.check_devices_built(cfg!(feature = "cpal-backend"))
+        }
+    }
+
+    /// Whether either audio or PTT requires one shared TCI connection.
+    pub fn uses_tci(&self) -> bool {
+        self.audio.backend == AudioBackend::Tci
+            || matches!(self.radio.ptt_config(), Ok(PttConfig::Tci))
+    }
+
+    /// COP-282: the TCI gates, in order: the feature, the address, the
+    /// address form, TCI audio needing TCI PTT, and no sound-card selector
+    /// beside TCI audio. `built` is whether this binary has the `tci` feature.
+    pub fn check_tci(&self, built: bool) -> Result<(), String> {
+        let audio = self.audio.backend == AudioBackend::Tci;
+        let ptt = matches!(self.radio.ptt_config(), Ok(PttConfig::Tci));
+        if audio && !built {
+            return Err("[audio] backend = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or set backend = \"cpal\"".into());
+        }
+        if ptt && !built {
+            return Err("[radio] ptt_method = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or choose another ptt_method".into());
+        }
+        if audio || ptt {
+            if self
+                .radio
+                .tci_address
+                .as_deref()
+                .is_none_or(|a| a.trim().is_empty())
+            {
+                return Err("[radio] tci_address must be set when [audio] backend or [radio] ptt_method is \"tci\": the address of the SDR program's TCI server, for example \"127.0.0.1:40001\"".into());
+            }
+            self.radio.tci_url()?;
+        }
+        if audio {
+            if !ptt {
+                return Err("[audio] backend = \"tci\" needs [radio] ptt_method = \"tci\": the radio transmits TCI audio only when coppad keys it over TCI".into());
+            }
+            for (key, value) in [
+                ("input_device", &self.audio.input_device),
+                ("output_device", &self.audio.output_device),
+                ("input_device_id", &self.audio.input_device_id),
+                ("output_device_id", &self.audio.output_device_id),
+            ] {
+                if !value.is_empty() {
+                    return Err(format!(
+                        "[audio] {key} = {value:?} is a sound-card setting, but [audio] backend = \"tci\"; clear it or set backend = \"cpal\""
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// COP-85: the gates a SIGHUP reload applies before it changes anything:
@@ -4261,6 +4361,7 @@ mod fade_protection_tests {
 }
 
 #[cfg(test)]
+<<<<<<< HEAD
 mod cop279_narrow_tests {
     use super::*;
     #[test]
@@ -4289,5 +4390,139 @@ mod cop279_narrow_tests {
                 assert!(c.check_profile_airtime().is_ok());
             }
         }
+=======
+mod cop282_tci_tests {
+    use super::*;
+
+    #[test]
+    fn audio_backend_defaults_to_cpal_and_parses_tci() {
+        assert_eq!(AudioConfig::default().backend, AudioBackend::Cpal);
+        let tci: DaemonConfig = toml::from_str("[audio]\nbackend = 'tci'").unwrap();
+        assert_eq!(tci.audio.backend, AudioBackend::Tci);
+        assert!(toml::from_str::<DaemonConfig>("[audio]\nbackend = 'bogus'").is_err());
+    }
+
+    #[test]
+    fn ptt_method_tci_parses_and_the_unknown_method_error_lists_it() {
+        assert_eq!(PttConfig::parse("tci").unwrap(), PttConfig::Tci);
+        assert_eq!(PttConfig::parse("TCI").unwrap(), PttConfig::Tci);
+        assert!(PttConfig::parse("bogus")
+            .unwrap_err()
+            .to_string()
+            .contains("\"tci\""));
+    }
+
+    #[test]
+    fn tci_address_accepts_host_port_and_ws_urls_and_refuses_wss() {
+        let mut c = RadioConfig {
+            tci_address: Some("127.0.0.1:40001".into()),
+            ..Default::default()
+        };
+        assert_eq!(c.tci_url().unwrap(), "ws://127.0.0.1:40001");
+        c.tci_address = Some("ws://radio.local:40001".into());
+        assert_eq!(c.tci_url().unwrap(), "ws://radio.local:40001");
+        c.tci_address = Some("wss://radio:40001".into());
+        assert!(c.tci_url().unwrap_err().contains("uses TLS"));
+        c.tci_address = Some("radio".into());
+        assert!(c.tci_url().unwrap_err().contains("not host:port"));
+    }
+
+    fn tci_config() -> DaemonConfig {
+        let mut c = DaemonConfig::default();
+        c.audio.backend = AudioBackend::Tci;
+        c.radio.ptt_method = "tci".into();
+        c.radio.tci_address = Some("127.0.0.1:40001".into());
+        c
+    }
+
+    #[test]
+    fn configs_without_tci_pass_every_tci_gate() {
+        let plain = DaemonConfig::default();
+        assert!(!plain.uses_tci());
+        assert_eq!(plain.check_tci(false), Ok(()));
+        assert_eq!(plain.check_tci(true), Ok(()));
+        assert!(tci_config().uses_tci());
+        assert_eq!(tci_config().check_tci(true), Ok(()));
+    }
+
+    #[test]
+    fn check_tci_refuses_tci_settings_in_a_build_without_the_feature() {
+        assert_eq!(
+            tci_config().check_tci(false).unwrap_err(),
+            "[audio] backend = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or set backend = \"cpal\""
+        );
+        let mut ptt_only = DaemonConfig::default();
+        ptt_only.radio.ptt_method = "tci".into();
+        ptt_only.radio.tci_address = Some("127.0.0.1:40001".into());
+        assert_eq!(
+            ptt_only.check_tci(false).unwrap_err(),
+            "[radio] ptt_method = \"tci\" is set, but this coppad was built without the tci feature; rebuild with --features tci, or choose another ptt_method"
+        );
+        assert_eq!(ptt_only.check_tci(true), Ok(()));
+    }
+
+    #[test]
+    fn check_tci_needs_an_address() {
+        let mut c = tci_config();
+        c.radio.tci_address = None;
+        let expected = "[radio] tci_address must be set when [audio] backend or [radio] ptt_method is \"tci\": the address of the SDR program's TCI server, for example \"127.0.0.1:40001\"";
+        assert_eq!(c.check_tci(true).unwrap_err(), expected);
+        c.radio.tci_address = Some(String::new());
+        assert_eq!(c.check_tci(true).unwrap_err(), expected);
+        c.radio.tci_address = Some("wss://radio:40001".into());
+        assert_eq!(
+            c.check_tci(true).unwrap_err(),
+            "[radio] tci_address = \"wss://radio:40001\" uses TLS, which coppad's TCI client does not support; use ws://host:port or host:port"
+        );
+        c.radio.tci_address = Some("radio".into());
+        assert_eq!(
+            c.check_tci(true).unwrap_err(),
+            "[radio] tci_address = \"radio\" is not host:port or a ws:// URL"
+        );
+    }
+
+    #[test]
+    fn check_tci_needs_tci_ptt_for_tci_audio() {
+        let mut c = tci_config();
+        c.radio.ptt_method = "rigctld".into();
+        assert_eq!(
+            c.check_tci(true).unwrap_err(),
+            "[audio] backend = \"tci\" needs [radio] ptt_method = \"tci\": the radio transmits TCI audio only when coppad keys it over TCI"
+        );
+    }
+
+    #[test]
+    fn check_tci_refuses_sound_card_selectors_with_tci_audio() {
+        for key in [
+            "input_device",
+            "output_device",
+            "input_device_id",
+            "output_device_id",
+        ] {
+            let mut c = tci_config();
+            let field = match key {
+                "input_device" => &mut c.audio.input_device,
+                "output_device" => &mut c.audio.output_device,
+                "input_device_id" => &mut c.audio.input_device_id,
+                _ => &mut c.audio.output_device_id,
+            };
+            *field = "USB Audio".into();
+            assert_eq!(
+                c.check_tci(true).unwrap_err(),
+                format!("[audio] {key} = \"USB Audio\" is a sound-card setting, but [audio] backend = \"tci\"; clear it or set backend = \"cpal\"")
+            );
+        }
+        // ptt_method = "tci" with a sound card is allowed.
+        let mut cpal_audio = tci_config();
+        cpal_audio.audio.backend = AudioBackend::Cpal;
+        cpal_audio.audio.input_device = "USB Audio".into();
+        assert_eq!(cpal_audio.check_tci(true), Ok(()));
+    }
+
+    #[test]
+    fn tci_keys_are_restart_only() {
+        assert!(!RELOADABLE_KEYS.contains(&("audio", "backend")));
+        assert!(!RELOADABLE_KEYS.contains(&("radio", "tci_address")));
+>>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
     }
 }

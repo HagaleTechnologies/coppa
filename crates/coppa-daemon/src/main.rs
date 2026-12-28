@@ -14,7 +14,11 @@ mod appliance;
 mod cli;
 #[cfg(feature = "ardop")]
 use coppa_daemon::ardop_wiring;
+#[cfg(feature = "tci")]
+use coppa_daemon::tci_audio;
 #[cfg(feature = "cpal-backend")]
+use coppa_daemon::{audio_input, audio_output};
+#[cfg(all(feature = "tci", not(feature = "cpal-backend")))]
 use coppa_daemon::{audio_input, audio_output};
 use coppa_daemon::{
     build_info, config, event_loop, logging, ptt_guardian, signals, startup_report, vara_wiring,
@@ -396,6 +400,37 @@ async fn run_daemon(
     // unrecognized/unbuilt PTT backend -- see EventLoop::create_ptt. An
     // unreachable rigctld still falls back to NullPtt, but is recorded in
     // startup_problems so the daemon reports itself degraded (COP-32).
+    #[cfg(feature = "tci")]
+    let tci = if config.uses_tci() {
+        let address = config.radio.tci_url().map_err(anyhow::Error::msg)?;
+        let options = coppa_radio::tci::TciOptions {
+            audio: config.audio.backend == config::AudioBackend::Tci,
+            ..Default::default()
+        };
+        // COP-282: the connect blocks for up to its time-outs (TCP and
+        // WebSocket 2 s, READY; 5 s, audio replies 1 s each), so it runs off
+        // the async workers. An unreachable server is a startup error.
+        let connect_address = address.clone();
+        let connected = tokio::task::spawn_blocking(move || {
+            coppa_radio::tci::TciClient::connect(&connect_address, options)
+        })
+        .await
+        .context("TCI connect task stopped")?;
+        Some(connected.map_err(|e| {
+            tracing::error!(address = %address, error = %format!("{e:#}"), "failed to connect to the TCI server at {address} ([radio] tci_address)");
+            anyhow::anyhow!("failed to connect to the TCI server at {address} ([radio] tci_address): {e:#}")
+        })?)
+    } else {
+        None
+    };
+    #[cfg(feature = "tci")]
+    let mut event_loop = if let Some(client) = &tci {
+        EventLoop::with_tci(config.clone(), client.clone())
+    } else {
+        EventLoop::new(config.clone())
+    }
+    .map_err(|e| anyhow::anyhow!("failed to start daemon event loop: {e}"))?;
+    #[cfg(not(feature = "tci"))]
     let mut event_loop = EventLoop::new(config.clone())
         .map_err(|e| anyhow::anyhow!("failed to start daemon event loop: {e}"))?;
 
@@ -427,6 +462,32 @@ async fn run_daemon(
     };
 
     let event_tx = event_loop.event_sender();
+    #[cfg(feature = "tci")]
+    if let Some(client) = &tci {
+        let mut link = client.link();
+        let address = client.address().to_owned();
+        let link_events = event_tx.clone();
+        tokio::spawn(async move {
+            let mut seen = link.borrow().losses;
+            while link.changed().await.is_ok() {
+                let state = link.borrow_and_update().clone();
+                if state.losses > seen {
+                    seen = state.losses;
+                    let reason = format!(
+                        "TCI connection to {address} lost: {}",
+                        state.last_error.unwrap_or_else(|| "unknown error".into())
+                    );
+                    if link_events
+                        .send(DaemonEvent::RadioLinkLost { reason })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 
     // Wire audio ring buffers
     let (audio_out_producer, audio_out_consumer) =
@@ -551,146 +612,203 @@ async fn run_daemon(
     #[cfg(not(feature = "websocket"))]
     let ws_state = startup_report::Listener::NotBuilt;
 
-    // Connect CPAL audio streams to ring buffers
-    #[cfg(feature = "cpal-backend")]
-    let audio_devices = {
-        let engine_rate = coppa_engine::profiles::get_profile(&config.engine.profile)
-            .expect("profile checked before audio startup")
-            .sample_rate;
-        let preferred_rate = config.audio.sample_rate;
-        let buf_size = config.audio.buffer_size;
+    #[cfg(feature = "tci")]
+    let using_tci_audio = config.audio.backend == config::AudioBackend::Tci;
+    #[cfg(not(feature = "tci"))]
+    let using_tci_audio = false;
+    let audio_devices: Option<(String, String, u32, u32, u32)> = if using_tci_audio {
+        #[cfg(feature = "tci")]
+        {
+            let client = tci
+                .as_ref()
+                .expect("checked TCI config connects before audio");
+            let engine_rate = coppa_engine::profiles::get_profile(&config.engine.profile)
+                .expect("profile checked before audio startup")
+                .sample_rate;
+            let hw_rate = client.audio_rate().expect("TCI stream negotiated");
+            let label = tci_audio::device_label(client);
+            let (mut input, output) = tci_audio::open(client, engine_rate)?;
+            let mut input_prod = audio_in_producer;
+            let input_shutdown = shutdown_flag.clone();
+            let input_events = event_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                audio_input::run_input_worker(
+                    &mut input,
+                    &mut input_prod,
+                    &input_shutdown,
+                    &input_events,
+                );
+            });
+            let output_shutdown = shutdown_flag.clone();
+            let report_shutdown = shutdown_flag.clone();
+            let output_events = event_tx.clone();
+            let feedback = std::sync::Arc::new(audio_output::OutputFeedback::default());
+            event_loop.set_audio_out(audio_out_producer);
+            event_loop.set_output_feedback(feedback.clone());
+            tokio::task::spawn_blocking(move || {
+                audio_output::OutputWorker::new(1024, engine_rate, feedback).run(
+                    audio_out_consumer,
+                    output,
+                    |sink| sink.playback_progress(),
+                    output_shutdown,
+                    move |error| {
+                        audio_input::report_audio_failure(
+                            &output_events,
+                            &report_shutdown,
+                            coppa_audio::Direction::Output,
+                            error,
+                        )
+                    },
+                );
+            });
+            tracing::info!(device = ?label, hardware_rate = hw_rate, engine_rate, "Audio input started");
+            tracing::info!(device = ?label, hardware_rate = hw_rate, engine_rate, "Audio output started");
+            Some((label.clone(), label, hw_rate, hw_rate, engine_rate))
+        }
+        #[cfg(not(feature = "tci"))]
+        {
+            unreachable!("TCI backend rejected by config check")
+        }
+    } else {
+        #[cfg(feature = "cpal-backend")]
+        {
+            Some({
+                let engine_rate = coppa_engine::profiles::get_profile(&config.engine.profile)
+                    .expect("profile checked before audio startup")
+                    .sample_rate;
+                let preferred_rate = config.audio.sample_rate;
+                let buf_size = config.audio.buffer_size;
 
-        // COP-32: a named device that is not there is a startup error, not a
-        // silent fallback to the system default. Both names are checked
-        // before either stream opens.
-        resolve_input(&config.audio.input_device, &config.audio.input_device_id)?;
-        resolve_output(&config.audio.output_device, &config.audio.output_device_id)?;
+                // COP-32: a named device that is not there is a startup error, not a
+                // silent fallback to the system default. Both names are checked
+                // before either stream opens.
+                resolve_input(&config.audio.input_device, &config.audio.input_device_id)?;
+                resolve_output(&config.audio.output_device, &config.audio.output_device_id)?;
 
-        // Spawn audio input: CPAL mic -> ring buffer -> event loop polls it.
-        // The source is opened, read and dropped on this one worker thread
-        // (CPAL streams are thread-affine); the worker reports the open
-        // result before the daemon may call itself ready.
-        let mut audio_in_prod = audio_in_producer;
-        let input_shutdown = shutdown_flag.clone();
-        let input_event_tx = event_tx.clone();
-        let input_device_name = config.audio.input_device.clone();
-        let input_device_id = config.audio.input_device_id.clone();
-        let input_channel = config.audio.input_channel;
-        let (input_opened_tx, input_opened_rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let mut source = match open_input(
-                &input_device_name,
-                &input_device_id,
-                engine_rate,
-                preferred_rate,
-                buf_size,
-                input_channel,
-            ) {
-                Ok(source) => {
-                    let _ = input_opened_tx.send(Ok((
-                        source.device_name().to_string(),
-                        source.hardware_rate(),
-                    )));
-                    source
-                }
-                Err(e) => {
-                    let _ = input_opened_tx.send(Err(e));
-                    return;
-                }
-            };
-            // E5 / COP-304: runs until the shutdown flag, an abandoned ring,
-            // or a read error (a lost device), which it reports to the
-            // event loop so coppad stops and exits with status 1.
-            audio_input::run_input_worker(
-                &mut source,
-                &mut audio_in_prod,
-                &input_shutdown,
-                &input_event_tx,
-            );
-        });
-        let (input_name, input_hw_rate) = input_opened_rx
-            .await
-            .context("audio input worker stopped before opening its device")??;
-        tracing::info!(device = ?input_name, hardware_rate = input_hw_rate, engine_rate, "Audio input started");
-
-        // Spawn audio output: event loop writes to ring buffer -> CPAL speaker.
-        // The sink is created, started, stopped and dropped on this one
-        // worker thread (CPAL streams are thread-affine), and the worker
-        // retains each chunk until the sink has accepted all of it, feeding
-        // playback progress back so PTT is released from samples played.
-        let output_shutdown = shutdown_flag.clone();
-        let report_shutdown = shutdown_flag.clone();
-        let output_event_tx = event_tx.clone();
-        let output_device_name = config.audio.output_device.clone();
-        let output_device_id = config.audio.output_device_id.clone();
-        let output_channel = config.audio.output_channel;
-        let output_feedback = std::sync::Arc::new(audio_output::OutputFeedback::default());
-        // Only wire the audio-out ring when this worker drains it: TX audio
-        // is retained until the ring accepts it, so an undrained ring would
-        // accumulate every transmission.
-        event_loop.set_audio_out(audio_out_producer);
-        event_loop.set_output_feedback(output_feedback.clone());
-        let (output_opened_tx, output_opened_rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let sink = match open_output(
-                &output_device_name,
-                &output_device_id,
-                engine_rate,
-                preferred_rate,
-                buf_size,
-                output_channel,
-            ) {
-                Ok(sink) => {
-                    let _ = output_opened_tx
-                        .send(Ok((sink.device_name().to_string(), sink.hardware_rate())));
-                    sink
-                }
-                Err(e) => {
-                    output_feedback.fail();
-                    let _ = output_opened_tx.send(Err(e));
-                    return;
-                }
-            };
-            // COP-304: a failed output stream is reported to the event loop,
-            // which stops coppad so it exits with status 1.
-            audio_output::OutputWorker::new(1024, engine_rate, output_feedback).run(
-                audio_out_consumer,
-                sink,
-                |sink| sink.playback_progress(),
-                output_shutdown,
-                move |error| {
-                    audio_input::report_audio_failure(
-                        &output_event_tx,
-                        &report_shutdown,
-                        coppa_audio::Direction::Output,
-                        error,
+                // Spawn audio input: CPAL mic -> ring buffer -> event loop polls it.
+                // The source is opened, read and dropped on this one worker thread
+                // (CPAL streams are thread-affine); the worker reports the open
+                // result before the daemon may call itself ready.
+                let mut audio_in_prod = audio_in_producer;
+                let input_shutdown = shutdown_flag.clone();
+                let input_event_tx = event_tx.clone();
+                let input_device_name = config.audio.input_device.clone();
+                let input_device_id = config.audio.input_device_id.clone();
+                let input_channel = config.audio.input_channel;
+                let (input_opened_tx, input_opened_rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let mut source = match open_input(
+                        &input_device_name,
+                        &input_device_id,
+                        engine_rate,
+                        preferred_rate,
+                        buf_size,
+                        input_channel,
+                    ) {
+                        Ok(source) => {
+                            let _ = input_opened_tx.send(Ok((
+                                source.device_name().to_string(),
+                                source.hardware_rate(),
+                            )));
+                            source
+                        }
+                        Err(e) => {
+                            let _ = input_opened_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    // E5 / COP-304: runs until the shutdown flag, an abandoned ring,
+                    // or a read error (a lost device), which it reports to the
+                    // event loop so coppad stops and exits with status 1.
+                    audio_input::run_input_worker(
+                        &mut source,
+                        &mut audio_in_prod,
+                        &input_shutdown,
+                        &input_event_tx,
                     );
-                },
-            );
-        });
-        let (output_name, output_hw_rate) = output_opened_rx
-            .await
-            .context("audio output worker stopped before opening its device")??;
-        tracing::info!(device = ?output_name, hardware_rate = output_hw_rate, engine_rate, "Audio output started");
-        (
-            input_name,
-            output_name,
-            input_hw_rate,
-            output_hw_rate,
-            engine_rate,
-        )
-    };
+                });
+                let (input_name, input_hw_rate) = input_opened_rx
+                    .await
+                    .context("audio input worker stopped before opening its device")??;
+                tracing::info!(device = ?input_name, hardware_rate = input_hw_rate, engine_rate, "Audio input started");
 
-    // Suppress unused variable warnings when cpal-backend is not enabled
-    #[cfg(not(feature = "cpal-backend"))]
-    {
-        // No hardware output: leave the audio-out ring unwired so TX audio is
-        // not queued for a consumer that never drains it.
-        drop(audio_out_producer);
-        drop(audio_out_consumer);
-        let _ = audio_in_producer;
-        let _ = shutdown_flag;
-    }
+                // Spawn audio output: event loop writes to ring buffer -> CPAL speaker.
+                // The sink is created, started, stopped and dropped on this one
+                // worker thread (CPAL streams are thread-affine), and the worker
+                // retains each chunk until the sink has accepted all of it, feeding
+                // playback progress back so PTT is released from samples played.
+                let output_shutdown = shutdown_flag.clone();
+                let report_shutdown = shutdown_flag.clone();
+                let output_event_tx = event_tx.clone();
+                let output_device_name = config.audio.output_device.clone();
+                let output_device_id = config.audio.output_device_id.clone();
+                let output_channel = config.audio.output_channel;
+                let output_feedback = std::sync::Arc::new(audio_output::OutputFeedback::default());
+                // Only wire the audio-out ring when this worker drains it: TX audio
+                // is retained until the ring accepts it, so an undrained ring would
+                // accumulate every transmission.
+                event_loop.set_audio_out(audio_out_producer);
+                event_loop.set_output_feedback(output_feedback.clone());
+                let (output_opened_tx, output_opened_rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let sink = match open_output(
+                        &output_device_name,
+                        &output_device_id,
+                        engine_rate,
+                        preferred_rate,
+                        buf_size,
+                        output_channel,
+                    ) {
+                        Ok(sink) => {
+                            let _ = output_opened_tx
+                                .send(Ok((sink.device_name().to_string(), sink.hardware_rate())));
+                            sink
+                        }
+                        Err(e) => {
+                            output_feedback.fail();
+                            let _ = output_opened_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    // COP-304: a failed output stream is reported to the event loop,
+                    // which stops coppad so it exits with status 1.
+                    audio_output::OutputWorker::new(1024, engine_rate, output_feedback).run(
+                        audio_out_consumer,
+                        sink,
+                        |sink| sink.playback_progress(),
+                        output_shutdown,
+                        move |error| {
+                            audio_input::report_audio_failure(
+                                &output_event_tx,
+                                &report_shutdown,
+                                coppa_audio::Direction::Output,
+                                error,
+                            );
+                        },
+                    );
+                });
+                let (output_name, output_hw_rate) = output_opened_rx
+                    .await
+                    .context("audio output worker stopped before opening its device")??;
+                tracing::info!(device = ?output_name, hardware_rate = output_hw_rate, engine_rate, "Audio output started");
+                (
+                    input_name,
+                    output_name,
+                    input_hw_rate,
+                    output_hw_rate,
+                    engine_rate,
+                )
+            })
+        }
+        #[cfg(not(feature = "cpal-backend"))]
+        {
+            drop(audio_out_producer);
+            drop(audio_out_consumer);
+            let _ = audio_in_producer;
+            let _ = shutdown_flag;
+            None
+        }
+    };
 
     // Start the host servers (COP-46: the wiring lives in `vara_wiring` and
     // `ardop_wiring` so the integration tests drive the same code).
@@ -848,20 +966,17 @@ async fn run_daemon(
              host programs. Expose WebSocket only on a trusted, firewalled network"
         );
     }
-    #[cfg(feature = "cpal-backend")]
-    tracing::info!(
-        input = ?audio_devices.0,
-        output = ?audio_devices.1,
-        input_hardware_rate = audio_devices.2,
-        output_hardware_rate = audio_devices.3,
-        engine_rate = audio_devices.4,
-        "Audio devices"
-    );
-    #[cfg(not(feature = "cpal-backend"))]
-    tracing::warn!(
-        "Audio devices: none; this coppad was built without the cpal-backend feature, so it \
-         can neither receive nor transmit"
-    );
+    if let Some(audio_devices) = &audio_devices {
+        tracing::info!(
+            input = ?audio_devices.0, output = ?audio_devices.1,
+            input_hardware_rate = audio_devices.2, output_hardware_rate = audio_devices.3,
+            engine_rate = audio_devices.4, "Audio devices"
+        );
+    } else {
+        tracing::warn!(
+            "Audio devices: none; this coppad was built without the cpal-backend feature, so it can neither receive nor transmit"
+        );
+    }
     let ptt = event_loop.ptt_startup();
     if ptt.problem().is_some() {
         tracing::warn!(

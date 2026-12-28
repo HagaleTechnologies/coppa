@@ -30,6 +30,10 @@ name = "coppa_daemon"
 path = "src/lib.rs"
 
 [[test]]
+name = "tci_radio"
+required-features = ["tci"]
+
+[[test]]
 name = "pat_ardop_session"
 required-features = ["ardop"]
 
@@ -93,5 +97,6 @@ kiss-tnc = ["coppa-host/kiss-tnc"]
 ardop = ["coppa-host/ardop"]
 serial-ptt = ["coppa-radio/serial-ptt"]
 gpio-ptt = ["coppa-radio/gpio-ptt"]
+tci = ["coppa-radio/tci"]
 # mDNS needs the WebSocket listener: it advertises that port and nothing else.
 mdns = ["websocket", "dep:mdns-sd"]

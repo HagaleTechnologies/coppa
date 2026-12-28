@@ -397,10 +397,21 @@ impl RigSettings {
             Ok(PttConfig::None) => Ok("none"),
             Ok(PttConfig::Vox) => Ok("vox"),
             Ok(PttConfig::Rigctld) => Ok("rigctld"),
-            Ok(PttConfig::Serial { .. } | PttConfig::Gpio { .. } | PttConfig::Cm108 { .. }) => anyhow::bail!(
+            Ok(
+                PttConfig::Tci
+                | PttConfig::Serial { .. }
+                | PttConfig::Gpio { .. }
+                | PttConfig::Cm108 { .. },
+            ) => anyhow::bail!(
                 "PTT method {:?} from {} is coppad-only: coppa tx and coppa tune support \"none\", \"vox\" or \"rigctld\"; pass --ptt to override",
-                self.ptt.value, self.ptt.source),
-            Err(error) => anyhow::bail!("PTT method {:?} from {}: {error}", self.ptt.value, self.ptt.source),
+                self.ptt.value,
+                self.ptt.source
+            ),
+            Err(error) => anyhow::bail!(
+                "PTT method {:?} from {}: {error}",
+                self.ptt.value,
+                self.ptt.source
+            ),
         }
     }
     pub fn frequency_evidence(&self) -> Result<Option<coppa_radio::band::FrequencyEvidence>> {
@@ -612,6 +623,20 @@ mod tests {
         let rig = layers.rig(&RigArgs::default()).unwrap();
         assert_eq!(rig.device.unwrap().value, "file-device");
         assert!(rig.device_id.is_none());
+    }
+    #[test]
+    fn tci_ptt_from_the_config_file_is_coppad_only() {
+        let shared = SharedSettings {
+            ptt_method: Some("tci".into()),
+            ..Default::default()
+        };
+        let layers = Layers::for_test(CliEnv::default(), shared);
+        let error = layers
+            .rig(&RigArgs::default())
+            .unwrap()
+            .ptt_method()
+            .unwrap_err();
+        assert!(error.to_string().contains("coppad-only"));
     }
     #[test]
     fn ptt_compatibility() {

@@ -84,6 +84,7 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 - **Serial PTT** (`serial-ptt`): DTR/RTS line control through the `serialport` crate
 - **GPIO PTT** (`gpio-ptt`): the GPIO character device (`/dev/gpiochipN`, via `gpiocdev`) for `gpio:<chip>:<line>`, and deprecated `/sys/class/gpio` writes for the old `gpio:<number>` form; real hardware access is Linux-only
 - **CM108 PTT** (no feature, `ptt_method = "cm108:<hidraw-path>[:<gpio>]"`): CM108/CM119 HID GPIO output reports written to a `/dev/hidraw` node with `std::fs`; real hardware access is Linux-only
+- **TCI client** (`tci`): one WebSocket carries receive audio, server-paced transmit audio, PTT and frequency; `coppad` owns the audio adapters
 - **VOX PTT** and a no-op PTT for soundcard-only operation
 
 #### Channel Adaptation (`coppa-ml`)
@@ -279,6 +280,7 @@ Declared in a crate's own manifest rather than the workspace table:
 |---|---|---|---|
 | `coppa-host` | `tokio-tungstenite` | 0.29 | optional, `websocket`: WebSocket server |
 | `coppa-host` | `futures-util` | 0.3 | optional, `websocket` |
+| `coppa-radio` | `tokio-tungstenite`, `futures-util` | 0.29, 0.3 | optional, `tci`: TCI WebSocket client |
 | `coppa-daemon` | `mdns-sd` | 0.21 | optional, `mdns`: mDNS responder; also a dev-dependency for the discovery test |
 | `coppa-ffi` | `cbindgen` | 0.29 | build-dependency: generates `coppa.h` |
 
@@ -288,12 +290,12 @@ Feature flags (`[features]` tables):
 |---|---|---|
 | `coppa-audio` | `cpal-backend`, `file-backend` | — |
 | `coppa-cli` | `file-backend` | `cpal-backend`, `kiss-tnc` |
-| `coppa-daemon` | none | `cpal-backend`, `websocket`, `kiss-tnc`, `serial-ptt`, `gpio-ptt`, `mdns` (implies `websocket`) |
+| `coppa-daemon` | none | `cpal-backend`, `websocket`, `kiss-tnc`, `serial-ptt`, `gpio-ptt`, `mdns` (implies `websocket`), `tci` |
 | `coppa-host` | `vara-tcp` | `websocket`, `kiss-tnc` |
-| `coppa-radio` | none | `serial-ptt`, `gpio-ptt` |
+| `coppa-radio` | none | `serial-ptt`, `gpio-ptt`, `tci` |
 | `coppa-ml` | none (`default = []`) | — |
 
-The other crates declare no features. CI builds the full suite with `--features cpal-backend,websocket`. The `Cargo.toml` files win any conflict with these tables.
+The other crates declare no features. CI's feature test includes `tci` alongside the audio and host features. The `Cargo.toml` files win any conflict with these tables.
 
 ## Project Structure
 

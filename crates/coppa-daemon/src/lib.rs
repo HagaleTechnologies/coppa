@@ -4,8 +4,9 @@
 //! VARA wiring, ARDOP wiring, startup report, received-audio recording
 //! (`recording`, COP-278)), shared with the `coppad` binary and `coppa-cli`.
 //! The KISS TNC (`tnc`) needs the `kiss-tnc` feature,
-//! the spectrum stream (`spectrum`) needs `websocket`, and the ARDOP host
-//! wiring (`ardop_wiring`) needs `ardop`; none is on by default.
+//! the spectrum stream (`spectrum`) needs `websocket`, the ARDOP host
+//! wiring (`ardop_wiring`) needs `ardop`, and the TCI audio adapters
+//! (`tci_audio`, COP-282) need `tci`; none is on by default.
 
 // Diagnostics go through `tracing`, never straight to stdout/stderr.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
@@ -32,6 +33,8 @@ pub mod signals;
 #[cfg(feature = "websocket")]
 pub mod spectrum;
 pub mod startup_report;
+#[cfg(feature = "tci")]
+pub mod tci_audio;
 #[cfg(feature = "kiss-tnc")]
 pub mod tnc;
 pub mod tx_chunker;

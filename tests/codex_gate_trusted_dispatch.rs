@@ -188,6 +188,13 @@ if [ "$2" = "-X" ] && [ "$#" -ge 4 ]; then
       exit 0;;
     repos/HagaleTechnologies/coppa/check-runs/*)
       printf '%s\n' "$line" >> "$S/check_patches"
+      printf '%s\n' "${GH_TOKEN:-}" >> "$S/check_patch_tokens"
+      if [[ "$line" == *"--jq .id"* ]]; then echo 4242; fi
+      exit 0;;
+    repos/HagaleTechnologies/coppa/check-runs)
+      printf '%s\n' "$line" >> "$S/check_patches"
+      printf '%s\n' "${GH_TOKEN:-}" >> "$S/check_patch_tokens"
+      if [[ "$line" == *"--jq .id"* ]]; then echo 4242; fi
       exit 0;;
   esac
 fi
@@ -493,6 +500,7 @@ struct StepRun {
     calls: Vec<String>,
     dispatches: Vec<String>,
     check_patches: Vec<String>,
+    check_patch_tokens: Vec<String>,
     comment_posts: Vec<String>,
     github_output: String,
     unexpected: Option<String>,
@@ -574,6 +582,7 @@ fn run_step(
         calls: read_lines(&state.join("calls")),
         dispatches: read_lines(&state.join("dispatches")),
         check_patches: read_lines(&state.join("check_patches")),
+        check_patch_tokens: read_lines(&state.join("check_patch_tokens")),
         comment_posts: read_lines(&state.join("comment_posts")),
         github_output: read_or_empty(&github_output),
         unexpected: fs::read_to_string(state.join("unexpected")).ok(),
@@ -616,6 +625,188 @@ fn request_dispatch_body() -> String {
         "the pass-through dispatch step has a `${{ ... }}` expression the harness does not substitute"
     );
     body
+}
+
+fn create_check_body() -> String {
+    let src = read_workflow();
+    step_run_body_at(&src, unique_marker(&src, "id: create-check"))
+}
+
+fn review_request_body() -> String {
+    let src = read_workflow();
+    step_run_body_at(&src, unique_marker(&src, "- name: Request a review"))
+}
+
+fn create_check_envs(is_dependabot: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("GH_TOKEN", "app-token".into()),
+        ("REPO", REPO.into()),
+        ("HEAD_SHA", head_sha()),
+        ("RUN_ID", RUN_ID.into()),
+        ("ALREADY_CLEAN", "false".into()),
+        ("BOOTSTRAP_STATUS", "ready".into()),
+        ("IS_DEPENDABOT", is_dependabot.into()),
+        ("IS_DRAFT", "false".into()),
+    ]
+}
+
+fn review_request_envs(pat: &str, actor: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("GH_TOKEN", pat.into()),
+        ("REPO", REPO.into()),
+        ("PR", PR.into()),
+        ("HEAD_SHA", head_sha()),
+        ("PRE_EXISTING_STATUS", "in_progress".into()),
+        ("IS_DEPENDABOT_ACTOR", actor.into()),
+        ("CHECK_ID", "4242".into()),
+        ("APP_TOKEN", "app-token".into()),
+    ]
+}
+
+#[test]
+fn dependabot_actor_on_other_pr_requests_review() {
+    let src = read_workflow();
+    let env = step_env_at(&src, unique_marker(&src, "id: create-check"));
+    assert_eq!(
+        env.iter().find(|(key, _)| key == "IS_DEPENDABOT").unwrap().1,
+        "${{ github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}"
+    );
+    let Some(created) = run_step(
+        "other-pr-create",
+        &create_check_body(),
+        &create_check_envs("false"),
+        None,
+        false,
+        false,
+    ) else {
+        return;
+    };
+    created.assert_no_unexpected();
+    assert_eq!(created.exit, Some(0));
+    assert_eq!(output_value(&created.github_output, "conclusion"), "");
+    assert_eq!(output_value(&created.github_output, "check_run_id"), "4242");
+    assert!(created
+        .check_patches
+        .iter()
+        .any(|call| call.contains("status=in_progress")));
+
+    let Some(requested) = run_step(
+        "other-pr-review",
+        &review_request_body(),
+        &review_request_envs("pat", "true"),
+        None,
+        false,
+        false,
+    ) else {
+        return;
+    };
+    requested.assert_no_unexpected();
+    assert_eq!(requested.exit, Some(0));
+    assert!(requested
+        .comment_posts
+        .iter()
+        .any(|call| call.contains("body=@codex review")));
+    assert!(requested.dispatches.is_empty());
+}
+
+#[test]
+fn genuine_dependabot_update_skips_review() {
+    let src = read_workflow();
+    let request_at = unique_marker(&src, "- name: Request a review");
+    let request_line = src
+        .lines()
+        .skip(request_at)
+        .find(|line| line.trim_start().starts_with("if: "))
+        .unwrap();
+    assert!(request_line.contains("steps.create-check.outputs.conclusion != 'success'"));
+    let Some(created) = run_step(
+        "bot-create",
+        &create_check_body(),
+        &create_check_envs("true"),
+        None,
+        false,
+        false,
+    ) else {
+        return;
+    };
+    created.assert_no_unexpected();
+    assert_eq!(created.exit, Some(0));
+    assert_eq!(
+        output_value(&created.github_output, "conclusion"),
+        "success"
+    );
+    assert_eq!(
+        output_value(&created.github_output, "is_dependabot"),
+        "true"
+    );
+    assert!(created
+        .check_patches
+        .iter()
+        .any(|call| call.contains("conclusion=success")));
+
+    let mut envs = request_envs(Some("true"), "");
+    envs.iter_mut()
+        .find(|(key, _)| *key == "IS_DEPENDABOT")
+        .unwrap()
+        .1 = "true".into();
+    let Some(dispatched) = run_step(
+        "bot-dispatch",
+        &request_dispatch_body(),
+        &envs,
+        None,
+        false,
+        false,
+    ) else {
+        return;
+    };
+    dispatched.assert_no_unexpected();
+    assert_eq!(dispatched.exit, Some(0));
+    assert_eq!(dispatched.dispatches.len(), 1);
+    assert!(dispatched.dispatches[0].contains("inputs[is_dependabot]=true"));
+    assert!(dispatched.comment_posts.is_empty());
+}
+
+#[test]
+fn dependabot_review_without_pat_fails_existing_check() {
+    let src = read_workflow();
+    let env = step_env_at(&src, unique_marker(&src, "- name: Request a review"));
+    for key in ["IS_DEPENDABOT_ACTOR", "CHECK_ID", "APP_TOKEN"] {
+        assert!(env.iter().any(|(found, _)| found == key), "missing {key}");
+    }
+    let Some(run) = run_step(
+        "bot-no-pat",
+        &review_request_body(),
+        &review_request_envs("", "true"),
+        None,
+        false,
+        false,
+    ) else {
+        return;
+    };
+    run.assert_no_unexpected();
+    assert_eq!(run.exit, Some(1));
+    assert_eq!(run.check_patches.len(), 1);
+    assert_eq!(run.check_patch_tokens, ["app-token"]);
+    let patch = &run.check_patches[0];
+    for expected in ["repos/HagaleTechnologies/coppa/check-runs/4242", "status=completed", "conclusion=failure", "output[title]=Codex review not requested", "CODEX_REVIEW_PAT was unavailable for a Dependabot-triggered event that requires Codex review."] {
+        assert!(patch.contains(expected), "missing {expected}: {patch}");
+    }
+    assert!(run.comment_posts.is_empty());
+    assert!(run.dispatches.is_empty());
+
+    let Some(control) = run_step(
+        "human-no-pat",
+        &review_request_body(),
+        &review_request_envs("", "false"),
+        None,
+        false,
+        false,
+    ) else {
+        return;
+    };
+    control.assert_no_unexpected();
+    assert_eq!(control.exit, Some(0));
+    assert!(control.check_patches.is_empty());
 }
 
 fn response_envs(

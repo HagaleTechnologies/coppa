@@ -12,6 +12,9 @@ pub mod band;
 pub mod null_ptt;
 pub mod ptt_cm108;
 pub mod rigctld;
+#[cfg(feature = "tci")]
+pub mod tci;
+pub mod tci_protocol;
 pub mod vox_ptt;
 
 #[cfg(feature = "serial-ptt")]
@@ -56,6 +59,10 @@ pub trait RadioControl: Send {
 pub trait PttControl: Send {
     fn set_ptt(&mut self, state: PttState) -> Result<()>;
     fn get_ptt(&mut self) -> Result<PttState>;
+    /// Read the dial frequency when this PTT control also has a radio link.
+    fn query_frequency(&mut self) -> Result<u64> {
+        Err(no_cat_control())
+    }
 }
 
 /// A PTT backend that keeps its concrete type when it can do more than key
@@ -64,7 +71,7 @@ pub trait PttControl: Send {
 /// Boxing every backend as `dyn PttControl` erased `RigctldClient`'s
 /// `RadioControl` impl, leaving the rig's dial frequency unreachable. The
 /// `Rigctld` arm retains the client so [`PttBackend::poll_frequency`] can ask
-/// the rig; every other backend has no frequency source and answers `None`.
+/// the rig; other backends may provide a frequency source through `PttControl`.
 pub enum PttBackend {
     Rigctld(RigctldClient),
     Other(Box<dyn PttControl>),
@@ -77,7 +84,7 @@ impl PttBackend {
     pub fn poll_frequency(&mut self) -> Option<u64> {
         match self {
             PttBackend::Rigctld(client) => client.poll_frequency(),
-            PttBackend::Other(_) => None,
+            PttBackend::Other(ptt) => ptt.query_frequency().ok(),
         }
     }
 
@@ -92,7 +99,7 @@ impl PttBackend {
     pub fn query_frequency(&mut self) -> Result<u64> {
         match self {
             PttBackend::Rigctld(client) => client.query_frequency(),
-            PttBackend::Other(_) => Err(no_cat_control()),
+            PttBackend::Other(ptt) => ptt.query_frequency(),
         }
     }
 
@@ -155,6 +162,25 @@ impl PttControl for PttBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ptt_backend_other_reads_frequency_from_a_control_that_has_one() {
+        struct Dial(u64);
+        impl PttControl for Dial {
+            fn set_ptt(&mut self, _: PttState) -> Result<()> {
+                Ok(())
+            }
+            fn get_ptt(&mut self) -> Result<PttState> {
+                Ok(PttState::Rx)
+            }
+            fn query_frequency(&mut self) -> Result<u64> {
+                Ok(self.0)
+            }
+        }
+        let mut backend = PttBackend::Other(Box::new(Dial(14_105_000)));
+        assert_eq!(backend.query_frequency().unwrap(), 14_105_000);
+        assert_eq!(backend.poll_frequency(), Some(14_105_000));
+    }
 
     #[test]
     fn ptt_backend_other_has_no_frequency() {

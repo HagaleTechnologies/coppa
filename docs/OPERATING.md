@@ -31,19 +31,19 @@ INFO coppad: PTT method="rigctld 127.0.0.1:4532" active=rigctld state="released"
 |---|---|---|
 | `Coppa Daemon starting` | `version` | The `coppad` version. |
 | | `git_sha` | The commit HEAD pointed at when `coppad` was built (12 hex digits), or `unknown` for a build from a tree without `.git`. Packagers building from a tarball set `COPPA_GIT_SHA` (7-40 hex digits) at build time. It does not flag uncommitted changes. |
-| | `features` | `coppa-daemon`'s cargo features in this build (`cpal-backend`, `gpio-ptt`, `kiss-tnc`, `mdns`, `serial-ptt`, `websocket`), comma-separated, or `none`. |
+| | `features` | `coppa-daemon`'s cargo features in this build (`cpal-backend`, `gpio-ptt`, `kiss-tnc`, `mdns`, `serial-ptt`, `tci`, `websocket`), comma-separated, or `none`. |
 | `Host listeners` | `bind_address` | `[host] bind_address`, the shared config value. The VARA-style, ARDOP and KISS ports always use it; WebSocket uses it unless `[host] websocket_bind_address` is set (COP-303). The per-listener fields below show the actual sockets. |
 | | `vara_command`, `vara_data`, `ardop_command`, `ardop_data`, `websocket`, `kiss` | The bound `ip:port` (the real port when 0 is configured), `disabled`, or, `not-built` when the listener feature (`websocket`, `ardop` or `kiss-tnc`) is absent. The `websocket` port also serves the operator dashboard over plain HTTP at `GET /` (COP-79, COP-83; see [Operator dashboard](#operator-dashboard)) and answers `GET /health` (COP-140, see [Health check](#health-check)). |
 | `Host listeners accept connections from other hosts; ...` (WARN) | `bind_address` | Logged once when any enabled listener is bound to a non-loopback address such as `0.0.0.0`, including a WebSocket listener on its own `websocket_bind_address`. Not logged when every enabled listener is on loopback. Exposed VARA-style, ARDOP and KISS ports have no authentication and let anyone who can reach them key the transmitter. WebSocket requires `websocket_token`; over `ws://` the token crosses the network in clear text. Use `bind_address = "127.0.0.1"` for local host programs. Expose WebSocket only on a trusted, firewalled network. |
 | `mDNS advertisement` | `host`, `service`, `port`, `addresses` | Only with `[host] mdns_enabled = true` in an `mdns` build. The advertised host (`coppad.local.`), service instance (`coppad._coppa._tcp.local.`), bound WebSocket port, and `every non-loopback IPv4 address` (WebSocket bound to `"0.0.0.0"`), `every non-loopback address` (`"[::]"`) or the single bound address. See [Finding coppad on the network](#finding-coppad-on-the-network-mdns). |
 | `mDNS name already in use on this network; ...` (WARN) | `original`, `new_name` | Another host answers for the name, so the responder renamed this daemon, for example to `coppad-2.local.`. Clients must use the new name. |
 | `mDNS responder error` (WARN) | `error` | A socket or interface problem the responder hit after startup. |
-| `Audio devices` | `input`, `output` | The device cpal opened, as its name and cpal id, for example `Default Audio Device (alsa:default)`. On ALSA, `default` is whatever PulseAudio, PipeWire or `.asoundrc` route it to; coppad cannot see further. A named device shows its own description and id. |
+| `Audio devices` | `input`, `output` | The device cpal opened, as its name and cpal id, for example `Default Audio Device (alsa:default)`. On ALSA, `default` is whatever PulseAudio, PipeWire or `.asoundrc` route it to; coppad cannot see further. A named device shows its own description and id. TCI audio shows `TCI <address>`. |
 | `Audio input/output started` | `hardware_rate`, `engine_rate` | The opened stream rate and modem profile rate; they differ when Coppa resamples. |
 | `Audio devices` | `input_hardware_rate`, `output_hardware_rate`, `engine_rate` | The effective input and output hardware rates and the modem profile rate. |
 | `Audio devices: none; ...` (WARN) | | A build without `cpal-backend`: the daemon runs but moves no audio. |
-| `PTT` | `method` | The configured method: `none`, `vox`, `rigctld <address>`, `serial <port> <dtr\|rts>`, `gpio <chip>:<line>`, `gpio <number> (sysfs)` for the deprecated sysfs form, or `cm108 <device> gpio <n>`. With `[radio] ptt_invert = true`, the gpio and cm108 forms end in ` inverted`, for example `gpio pinctrl-bcm2711:17 inverted`. |
-| | `active` | The backend actually in control: `none`, `vox`, `rigctld`, `serial`, `gpio` or `cm108`. An unreachable rigctld shows `active=none`. |
+| `PTT` | `method` | The configured method: `none`, `vox`, `rigctld <address>`, `serial <port> <dtr\|rts>`, `gpio <chip>:<line>`, `gpio <number> (sysfs)` for the deprecated sysfs form, `tci <address>`, or `cm108 <device> gpio <n>`. With `[radio] ptt_invert = true`, the gpio and cm108 forms end in ` inverted`, for example `gpio pinctrl-bcm2711:17 inverted`. |
+| | `active` | The backend actually in control: `none`, `vox`, `rigctld`, `serial`, `gpio`, `cm108` or `tci`. An unreachable rigctld shows `active=none`. |
 | | `state` | `released` (the startup release succeeded), `release failed: <error>`, or `not controlled` (none, VOX, or an unreachable rigctld, where coppad drives no PTT line). |
 | | `guardian` | `running, pid <n>`, `failed to start: <error>`, `off ([radio] ptt_guardian = false)`, or `not used`. See [The PTT guardian](#the-ptt-guardian). |
 | `Recording received audio` | `directory`, `file`, `max_total_mb`, `max_file_minutes` | Only with `[recording] enabled = true`. The recording directory, the name of the first WAV file, and the two limits. Nothing is logged when recording is off. See [Recording received audio](#recording-received-audio). |
@@ -85,6 +85,42 @@ The CLI reads a device *name* from `coppad.toml` (`[audio] input_device` and
 but not the `_device_id` keys or the channel keys: pass `--device-id` and the
 channel flag on the command line. A `--device-id` flag replaces any device
 name from the file or `COPPA_DEVICE`.
+
+## Connecting to an SDR over TCI
+
+Build `coppad` with `--features tci`, then point it at the TCI server in
+ExpertSDR3 or Thetis:
+
+```toml
+[audio]
+backend = "tci"
+
+[radio]
+ptt_method = "tci"
+tci_address = "127.0.0.1:40001"
+```
+
+One WebSocket carries RX audio, TX audio, PTT and frequency. coppad asks for
+48000 Hz, `float32` mono and 50 ms TX buffering. It resamples when the server
+confirms 8000, 12000 or 24000 Hz. It sends transmit audio only when the server
+asks with `TX_CHRONO`; PTT lead, tail and `max_tx_duration_s` still apply.
+`backend = "tci"` requires `ptt_method = "tci"`. With cpal audio and TCI PTT,
+the radio uses its configured microphone input. The sound-card device selectors
+are refused with TCI audio; `sample_rate` and channel selectors are ignored.
+A host `FREQ` read asks the TCI server for a fresh VFO reading. Frequency sets
+and `MODE` remain rigctld only. A read the server does not answer within 1 s
+gives `WRONG`, and coppad sends `TRX:0,false;` if it may have keyed, then drops
+and reconnects the connection, which fails a transmission in progress. TCI
+replies carry no request ID, so a late answer could not be told from a fresh one.
+
+Startup fails if the TCI server is unavailable or does not send `READY;`.
+If a running connection drops, coppad logs `TCI connection lost; reconnecting`,
+fails a transmission in progress and reconnects. coppad pings the server every
+2 s; 8 s with nothing from it, not even a pong, also counts as a drop. When it might have keyed, it
+sends `TRX:0,false;` first on the new connection. Until then, release is up to
+the radio program. The PTT guardian does not cover TCI, so configure the rig's
+TX time-out timer. A real ExpertSDR3 or Thetis station has not been tested;
+the wire byte order is assumed little-endian.
 
 ## When the sound card disappears
 
@@ -264,6 +300,8 @@ and restart.
 | A second Ctrl-C, SIGINT or SIGTERM while stopping | coppad, at once: it logs `Received SIGINT again; forcing exit` and `Releasing PTT for a forced exit`, drives PTT to RX on its own backend, tells the guardian, and exits with status 130 (COP-85). It skips the mDNS goodbye, so peers drop `coppad.local` when its records expire. If this cannot finish within 2 s, coppad logs `Shutdown did not finish within 2 s of the second stop signal; exiting now` and exits 130 without it; the guardian then releases rigctld or GPIO PTT. |
 | SIGHUP (`systemctl reload coppad`) | Not a stop. coppad re-reads its configuration and keeps running; see [Reloading the configuration](#reloading-the-configuration). |
 | The audio input or output device is lost after `Daemon ready` (COP-304) | coppad, before it exits with status 1. The log shows `Audio device lost; stopping coppad so its service manager can restart it`, then `Releasing PTT before shutdown` if it was keyed. See [When the sound card disappears](#when-the-sound-card-disappears). |
+| The TCI connection drops (COP-282) | coppad fails the transmission, logs `TCI connection lost; reconnecting`, and sends `TRX:0,false;` first on the new connection. Until it reconnects, release is up to the radio program. |
+| `kill -9`, an out-of-memory kill or a crash, with TCI PTT | Nothing in coppad. The PTT guardian does not cover TCI. What the radio program does when a keyed client disconnects is not stated in the TCI specification; use the rig's TX time-out timer. |
 | An error or a panic | The PTT backend, as coppad unwinds. |
 | coppad keeps running, but the task that ends a transmission has died | A check that runs every 500 ms. Once PTT has been keyed for `max_tx_duration_s` plus 2 s, it forces PTT off and logs `PTT backstop: keyed past max_tx_duration_s plus grace with no release; forcing PTT off`. |
 | coppad keeps running after the PTT backend fails to release | coppad logs `PTT release failed. Transmitter may still be keyed` at ERROR and schedules another attempt after 500 ms. It keeps trying until the backend accepts a release. It then logs `PTT release succeeded` and reports the release to the guardian if enabled. Hosts see `PTT OFF` at the first attempt. |
@@ -312,7 +350,7 @@ coppad exits with PTT released, the guardian exits without touching the rig.
 
 The guardian runs in its own process group, so a SIGKILL sent to coppad's
 process group does not reach it. It is not started for `none`, `vox` or
-serial PTT, nor when rigctld was unreachable at startup. To turn it off:
+serial or TCI PTT, nor when rigctld was unreachable at startup. To turn it off:
 
 ```toml
 [radio]
@@ -331,6 +369,10 @@ shipped unit; see
 
 Nothing in coppad can release PTT in these cases:
 
+- `kill -9`, an out-of-memory kill or a crash of coppad keyed over TCI
+  (COP-282). The PTT guardian does not cover TCI. What the radio program does
+  when a keyed client disconnects is not stated in the TCI specification; use
+  the rig's TX time-out timer.
 - A SIGKILL to every process in coppad's cgroup, which kills the guardian too.
   `pkill -9 coppad` does this, because the guardian is also named `coppad`. So
   does systemd when a stop takes longer than `TimeoutStopSec` under the default
@@ -1863,6 +1905,9 @@ pre-delay. At the 30 s default, the longest call at 10 WPM still fits.
 
 ## Rig frequency and mode from a host (FREQ, MODE)
 
+`FREQ` reads also work with `[radio] ptt_method = "tci"`. Sets and `MODE`
+require rigctld.
+
 With `[radio] ptt_method = "rigctld"`, a host on the VARA command port can
 read the rig's frequency and mode. If the operator allows it, the host can
 also set them. These commands are coppa extensions, like `TUNE`. VARA has no
@@ -1870,7 +1915,7 @@ such commands.
 
 | Line | Reply | Effect |
 |---|---|---|
-| `FREQ` | `FREQ <hz>`, the rig's answer to rigctld `f`; `WRONG` with no rigctld backend or no clean answer | none |
+| `FREQ` | `FREQ <hz>`, a fresh rigctld or TCI reading; `WRONG` with no rigctld or TCI backend or no clean answer | none |
 | `FREQ <hz>` (decimal Hz, one argument) | `FREQ <hz>` as the rig reports it after the set; `WRONG` if refused or the rig did not accept it | sends `F <hz>`, then `f` |
 | `MODE` | `MODE <token>`, the rig's own token (`USB`, `PKTLSB`, `CW`, `RTTY`, ...); `WRONG` as for `FREQ` | none |
 | `MODE USB` / `LSB` / `PKTUSB` / `PKTLSB` (any case) | `MODE <token>` as the rig reports it after the set; `WRONG` if refused or rejected | sends `M <TOKEN> 0`, then `m` |
@@ -1880,7 +1925,7 @@ The `0` in `M <TOKEN> 0` asks hamlib for the radio backend's default
 passband. coppad never answers from a cached or default value: every reply
 is a fresh reading from the rig.
 
-Reads work whenever the PTT backend is rigctld. Sets also need:
+Reads work whenever the PTT backend is rigctld or TCI. Sets require rigctld and also need:
 
 ```toml
 [radio]
@@ -1896,7 +1941,7 @@ coppad refuses a set with `WRONG` and logs one `INFO` line with the reason.
 It checks in this order and reports the first reason that applies:
 
 1. `[radio] host_rig_control` is `false`.
-2. The PTT backend is not rigctld. This includes a rigctld that was
+2. The PTT backend is not rigctld (including TCI). This includes a rigctld that was
    unreachable at startup, where coppad fell back to no PTT.
 3. The frequency is 0 or above 30 GHz.
 4. coppad is transmitting, or has sessionless data queued to send.

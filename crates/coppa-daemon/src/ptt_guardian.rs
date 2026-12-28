@@ -152,7 +152,7 @@ pub fn release_once(ptt: &PttConfig, rigctld_address: &str, inverted: bool) -> a
 /// Whether the daemon should run a guardian: `[radio] ptt_guardian` is set
 /// and the backend is a connected rigctld client, a GPIO pin or a CM108
 /// hidraw node. A rigctld that was unreachable at startup left `NullPtt`,
-/// which has nothing to guard; serial is excluded (see the module docs).
+/// which has nothing to guard; serial and TCI are excluded (see the module docs).
 pub fn ptt_guardian_eligible(radio: &RadioConfig, backend_is_rigctld: bool) -> bool {
     if !radio.ptt_guardian {
         return false;
@@ -596,5 +596,19 @@ mod tests {
                 "hf"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod cop282_tci_tests {
+    use super::*;
+    #[test]
+    fn tci_ptt_is_not_guardian_eligible() {
+        let radio = RadioConfig {
+            ptt_method: "tci".into(),
+            ..Default::default()
+        };
+        assert!(!ptt_guardian_eligible(&radio, false));
+        assert!(!ptt_guardian_eligible(&radio, true));
     }
 }
