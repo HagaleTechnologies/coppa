@@ -5635,7 +5635,7 @@ impl EventLoop {
             }
         }
 
-        let mut audio_poll = tokio::time::interval(tokio::time::Duration::from_millis(20));
+        let audio_wake = self.audio_in.as_ref().map(|ring| ring.notifier());
         // E6: ARQ retransmit check interval (500ms)
         let mut retransmit_poll = tokio::time::interval(tokio::time::Duration::from_millis(500));
         // Session cleanup and keepalive interval (5s)
@@ -5649,10 +5649,18 @@ impl EventLoop {
         // is never starved mid-frame.
         let feeder = {
             let tx_output = self.tx_output.clone();
+            let wake = lock_tx_output(&tx_output).notifier();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(PROGRESS_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if lock_tx_output(&tx_output).pending_len() == 0 {
+                        notified.await;
+                        continue;
+                    }
                     tick.tick().await;
                     lock_tx_output(&tx_output).flush();
                 }
@@ -5690,6 +5698,11 @@ impl EventLoop {
                 self.dispatch_event(Some(event)).await;
                 continue;
             }
+            let audio_ready = !self.pending_busy_wait_audio.is_empty()
+                || self
+                    .audio_in
+                    .as_ref()
+                    .is_some_and(|ring| ring.available() > 0);
             // COP-316: the retry wake wins when it and a normal source are
             // ready together; the normal sources keep their fair (unbiased)
             // order among themselves. Both selects only pick the wake source
@@ -5704,7 +5717,16 @@ impl EventLoop {
                 wake = async {
                     tokio::select! {
                         event = self.event_rx.recv() => Wake::Event(event),
-                        _ = audio_poll.tick() => Wake::AudioPoll,
+                        _ = async {
+                            if audio_ready {
+                                return;
+                            }
+                            if let Some(wake) = &audio_wake {
+                                wake.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Wake::AudioPoll,
                         _ = retransmit_poll.tick() => Wake::Retransmit,
                         _ = beacon_poll.tick() => Wake::Beacon,
                         _ = session_cleanup.tick() => Wake::SessionCleanup,

@@ -537,6 +537,7 @@ dependencies = [
  "hound",
  "rtrb",
  "rubato",
+ "tokio",
  "tracing",
 ]
 
