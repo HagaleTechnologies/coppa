@@ -657,15 +657,29 @@ stall scenario does (`docs/testing/bpq-session.md`).
   reads a 10 ms tick clock, so its value is quantized to 0.5 ms per audio
   second. Each `FloorStream` now holds about 2.1 MB of cached bank state.
 
-- **COP-292 idle daemon wakeups.** Audio rings now notify sleeping readers;
+- **COP-292 idle daemon wakeups.** Audio rings notify sleeping readers;
   the output worker, TNC demodulator and capture reader wait for input instead
   of polling every 2-10 ms, and the modem TX feeder waits while its queue is
   empty. The modem event loop wakes on input ring writes instead of a 20 ms
-  timer. The input pump and modem decode still wake separate threads for each
-  capture chunk, so the Pi 4 targets of at most 150 wakeups/s and 1% kernel
-  CPU, and the TNC target of at most 1.15 times demodulator CPU, remain
-  unverified until measured on hardware. No device-based idle or PTT latency
-  measurement was available in the implementation container.
+  timer. The capture reader waits for 20 ms of audio rather than the first
+  write, so a callback that delivers one period in pieces wakes the input pump
+  once. Measured on a shared x86 host with release `coppad`
+  (`cpal-backend,kiss-tnc`), one station on a `tools/pat-loop`-style ALSA
+  file-PCM cable fed paced -26 dBFS noise, 40 s windows of per-thread
+  voluntary switches: the idle modem daemon wakes 414 times/s (451 before the
+  20 ms capture wait), against the ticket's at most 150. TNC mode wakes 210
+  times/s (255 before), and its process CPU is 1.27 times the demodulator
+  thread's (1.28 before), against at most 1.15. COP-292's validation measured
+  1047 and 877 at `bee6794`, before COP-292, on another host. The bars are
+  unmet because the two ALSA callback threads take 100/s of the 150 on this
+  cable, and each 20 ms chunk still wakes the input pump thread, a
+  blocking-pool decode thread, and the event loop and runtime driver threads
+  about twice each (100/s on each). The output worker also
+  wakes every 100 ms while idle, which is how it notices a lost output device
+  without a transmission. Meeting 150/s needs one receive thread that reads
+  the capture source and decodes, waking the event loop only when there is
+  work. The Pi 4 kernel-time bar (at most 1% of one core) is unmeasured; it
+  belongs to COP-283's in-repo efficiency command.
 
 - **Full-CI hosted verdict budget (COP-200).** Local optimized groups pass below 25 minutes, but three same-revision hosted workflow verdicts below 30 minutes remain unverified. Other required jobs, runner queue time and cold caches can affect the complete result. See [full-CI measurements](testing/full-ci.md).
 - **Fast-tier duration (COP-203).** ci.yml's platform and feature jobs take 40-63.5 minutes, mostly `cargo test --workspace --lib`. The required `CI` verdict waits for them, so it cannot arrive under 30 minutes. The fan-in waits up to 75 minutes. Cutting that wall time is not done. See [the fast-tier wait](testing/full-ci.md#fast-tier-wait).

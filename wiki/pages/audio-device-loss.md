@@ -39,8 +39,10 @@ These are the traps in the code behind it.
   on the stream's failure flag and on the ring producer's abandonment, or an
   unplug leaves the input worker blocked forever.
 - COP-292's capture reader waits at most 100 ms on the ring between failure
-  checks. Ring writes and producer drop signal sleeping readers. Keep the
-  bounded timeout while shutdown is an atomic flag rather than a ring event.
+  checks. A ring write wakes a sleeping reader only once the ring holds the
+  count it waits for (20 ms of audio for the capture reader), and producer
+  drop always wakes it. Keep the bounded timeout while shutdown is an atomic
+  flag rather than a ring event.
 - The end-to-end tests run the real workers with `spawn_blocking` under a
   plain `#[tokio::test]`, not `start_paused`: the workers sleep on real
   threads, so a paused clock would not move them.
