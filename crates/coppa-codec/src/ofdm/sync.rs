@@ -139,6 +139,20 @@ type PreambleCache = Vec<(PreambleKey, Arc<[f32]>)>;
 /// recovered.
 pub(crate) fn shared_preamble(profile: &CoppaProfile, version: u8) -> Arc<[f32]> {
     static PREAMBLES: OnceLock<Mutex<PreambleCache>> = OnceLock::new();
+    cached_preamble(
+        PREAMBLES.get_or_init(|| Mutex::new(Vec::new())),
+        profile,
+        version,
+    )
+}
+
+/// [`shared_preamble`]'s lookup against a given cache, so a test can use a
+/// cache no other thread touches.
+fn cached_preamble(
+    cache: &Mutex<PreambleCache>,
+    profile: &CoppaProfile,
+    version: u8,
+) -> Arc<[f32]> {
     let key: PreambleKey = (
         profile.fft_size,
         profile.cp_samples,
@@ -146,7 +160,6 @@ pub(crate) fn shared_preamble(profile: &CoppaProfile, version: u8) -> Arc<[f32]>
         profile.total_active_carriers(),
         version,
     );
-    let cache = PREAMBLES.get_or_init(|| Mutex::new(Vec::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, preamble)) = cache.iter().find(|(k, _)| *k == key) {
         return Arc::clone(preamble);
@@ -489,12 +502,8 @@ mod tests {
         }
     }
 
-    /// AC11: the cached preamble is the generated one, bit for bit, for every
-    /// public `CoppaProfile` constructor and versions 0 to 15, and a repeat
-    /// call with the same arguments hands back the same allocation.
-    #[test]
-    fn shared_preamble_matches_generate_and_is_shared() {
-        let profiles = [
+    fn all_profiles() -> [CoppaProfile; 7] {
+        [
             CoppaProfile::hf_standard(),
             CoppaProfile::hf_robust(),
             CoppaProfile::hf_narrow(),
@@ -502,21 +511,55 @@ mod tests {
             CoppaProfile::hf_standard_short_cp(),
             CoppaProfile::vhf_narrow(),
             CoppaProfile::vhf_wide(),
-        ];
-        for p in &profiles {
+        ]
+    }
+
+    /// AC11: the cached preamble is the generated one, bit for bit, for every
+    /// public `CoppaProfile` constructor and versions 0 to 15, and a repeat
+    /// call with the same arguments hands back the same allocation while the
+    /// entry is resident. The identity check uses a cache of its own: on the
+    /// process-wide cache another test thread could evict the entry between
+    /// the two lookups and hand back an equal preamble in a new allocation.
+    #[test]
+    fn shared_preamble_matches_generate_and_is_shared() {
+        let cache: Mutex<PreambleCache> = Mutex::new(Vec::new());
+        for p in &all_profiles() {
             for v in 0..=15u8 {
-                let first = shared_preamble(p, v);
-                let second = shared_preamble(p, v);
+                let first = cached_preamble(&cache, p, v);
+                let second = cached_preamble(&cache, p, v);
                 assert!(
                     Arc::ptr_eq(&first, &second),
                     "{p:?} v{v}: two calls must share one allocation"
                 );
                 let generated = generate_coppa_preamble(p, v);
-                let cached: Vec<u32> = first.iter().map(|x| x.to_bits()).collect();
                 let fresh: Vec<u32> = generated.iter().map(|x| x.to_bits()).collect();
-                assert_eq!(cached, fresh, "{p:?} v{v}: cached preamble differs");
+                for got in [first, shared_preamble(p, v)] {
+                    let cached: Vec<u32> = got.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(cached, fresh, "{p:?} v{v}: cached preamble differs");
+                }
             }
         }
+    }
+
+    /// The interleaving the identity check above avoids: once
+    /// `PREAMBLE_CACHE_CAP` other keys arrive between two lookups, the
+    /// oldest entry is gone and the second lookup builds a new allocation
+    /// with the same samples.
+    #[test]
+    fn cached_preamble_evicts_oldest_past_cap() {
+        let cache: Mutex<PreambleCache> = Mutex::new(Vec::new());
+        let p = CoppaProfile::hf_standard();
+        let first = cached_preamble(&cache, &p, 0);
+        for v in 1..=PREAMBLE_CACHE_CAP as u8 {
+            cached_preamble(&cache, &p, v);
+        }
+        assert_eq!(cache.lock().unwrap().len(), PREAMBLE_CACHE_CAP);
+        let again = cached_preamble(&cache, &p, 0);
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "evicted entry must be rebuilt"
+        );
+        assert_eq!(first[..], again[..]);
     }
 
     #[test]

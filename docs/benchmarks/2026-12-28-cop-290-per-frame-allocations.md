@@ -5,8 +5,11 @@
 ### Scope
 
 Decoding one level 4 frame made 3,138 heap allocations on aarch64 and encoding
-it made 367. None of those buffers outlived the call. COP-290 makes the
-per-frame transmit and receive paths reuse scratch storage:
+it made 367. Almost none of those buffers outlived the call. The exception was
+the frame's per-symbol carrier and pilot vectors and its data-carrier map,
+which the modem keeps for a turbo retry until the next frame body replaces
+them and then frees. COP-290 makes the per-frame transmit and receive paths
+reuse scratch storage:
 
 - `FftProcessor::forward_into` and `inverse_into` (`coppa-dsp`) transform into
   a caller's buffer with a caller's rustfft scratch (`scratch_len()`).
@@ -80,8 +83,13 @@ either resampler allocates at all in steady state.
 - Per encode: the encoder above the modem in `coppa-protocol`, header FEC and
   the TX conditioning chain (`rc_overlap`, `papr_clip`, `filter_block`).
 - The turbo-retry path, which runs only after a failed first LDPC pass.
-- The first decode after a modem is built fills the receive pools, so a
-  frame's per-symbol vectors are reused from the third decode on.
+- A frame's per-symbol carrier and pilot vectors stay with the modem for a
+  turbo retry until the next frame body replaces them, and only then go back
+  to the receive pools. The pools are empty during the first two decodes
+  after a modem is built, so per-symbol vectors are reused from the third
+  decode on. The measured decode is the second, so its count includes
+  allocating them: the same level 4 decode makes 253 events on the second
+  call and 193 from the third on.
 
 ### Decoded output is unchanged
 

@@ -16,7 +16,6 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
-<<<<<<< HEAD
 - COP-290: a warm level 4 frame makes 25 allocation events to encode and
   253 to decode, down from 361 and 3,204, and the 44.1 kHz resamplers make
   none in steady state. New public methods, all additive:
@@ -27,7 +26,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   vector. All are bit-identical to the allocating methods. A `coppa-bench`
   test fails when either level 4 count reaches its budget (40 and 300). The
   wire format and the C ABI are unchanged.
-=======
 - COP-176: two image packages and one new daemon key. `contrib/digipi/`
   holds a DigiPi launcher, systemd unit, config template and installer; the
   three Linux release archives now carry it, and
@@ -47,7 +45,6 @@ Older releases have no entry here. Their on-air breaks are listed in
   over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and
   `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes
   codec decoders to `fuzz/` without changing the default API.
->>>>>>> eb48839bab6078623a7f762abd65086ffe5ec81c
 - COP-171: each release also carries coppa's C library for phone apps, built
   in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
   `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64

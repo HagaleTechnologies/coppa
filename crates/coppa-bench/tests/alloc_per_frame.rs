@@ -94,13 +94,25 @@ fn level4_frame() -> (u64, u64) {
         48_000.0,
         99,
     );
+    // `receive` also succeeds when a turbo retry rescues a failed first LDPC
+    // pass, so a zero `turbo_attempts()` is what proves each pass was first.
     let (_, warm, _) = tx
         .receive(&rx)
         .expect("warm receive decodes on the first pass");
+    assert_eq!(
+        tx.turbo_attempts(),
+        0,
+        "warm receive needed a turbo retry, not the first LDPC pass"
+    );
     assert_eq!(warm[..len], payload[..]);
     tx.harq_evict(0);
     let (result, decode) = events(|| tx.receive(&rx));
     let (_, got, _) = result.expect("receive decodes on the first pass");
+    assert_eq!(
+        tx.turbo_attempts(),
+        0,
+        "measured receive needed a turbo retry, not the first LDPC pass"
+    );
     assert_eq!(got[..len], payload[..]);
     tx.harq_evict(0);
     (encode, decode)
@@ -250,9 +262,11 @@ fn report_other_frames() {
         let (result, decode) = events(|| tx.receive(&rx));
         tx.harq_evict(0);
         println!(
-            "{name}: encode {encode} and decode {decode} allocation events (warm ok={}, ok={})",
+            "{name}: encode {encode} and decode {decode} allocation events \
+             (warm ok={}, ok={}, turbo retries={})",
             warm.is_ok(),
-            result.is_ok()
+            result.is_ok(),
+            tx.turbo_attempts()
         );
     }
 }
