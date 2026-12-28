@@ -906,10 +906,12 @@ stall scenario does (`docs/testing/bpq-session.md`).
 - A frame that decoded only by HARQ combining with an earlier copy can fail
   on replay when that copy is in an earlier file, because a replay of one
   file has nothing to combine it with.
-- After a receiver rebuild (for example a speed level change), the logged
+- After a receiver rebuild (a CP or band change, a `reconfigure`, or a level
+  change that moves a level-derived engine between HF and VHF), the logged
   `sample` of a later frame can differ from the `frame_start` that `coppa rx`
   reports by a few samples. The planning probe measured 1 and 10 samples.
-  Offsets before the first rebuild match exactly.
+  Offsets before the first rebuild match exactly. Since COP-287 a level change
+  within one profile does not rebuild.
 - Spans received in short-CP mode do not replay, because `coppa rx` has no CP
   option. A `receiver` line in the log marks where the CP mode changed.
 - Floor frames are logged with only `sample_end`, the position where decoding

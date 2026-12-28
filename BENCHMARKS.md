@@ -767,3 +767,69 @@ argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
 host's, so a 3.3% share here corresponds to a share in the same band there.
 The 601-tap RX band-pass's share of the shortened decode (56-63% on the
 research host) is COP-284's, not this change's.
+
+## COP-287 engine construction and level change cost
+
+Ticket: adaptive sessions should change speed level without rebuilding the
+whole modem, so that a rate change costs no CPU or memory spike. Before this
+change `CoppaCore::set_speed_level` rebuilt both transceivers on every call.
+Now a level change that keeps the OFDM profile (every change on a pinned
+`OfdmBand::Hf` or `OfdmBand::Vhf` engine, and a level-derived change on one
+side of level 5) records the level and returns. The NR LDPC code, the floor
+tone table and the bulk-bias calibration are each built once per process and
+shared, so every remaining rebuild and every construction after the first is
+cheaper.
+
+Reproduce with `cargo run --release -p coppa-bench --example
+engine_build_cost`. Host: x86_64 container, 32 cores, shared with other jobs
+(load average 27-34 during the runs), release profile (fat LTO, one codegen
+unit). Output on the implement host:
+
+```text
+COP-287 engine construction and setter cost (mean of 10 calls after one warm-up)
+cold first with_config HF 4                      6.138 ms     441 events     4334 KiB  (median of 5 processes: 5.94, 5.90, 6.14, 7.01, 6.14)
+warm with_config HF 4                            0.711 ms     166 events     1030 KiB
+warm with_config VHF 9                           0.101 ms     111 events      491 KiB
+set_speed_level 4 and 5, HF band                 0.000 ms       0 events        0 KiB
+set_speed_level(current), HF band                0.000 ms       0 events        0 KiB
+set_speed_level 4 and 5, level-derived           0.426 ms     121 events      599 KiB
+set_cp_profile long and short                    0.597 ms     159 events      900 KiB
+set_ofdm_band HF and VHF                         0.365 ms     132 events      636 KiB
+```
+
+Two more runs of the same binary gave a cold median of 5.21 ms (4.64-5.36)
+and 5.95 ms (4.61-6.16), and a warm HF construction of 0.794 ms and 0.544 ms.
+The cold row varies with the host's load.
+
+Baseline at `d8ffa1d` on the same host class, release, mean over 10 calls
+after one warm-up (from the COP-287 plan's probe):
+
+| Call | ms | events | KiB |
+| -- | -- | -- | -- |
+| cold first `with_config(Hf, 4)` | 9.5-10.4 (6 processes, median 9.7) | 761 | 7516 |
+| warm `with_config(Hf, 4)` | 7.9-11.5 | 690 | 7265 |
+| warm `with_config(Vhf, 9)` | 8.1 | 635 | 5111 |
+| `set_speed_level` 4 and 5, Hf band | 8.3-10.1 | 690 | 7265 |
+| `set_speed_level(current)`, Hf band | 9.9 | 690 | 7265 |
+| `set_cp_profile` long and short | 8.3 | 696 | 6892 |
+| `set_speed_level` 4 and 5, level-derived | 7.8 | 659 | 6178 |
+
+In the `cargo test` profile, `tests/reconfigure_cost.rs` guards the same
+numbers by allocation count, which does not depend on the host: 101 in-band
+level changes make 0 events with a median of about 80 ns, and warm HF
+construction makes 166 events (1029 KiB) against 802 events (8207 KiB) at
+`d8ffa1d`.
+
+**Raspberry Pi 4 estimate, not a measurement.** No Pi was available to this
+change. The ticket's numbers give the factor: `eb4f0ae` took 121 ms on a
+Pi 4 and 46.6 ms on the research host, and the research host took 11.3 ms
+against this host's 8.3 ms for the same warm rebuild at `d8ffa1d`, so a Pi 4
+is about 3.5x this host overall. The LDPC inversion scales worse: the
+ticket's Pi 5 profile puts it at 32% of a 74-83 ms rebuild, about 6.2 ms per
+build on a Pi 5 and about 9.6 ms on a Pi 4 (the 121/78 Pi 4/Pi 5 ratio),
+against 1.0 ms here. On that basis `d8ffa1d`'s cold construction is roughly
+35-58 ms on a Pi 4, at or over the ticket's 40 ms bar. The new cold
+construction (about 5-6 ms here, with one LDPC build at the Pi 4 rate and
+the rest at 3.5x) is roughly 15-25 ms on a Pi 4. An in-band level change
+allocates nothing and writes three fields, so it stays far under 1 ms on any
+CPU.

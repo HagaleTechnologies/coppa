@@ -7,6 +7,9 @@
 //! Not part of the bench gate itself (that's `decode CPU/frame`, a steady-
 //! state per-frame cost, measured separately in `coppa-bench`); this is
 //! purely about one-time construction cost.
+//!
+//! COP-287: only the first `NrLdpc::new()` in a process builds the code;
+//! later calls clone a process-wide copy, so the loop below times the clone.
 
 // This program times wall-clock work, so it reads the clock (COP-90 guard).
 #![allow(clippy::disallowed_methods)]

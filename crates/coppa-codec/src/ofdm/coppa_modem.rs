@@ -10,7 +10,7 @@
 //! CFO removal) is provided by [`super::sync_detector::SyncDetector`].
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use num_complex::Complex32;
 
@@ -571,6 +571,56 @@ struct LastFrameWorkspace {
     data_carrier_map: Vec<(usize, usize)>,
 }
 
+/// How many distinct bulk-bias calibrations [`shared_calibration`] keeps. A
+/// process uses one to three profiles at a time, so this is ample; past it
+/// the oldest is dropped (COP-287).
+const CALIBRATION_CACHE_CAP: usize = 8;
+
+/// [`shared_calibration`]'s entries, oldest first, keyed on the full profile
+/// and the version.
+type CalibrationCache = Vec<((CoppaProfile, u8), f32)>;
+
+/// The bulk-bias calibration for `profile` and `version`, measured by
+/// `measure` on first use and shared afterwards (COP-287), so the two
+/// transceivers of an engine and every later rebuild stop repeating it.
+/// `CoppaModem::measure_bulk_bias` reads only the profile, the version and
+/// objects built from them, so the shared value is the value a fresh modem
+/// measures. The measurement runs under the lock; an entry is a plain `f32`
+/// written once, so a poisoned lock leaves nothing half-written and is
+/// recovered.
+fn shared_calibration(profile: &CoppaProfile, version: u8, measure: impl FnOnce() -> f32) -> f32 {
+    static CALIBRATIONS: OnceLock<Mutex<CalibrationCache>> = OnceLock::new();
+    cached_calibration(
+        CALIBRATIONS.get_or_init(|| Mutex::new(Vec::new())),
+        profile,
+        version,
+        measure,
+    )
+}
+
+/// [`shared_calibration`]'s lookup against a given cache, so a test can use
+/// a cache no other thread touches.
+fn cached_calibration(
+    cache: &Mutex<CalibrationCache>,
+    profile: &CoppaProfile,
+    version: u8,
+    measure: impl FnOnce() -> f32,
+) -> f32 {
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, bias)) = cache
+        .iter()
+        .find(|((p, v), _)| *v == version && p == profile)
+    {
+        return *bias;
+    }
+    let bias = measure();
+    if cache.len() >= CALIBRATION_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push(((profile.clone(), version), bias));
+    bias
+}
+
 impl CoppaModem {
     /// Create a new modem for the given profile and protocol version.
     pub fn new(profile: CoppaProfile, version: u8) -> Self {
@@ -615,7 +665,10 @@ impl CoppaModem {
             .map(|i| Complex32::new(pn[i % pn.len()], 0.0))
             .collect();
         modem.probe_symbol = modem.build_ofdm_symbol(&probe_carriers);
-        modem.calibrated_bias = modem.measure_bulk_bias();
+        // COP-287: the bias depends only on the profile and the version, so
+        // it is measured once per process for each and shared.
+        let bias = shared_calibration(&modem.profile, modem.version, || modem.measure_bulk_bias());
+        modem.calibrated_bias = bias;
         modem
     }
 
@@ -687,6 +740,9 @@ impl CoppaModem {
     /// they never needed this fix, and applying it to them anyway was measured
     /// to cause a real regression elsewhere — see `demodulate_frame_impl`'s "0."
     /// step doc for the specifics.
+    ///
+    /// COP-287: `CoppaModem::new` runs this once per profile and version per
+    /// process and shares the result (see `shared_calibration`).
     fn measure_bulk_bias(&self) -> f32 {
         let header = CoppaHeader {
             version: self.version,
@@ -2355,6 +2411,56 @@ fn pool_pilots(per_symbol: &[Vec<(usize, Complex32)>]) -> Vec<(usize, Complex32,
 mod tests {
     use super::super::frame::CoppaFrameType;
     use super::*;
+
+    /// COP-287 (AC9): the shared calibration a modem gets is the value a
+    /// fresh measurement on that modem returns, bit for bit.
+    #[test]
+    fn shared_calibration_matches_a_fresh_measurement() {
+        for p in [
+            CoppaProfile::hf_standard(),
+            CoppaProfile::hf_standard_short_cp(),
+            CoppaProfile::vhf_wide(),
+        ] {
+            let m = CoppaModem::new(p, 1);
+            assert_eq!(
+                m.calibrated_bias.to_bits(),
+                m.measure_bulk_bias().to_bits(),
+                "{:?}",
+                m.profile
+            );
+        }
+    }
+
+    /// COP-287 (AC9): the cache measures each profile and version once, and
+    /// measures an evicted key again once the cap is passed.
+    #[test]
+    fn calibration_cache_measures_each_profile_once() {
+        let cache: Mutex<CalibrationCache> = Mutex::new(Vec::new());
+        let runs = std::cell::Cell::new(0u32);
+        let measure = |value: f32| {
+            runs.set(runs.get() + 1);
+            value
+        };
+        let hf = CoppaProfile::hf_standard();
+        let vhf = CoppaProfile::vhf_wide();
+        let first = cached_calibration(&cache, &hf, 1, || measure(1.5));
+        let second = cached_calibration(&cache, &hf, 1, || measure(2.5));
+        let other = cached_calibration(&cache, &vhf, 1, || measure(3.5));
+        assert_eq!(runs.get(), 2, "one measurement per key");
+        assert_eq!(first.to_bits(), 1.5f32.to_bits());
+        assert_eq!(second.to_bits(), first.to_bits(), "the second lookup hits");
+        assert_eq!(other.to_bits(), 3.5f32.to_bits());
+
+        // Past the cap the oldest key (hf_standard, version 1) is dropped.
+        for v in 2..(CALIBRATION_CACHE_CAP as u8 + 1) {
+            cached_calibration(&cache, &vhf, v, || measure(0.0));
+        }
+        assert_eq!(cache.lock().unwrap().len(), CALIBRATION_CACHE_CAP);
+        let before = runs.get();
+        let again = cached_calibration(&cache, &hf, 1, || measure(4.5));
+        assert_eq!(runs.get(), before + 1, "an evicted key is measured again");
+        assert_eq!(again.to_bits(), 4.5f32.to_bits());
+    }
 
     /// Regression test for a bug where `modulate_mapped`'s TX conditioning chain
     /// (section leveling / RC-overlap / clip / peak-normalize) was nested inside the

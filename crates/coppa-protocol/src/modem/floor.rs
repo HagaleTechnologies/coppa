@@ -30,6 +30,7 @@ use coppa_codec::floor::{
 };
 use coppa_codec::ofdm::coppa_modem::TX_PEAK;
 use crc::{Crc, CRC_16_IBM_SDLC, CRC_32_ISO_HDLC};
+use std::sync::{Arc, OnceLock};
 
 /// The air-protocol version of the floor framing, allocated in order by
 /// SPEC §0.3.3 (value 0 reserved, value 1 the OFDM contract).
@@ -71,10 +72,21 @@ pub enum FloorError {
 
 /// The floor frame codec: modulation from [`FloorFsk`], FEC from
 /// [`NrLdpc`], both built once and reused.
+///
+/// COP-287: the tone table is built once per process and shared by every
+/// `FloorFrame` through an `Arc`, and the FEC clones the process-wide
+/// [`NrLdpc`], so a second `FloorFrame::new` builds neither again.
 #[derive(Debug)]
 pub struct FloorFrame {
-    fsk: FloorFsk,
+    fsk: Arc<FloorFsk>,
     fec: NrLdpc,
+}
+
+/// The process-wide floor tone table (COP-287). `FloorFsk::new` takes no
+/// arguments and the table is immutable, so one copy serves every codec.
+fn shared_fsk() -> Arc<FloorFsk> {
+    static SHARED: OnceLock<Arc<FloorFsk>> = OnceLock::new();
+    Arc::clone(SHARED.get_or_init(|| Arc::new(FloorFsk::new())))
 }
 
 impl Default for FloorFrame {
@@ -88,7 +100,7 @@ impl FloorFrame {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            fsk: FloorFsk::new(),
+            fsk: shared_fsk(),
             fec: NrLdpc::new(),
         }
     }
