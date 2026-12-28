@@ -692,8 +692,10 @@ stall scenario does (`docs/testing/bpq-session.md`).
   shared, load average 13-17), 20 s of -26 dBFS noise in 1024-sample reads
   costs 1.20-1.25 ms of thread CPU per audio second through the AX.25
   demodulator alone and 1.65-1.70 ms through it plus the IL2P receiver, down
-  from 8.45-8.80 and 9.85-10.05 ms at `eb48839` (`afsk_idle_cost.rs`, four
-  alternated runs per tree; medians 6.8 and 6.1 times lower). The release test
+  from 8.45-8.80 and 9.85-10.05 ms at `eb48839`. These ranges cover four runs
+  per tree with `afsk_idle_cost.rs`. Across three alternating runs per tree,
+  the median CPU cost fell from 8.49 to 1.25 ms for AX.25 (6.8x) and from
+  10.00 to 1.65 ms for the pair (6.1x). The release test
   checks 2.6 ms per audio second for both figures: the ticket's bar of 1% of
   one Raspberry Pi 4 core (10 ms) divided by 3.84, the largest Pi 4 to x86
   ratio measured on the old receiver (the ticket comment's full-clock Pi 4

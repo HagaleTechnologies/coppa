@@ -210,11 +210,11 @@ const BANDPASS_HIGH_HZ: f64 = 2386.0;
 const BANDPASS_TAPS: usize = 417;
 // Unity gain at the centre of the band, half-way between the tones.
 const BANDPASS_CENTRE_HZ: f64 = 1700.0;
-// Everything after the band-pass runs at a quarter of the input rate: 12 kHz,
-// 10 samples per symbol. A 1200 baud signal occupies under 3 kHz, and the
-// band-pass rejects everything above 2.4 kHz, so 12 kHz keeps the whole
-// signal. The band-pass sees every input sample but is evaluated only at
-// every fourth one (COP-288: about 6x less receive CPU).
+// Everything after the band-pass runs at 12 kHz, 10 samples per symbol.
+// Both AFSK tones are below the 6 kHz Nyquist limit. The band-pass limits
+// aliasing. Its gain is about -21 dB at 2.5 kHz and -68 dB at 10.8 kHz.
+// Residual energy at 10.8 kHz folds to 1.2 kHz after decimation.
+// The filter sees every input sample and is evaluated every fourth sample.
 const DECIMATION: usize = 4;
 const DECIMATED_SPS: u32 = SAMPLES_PER_SYMBOL / DECIMATION as u32; // 10
 const _: () = assert!(SAMPLES_PER_SYMBOL as usize % DECIMATION == 0);
