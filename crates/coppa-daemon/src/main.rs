@@ -788,6 +788,7 @@ async fn run_daemon(
         // (decision 8, Phase 3 Task 7).
         event_loop.set_ws_status(ws_server.status());
         event_loop.set_ws_chat_log(ws_server.chat_log());
+        event_loop.set_ws_file_board(ws_server.file_board());
 
         tokio::spawn(async move {
             if let Err(e) = ws_server.run_with_listener(ws_listener).await {

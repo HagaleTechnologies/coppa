@@ -19,7 +19,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85.0"
@@ -64,11 +64,13 @@ proptest = "1.5"
 criterion = { version = "0.8", features = ["html_reports"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# COP-280: file-transfer SHA-256 (SPEC §23.9). 0.11 needs Rust 1.88, above the MSRV.
+sha2 = { version = "0.10.9", default-features = false }
 
 # Root package for workspace-level integration tests
 [package]
 name = "coppa"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 description = "Open-source ham radio digital communications system"
 license = "MIT OR Apache-2.0"

@@ -93,6 +93,23 @@ pub enum HostEvent {
     /// COP-121: queue a chat message to the session peer (the WebSocket `chat`
     /// request). The daemon validates it again and answers with `chat` pushes.
     ChatSend { client_id: u32, text: String },
+    /// COP-280: offer a file to the session peer (the WebSocket `file_offer`
+    /// request). `data` is the decoded file, 1 to 65,536 bytes; the daemon
+    /// re-checks it, sanitises `name` and answers with `file_offer` pushes.
+    FileOffer {
+        client_id: u32,
+        name: String,
+        data: Vec<u8>,
+    },
+    /// COP-280: accept an incoming file offer that is still waiting (the
+    /// WebSocket `file_accept` request).
+    FileAccept { client_id: u32, transfer_id: u64 },
+    /// COP-280: decline an incoming file offer that is still waiting (the
+    /// WebSocket `file_decline` request).
+    FileDecline { client_id: u32, transfer_id: u64 },
+    /// COP-280: stop a live transfer in either direction (the WebSocket
+    /// `file_cancel` request).
+    FileCancel { client_id: u32, transfer_id: u64 },
 }
 
 /// Responses sent from the engine back to host clients.

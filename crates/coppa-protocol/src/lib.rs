@@ -89,6 +89,7 @@ pub use error::ProtocolError;
 pub const AIR_PROTOCOL_VERSION: u8 = 1;
 
 pub mod app;
+pub mod app_file;
 pub mod app_stream;
 pub mod arq;
 pub mod broadcast_file;

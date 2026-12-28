@@ -42,6 +42,31 @@ pub enum ProtocolError {
         /// Length of the encoded `AppPdu`, in bytes.
         len: usize,
     },
+    /// COP-280: a `FileTransfer` record payload is too short for its kind.
+    #[error("Malformed file record: kind {kind}, {len} bytes")]
+    FileRecordMalformed {
+        /// The record's kind byte (0 when the payload is empty).
+        kind: u8,
+        /// Length of the payload, in bytes.
+        len: usize,
+    },
+    /// COP-280: a `FileTransfer` record kind this station does not know.
+    #[error("Unknown file record kind: {kind}")]
+    UnknownFileRecord {
+        /// The record's kind byte.
+        kind: u8,
+    },
+    /// COP-280: a file to send has no bytes.
+    #[error("The file is empty")]
+    FileEmpty,
+    /// COP-280: a file to send is over the limit.
+    #[error("The file is {len} bytes; the limit is {max}")]
+    FileTooLarge {
+        /// Length of the file, in bytes.
+        len: usize,
+        /// Largest file accepted (`app_file::FILE_MAX_BYTES`), in bytes.
+        max: usize,
+    },
     /// Unknown MAC frame type.
     #[error("Unknown MAC frame type: {value}")]
     UnknownMacFrameType {
