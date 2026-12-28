@@ -249,3 +249,111 @@ debug_alloc_limit = 1603
 release_alloc_limit = 1379
 linux_x86_64_cpu_ratio_baseline = 2.9034
 linux_x86_64_cpu_ratio_limit = 5.8068
+
+[workload.hf-decode-l4-watterson]
+test_alloc_baseline = 255
+ci_alloc_baseline = 255
+release_alloc_baseline = 199
+debug_alloc_limit = 509
+release_alloc_limit = 397
+linux_x86_64_cpu_ratio_baseline = 1.3068
+linux_x86_64_cpu_ratio_limit = 2.6136
+
+[workload.hf-decode-l4-awgn]
+test_alloc_baseline = 255
+ci_alloc_baseline = 255
+release_alloc_baseline = 199
+debug_alloc_limit = 509
+release_alloc_limit = 397
+linux_x86_64_cpu_ratio_baseline = 1.1214
+linux_x86_64_cpu_ratio_limit = 2.2428
+
+[workload.hf-decode-l6-watterson]
+test_alloc_baseline = 468
+ci_alloc_baseline = 468
+release_alloc_baseline = 412
+debug_alloc_limit = 935
+release_alloc_limit = 823
+linux_x86_64_cpu_ratio_baseline = 5.9955
+linux_x86_64_cpu_ratio_limit = 11.9910
+
+[workload.hf-decode-l6-awgn]
+test_alloc_baseline = 237
+ci_alloc_baseline = 237
+release_alloc_baseline = 181
+debug_alloc_limit = 473
+release_alloc_limit = 361
+linux_x86_64_cpu_ratio_baseline = 1.7077
+linux_x86_64_cpu_ratio_limit = 3.4154
+
+[workload.afsk-il2p-rx]
+test_alloc_baseline = 571
+ci_alloc_baseline = 571
+release_alloc_baseline = 571
+debug_alloc_limit = 1141
+release_alloc_limit = 1141
+linux_x86_64_cpu_ratio_baseline = 3.7770
+linux_x86_64_cpu_ratio_limit = 7.5540
+
+[workload.resample-capture]
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.1210
+linux_x86_64_cpu_ratio_limit = 0.2420
+
+[workload.resample-playback]
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.1220
+linux_x86_64_cpu_ratio_limit = 0.2440
+
+[workload.level-meter]
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.0209
+linux_x86_64_cpu_ratio_limit = 0.0418
+
+[workload.websocket-spectrum]
+test_alloc_baseline = 80
+ci_alloc_baseline = 80
+release_alloc_baseline = 80
+debug_alloc_limit = 159
+release_alloc_limit = 159
+linux_x86_64_cpu_ratio_baseline = 0.0534
+linux_x86_64_cpu_ratio_limit = 0.1068
+
+[workload.link-idle-floor-on]
+test_alloc_baseline = 3000
+ci_alloc_baseline = 3000
+release_alloc_baseline = 3000
+debug_alloc_limit = 5999
+release_alloc_limit = 5999
+linux_x86_64_cpu_ratio_baseline = 1.1186
+linux_x86_64_cpu_ratio_limit = 2.2372
+
+[workload.link-idle-floor-off]
+test_alloc_baseline = 3000
+ci_alloc_baseline = 3000
+release_alloc_baseline = 3000
+debug_alloc_limit = 5999
+release_alloc_limit = 5999
+linux_x86_64_cpu_ratio_baseline = 0.4478
+linux_x86_64_cpu_ratio_limit = 0.8956
+
+[workload.link-session-l4]
+test_alloc_baseline = 50701
+ci_alloc_baseline = 50701
+release_alloc_baseline = 45282
+debug_alloc_limit = 101401
+release_alloc_limit = 90563
+linux_x86_64_cpu_ratio_baseline = 4.7847
+linux_x86_64_cpu_ratio_limit = 9.5694

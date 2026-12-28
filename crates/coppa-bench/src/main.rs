@@ -84,13 +84,63 @@ enum Cmd {
 }
 
 #[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct EfficiencyArgs {
+    #[command(subcommand)]
+    sub: Option<EfficiencyCmd>,
     /// Measure one workload (for example hf-decode-l4); omitted measures all.
     #[arg(long)]
     workload: Option<String>,
     /// Measured repetitions of each per-frame workload, after one warm call.
     #[arg(long, default_value_t = coppa_bench::efficiency::DEFAULT_REPS, value_parser = parse_reps)]
     reps: usize,
+}
+
+#[derive(Debug, Subcommand)]
+enum EfficiencyCmd {
+    /// Measure release daemon and TNC processes on the Linux ALSA cable.
+    Process {
+        /// Release coppad binary, required for the HF cases.
+        #[arg(long)]
+        coppad: Option<std::path::PathBuf>,
+        /// Release coppa binary, required for the TNC case.
+        #[arg(long)]
+        coppa: Option<std::path::PathBuf>,
+        /// One case: coppad-idle, coppad-session or tnc-idle.
+        #[arg(long)]
+        workload: Option<String>,
+    },
+}
+
+fn run_efficiency(args: &EfficiencyArgs) -> anyhow::Result<()> {
+    match &args.sub {
+        None => coppa_bench::efficiency::run_report(
+            args.workload.as_deref(),
+            args.reps,
+            std::io::stdout().lock(),
+        )
+        .map_err(anyhow::Error::msg),
+        Some(EfficiencyCmd::Process {
+            coppad,
+            coppa,
+            workload,
+        }) => {
+            #[cfg(all(target_os = "linux", feature = "cpal-backend"))]
+            {
+                coppa_bench::compare::blackbox::efficiency::run(
+                    workload.as_deref(),
+                    coppad.as_deref(),
+                    coppa.as_deref(),
+                    std::io::stdout().lock(),
+                )
+            }
+            #[cfg(not(all(target_os = "linux", feature = "cpal-backend")))]
+            {
+                let _ = (coppad, coppa, workload);
+                anyhow::bail!("efficiency process requires Linux and a coppa-bench build with --features cpal-backend");
+            }
+        }
+    }
 }
 
 fn parse_reps(s: &str) -> Result<usize, String> {
@@ -405,12 +455,10 @@ fn selected_modes(level: Option<u8>) -> impl Iterator<Item = &'static ModeInfo> 
 fn main() {
     let args = Args::parse();
     if let Some(Cmd::Efficiency(eff)) = &args.cmd {
-        let stdout = std::io::stdout();
-        match coppa_bench::efficiency::run_report(eff.workload.as_deref(), eff.reps, stdout.lock())
-        {
+        match run_efficiency(eff) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("{e:#}");
                 std::process::exit(1);
             }
         }

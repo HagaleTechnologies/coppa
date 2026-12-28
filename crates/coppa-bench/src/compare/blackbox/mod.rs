@@ -2,6 +2,8 @@
 
 #[cfg(all(feature = "cpal-backend", target_os = "linux"))]
 mod cable;
+#[cfg(all(feature = "cpal-backend", target_os = "linux"))]
+pub mod efficiency;
 pub mod guard;
 pub mod integrity;
 pub mod native;

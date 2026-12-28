@@ -3,7 +3,7 @@
 //! Every workload builds its input outside the measured window, drives the
 //! public library entry point the daemon and the FFI use, and checks the
 //! result after the window closes: a decode must return the transmitted
-//! payload on its first LDPC pass, a receiver fed idle noise must deliver
+//! payload with the fixture's expected retry count, a receiver fed idle noise must deliver
 //! nothing, and an AFSK stream must deliver each of its eight known frames.
 //! A wrong count fails the workload with an error naming it.
 //!
@@ -18,14 +18,16 @@
 //!   in [`BLOCK`]-sample blocks at 48 kHz (the daemon's block size).
 //! - Idle audio is seeded Gaussian noise at -26 dBFS RMS.
 
-use coppa_codec::afsk;
+use coppa_audio::resampler::{ResamplingSink, ResamplingSource};
+use coppa_audio::{AudioSink, AudioSource, PlaybackProgress};
 use coppa_codec::ofdm::frame::{CoppaFrameType, CoppaHeader};
 use coppa_codec::ofdm::CoppaProfile;
+use coppa_codec::{afsk, il2p};
 use coppa_ml::BusyGate;
 use coppa_protocol::modem::speed_levels::max_payload_for_level;
 use coppa_protocol::modem::{CoppaTransceiver, FloorStream, StreamingReceiver};
 use coppa_protocol::AIR_PROTOCOL_VERSION;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::alloc::{AllocStats, Scope};
 use super::measure::{thread_cpu_ns, HostContext};
@@ -152,8 +154,7 @@ fn repeated(
     })
 }
 
-/// A single steady-state window after a warm-up (the receivers keep growing
-/// their rings for several seconds, so a fresh window would count that).
+/// A single window for a warmed steady-state path or a complete session.
 fn steady(
     id: &'static str,
     window: impl FnOnce() -> Result<(Outcome, Sample), String>,
@@ -238,14 +239,16 @@ fn frame_fixture(
     codewords: u8,
     awgn: Option<(f32, u64)>,
     seq: u8,
-    salt: usize,
+    payload_offset: usize,
 ) -> Result<FrameFixture, String> {
     let tx = CoppaTransceiver::new(profile, AIR_PROTOCOL_VERSION);
     let len = max_payload_for_level(level)
         .ok_or_else(|| format!("efficiency: {id} has no level {level}"))?
         * usize::from(codewords);
     let header = frame_header(&tx, level, codewords, len, seq);
-    let payload: Vec<u8> = (0..len).map(|i| (i * 37 + 11 + salt) as u8).collect();
+    let payload: Vec<u8> = (0..len)
+        .map(|i| (i * 37 + 11 + payload_offset) as u8)
+        .collect();
     let clean = tx
         .transmit(&header, &payload)
         .map_err(|e| format!("efficiency: {id} transmit failed: {e:?}"))?;
@@ -306,6 +309,53 @@ fn decode(
     reps: usize,
 ) -> Result<Measurement, String> {
     let f = frame_fixture(id, profile, level, codewords, awgn, 0, 0)?;
+    decode_fixture(id, &f, 0, reps)
+}
+
+fn impaired_decode(
+    id: &'static str,
+    level: u8,
+    fading: bool,
+    reps: usize,
+) -> Result<Measurement, String> {
+    use coppa_channel::watterson::{watterson_preset, WattersonPreset};
+
+    let (snr, seed) = if level == 4 { (15.0, 3) } else { (10.0, 50) };
+    let mut fixture = frame_fixture(id, CoppaProfile::hf_standard(), level, 1, None, 0, 0)?;
+    // Include channel/filter tail and a fixed L6 channel lead-in. The
+    // matched AWGN control uses the same window and the same noise draw.
+    let mut input = vec![0.0; if level == 6 { 8640 } else { 0 }];
+    input.extend_from_slice(&fixture.clean);
+    input.resize(input.len() + 1200, 0.0);
+    let sr = RATE as f32;
+    let faded;
+    let signal = if fading {
+        faded = watterson_preset(
+            &input,
+            sr,
+            WattersonPreset::Moderate,
+            seed ^ 0x3333_3333_3333_3333,
+        );
+        &faded
+    } else {
+        &input
+    };
+    fixture.rx = coppa_channel::awgn_ref_seeded(
+        signal,
+        snr,
+        coppa_channel::mean_power(&fixture.clean),
+        sr,
+        seed ^ 0x5555_5555_5555_5555,
+    );
+    decode_fixture(id, &fixture, u64::from(fading && level == 6), reps)
+}
+
+fn decode_fixture(
+    id: &'static str,
+    f: &FrameFixture,
+    expected_retries: u64,
+    reps: usize,
+) -> Result<Measurement, String> {
     repeated(id, reps, || {
         // A fresh receive each window: HARQ state is reset outside the window.
         f.tx.harq_evict(f.header.seq_num);
@@ -317,13 +367,16 @@ fn decode(
                 header.payload_len == f.header.payload_len
                     && header.codewords == f.header.codewords
                     && got.get(..len) == Some(&f.payload[..])
-                    && f.tx.turbo_attempts() == turbo_before
             }
             Err(_) => false,
         };
         if !delivered {
+            return Err(format!("efficiency: {id} decoded 0/1 expected frames"));
+        }
+        let retries = f.tx.turbo_attempts() - turbo_before;
+        if retries != expected_retries {
             return Err(format!(
-                "efficiency: {id} decoded 0/1 frames on the first pass"
+                "efficiency: {id} used {retries} turbo retries, expected {expected_retries}"
             ));
         }
         Ok((
@@ -625,6 +678,333 @@ fn afsk_tx(id: &'static str, reps: usize) -> Result<Measurement, String> {
     })
 }
 
+fn paired_packet_rx(id: &'static str, reps: usize) -> Result<Measurement, String> {
+    let mut sent_ax25 = Vec::new();
+    let mut sent_il2p = Vec::new();
+    let pad = RATE / 5;
+    let mut audio = vec![0.0; pad];
+    for index in 0..8u8 {
+        let mut body: Vec<u8> = b"APRS  ".iter().map(|c| c << 1).collect();
+        body.push(0xe0);
+        body.extend(b"N0CALL".iter().map(|c| c << 1));
+        body.extend([0x61, 3, 0xf0]);
+        body.extend((0..82u8).map(|i| i.wrapping_mul(31).wrapping_add(index * 17)));
+        if index % 2 == 0 {
+            audio.extend(afsk::modulate(&afsk::append_fcs(&body)));
+            sent_ax25.push(body);
+        } else {
+            audio.extend(il2p::modulate(&body).map_err(|e| format!("efficiency: {id}: {e:?}"))?);
+            sent_il2p.push(body);
+        }
+        audio.extend(std::iter::repeat_n(0.0, pad));
+    }
+
+    repeated(id, reps, || {
+        let mut ax25 = afsk::Demodulator::new();
+        let mut il2p = il2p::Demodulator::new();
+        let ((got_ax25, got_il2p), sample) = timed(|| {
+            let mut got_ax25 = Vec::new();
+            let mut got_il2p = Vec::new();
+            for block in audio.chunks(BLOCK) {
+                ax25.process(block);
+                got_ax25.extend(ax25.take_frames().into_iter().map(|mut frame| {
+                    frame.truncate(frame.len().saturating_sub(2));
+                    frame
+                }));
+                il2p.process(block);
+                got_il2p.extend(il2p.take_frames());
+            }
+            (got_ax25, got_il2p)
+        });
+        check_afsk("afsk-il2p-rx (AX.25)", &sent_ax25, &got_ax25)?;
+        check_afsk("afsk-il2p-rx (IL2P)", &sent_il2p, &got_il2p)?;
+        Ok((
+            Outcome {
+                audio_samples: audio.len(),
+                frames: 8,
+                decoded: Some((8, 8)),
+            },
+            sample,
+        ))
+    })
+}
+
+const DEVICE_RATE: usize = 44_100;
+
+struct CaptureAudio {
+    audio: Vec<f32>,
+    consumed: usize,
+}
+
+impl AudioSource for CaptureAudio {
+    fn read(&mut self, buf: &mut [f32]) -> anyhow::Result<usize> {
+        let available = &self.audio[self.consumed..];
+        let n = buf.len().min(available.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.consumed += n;
+        Ok(n)
+    }
+
+    fn sample_rate(&self) -> u32 {
+        DEVICE_RATE as u32
+    }
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PlaybackAudio {
+    samples: usize,
+}
+
+impl AudioSink for PlaybackAudio {
+    fn write(&mut self, samples: &[f32]) -> anyhow::Result<usize> {
+        self.samples += std::hint::black_box(samples).len();
+        Ok(samples.len())
+    }
+
+    fn sample_rate(&self) -> u32 {
+        DEVICE_RATE as u32
+    }
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn audio_only(samples: usize) -> Outcome {
+    Outcome {
+        audio_samples: samples,
+        frames: 0,
+        decoded: None,
+    }
+}
+
+fn capture_blocks(
+    source: &mut ResamplingSource<CaptureAudio>,
+    seconds: usize,
+) -> anyhow::Result<()> {
+    let mut block = [0.0; BLOCK];
+    for _ in 0..seconds * RATE / BLOCK {
+        let mut filled = 0;
+        while filled < block.len() {
+            let n = source.read(&mut block[filled..])?;
+            anyhow::ensure!(n != 0, "capture exhausted its fixture");
+            filled += n;
+        }
+        std::hint::black_box(&block);
+    }
+    Ok(())
+}
+
+fn resample_capture(id: &'static str) -> Result<Measurement, String> {
+    // The extra second lets the source read ahead to a whole conversion block.
+    let source = CaptureAudio {
+        audio: idle_noise(WARM_S + WINDOW_S + 1, NOISE_SEED),
+        consumed: 0,
+    };
+    let mut source =
+        ResamplingSource::new(source, RATE as u32).map_err(|e| format!("efficiency: {id}: {e}"))?;
+    capture_blocks(&mut source, WARM_S).map_err(|e| format!("efficiency: {id}: {e}"))?;
+    let before = source.inner_mut().consumed;
+    steady(id, || {
+        let (result, sample) = timed(|| capture_blocks(&mut source, WINDOW_S));
+        result.map_err(|e| format!("efficiency: {id}: {e}"))?;
+        let consumed = source.inner_mut().consumed - before;
+        // The 560-sample group delay spans the warm-up boundary. Whole
+        // conversion blocks can shift the input count by up to 1,029.
+        if consumed.abs_diff(WINDOW_S * DEVICE_RATE) > 1029 {
+            return Err(format!(
+                "efficiency: {id} consumed {consumed} device samples"
+            ));
+        }
+        Ok((audio_only(WINDOW_S * RATE), sample))
+    })
+}
+
+fn playback_blocks(sink: &mut ResamplingSink<PlaybackAudio>, audio: &[f32]) -> anyhow::Result<()> {
+    for block in audio.chunks(BLOCK) {
+        anyhow::ensure!(sink.write(block)? == block.len(), "short playback write");
+        std::hint::black_box(sink.progress_from_hardware(PlaybackProgress {
+            consumed_samples: sink.inner().samples as u64,
+            remaining: Duration::ZERO,
+        }));
+    }
+    Ok(())
+}
+
+fn resample_playback(id: &'static str) -> Result<Measurement, String> {
+    let audio = idle_noise(WARM_S + WINDOW_S, NOISE_SEED);
+    let (warm, window) = audio.split_at(WARM_S * RATE);
+    let mut sink = ResamplingSink::new(PlaybackAudio::default(), RATE as u32)
+        .map_err(|e| format!("efficiency: {id}: {e}"))?;
+    playback_blocks(&mut sink, warm).map_err(|e| format!("efficiency: {id}: {e}"))?;
+    let before = sink.inner().samples;
+    steady(id, || {
+        let (result, sample) = timed(|| playback_blocks(&mut sink, window));
+        result.map_err(|e| format!("efficiency: {id}: {e}"))?;
+        let output = sink.inner().samples - before;
+        // Steady-state output is subject to whole-block rounding at both
+        // boundaries. The warm-up already covers the 514 device-sample delay.
+        if output.abs_diff(WINDOW_S * DEVICE_RATE) > 1029 {
+            return Err(format!("efficiency: {id} wrote {output} device samples"));
+        }
+        Ok((audio_only(window.len()), sample))
+    })
+}
+
+fn meter_window<T>(
+    id: &'static str,
+    width: usize,
+    mut observe: impl FnMut(&[f32]) -> T,
+    valid: impl Fn(&T) -> bool,
+) -> Result<Measurement, String> {
+    const UPDATE_SAMPLES: usize = RATE / 4;
+    let audio = idle_noise(WARM_S + WINDOW_S, NOISE_SEED);
+    let (warm, window) = audio.split_at(WARM_S * RATE);
+    for chunk in warm.chunks_exact(UPDATE_SAMPLES) {
+        std::hint::black_box(observe(&chunk[UPDATE_SAMPLES - width..]));
+    }
+    steady(id, || {
+        let (updates, sample) = timed(|| {
+            window
+                .chunks_exact(UPDATE_SAMPLES)
+                .map(|chunk| observe(&chunk[UPDATE_SAMPLES - width..]))
+                .filter(&valid)
+                .count()
+        });
+        if updates != 40 {
+            return Err(format!("efficiency: {id} did not produce 40 valid updates"));
+        }
+        Ok((audio_only(window.len()), sample))
+    })
+}
+
+fn level_meter(id: &'static str) -> Result<Measurement, String> {
+    meter_window(
+        id,
+        RATE / 4,
+        coppa_daemon::level_meter::measure,
+        |reading| {
+            reading.samples == RATE / 4
+                && reading.rms_dbfs.is_finite()
+                && reading.peak_dbfs.is_finite()
+                && reading.clip_fraction.is_finite()
+        },
+    )
+}
+
+fn spectrum(id: &'static str) -> Result<Measurement, String> {
+    use coppa_daemon::spectrum::{compute_spectrum_bins, SPECTRUM_FFT_SIZE, SPECTRUM_NUM_BINS};
+    let sensor = coppa_ml::SpectrumSensor::new(SPECTRUM_FFT_SIZE, RATE as f32);
+    meter_window(
+        id,
+        SPECTRUM_FFT_SIZE,
+        |audio| compute_spectrum_bins(&sensor, audio, RATE as f32, 350.0, 2750.0),
+        |bins| bins.len() == SPECTRUM_NUM_BINS && bins.iter().all(|db| db.is_finite()),
+    )
+}
+
+fn new_link(call: &str, floor: bool, level: u8) -> Result<coppa_engine::Link, String> {
+    let mut config = coppa_engine::LinkConfig::new(call);
+    config.robust_floor = floor;
+    config.engine.speed_level = level;
+    coppa_engine::Link::new(config).map_err(|e| format!("efficiency: link {call}: {e}"))
+}
+
+fn link_idle(id: &'static str, floor: bool) -> Result<Measurement, String> {
+    let noise = idle_noise(WARM_S + WINDOW_S, NOISE_SEED);
+    let (warm, window) = noise.split_at(WARM_S * RATE);
+    let mut link = new_link("N0BBB", floor, 1)?;
+    link.set_listening(true);
+    let mut block_index = 0;
+    let epoch = Instant::now();
+    let mut run = |audio: &[f32]| {
+        let mut tx = [0.0; BLOCK];
+        for block in audio.chunks_exact(BLOCK) {
+            let now = epoch + Duration::from_millis(20 * block_index);
+            link.process(now, block, &mut tx);
+            block_index += 1;
+        }
+        link.recv(&mut [0; 1]) == 0 && link.poll_event().is_none()
+    };
+    let warm_idle = run(warm);
+    steady(id, || {
+        let (quiet, sample) = timed(|| run(window));
+        if !quiet || !warm_idle {
+            return Err(format!(
+                "efficiency: {id} received data or a link event on idle noise"
+            ));
+        }
+        Ok((
+            Outcome {
+                decoded: Some((0, 0)),
+                ..audio_only(window.len())
+            },
+            sample,
+        ))
+    })
+}
+
+fn link_session(id: &'static str) -> Result<Measurement, String> {
+    use coppa_engine::LinkEvent;
+
+    let data = crate::compare::link_stack::payload(u64::from(NOISE_SEED as u32), 2000);
+    steady(id, || {
+        let mut caller = new_link("N0AAA", false, 4)?;
+        let mut answerer = new_link("N0BBB", false, 4)?;
+        answerer.set_listening(true);
+        let epoch = Instant::now();
+        let mut delivered = Vec::with_capacity(data.len());
+        let mut buf = [0; 4096];
+        let mut a_in = [0.0; BLOCK];
+        let mut b_in = [0.0; BLOCK];
+        let mut a_out = [0.0; BLOCK];
+        let mut b_out = [0.0; BLOCK];
+        let (result, sample) = timed(|| -> anyhow::Result<usize> {
+            caller.connect("N0BBB", epoch)?;
+            for block in 0..6000 {
+                let now = epoch + Duration::from_millis(block * 20);
+                caller.process(now, &a_in, &mut a_out);
+                answerer.process(now, &b_in, &mut b_out);
+                std::mem::swap(&mut a_in, &mut b_out);
+                std::mem::swap(&mut b_in, &mut a_out);
+                while let Some(event) = caller.poll_event() {
+                    match event {
+                        LinkEvent::Connected { .. } => caller.send(&data)?,
+                        LinkEvent::Disconnected { .. } => anyhow::bail!("caller disconnected"),
+                        _ => {}
+                    }
+                }
+                while let Some(event) = answerer.poll_event() {
+                    anyhow::ensure!(
+                        !matches!(event, LinkEvent::Disconnected { .. }),
+                        "answerer disconnected"
+                    );
+                }
+                let n = answerer.recv(&mut buf);
+                delivered.extend_from_slice(&buf[..n]);
+                if delivered.len() >= data.len() {
+                    return Ok((block as usize + 1) * BLOCK);
+                }
+            }
+            anyhow::bail!("no complete transfer within 120 audio seconds")
+        });
+        let audio_samples = result.map_err(|e| format!("efficiency: {id}: {e}"))?;
+        if delivered != data {
+            return Err(format!("efficiency: {id} received incorrect payload"));
+        }
+        // Link exposes delivered bytes, not frame counts. Totals are per session.
+        Ok((audio_only(audio_samples), sample))
+    })
+}
+
 fn engine_construction(id: &'static str, reps: usize) -> Result<Measurement, String> {
     let mut m = repeated(id, reps, || {
         let (core, sample) = timed(coppa_engine::CoppaCore::new);
@@ -785,6 +1165,30 @@ pub const WORKLOADS: &[Workload] = &[
         None,
         r
     )),
+    workload!("hf-decode-l4-watterson", |r| impaired_decode(
+        "hf-decode-l4-watterson",
+        4,
+        true,
+        r
+    )),
+    workload!("hf-decode-l4-awgn", |r| impaired_decode(
+        "hf-decode-l4-awgn",
+        4,
+        false,
+        r
+    )),
+    workload!("hf-decode-l6-watterson", |r| impaired_decode(
+        "hf-decode-l6-watterson",
+        6,
+        true,
+        r
+    )),
+    workload!("hf-decode-l6-awgn", |r| impaired_decode(
+        "hf-decode-l6-awgn",
+        6,
+        false,
+        r
+    )),
     workload!("hf-stream-idle", |r| stream_idle(
         "hf-stream-idle",
         CoppaProfile::hf_standard()
@@ -816,7 +1220,23 @@ pub const WORKLOADS: &[Workload] = &[
         let sent = afsk_frames(true);
         afsk_busy("afsk-rx-back-to-back", &sent, &afsk_stream(&sent, 0), r)
     }),
+    workload!("afsk-il2p-rx", |r| paired_packet_rx("afsk-il2p-rx", r)),
     workload!("afsk-tx", |r| afsk_tx("afsk-tx", r)),
+    workload!("resample-capture", |r| resample_capture("resample-capture")),
+    workload!("resample-playback", |r| resample_playback(
+        "resample-playback"
+    )),
+    workload!("level-meter", |r| level_meter("level-meter")),
+    workload!("websocket-spectrum", |r| spectrum("websocket-spectrum")),
+    workload!("link-idle-floor-on", |r| link_idle(
+        "link-idle-floor-on",
+        true
+    )),
+    workload!("link-idle-floor-off", |r| link_idle(
+        "link-idle-floor-off",
+        false
+    )),
+    workload!("link-session-l4", |r| link_session("link-session-l4")),
     workload!("engine-construction", |r| engine_construction(
         "engine-construction",
         r
@@ -852,10 +1272,15 @@ mod tests {
         for id in [
             "hf-decode-l4",
             "hf-decode-l6-8cw",
+            "hf-decode-l4-watterson",
+            "hf-decode-l4-awgn",
+            "hf-decode-l6-watterson",
+            "hf-decode-l6-awgn",
             "vhf-decode-l9-8cw",
             "hf-stream-l4",
             "afsk-rx-gaps",
             "afsk-rx-back-to-back",
+            "afsk-il2p-rx",
         ] {
             let m = (find(id).unwrap().run)(1).unwrap_or_else(|e| panic!("{e}"));
             let (got, want) = m.decoded.expect("receive rows report decoded counts");

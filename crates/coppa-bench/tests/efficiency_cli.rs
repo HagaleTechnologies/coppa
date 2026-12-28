@@ -187,6 +187,15 @@ fn efficiency_reports_all_workloads() {
         "hf-decode-l8",
         "hf-encode-l6-8cw",
         "hf-decode-l6-8cw",
+        "vhf-encode-l5",
+        "vhf-encode-l9",
+        "vhf-decode-l5",
+        "vhf-decode-l9",
+        "vhf-decode-l9-8cw",
+        "hf-encode-l4-short-cp",
+        "hf-decode-l4-short-cp",
+        "vhf-stream-idle",
+        "vhf-stream-l9",
         "hf-stream-idle",
         "hf-stream-l4",
         "floor-idle",
@@ -196,9 +205,92 @@ fn efficiency_reports_all_workloads() {
         "afsk-rx-back-to-back",
         "afsk-tx",
         "engine-construction",
+        "hf-decode-l4-watterson",
+        "hf-decode-l4-awgn",
+        "hf-decode-l6-watterson",
+        "hf-decode-l6-awgn",
+        "resample-capture",
+        "resample-playback",
+        "level-meter",
+        "websocket-spectrum",
+        "afsk-il2p-rx",
+        "link-idle-floor-on",
+        "link-idle-floor-off",
+        "link-session-l4",
     ] {
         assert!(ids.iter().any(|i| i == id), "no {id} row in {stdout}");
     }
+    assert_eq!(ids.len(), 38, "the complete in-process matrix");
     let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len(), "one row per workload");
+}
+
+#[cfg(not(all(target_os = "linux", feature = "cpal-backend")))]
+#[test]
+fn efficiency_process_requires_audio_support() {
+    let (code, stdout, stderr) = run(&["efficiency", "process"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("efficiency process requires Linux and a coppa-bench build with --features cpal-backend"),
+        "{stderr}"
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "cpal-backend"))]
+#[test]
+#[ignore = "requires release coppad and coppa with cpal-backend,kiss-tnc and a live ALSA cable"]
+fn efficiency_process_uses_live_audio() {
+    let root = coppa_bench::compare::repo_root();
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), |target| root.join(target));
+    let coppad = target.join("release/coppad");
+    let coppa = target.join("release/coppa");
+    let (code, stdout, stderr) = run(&[
+        "efficiency",
+        "process",
+        "--coppad",
+        coppad.to_str().unwrap(),
+        "--coppa",
+        coppa.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}\n{stdout}");
+    assert!(stdout
+        .lines()
+        .next()
+        .unwrap()
+        .contains("audio=alsa-file-pcm"));
+    let mut measured = std::collections::BTreeSet::new();
+    for row in stdout.lines().skip(1) {
+        let (case, map) = fields(row);
+        if map.contains_key("tid") {
+            assert!(map.contains_key("voluntary_switches"));
+            continue;
+        }
+        assert!(measured.insert((case.clone(), map["station"].clone())));
+        assert!(number(&map, "audio_s") > 0.0, "{row}");
+        assert!(number(&map, "cpu_ms") > 0.0, "{row}");
+        assert!(number(&map, "threads_matched") > 0.0, "{row}");
+        assert_eq!(map["allocs"], "na", "{row}");
+        assert_eq!(
+            map["delivered_bytes"],
+            if case == "coppad-session" {
+                "3000"
+            } else {
+                "0"
+            }
+        );
+    }
+    assert_eq!(
+        measured,
+        [
+            ("coppad-idle", "A"),
+            ("coppad-session", "A"),
+            ("coppad-session", "B"),
+            ("tnc-idle", "A")
+        ]
+        .into_iter()
+        .map(|(case, side)| (case.to_string(), side.to_string()))
+        .collect()
+    );
 }

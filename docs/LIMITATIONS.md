@@ -701,10 +701,11 @@ stall scenario does (`docs/testing/bpq-session.md`).
   without a transmission. Meeting 150/s needs one receive thread that reads
   the capture source and decodes, waking the event loop only when there is
   work. The Pi 4 kernel-time bar (at most 1% of one core) is unmeasured.
-  COP-283's `coppa-bench efficiency` measures the in-process paths only; its
-  planned process-level mode (per-thread CPU, kernel time and voluntary
-  switches of a release `coppad` over the ALSA cable) is not built yet, so
-  this bar still needs that mode or the COP-292 procedure on a board.
+  COP-283's `coppa-bench efficiency process` measures process and per-thread
+  CPU, kernel time and voluntary switches over the ALSA cable. The reproduction
+  commands and x86-64 results are in
+  [the efficiency log](benchmarks/2026-12-28-cop-283-efficiency.md).
+  The Pi 4 kernel-time bar still needs a board run.
 
 - **COP-289 idle busy detector.** `SpectrumSensor` keeps up to 8 FFT plans and
   Hann windows, most recently used first, plus its buffer and scratch, behind a

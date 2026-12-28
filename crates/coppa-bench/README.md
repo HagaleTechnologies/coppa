@@ -72,7 +72,11 @@ every always-on and per-frame path in process: HF encode and clean decode at
 levels 1, 4 and 8, level 6 with eight codewords, VHF levels 5 and 9, short-CP
 level 4, the streaming receiver idle and with one frame, the floor receiver
 idle, the busy detector idle, AFSK 1200 receive (idle, eight frames with
-200 ms gaps, eight back to back) and transmit, and `CoppaCore::new()`.
+200 ms gaps, eight back to back) and transmit, and `CoppaCore::new()`. The
+matrix also covers L4/L6 moderate fading and matched AWGN, paired AFSK and
+IL2P receive, both 44.1/48 kHz resampler directions, the level meter and
+WebSocket spectrum, library Link idle with the floor on and off, and a
+2,000-byte library Link session.
 `--workload <id>` measures one row; `--reps <n>` sets the measured
 repetitions of a per-frame row (default 15). Build in release: the `cargo
 test` profile runs the sync detector's debug-only reference comparator and
@@ -125,10 +129,28 @@ add the new figures to the benchmark log.
 For line-level attribution (the fading decode), build with symbols and
 profile one row:
 `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p coppa-bench`,
-then `perf record -g -- target/release/coppa-bench efficiency --workload hf-decode-l6-8cw`
+then `perf record -g -- target/release/coppa-bench efficiency --workload hf-decode-l6-watterson`
 and `perf report --sort srcline`. Keep baselines on the standard release
 profile. The figures and their provenance are in
 [docs/benchmarks/2026-12-28-cop-283-efficiency.md](../../docs/benchmarks/2026-12-28-cop-283-efficiency.md).
+
+On Linux, build both release children to measure whole processes over a
+private ALSA file-PCM cable.
+
+```sh
+cargo build --release -p coppa-daemon -p coppa-cli --features cpal-backend,kiss-tnc
+cargo run --release -p coppa-bench --features cpal-backend -- efficiency process \
+  --coppad target/release/coppad --coppa target/release/coppa
+```
+
+All three cases run by default. Use `--workload coppad-idle`,
+`--workload coppad-session`, or `--workload tnc-idle` to select one case.
+The mode reports each station's process CPU and kernel time, voluntary
+context switches, sampled clock range, and per-thread deltas. The idle
+cases measure 20 seconds after a 5-second warm-up. The HF session counts
+the cable audio once and verifies exact delivery of 3,000 bytes. The heap
+fields are `na` for child processes. Thread coverage counts reflect the tasks
+observed at the window endpoints and the one-second samples.
 
 Results are logged in [BENCHMARKS.md](https://github.com/HagaleTechnologies/coppa/blob/main/BENCHMARKS.md).
 Read its [Conventions](../../BENCHMARKS.md) section and the
