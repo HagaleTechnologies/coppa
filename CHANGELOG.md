@@ -14,9 +14,80 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+## Unreleased: 0.21.0
+
+- COP-310: gated CI now runs fixed-seed fuzz smoke across production
+  over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and
+  `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes
+  codec decoders to `fuzz/` without changing the default API.
+- COP-171: each release also carries coppa's C library for phone apps, built
+  in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
+  `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
+  simulator, iOS 15.0 or later, module `CoppaFFI`), and
+  `coppa-ffi-<version>-android.aar` holds the shared library for arm64-v8a and
+  x86_64 (API 24 or later, 16 KB page aligned). The new release jobs "Build
+  the iOS XCFramework" and "Build the Android AAR" check every library with
+  `tools/ffi/mobile.py` (architecture, platform, minimum OS, SONAME, linked
+  libraries and exports against `coppa.h`), and `publish` now expects ten
+  archives. The C ABI stays 1.3 and the wire format is unchanged. The Kotlin
+  sample (`bindings/kotlin-sample/lib`) binds the library with JNA, runs the
+  encode/decode and link exercise, keeps coppa off the audio thread with
+  `ModemPump`, and measures a paced 2 KB transfer with 20 ms callbacks on a
+  desktop JVM; ci.yml runs its tests on every pull request. Its Android app
+  and the Swift sample are not in this release yet, and no phone has run the
+  libraries (COP-340).
+- COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
+  `coppa.Link`) can hold a call while another station is on the air. The
+  link feeds the receive audio it already gets to the same busy detector
+  coppad uses, so an app can read the channel state and opt into a bounded
+  wait before its CONNECT request keys. The wait is off by default; an app
+  that sets nothing keys as before. A positive bound holds the opening
+  CONNECT_REQ and its retries while the channel reads busy, and, after a
+  busy-to-clear reading, until it has read clear for the turnaround plus
+  500 ms (1 s at the default turnaround). A channel that never read busy adds
+  no delay. The bound counts from the dial time. If it runs out while the
+  first request is still held, the call ends with one `Disconnected` event
+  with reason `ChannelBusy` and nothing is keyed; if a retry is held when it
+  runs out, the reason is `HandshakeFailed`. Replies (CONNECT_ACK, CFM and
+  ACKs) never wait. The handshake timeout of a held first request starts when
+  it keys. The detector needs about 250 ms of disagreeing audio to change
+  state and keeps its last reading while the link transmits; its limits are
+  in `docs/OPERATING.md` ("Busy lines on the command port"). See ADR-011.
+- **Rust API, source-breaking for struct literals:** new `LinkConfig::busy_wait:
+  Duration` field (`LinkConfig::new` sets `Duration::ZERO`, off); code that
+  builds `LinkConfig` with a struct literal adds `busy_wait: Duration::ZERO`
+  to keep its current behaviour. New `Link::channel_busy()`,
+  `Link::set_busy_wait(Duration)` (applies to the next successful `connect`)
+  and `DisconnectReason::ChannelBusy` (the enum is non-exhaustive).
+- **C:** `coppa_link_set_busy_wait(link, bound_ms)` (a `uint32_t` in ms;
+  0 = off) and `coppa_link_channel_busy(link)` (1 busy, 0 clear, or a
+  negative error), plus `COPPA_LINK_REASON_CHANNEL_BUSY` (6).
+  `coppa_link_config_t` keeps its layout; ABI 1 freezes it, so the wait is a
+  setter.
+- **Python:** `coppa.Link(..., *, busy_wait_ms=0)` takes an int from 0 to
+  4294967295 (`ValueError` outside it, `TypeError` for a non-int), the
+  read-only `Link.channel_busy` bool, and `DisconnectReason.CHANNEL_BUSY`.
+  The binding now needs ABI 1.3 and refuses an ABI 1.2 library.
+- **Crate version:** 0.21.0. Minor bump over 0.20.0 for the `LinkConfig`
+  field above.
+- **Air-protocol version:** unchanged.
+- **Host-API version:** 1, unchanged.
+- **C ABI version:** 1.2 to 1.3 (COP-309), compatible additions only: the two
+  functions and reason 6. No existing function, struct layout or constant
+  changed, so binaries built against 1.2 keep working, and a link reports
+  reason 6 only after the app sets a positive wait.
+
 ## Unreleased: 0.20.0
 
-- COP-310: gated CI now runs fixed-seed fuzz smoke across production over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes codec decoders to `fuzz/` without changing the default API.
+- COP-136: `coppa-bench compare hardware` drives two running coppad stations
+  wired through an external channel simulator and appends each trial to
+  `results/compare/hardware.csv`, with the same seeds, payloads and scoring as
+  the library and black-box rows. The comparison page gains a "Hardware
+  simulator" region, which reads "Not recorded yet." because no simulator
+  run has been made. `docs/testing/hardware-matrix.md` is the run book for the
+  IONOS matrix, the VHF-FM two-rig test and the HF NVIS test with Pat. No
+  public API outside `coppa-bench` changes (`coppa-bench` is not
+  semver-checked).
 
 - COP-329: coppad now refuses the WebSocket example token once printed in
   `docs/OPERATING.md` with `[host] websocket_token is an example value published

@@ -15,7 +15,9 @@ from pathlib import Path
 # ABI this binding was written against: major must match, minor must be >= this.
 # 1.1 (COP-178) adds coppa_air_protocol_version and coppa_host_api_version.
 # 1.2 (COP-308) adds coppa_link_stats.
-REQUIRED_ABI = (1, 2)
+# 1.3 (COP-309) adds coppa_link_set_busy_wait, coppa_link_channel_busy and
+# disconnect reason 6 (channel busy).
+REQUIRED_ABI = (1, 3)
 
 # Error codes (coppa.h COPPA_ERR_*).
 OK = 0
@@ -30,7 +32,7 @@ NONE_PENDING = 1
 
 # ABI version (coppa.h COPPA_ABI_VERSION_*).
 ABI_VERSION_MAJOR = 1
-ABI_VERSION_MINOR = 2
+ABI_VERSION_MINOR = 3
 
 # Link states, events and disconnect reasons (coppa.h COPPA_LINK_*).
 LINK_STATE_IDLE = 0
@@ -45,6 +47,10 @@ LINK_REASON_REMOTE = 2
 LINK_REASON_TIMEOUT = 3
 LINK_REASON_RETRIES_EXHAUSTED = 4
 LINK_REASON_HANDSHAKE_FAILED = 5
+LINK_REASON_CHANNEL_BUSY = 6
+
+# The largest busy wait the C setter takes (a uint32_t of milliseconds).
+BUSY_WAIT_MS_MAX = 0xFFFFFFFF
 
 
 class CoppaError(Exception):
@@ -140,6 +146,8 @@ _DECLS = {
     "coppa_link_state": (_i32, [_vp]),
     "coppa_link_pending": (_i32, [_vp, _size_p]),
     "coppa_link_stats": (_i32, [_vp, ctypes.POINTER(LinkStatsStruct)]),
+    "coppa_link_set_busy_wait": (_i32, [_vp, ctypes.c_uint32]),
+    "coppa_link_channel_busy": (_i32, [_vp]),
 }
 
 

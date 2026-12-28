@@ -11,8 +11,8 @@ sources:
   - docs/OPERATING.md
   - docs/SPEC.md
 verified:
-  commit: 3be2706
-  date: 2026-12-26
+  commit: 49f8a42
+  date: 2026-12-27
 links:
   - overview
   - coppa-engine
@@ -127,6 +127,10 @@ a real bug — breaking them will reintroduce that bug.
   identification); station-ID and beacon do gate on callsign.
 - Hardware audio still needs `cpal-backend` (see [[cpal-feature-gate]]), and
   the daemon's spectrum module needs `websocket`.
+- **Hardware and on-air tests have a run book (COP-136).**
+  `docs/testing/hardware-matrix.md` covers the IONOS matrix through a
+  hardware channel simulator, a VHF-FM two-rig test and an HF NVIS test with
+  Pat. No stage has run yet; read its status line before citing a result.
 
 ## CI gotcha for contributors
 

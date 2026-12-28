@@ -51,6 +51,10 @@
  * (coppa_abi_version() & 0xFFFF) >= 1.
  * coppa_link_stats needs ABI 1.2: check that (coppa_abi_version() & 0xFFFF)
  * >= 2 before resolving it dynamically (COP-308).
+ * coppa_link_set_busy_wait and coppa_link_channel_busy need ABI 1.3: check
+ * that (coppa_abi_version() & 0xFFFF) >= 3 before resolving them dynamically.
+ * A link reports COPPA_LINK_REASON_CHANNEL_BUSY (6) only after a positive
+ * wait was set with coppa_link_set_busy_wait (COP-309).
  *
  * Thread safety
  *
@@ -136,8 +140,10 @@
  * ABI minor version: changes when something is added (COP-139). 1 adds
  * `coppa_air_protocol_version` and `coppa_host_api_version` (COP-178).
  * 2 adds `coppa_link_stats` and `coppa_link_stats_t` (COP-308).
+ * 3 adds `coppa_link_set_busy_wait`, `coppa_link_channel_busy` and
+ * [`COPPA_LINK_REASON_CHANNEL_BUSY`] (COP-309).
  */
-#define COPPA_ABI_VERSION_MINOR 2
+#define COPPA_ABI_VERSION_MINOR 3
 
 /**
  * Link state: idle (`coppa_link_state`).
@@ -199,6 +205,14 @@
  * Disconnect reason: the CONNECT handshake got no answer.
  */
 #define COPPA_LINK_REASON_HANDSHAKE_FAILED 5
+
+/**
+ * Disconnect reason: the channel stayed busy until the bound set with
+ * [`coppa_link_set_busy_wait`] ran out, so the first CONNECT request never
+ * keyed. Needs ABI 1.3 (COP-309); a link reports it only after a positive
+ * wait was set.
+ */
+#define COPPA_LINK_REASON_CHANNEL_BUSY 6
 
 /**
  * Opaque handle to a Coppa engine instance (`coppa_engine_t` in the
@@ -957,6 +971,49 @@ COPPA_API int32_t coppa_link_state(const struct coppa_link_t *link);
  * `out_bytes` must be writable.
  */
 COPPA_API int32_t coppa_link_pending(const struct coppa_link_t *link, uintptr_t *out_bytes);
+
+/**
+ * Set how long the next call waits for a clear channel, in ms. Needs ABI
+ * 1.3 (COP-309).
+ *
+ * `0` (the default) turns the wait off: a CONNECT request keys at the first
+ * `coppa_link_process` call the receive-to-transmit turnaround allows, busy
+ * or not. A positive bound holds the opening CONNECT request and its retries
+ * while [`coppa_link_channel_busy`] reports busy, and after a busy-to-clear
+ * reading until the channel has stayed clear for the turnaround plus 500 ms.
+ * The bound counts from the `now_ms` passed to `coppa_link_connect`. If it
+ * runs out while the first request is still held, the call ends with one
+ * `COPPA_LINK_EVENT_DISCONNECTED` event with reason
+ * [`COPPA_LINK_REASON_CHANNEL_BUSY`] and keys nothing; if it runs out while
+ * a retry is held, the reason is `COPPA_LINK_REASON_HANDSHAKE_FAILED`.
+ * Replies (CONNECT_ACK, its confirmation and data ACKs) never wait.
+ *
+ * The value applies to the next successful `coppa_link_connect`; a call
+ * already in progress keeps its bound. Returns `COPPA_OK`, or
+ * `COPPA_ERR_NULL_ARG` for a null `link`.
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`].
+ */
+COPPA_API int32_t coppa_link_set_busy_wait(struct coppa_link_t *link, uint32_t bound_ms);
+
+/**
+ * The link's channel detector reading: 1 when it hears another station's
+ * signal, 0 when the channel is clear, or a negative error code. Needs ABI
+ * 1.3 (COP-309).
+ *
+ * The reading starts at 0, needs about 250 ms of disagreeing audio to
+ * change, and keeps its last value while the link transmits or gets no
+ * receive samples. It works whether or not a wait is set. It can read 0
+ * while a call still holds for the clear time after a busy reading (see
+ * [`coppa_link_set_busy_wait`]).
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`].
+ */
+COPPA_API int32_t coppa_link_channel_busy(const struct coppa_link_t *link);
 
 /**
  * Fill `*out` with the link's signal report: the last decoded OFDM frame's

@@ -159,7 +159,9 @@ pub const COPPA_ABI_VERSION_MAJOR: u32 = 1;
 /// ABI minor version: changes when something is added (COP-139). 1 adds
 /// `coppa_air_protocol_version` and `coppa_host_api_version` (COP-178).
 /// 2 adds `coppa_link_stats` and `coppa_link_stats_t` (COP-308).
-pub const COPPA_ABI_VERSION_MINOR: u32 = 2;
+/// 3 adds `coppa_link_set_busy_wait`, `coppa_link_channel_busy` and
+/// [`COPPA_LINK_REASON_CHANNEL_BUSY`] (COP-309).
+pub const COPPA_ABI_VERSION_MINOR: u32 = 3;
 
 const POISONED_REASON: &str =
     "handle is unusable: an earlier internal panic poisoned its lock; destroy it and create a new one";
@@ -1288,6 +1290,11 @@ pub const COPPA_LINK_REASON_TIMEOUT: i32 = 3;
 pub const COPPA_LINK_REASON_RETRIES_EXHAUSTED: i32 = 4;
 /// Disconnect reason: the CONNECT handshake got no answer.
 pub const COPPA_LINK_REASON_HANDSHAKE_FAILED: i32 = 5;
+/// Disconnect reason: the channel stayed busy until the bound set with
+/// [`coppa_link_set_busy_wait`] ran out, so the first CONNECT request never
+/// keyed. Needs ABI 1.3 (COP-309); a link reports it only after a positive
+/// wait was set.
+pub const COPPA_LINK_REASON_CHANNEL_BUSY: i32 = 6;
 
 /// Opaque link handle (`coppa_link_t` in the generated header).
 ///
@@ -1741,6 +1748,7 @@ pub unsafe extern "C" fn coppa_link_next_event(
                         DisconnectReason::Timeout => COPPA_LINK_REASON_TIMEOUT,
                         DisconnectReason::RetriesExhausted => COPPA_LINK_REASON_RETRIES_EXHAUSTED,
                         DisconnectReason::HandshakeFailed => COPPA_LINK_REASON_HANDSHAKE_FAILED,
+                        DisconnectReason::ChannelBusy => COPPA_LINK_REASON_CHANNEL_BUSY,
                         _ => COPPA_LINK_REASON_NONE,
                     };
                     break Some(remote);
@@ -1799,6 +1807,57 @@ pub unsafe extern "C" fn coppa_link_pending(link: *const CoppaLink, out_bytes: *
         }
         *out_bytes = l.link.pending_tx_bytes();
         Ok(COPPA_OK)
+    })
+}
+
+/// Set how long the next call waits for a clear channel, in ms. Needs ABI
+/// 1.3 (COP-309).
+///
+/// `0` (the default) turns the wait off: a CONNECT request keys at the first
+/// `coppa_link_process` call the receive-to-transmit turnaround allows, busy
+/// or not. A positive bound holds the opening CONNECT request and its retries
+/// while [`coppa_link_channel_busy`] reports busy, and after a busy-to-clear
+/// reading until the channel has stayed clear for the turnaround plus 500 ms.
+/// The bound counts from the `now_ms` passed to `coppa_link_connect`. If it
+/// runs out while the first request is still held, the call ends with one
+/// `COPPA_LINK_EVENT_DISCONNECTED` event with reason
+/// [`COPPA_LINK_REASON_CHANNEL_BUSY`] and keys nothing; if it runs out while
+/// a retry is held, the reason is `COPPA_LINK_REASON_HANDSHAKE_FAILED`.
+/// Replies (CONNECT_ACK, its confirmation and data ACKs) never wait.
+///
+/// The value applies to the next successful `coppa_link_connect`; a call
+/// already in progress keeps its bound. Returns `COPPA_OK`, or
+/// `COPPA_ERR_NULL_ARG` for a null `link`.
+///
+/// # Safety
+///
+/// `link` must be null or a live pointer from [`coppa_link_new`].
+#[no_mangle]
+pub unsafe extern "C" fn coppa_link_set_busy_wait(link: *mut CoppaLink, bound_ms: u32) -> i32 {
+    with_link(link, "coppa_link_set_busy_wait", |l| {
+        l.link
+            .set_busy_wait(Duration::from_millis(u64::from(bound_ms)));
+        Ok(COPPA_OK)
+    })
+}
+
+/// The link's channel detector reading: 1 when it hears another station's
+/// signal, 0 when the channel is clear, or a negative error code. Needs ABI
+/// 1.3 (COP-309).
+///
+/// The reading starts at 0, needs about 250 ms of disagreeing audio to
+/// change, and keeps its last value while the link transmits or gets no
+/// receive samples. It works whether or not a wait is set. It can read 0
+/// while a call still holds for the clear time after a busy reading (see
+/// [`coppa_link_set_busy_wait`]).
+///
+/// # Safety
+///
+/// `link` must be null or a live pointer from [`coppa_link_new`].
+#[no_mangle]
+pub unsafe extern "C" fn coppa_link_channel_busy(link: *const CoppaLink) -> i32 {
+    with_link(link, "coppa_link_channel_busy", |l| {
+        Ok(i32::from(l.link.channel_busy()))
     })
 }
 
@@ -3545,8 +3604,8 @@ mod tests {
             (COPPA_ABI_VERSION_MAJOR << 16) | COPPA_ABI_VERSION_MINOR
         );
         assert_eq!(COPPA_ABI_VERSION_MAJOR, 1);
-        assert_eq!(COPPA_ABI_VERSION_MINOR, 2);
-        assert_eq!(coppa_abi_version(), 0x0001_0002);
+        assert_eq!(COPPA_ABI_VERSION_MINOR, 3);
+        assert_eq!(coppa_abi_version(), 0x0001_0003);
     }
 
     /// COP-178: the air-protocol and host-API versions are their own
@@ -3572,7 +3631,7 @@ mod tests {
             "uint32_t coppa_host_api_version(void);",
             "uint32_t coppa_abi_version(void);",
             "const char *coppa_version(void);",
-            "#define COPPA_ABI_VERSION_MINOR 2",
+            "#define COPPA_ABI_VERSION_MINOR 3",
         ] {
             assert!(h.contains(needle), "coppa.h is missing {needle:?}");
         }
@@ -3583,7 +3642,7 @@ mod tests {
         let h = header();
         for needle in [
             "#define COPPA_ABI_VERSION_MAJOR 1",
-            "#define COPPA_ABI_VERSION_MINOR 2",
+            "#define COPPA_ABI_VERSION_MINOR 3",
             "coppa_abi_version(void)",
             " * Thread safety",
             "must not",
@@ -4286,6 +4345,82 @@ mod tests {
         assert!(a.is_null() && b.is_null());
     }
 
+    // --- COP-309: busy-channel wait ---
+
+    #[test]
+    fn test_link_busy_wait_exports_reject_null_link() {
+        // SAFETY: `coppa_link_set_busy_wait` documents a null `link` as allowed and returns an
+        // error.
+        let rc = unsafe { coppa_link_set_busy_wait(std::ptr::null_mut(), 200) };
+        assert_eq!(rc, COPPA_ERR_NULL_ARG);
+        assert_eq!(
+            last_error().as_deref(),
+            Some("coppa_link_set_busy_wait: link is null")
+        );
+        // SAFETY: `coppa_link_channel_busy` documents a null `link` as allowed and returns an
+        // error.
+        let rc = unsafe { coppa_link_channel_busy(std::ptr::null()) };
+        assert_eq!(rc, COPPA_ERR_NULL_ARG);
+        assert_eq!(
+            last_error().as_deref(),
+            Some("coppa_link_channel_busy: link is null")
+        );
+    }
+
+    #[test]
+    fn test_link_busy_wait_setter_and_initial_clear() {
+        let cfg = link_cfg(c"N0AAA".as_ptr());
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
+        let mut l = unsafe { coppa_link_new(&cfg) };
+        assert!(!l.is_null());
+        // SAFETY: `l` is a live link from `coppa_link_new`.
+        unsafe {
+            assert_eq!(coppa_link_channel_busy(l), 0, "a new link reads clear");
+            assert_eq!(coppa_link_set_busy_wait(l, 60_000), COPPA_OK);
+            assert!(last_error().is_none());
+            assert_eq!(coppa_link_set_busy_wait(l, u32::MAX), COPPA_OK);
+            assert_eq!(coppa_link_set_busy_wait(l, 0), COPPA_OK);
+            assert_eq!(coppa_link_channel_busy(l), 0);
+            assert!(last_error().is_none());
+        }
+        // SAFETY: `l` is destroyed once through its own slot, and nothing uses it afterwards.
+        unsafe { coppa_link_destroy(&mut l) };
+        assert!(l.is_null());
+    }
+
+    #[test]
+    fn test_link_channel_busy_matches_link() {
+        let cfg = link_cfg(c"N0AAA".as_ptr());
+        // SAFETY: `&cfg` points to a live, fully initialized `CoppaLinkConfig` with `struct_size`
+        // set. `callsign` is a NUL-terminated C string literal and `profile` is null.
+        let mut l = unsafe { coppa_link_new(&cfg) };
+        assert!(!l.is_null());
+        // Read the link's own reading through `with_link`, the null-checked accessor every
+        // `coppa_link_*` export uses, rather than dereferencing the handle here.
+        let mut want = None;
+        // SAFETY: `l` is a live link from `coppa_link_new`, and no other call on it is in
+        // progress.
+        let rc = unsafe {
+            with_link(l, "test", |inner| {
+                want = Some(inner.link.channel_busy());
+                Ok(COPPA_OK)
+            })
+        };
+        assert_eq!(rc, COPPA_OK);
+        let want = want.expect("with_link ran the closure");
+        // SAFETY: `l` is a live link from `coppa_link_new`.
+        assert_eq!(unsafe { coppa_link_channel_busy(l) }, i32::from(want));
+        // SAFETY: `l` is destroyed once through its own slot, and nothing uses it afterwards.
+        unsafe { coppa_link_destroy(&mut l) };
+    }
+
+    #[test]
+    fn test_link_reason_channel_busy_value() {
+        assert_eq!(COPPA_LINK_REASON_CHANNEL_BUSY, 6);
+        assert_eq!(COPPA_LINK_REASON_HANDSHAKE_FAILED, 5);
+    }
+
     #[test]
     fn test_checked_in_header_contains_link_api() {
         let h = header();
@@ -4306,9 +4441,13 @@ mod tests {
             "coppa_link_event_t",
             "coppa_link_stats_t",
             "coppa_link_stats needs ABI 1.2",
+            "coppa_link_set_busy_wait(",
+            "coppa_link_channel_busy(",
+            "coppa_link_set_busy_wait and coppa_link_channel_busy need ABI 1.3",
             "struct_size",
             "char remote[16]",
             "#define COPPA_LINK_REASON_HANDSHAKE_FAILED 5",
+            "#define COPPA_LINK_REASON_CHANNEL_BUSY 6",
         ] {
             assert!(h.contains(needle), "coppa.h is missing `{needle}`");
         }

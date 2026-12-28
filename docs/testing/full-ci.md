@@ -138,7 +138,7 @@ check-run from the `github-actions` app of a different run is not re-tested:
 the queue fast-forwards main onto the exact commit its `merge_group` run
 tested, so the push SHA is the queue SHA. A push-only lookup job
 (`probe-prior-ci`) reads the commit's check-runs and outputs
-`already_proven=true` only for that case; the ten gated job definitions
+`already_proven=true` only for that case; the eleven gated job definitions
 skip on that output, and the `ci` fan-in accepts exactly the
 skipped-or-success set, skips the fast-tier wait (the merge-group run's
 `CI` success already cross-checked it on the same SHA) and reports the

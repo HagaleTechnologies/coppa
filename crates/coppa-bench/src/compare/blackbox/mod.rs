@@ -45,7 +45,8 @@ pub struct BlackboxArgs {
     pub out_dir: Option<PathBuf>,
 }
 
-fn parse_seed(s: &str) -> Result<u64, String> {
+/// The `--seed-base` parser, shared with `compare hardware` (COP-136).
+pub(crate) fn parse_seed(s: &str) -> Result<u64, String> {
     if let Some(hex) = s.strip_prefix("0x") {
         u64::from_str_radix(hex, 16).map_err(|e| e.to_string())
     } else {

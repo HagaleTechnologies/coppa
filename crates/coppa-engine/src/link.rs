@@ -61,7 +61,22 @@
 //! the session was established, each end keys its own keepalives, and an
 //! idle link ends 180 s after it last heard its peer. See
 //! `docs/LIMITATIONS.md` for what it still lacks (fade hold, multi-codeword
-//! frames, busy-channel detection).
+//! frames).
+//!
+//! # Busy channel
+//!
+//! The link feeds every captured block to a spectral-occupancy detector
+//! ([`coppa_ml::BusyGate`], the one coppad uses) and reports its reading
+//! through [`Link::channel_busy`], whatever the wait setting. With a positive
+//! [`LinkConfig::busy_wait`] (or [`Link::set_busy_wait`]), the opening
+//! CONNECT_REQ and its retries wait for a clear channel: after a busy reading
+//! turns clear, the request keys only once the channel has stayed clear for
+//! the turnaround plus 500 ms. A clear channel with no busy reading adds no
+//! delay. The bound counts from the dial time; if it ends while the first
+//! request is still held, the call ends with [`DisconnectReason::ChannelBusy`]
+//! and nothing keyed. Replies inside an exchange (CONNECT_ACK, CONNECT_CFM,
+//! ACKs) and established-session traffic never wait. The wait is off by
+//! default; the caller still owns push-to-talk.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -77,6 +92,8 @@ use coppa_protocol::session::{self, LinkCapabilities, Session};
 use coppa_protocol::transport::{TransportPdu, TransportType, TRANSPORT_HEADER_SIZE};
 use coppa_protocol::ProtocolError;
 
+use coppa_ml::BusyGate;
+
 use crate::config::EngineConfig;
 use crate::engine::CoppaCore;
 use crate::error::EngineError;
@@ -90,6 +107,10 @@ const SESSION_ARQ_WINDOW: u8 = 1;
 /// Default half-duplex turnaround: the wait after the last decoded frame
 /// before this station keys up.
 const DEFAULT_TURNAROUND: Duration = Duration::from_millis(500);
+
+/// Added to the turnaround to give the clear time a held call waits for after
+/// the channel's last busy reading (COP-309): 1 s at the default turnaround.
+const BUSY_CLEAR_MARGIN: Duration = Duration::from_millis(500);
 
 /// How long after establishment a CONNECT_REQ from the session's own peer
 /// counts as that station restarting, not a late copy of the request that
@@ -145,6 +166,14 @@ pub struct LinkConfig {
     /// session's keepalive interval at a third of its value.
     /// Default [`session::DEFAULT_SESSION_TIMEOUT_SECS`] (120 s).
     pub session_timeout: Duration,
+    /// How long an outbound call may wait for a clear channel (COP-309).
+    /// [`Duration::ZERO`] (the default) keys the CONNECT_REQ as soon as the
+    /// turnaround allows. A positive bound holds the opening CONNECT_REQ and
+    /// its retries while [`Link::channel_busy`] reads busy, and until the
+    /// channel has then stayed clear for `turnaround` + 500 ms. It counts from
+    /// the [`Link::connect`] call; if it ends while the first request is still
+    /// held, the call ends with [`DisconnectReason::ChannelBusy`].
+    pub busy_wait: Duration,
 }
 
 impl LinkConfig {
@@ -161,6 +190,7 @@ impl LinkConfig {
             connect_retries: session::MAX_CONNECT_RETRIES,
             keepalive_interval: Duration::from_secs(session::DEFAULT_KEEPALIVE_SECS),
             session_timeout: Duration::from_secs(session::DEFAULT_SESSION_TIMEOUT_SECS),
+            busy_wait: Duration::ZERO,
         }
     }
 }
@@ -209,6 +239,9 @@ pub enum DisconnectReason {
     /// The handshake did not complete (no answer to any CONNECT_REQ, or an
     /// invalid CONNECT_CFM).
     HandshakeFailed,
+    /// The channel stayed busy until [`LinkConfig::busy_wait`] ran out, so the
+    /// first CONNECT_REQ was never keyed (COP-309).
+    ChannelBusy,
 }
 
 /// Something the caller should know about, from [`Link::poll_event`].
@@ -415,6 +448,14 @@ pub struct Link {
     frames_rx: u64,
     /// The signal report [`Self::stats`] returns.
     stats: LinkStats,
+    /// Occupancy detector fed every captured block; kept across sessions.
+    busy_gate: BusyGate,
+    /// When the detector last reported busy-to-clear; `None` before any busy
+    /// report and while it reads busy.
+    busy_cleared_at: Option<Instant>,
+    /// The current call's dial time and positive busy-wait bound, snapshot at
+    /// [`Link::connect`]; `None` when the call does not wait.
+    dial_wait: Option<(Instant, Duration)>,
 }
 
 impl Link {
@@ -433,6 +474,7 @@ impl Link {
             level,
             CoppaCore::resolves_to_vhf(level, config.engine.ofdm_band),
         )?;
+        let busy_gate = BusyGate::new(config.engine.sample_rate as f32);
         Ok(Link {
             config,
             floor: FloorController::default(),
@@ -468,6 +510,9 @@ impl Link {
             frames_tx: 0,
             frames_rx: 0,
             stats: LinkStats::default(),
+            busy_gate,
+            busy_cleared_at: None,
+            dial_wait: None,
         })
     }
 
@@ -485,7 +530,9 @@ impl Link {
     }
 
     /// Start a session with `remote`. The CONNECT_REQ goes out on the next
-    /// [`Self::process`] call that may key up. Needs an idle link.
+    /// [`Self::process`] call that may key up: after the turnaround and, with
+    /// a positive [`LinkConfig::busy_wait`], once the channel is clear (see
+    /// the module docs' busy-channel section). Needs an idle link.
     pub fn connect(&mut self, remote: &str, now: Instant) -> Result<(), LinkError> {
         if self.phase != Phase::Idle {
             return Err(LinkError::NotIdle {
@@ -499,6 +546,7 @@ impl Link {
         self.reset_session_state();
         self.session = Some(session);
         self.phase = Phase::Calling;
+        self.dial_wait = (!self.config.busy_wait.is_zero()).then_some((now, self.config.busy_wait));
         self.req_frame = Some(req.clone());
         self.queue.push_back(QueuedFrame {
             kind: FrameKind::Req,
@@ -556,6 +604,7 @@ impl Link {
     /// `now` must not go backwards between calls.
     pub fn process(&mut self, now: Instant, rx: &[f32], tx: &mut [f32]) -> usize {
         if !self.is_transmitting() {
+            self.observe_channel(now, rx);
             self.receive(now, rx);
             self.run_timers(now);
             self.key_up(now);
@@ -668,9 +717,26 @@ impl Link {
         self.stats
     }
 
-    /// The config the link was built with.
+    /// The config the link was built with, with any later
+    /// [`Self::set_busy_wait`] applied.
     pub fn config(&self) -> &LinkConfig {
         &self.config
+    }
+
+    /// Whether the occupancy detector reads the channel busy (COP-309). It
+    /// starts `false`, needs about 250 ms of disagreeing audio to change, and
+    /// keeps its last reading while the link transmits or is given no
+    /// captured samples. It reports regardless of [`LinkConfig::busy_wait`],
+    /// and can read clear while a held call still waits out its clear time.
+    pub fn channel_busy(&self) -> bool {
+        self.busy_gate.current()
+    }
+
+    /// Set [`LinkConfig::busy_wait`] for the next successful [`Self::connect`].
+    /// A call already in progress keeps the bound it started with.
+    /// [`Duration::ZERO`] turns the wait off.
+    pub fn set_busy_wait(&mut self, bound: Duration) {
+        self.config.busy_wait = bound;
     }
 
     // ── internals ──────────────────────────────────────────────────
@@ -721,6 +787,52 @@ impl Link {
         self.fragment_tx = None;
         self.fragment_rx.reset();
         self.last_delivered_fragment = None;
+        self.dial_wait = None;
+    }
+
+    /// Feed `rx` to the occupancy detector and note when it turns clear.
+    fn observe_channel(&mut self, now: Instant, rx: &[f32]) {
+        match self.busy_gate.observe(rx) {
+            Some(true) => self.busy_cleared_at = None,
+            Some(false) => self.busy_cleared_at = Some(now),
+            None => {}
+        }
+    }
+
+    /// Whether the busy wait holds the CONNECT_REQ at the front of the queue:
+    /// the call waits, the channel reads busy or has not yet been clear for
+    /// the turnaround plus [`BUSY_CLEAR_MARGIN`].
+    fn busy_wait_holds(&self, now: Instant) -> bool {
+        if self.dial_wait.is_none()
+            || self.phase != Phase::Calling
+            || self.queue.front().is_none_or(|f| f.kind != FrameKind::Req)
+        {
+            return false;
+        }
+        if self.busy_gate.current() {
+            return true;
+        }
+        self.busy_cleared_at.is_some_and(|t| {
+            now.saturating_duration_since(t)
+                < self.config.turnaround.saturating_add(BUSY_CLEAR_MARGIN)
+        })
+    }
+
+    /// Whether the call's busy-wait bound has run out with its request still
+    /// held.
+    fn busy_wait_expired(&self, now: Instant) -> bool {
+        self.dial_wait
+            .is_some_and(|(dial, bound)| now.saturating_duration_since(dial) >= bound)
+            && self.busy_wait_holds(now)
+    }
+
+    /// Whether the call's first CONNECT_REQ is still queued behind the busy
+    /// wait's dial window, so the handshake clock has not started.
+    fn first_req_waiting(&self) -> bool {
+        self.dial_wait.is_some()
+            && self.phase == Phase::Calling
+            && self.req_attempts == 0
+            && self.queue.front().is_some_and(|f| f.kind == FrameKind::Req)
     }
 
     fn start_arq(&mut self) {
@@ -1008,6 +1120,7 @@ impl Link {
                 if let Some(cfm) = cfm {
                     self.queue.retain(|f| f.kind != FrameKind::Req);
                     self.req_keyed_at = None;
+                    self.dial_wait = None;
                     self.queue.push_back(QueuedFrame {
                         kind: FrameKind::Cfm,
                         mode: None,
@@ -1410,9 +1523,34 @@ impl Link {
                 }
             }
         }
+        // The busy wait's bound ends a held call before the handshake reaper,
+        // whatever the turnaround: no request keyed is a busy channel, a held
+        // retry is a failed handshake.
+        if self.busy_wait_expired(now) {
+            let reason = if self.req_attempts == 0 {
+                DisconnectReason::ChannelBusy
+            } else {
+                DisconnectReason::HandshakeFailed
+            };
+            self.end_session(reason, now, false);
+            return;
+        }
+        // The handshake clock starts when the first request keys (`key`
+        // touches the session), not while it waits for a clear channel. A
+        // first request the turnaround still holds after the bound, with the
+        // channel clear, gets the handshake timeout from the bound's end.
+        let held_until = self
+            .first_req_waiting()
+            .then_some(self.dial_wait)
+            .flatten()
+            .map(|(dial, bound)| dial.checked_add(bound));
         if self.session.as_ref().is_some_and(|s| {
             if matches!(self.phase, Phase::Calling | Phase::Accepting) {
-                now.saturating_duration_since(s.last_activity) >= handshake_timeout
+                let since = match held_until {
+                    None => Some(s.last_activity),
+                    Some(end) => end.map(|end| end.max(s.last_activity)),
+                };
+                since.is_some_and(|t| now.saturating_duration_since(t) >= handshake_timeout)
             } else {
                 s.is_timed_out(now)
             }
@@ -1638,6 +1776,9 @@ impl Link {
             .last_decode
             .is_some_and(|t| now.saturating_duration_since(t) < self.config.turnaround)
         {
+            return;
+        }
+        if self.busy_wait_holds(now) {
             return;
         }
         if let Some(frame) = self.queue.pop_front() {

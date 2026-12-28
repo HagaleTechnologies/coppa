@@ -243,7 +243,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:361179f4b19ba14748cdb2170820bffa1ddfef9450187b27dd9751a0fcc78e61",
+      "hash": "sha256:a9381badbc39f0cd2e600bfd3041ac4e74a2337e6ed7c94bee0dac203b251823",
       "id": "audio-device-loss",
       "kind": "gotcha",
       "links": [
@@ -289,12 +289,13 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:48562e772d2cd176febe8a65cf64c8aba2c85c003c8a8e2f8b0e610a643cffb0",
+      "hash": "sha256:c1392830c5e8952a5ecef14593ee5a35dbce23a1a4ae0a6d620ea26ffd1cb60d",
       "id": "c-ffi-and-python-link",
       "kind": "gotcha",
       "links": [
         "overview",
-        "coppa-engine"
+        "coppa-engine",
+        "mobile-libraries"
       ],
       "locked": false,
       "maintainer": "agent",
@@ -675,6 +676,28 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:6d806b133b702c5270bbc3e6ea169c80ff3d266022c3994345c83b933726215a",
+      "id": "link-busy-wait",
+      "kind": "gotcha",
+      "links": [
+        "c-ffi-and-python-link",
+        "coppa-engine"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/link-busy-wait.md",
+      "sources": [
+        "crates/coppa-engine/src/link.rs",
+        "crates/coppa-ffi/src/lib.rs",
+        "bindings/python/coppa/__init__.py"
+      ],
+      "status": "current",
+      "title": "What will bite you about the library link's busy-channel wait?",
+      "verified_commit": "aab2a20f9db7d977ad9b80582e9f7a6d7b3f1ec7",
+      "verified_date": "2026-12-27",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:a3a142e2bbf051ccdb209cb592a3976f3bd3908f0adf5a936d137bacdca28c4a",
       "id": "low-rate-floor",
       "kind": "gotcha",
@@ -730,6 +753,31 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:39a82096bd124b4d38405850a687ab6d5830d2717af6a1a2fe582b3b05c2ede7",
+      "id": "mobile-libraries",
+      "kind": "gotcha",
+      "links": [
+        "c-ffi-and-python-link",
+        "release-binaries"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/mobile-libraries.md",
+      "sources": [
+        "tools/ffi/mobile.py",
+        "tools/ffi/package-ios.sh",
+        "tools/ffi/package-android.sh",
+        "tools/ffi/install-android-ndk.sh",
+        "tools/release/release.py",
+        ".github/workflows/release.yml"
+      ],
+      "status": "current",
+      "title": "What will bite you when building coppa for iOS or Android?",
+      "verified_commit": "d9702fc4802e55b15dcc2c84cadf6d201f66ea6a",
+      "verified_date": "2026-12-27",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:13c9ab0863a6b69d115041c381dcaf3fa186860bb96fc50f0695506c8dca6ce3",
       "id": "overview",
       "kind": "overview",
@@ -743,7 +791,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa — what is this and where do things live?",
+      "title": "Coppa \u2014 what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"
@@ -770,7 +818,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:b1706fa8699c46040a797223bd68c60f2413777220f5ff5217fc2ddbf0286674",
+      "hash": "sha256:b9aef013edc8ce96280482b374bf58e36a8956c3655510ab34b92cc98f69e706",
       "id": "phase4-field-readiness",
       "kind": "gotcha",
       "links": [
@@ -791,8 +839,8 @@
       ],
       "status": "current",
       "title": "What will bite you in the daemon's real-radio TX/RX path?",
-      "verified_commit": "3be2706",
-      "verified_date": "2026-12-26",
+      "verified_commit": "49f8a42",
+      "verified_date": "2026-12-27",
       "visibility": "public"
     },
     {

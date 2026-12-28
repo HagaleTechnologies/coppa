@@ -1,0 +1,8 @@
+build/
+.gradle/
+.kotlin/
+local.properties
+android/libs/*.aar
+gradlew
+gradlew.bat
+gradle/wrapper/

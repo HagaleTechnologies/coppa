@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "coppa"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "coppa-audio",
  "coppa-bench",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-audio"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "coppa-dsp",
@@ -537,12 +537,13 @@ dependencies = [
  "hound",
  "rtrb",
  "rubato",
+ "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "coppa-bench"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -551,6 +552,7 @@ dependencies = [
  "coppa-codec",
  "coppa-dsp",
  "coppa-engine",
+ "coppa-host",
  "coppa-ml",
  "coppa-protocol",
  "cpal",
@@ -560,12 +562,14 @@ dependencies = [
  "rand 0.10.4",
  "rustix",
  "serde",
+ "socket2",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "coppa-channel"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "approx",
  "coppa-dsp",
@@ -575,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-cli"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -597,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-codec"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "approx",
  "coppa-channel",
@@ -612,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-daemon"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -644,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-dsp"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "approx",
  "num-complex",
@@ -653,12 +657,13 @@ dependencies = [
 
 [[package]]
 name = "coppa-engine"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "approx",
  "coppa-channel",
  "coppa-codec",
  "coppa-dsp",
+ "coppa-ml",
  "coppa-protocol",
  "num-complex",
  "proptest",
@@ -668,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-ffi"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "cbindgen",
  "coppa-engine",
@@ -676,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-host"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64",
  "coppa-engine",
@@ -695,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-ml"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "num-complex",
  "rustfft",
@@ -703,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-protocol"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "approx",
  "coppa-bench",
@@ -724,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "coppa-radio"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "gpiocdev",

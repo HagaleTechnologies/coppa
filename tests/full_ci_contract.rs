@@ -942,7 +942,7 @@ fn job_body<'a>(workflow: &'a str, job: &str) -> &'a str {
 }
 
 /// Runs the fan-in step with its wait cut to zero and `ALREADY_PROVEN=true`,
-/// `PROOF_URL` set, and the ten gated job results defaulted to `skipped` with
+/// `PROOF_URL` set, and the eleven gated job results defaulted to `skipped` with
 /// `overrides` applied, against a fake `gh` that only logs its calls (the proven branch
 /// must poll nothing). Returns the usual FanIn record.
 fn fan_in_proven(overrides: &[(&str, &str)]) -> FanIn {
@@ -1145,9 +1145,10 @@ fn fanin_refuses_a_proven_push_where_a_gated_job_was_not_skipped() {
 
 #[test]
 fn gated_jobs_skip_only_when_the_push_sha_is_already_proven() {
-    const GATED: [&str; 10] = [
+    const GATED: [&str; 11] = [
         "test-full",
         "bench-fuzz",
+        "fuzz-smoke",
         "clippy",
         "msrv",
         "deny",
@@ -1166,7 +1167,7 @@ fn gated_jobs_skip_only_when_the_push_sha_is_already_proven() {
     assert_eq!(
         WORKFLOW.matches(GATE).count(),
         GATED.len(),
-        "the gated if must gate exactly the ten gated job definitions"
+        "the gated if must gate exactly the eleven gated job definitions"
     );
     for job in GATED {
         let body = job_body(WORKFLOW, job);

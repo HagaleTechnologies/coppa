@@ -1863,3 +1863,600 @@ fn builders_emit_spec_21_vectors() {
         "1158b7810830005dc0570000000002000200000000"
     );
 }
+
+// ── busy-channel wait (COP-309) ───────────────────────────────────────
+
+/// One level-1 CONNECT_REQ from an unrelated caller (N0XXX to N0ZZZ, floor
+/// off): the other station's signal the busy-channel tests put on the air.
+fn other_station_frame() -> &'static [f32] {
+    static FRAME: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    FRAME.get_or_init(|| {
+        let mut config = LinkConfig::new("N0XXX");
+        config.robust_floor = false;
+        let mut other = Link::new(config).expect("other station");
+        let base = Instant::now();
+        other.connect("N0ZZZ", base).expect("connect");
+        let (mut frame, mut out, mut t) = (Vec::new(), vec![0.0; BLOCK], Duration::ZERO);
+        loop {
+            let n = other.process(base + t, &[], &mut out);
+            frame.extend_from_slice(&out[..n]);
+            t += TICK;
+            if !other.is_transmitting() {
+                break;
+            }
+        }
+        assert!(frame.len() > 20 * BLOCK, "frame is {} samples", frame.len());
+        frame
+    })
+}
+
+/// Samples at 48 kHz in `ms` milliseconds.
+fn samples_in(ms: u64) -> usize {
+    (ms * 48) as usize
+}
+
+/// Receive audio for one station: a seeded quiet noise bed plus copies of
+/// [`other_station_frame`] starting at the given sample offsets.
+struct Air {
+    starts: Vec<usize>,
+    pos: usize,
+    rng: u32,
+}
+
+impl Air {
+    /// The bed alone.
+    fn quiet() -> Self {
+        Self::with_frames(Vec::new())
+    }
+
+    fn with_frames(starts: Vec<usize>) -> Self {
+        Self {
+            starts,
+            pos: 0,
+            rng: 0x2545_F491,
+        }
+    }
+
+    /// The frame from `first_ms`, repeated with a 600 ms gap after each copy
+    /// for as long as a copy starts before `until_ms`.
+    fn repeating(first_ms: u64, until_ms: u64) -> Self {
+        let period = other_station_frame().len() + samples_in(600);
+        let starts = (samples_in(first_ms)..samples_in(until_ms))
+            .step_by(period)
+            .collect();
+        Self::with_frames(starts)
+    }
+
+    /// The next 20 ms block.
+    fn block(&mut self) -> Vec<f32> {
+        let frame = other_station_frame();
+        let mut out: Vec<f32> = (0..BLOCK)
+            .map(|_| {
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 17;
+                self.rng ^= self.rng << 5;
+                // Uniform in [-0.017, 0.017]: rms about 0.01.
+                (self.rng as f32 / u32::MAX as f32 - 0.5) * 0.034
+            })
+            .collect();
+        for &start in &self.starts {
+            for (i, sample) in out.iter_mut().enumerate() {
+                let at = self.pos + i;
+                if at >= start && at - start < frame.len() {
+                    *sample += frame[at - start];
+                }
+            }
+        }
+        self.pos += BLOCK;
+        out
+    }
+}
+
+/// One link fed [`Air`] in lockstep 20 ms ticks; its own audio goes nowhere.
+struct Solo {
+    link: Link,
+    air: Air,
+    base: Instant,
+    /// Time of the next tick.
+    t: Duration,
+}
+
+impl Solo {
+    fn new(link: Link, air: Air) -> Self {
+        Self {
+            link,
+            air,
+            base: Instant::now(),
+            t: Duration::ZERO,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.base + self.t
+    }
+
+    /// Process one block at [`Self::now`]; returns the signal length played.
+    fn tick(&mut self) -> usize {
+        let rx = self.air.block();
+        let mut out = vec![0.0; BLOCK];
+        let now = self.now();
+        let n = self.link.process(now, &rx, &mut out);
+        assert!(out[n..].iter().all(|&s| s == 0.0));
+        self.t += TICK;
+        n
+    }
+
+    /// Tick until the next tick is at `t`; returns the samples played.
+    fn run_to(&mut self, t: Duration) -> usize {
+        let mut played = 0;
+        while self.t < t {
+            played += self.tick();
+        }
+        played
+    }
+}
+
+/// A floor-off link for N0AAA waiting up to `busy_wait` for a clear channel.
+fn waiting_link(busy_wait: Duration) -> Link {
+    let mut config = LinkConfig::new("N0AAA");
+    config.robust_floor = false;
+    config.busy_wait = busy_wait;
+    Link::new(config).expect("link")
+}
+
+const WAIT: Duration = Duration::from_secs(60);
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+#[test]
+fn busy_channel_reports_receive_transitions() {
+    // The reading does not depend on the wait setting.
+    for busy_wait in [Duration::ZERO, WAIT] {
+        let mut s = Solo::new(
+            waiting_link(busy_wait),
+            Air::with_frames(vec![samples_in(3000)]),
+        );
+        assert!(!s.link.channel_busy(), "starts clear");
+        let mut transitions = Vec::new();
+        let mut busy = false;
+        while s.t < ms(8000) {
+            let at = s.t;
+            assert_eq!(s.tick(), 0, "an idle link keys nothing");
+            if s.link.channel_busy() != busy {
+                busy = s.link.channel_busy();
+                transitions.push((at, busy));
+            }
+        }
+        let frame_end = ms(3000) + ms(other_station_frame().len() as u64 / 48);
+        assert_eq!(transitions.len(), 2, "{transitions:?}");
+        let (busy_at, became_busy) = transitions[0];
+        let (clear_at, became_clear) = transitions[1];
+        assert!(became_busy && !became_clear, "{transitions:?}");
+        assert!(busy_at > ms(3000) && busy_at < frame_end, "{transitions:?}");
+        assert!(
+            clear_at > frame_end && clear_at < frame_end + ms(600),
+            "{transitions:?}"
+        );
+        assert_eq!(s.link.state(), LinkState::Idle);
+        assert_eq!(s.link.frames_received(), 1, "the frame decoded too");
+    }
+}
+
+#[test]
+fn busy_channel_holds_connect_until_clear() {
+    let mut s = Solo::new(waiting_link(WAIT), Air::repeating(3000, 12_000));
+    // Inside the other station's second frame.
+    assert_eq!(s.run_to(ms(5400)), 0);
+    assert!(s.link.channel_busy(), "the other station is on the air");
+    let dial = s.now();
+    s.link.connect("N0BBB", dial).expect("connect");
+    let mut transitions = Vec::new();
+    let mut busy = true;
+    let mut keyed_at = None;
+    while s.t < ms(20_000) {
+        let at = s.t;
+        let n = s.tick();
+        if s.link.channel_busy() != busy {
+            busy = s.link.channel_busy();
+            transitions.push((at, busy));
+        }
+        if n > 0 {
+            keyed_at = Some(at);
+            break;
+        }
+        assert_eq!(s.link.state(), LinkState::Connecting);
+        assert!(events(&mut s.link).is_empty());
+    }
+    let keyed_at = keyed_at.expect("the request never keyed");
+    // A short clear window between the other station's frames, then busy
+    // again, before the final clear interval.
+    let clear_then_busy = transitions
+        .windows(2)
+        .any(|w| !w[0].1 && w[1].1 && w[1].0 - w[0].0 < ms(1000));
+    assert!(clear_then_busy, "{transitions:?}");
+    let &(last_clear, became_busy) = transitions.last().expect("transitions");
+    assert!(!became_busy, "{transitions:?}");
+    // Keyed on the first tick once clear for turnaround + 500 ms.
+    assert_eq!(keyed_at, last_clear + ms(1000), "{transitions:?}");
+    assert_eq!(s.link.frames_transmitted(), 1);
+    assert_eq!(s.link.req_attempts, 1);
+}
+
+#[test]
+fn busy_channel_wait_expires_before_turnaround() {
+    let mut s = Solo::new(waiting_link(WAIT), Air::repeating(3000, 75_000));
+    // Find the other station's frame period by its decodes, then dial so the
+    // bound ends about 100 ms after one of them: the turnaround would hold
+    // any key-up at expiry.
+    let mut decodes = Vec::new();
+    while decodes.len() < 2 {
+        let at = s.t;
+        let before = s.link.frames_received();
+        assert_eq!(s.tick(), 0);
+        if s.link.frames_received() > before {
+            decodes.push(at);
+        }
+    }
+    assert!(decodes[1] - decodes[0] < ms(2100));
+    // The exact period of the copies; decodes land on 20 ms ticks.
+    let period =
+        Duration::from_secs_f64((other_station_frame().len() + samples_in(600)) as f64 / 48_000.0);
+    let periods = (WAIT.as_secs_f64() / period.as_secs_f64()) as u32 + 1;
+    let target = decodes[1] + period * periods + ms(200) - WAIT;
+    s.run_to(target);
+    let dial_at = s.t;
+    let dial = s.now();
+    s.link.connect("N0BBB", dial).expect("connect");
+    let mut last_decode = decodes[1];
+    while s.t < dial_at + WAIT {
+        let at = s.t;
+        let before = s.link.frames_received();
+        assert_eq!(s.tick(), 0, "keyed at {at:?} while the channel was busy");
+        if s.link.frames_received() > before {
+            last_decode = at;
+        }
+        assert_eq!(s.link.state(), LinkState::Connecting, "at {at:?}");
+        assert!(events(&mut s.link).is_empty(), "at {at:?}");
+    }
+    assert!(
+        dial_at + WAIT - last_decode < s.link.config().turnaround,
+        "the turnaround holds key-up at expiry"
+    );
+    assert_eq!(s.tick(), 0, "nothing keyed at expiry");
+    assert_eq!(s.link.state(), LinkState::Idle);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::ChannelBusy)]
+    );
+    assert_eq!(s.run_to(dial_at + WAIT + ms(5000)), 0, "no later key-up");
+    assert!(events(&mut s.link).is_empty());
+    assert_eq!(s.link.frames_transmitted(), 0);
+}
+
+#[test]
+fn busy_channel_disabled_keys_on_next_process() {
+    assert_eq!(LinkConfig::new("N0AAA").busy_wait, Duration::ZERO);
+    let default_off = {
+        let mut config = LinkConfig::new("N0AAA");
+        config.robust_floor = false;
+        Link::new(config).expect("link")
+    };
+    let explicit_zero = waiting_link(Duration::ZERO);
+    let mut set_to_zero = waiting_link(WAIT);
+    set_to_zero.set_busy_wait(Duration::ZERO);
+    for link in [default_off, explicit_zero, set_to_zero] {
+        let mut s = Solo::new(link, Air::with_frames(vec![samples_in(3000)]));
+        while !s.link.channel_busy() {
+            assert_eq!(s.tick(), 0);
+            assert!(s.t < ms(5000), "the frame never read busy");
+        }
+        // Still inside the frame, before it has decoded: no turnaround.
+        assert_eq!(s.link.frames_received(), 0);
+        let now = s.now();
+        s.link.connect("N0BBB", now).expect("connect");
+        assert_eq!(s.tick(), BLOCK, "keyed on the next process call");
+        assert!(s.link.channel_busy());
+    }
+}
+
+#[test]
+fn busy_channel_clear_dial_has_no_extra_hold() {
+    let mut s = Solo::new(waiting_link(WAIT), Air::quiet());
+    assert_eq!(s.run_to(ms(3000)), 0);
+    assert!(!s.link.channel_busy());
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    assert_eq!(s.tick(), BLOCK, "no busy reading: no hold");
+}
+
+/// Dial at 4 s on `air` with `busy_wait`, one request and a 30 s RTO, and
+/// nobody answering. Returns (first key-up, end) times and the end event.
+fn unanswered_call(busy_wait: Duration, air: Air) -> (Duration, Duration, Vec<LinkEvent>) {
+    let mut config = LinkConfig::new("N0AAA");
+    config.robust_floor = false;
+    config.connect_retries = 0;
+    config.initial_rto = Duration::from_secs(30);
+    config.busy_wait = busy_wait;
+    let mut s = Solo::new(Link::new(config).expect("link"), air);
+    s.run_to(ms(4000));
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    let mut keyed_at = None;
+    while s.link.state() != LinkState::Idle {
+        let at = s.t;
+        if s.tick() > 0 && keyed_at.is_none() {
+            keyed_at = Some(at);
+        }
+        assert!(s.t < ms(200_000), "the call never ended");
+    }
+    let keyed_at = keyed_at.expect("never keyed");
+    (keyed_at, s.t - TICK, events(&mut s.link))
+}
+
+#[test]
+fn busy_channel_handshake_clock_starts_at_first_key() {
+    // Control: the same call on a quiet channel keys at once.
+    let (control_key, control_end, control_events) = unanswered_call(Duration::ZERO, Air::quiet());
+    assert_eq!(control_key, ms(4000));
+    assert_eq!(
+        control_events,
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+    // Busy until about 37 s after the dial; the request keys after the
+    // 30 s handshake timeout would have run from the dial.
+    let (keyed_at, end, got) = unanswered_call(WAIT, Air::repeating(3000, 41_000));
+    assert!(
+        keyed_at - ms(4000) > Duration::from_secs(30),
+        "keyed at {keyed_at:?}"
+    );
+    assert!(keyed_at < ms(4000) + WAIT);
+    assert_eq!(
+        got,
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+    assert_eq!(
+        end - keyed_at,
+        Duration::from_secs(30),
+        "first key-up + 30 s"
+    );
+    assert_eq!(
+        end - keyed_at,
+        control_end - control_key,
+        "the usual timing from key-up"
+    );
+}
+
+#[test]
+fn busy_channel_retry_uses_original_bound() {
+    let bound = Duration::from_secs(12);
+    // Quiet at the dial (3 s); the other station starts 2.5 s later, after
+    // the first request has played and before its retry is due.
+    let mut s = Solo::new(waiting_link(bound), Air::repeating(5500, 40_000));
+    s.run_to(ms(3000));
+    let dial = s.t;
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    assert_eq!(
+        s.tick(),
+        BLOCK,
+        "the first request keys on the clear channel"
+    );
+    while s.link.is_transmitting() {
+        s.tick();
+    }
+    let mut retry_held = false;
+    while s.link.state() != LinkState::Idle {
+        let at = s.t;
+        assert_eq!(s.tick(), 0, "keyed at {at:?}");
+        if s.link.state() == LinkState::Idle {
+            assert_eq!(at, dial + bound, "ended by the dial's bound");
+            break;
+        }
+        if s.link
+            .queue
+            .front()
+            .is_some_and(|f| f.kind == FrameKind::Req)
+        {
+            assert!(s.link.channel_busy() || s.link.busy_cleared_at.is_some());
+            retry_held = true;
+        }
+        assert!(at < dial + bound, "bound did not end the call");
+    }
+    assert!(retry_held, "the retry was queued and held");
+    assert_eq!(s.link.frames_transmitted(), 1);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+}
+
+/// A link fed 3 s of the bed and then the start of another station's frame
+/// until it reads busy, before that frame can decode.
+fn busy_solo(link: Link) -> Solo {
+    let mut s = Solo::new(link, Air::with_frames(vec![samples_in(3000)]));
+    while !s.link.channel_busy() {
+        assert_eq!(s.tick(), 0);
+        assert!(s.t < ms(5000), "the frame never read busy");
+    }
+    assert_eq!(s.link.frames_received(), 0);
+    s
+}
+
+fn pdu(bytes: &[u8]) -> MacPdu {
+    MacPdu::from_bytes(bytes).expect("pdu")
+}
+
+#[test]
+fn busy_channel_does_not_hold_replies() {
+    // CONNECT_ACK: a wait-enabled answerer replies while it reads busy.
+    {
+        let mut config = LinkConfig::new("N0BBB");
+        config.robust_floor = false;
+        config.busy_wait = WAIT;
+        let mut b = busy_solo(Link::new(config).expect("b"));
+        b.link.set_listening(true);
+        let mut a = waiting_link(Duration::ZERO);
+        a.connect("N0BBB", b.now()).expect("connect");
+        let req = a.req_frame.clone().expect("req");
+        let now = b.now();
+        b.link.handle_pdu(pdu(&req), now);
+        assert_eq!(b.link.state(), LinkState::Connecting);
+        assert_eq!(b.tick(), BLOCK, "CONNECT_ACK keyed at the turnaround");
+        assert!(b.link.channel_busy());
+    }
+    // Data ACK: a wait-enabled caller, connected, acknowledges while busy.
+    {
+        let mut a = busy_solo(waiting_link(WAIT));
+        let mut b = Link::new(LinkConfig {
+            robust_floor: false,
+            ..LinkConfig::new("N0BBB")
+        })
+        .expect("b");
+        b.set_listening(true);
+        let now = a.now();
+        a.link.connect("N0BBB", now).expect("connect");
+        let req = a.link.req_frame.clone().expect("req");
+        b.handle_pdu(pdu(&req), now);
+        let ack = b.queue.pop_front().expect("CONNECT_ACK").bytes;
+        a.link.handle_pdu(pdu(&ack), now);
+        assert_eq!(a.link.state(), LinkState::Connected);
+        assert_eq!(a.tick(), BLOCK, "CONNECT_CFM keyed while busy");
+        assert!(a.link.queue.is_empty(), "the CONNECT_CFM left the queue");
+        while a.link.is_transmitting() {
+            a.tick();
+        }
+        assert!(a.link.channel_busy(), "kept while transmitting");
+        // The answerer's first data frame.
+        let seq = b.arq.as_ref().map_or(0, |q| q.tx.next_seq());
+        let data = session_data_frame(b.session.as_ref().expect("session"), seq, b"hi");
+        let now = a.now();
+        a.link.handle_pdu(pdu(&data), now);
+        assert!(a
+            .link
+            .queue
+            .front()
+            .is_some_and(|f| f.kind == FrameKind::Ack));
+        assert_eq!(a.tick(), BLOCK, "data ACK keyed while busy");
+        assert!(a.link.channel_busy());
+    }
+    // A late CONNECT_ACK while a retry is held: the retry drops and the
+    // CONNECT_CFM keys at the turnaround.
+    {
+        let mut s = Solo::new(waiting_link(WAIT), Air::repeating(5000, 30_000));
+        s.run_to(ms(3000));
+        let now = s.now();
+        s.link.connect("N0BBB", now).expect("connect");
+        assert_eq!(s.tick(), BLOCK);
+        while s.link.is_transmitting() {
+            s.tick();
+        }
+        let mut b = Link::new(LinkConfig {
+            robust_floor: false,
+            ..LinkConfig::new("N0BBB")
+        })
+        .expect("b");
+        b.set_listening(true);
+        b.handle_pdu(pdu(&s.link.req_frame.clone().expect("req")), now);
+        let ack = b.queue.pop_front().expect("CONNECT_ACK").bytes;
+        let turnaround = s.link.config().turnaround;
+        loop {
+            assert_eq!(s.tick(), 0);
+            let now = s.now();
+            let held = s.link.req_attempts == 1
+                && s.link
+                    .queue
+                    .front()
+                    .is_some_and(|f| f.kind == FrameKind::Req);
+            let past_turnaround = s
+                .link
+                .last_decode
+                .is_none_or(|d| now.saturating_duration_since(d) >= turnaround);
+            if held && s.link.channel_busy() && past_turnaround {
+                break;
+            }
+            assert!(
+                s.t < ms(30_000),
+                "the retry was never held on a busy channel"
+            );
+        }
+        let now = s.now();
+        s.link.handle_pdu(pdu(&ack), now);
+        assert!(s.link.queue.iter().all(|f| f.kind != FrameKind::Req));
+        assert_eq!(s.tick(), BLOCK, "CONNECT_CFM keyed while busy");
+        assert!(s.link.channel_busy());
+        assert_eq!(s.link.state(), LinkState::Connected);
+    }
+}
+
+#[test]
+fn busy_channel_cancel_allows_redial() {
+    let mut s = Solo::new(
+        waiting_link(Duration::from_secs(2)),
+        Air::repeating(3000, 25_000),
+    );
+    s.run_to(ms(4000));
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    s.run_to(ms(4500));
+    // The setter changes the next dial only.
+    s.link.set_busy_wait(Duration::from_secs(10));
+    assert_eq!(s.run_to(ms(6000)), 0);
+    assert_eq!(s.link.state(), LinkState::Connecting);
+    assert_eq!(s.tick(), 0);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::ChannelBusy)]
+    );
+    // Redial, then cancel while held.
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("redial");
+    assert_eq!(s.run_to(ms(7020)), 0);
+    let now = s.now();
+    s.link.disconnect(now).expect("cancel");
+    assert_eq!(s.link.state(), LinkState::Idle);
+    assert!(s.link.queue.is_empty(), "the held request is discarded");
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::Local)]
+    );
+    // A fresh dial gets a fresh 10 s deadline.
+    let redial = s.t;
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("fresh dial");
+    assert_eq!(s.run_to(redial + Duration::from_secs(10)), 0);
+    assert_eq!(s.link.state(), LinkState::Connecting);
+    assert!(events(&mut s.link).is_empty());
+    assert_eq!(s.tick(), 0);
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::ChannelBusy)]
+    );
+    assert_eq!(s.link.frames_transmitted(), 0);
+}
+
+#[test]
+fn busy_channel_turnaround_hold_stays_bounded() {
+    // A first request held only by the turnaround (frames decoding without
+    // end, the detector reading clear) still ends: the handshake timeout
+    // runs from the end of the busy-wait bound.
+    let bound = Duration::from_secs(2);
+    let mut s = Solo::new(waiting_link(bound), Air::quiet());
+    s.run_to(ms(3000));
+    let dial = s.t;
+    let now = s.now();
+    s.link.connect("N0BBB", now).expect("connect");
+    while s.link.state() != LinkState::Idle {
+        let at = s.t;
+        s.link.last_decode = Some(s.now());
+        assert_eq!(s.tick(), 0, "the turnaround holds every tick");
+        assert!(!s.link.channel_busy());
+        assert!(at <= dial + bound + Duration::from_secs(60), "never ended");
+    }
+    assert_eq!(s.t - TICK, dial + bound + Duration::from_secs(30));
+    assert_eq!(
+        events(&mut s.link),
+        vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
+    );
+}

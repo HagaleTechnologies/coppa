@@ -147,6 +147,9 @@ class DisconnectReason(IntEnum):
     TIMEOUT = _ffi.LINK_REASON_TIMEOUT
     RETRIES_EXHAUSTED = _ffi.LINK_REASON_RETRIES_EXHAUSTED
     HANDSHAKE_FAILED = _ffi.LINK_REASON_HANDSHAKE_FAILED
+    #: The channel stayed busy until the ``busy_wait_ms`` bound ran out, so
+    #: the first CONNECT request never keyed (COP-309).
+    CHANNEL_BUSY = _ffi.LINK_REASON_CHANNEL_BUSY
 
 
 @dataclass(frozen=True)
@@ -198,11 +201,28 @@ class Link:
     ``process`` is the audio callback: pass the samples captured since the
     last call and get back the samples to play plus the signal length.
     Key the transmitter while that length is above zero.
+
+    ``busy_wait_ms`` (COP-309) is how long a call waits for a clear channel,
+    an int from 0 to 4294967295. ``0``, the default, turns the wait off: a
+    CONNECT request keys as soon as the receive-to-transmit turnaround allows,
+    busy or not. A positive bound holds the opening CONNECT request and its
+    retries while ``channel_busy`` is True, and after a busy-to-clear reading
+    until the channel has stayed clear for the turnaround plus 500 ms. The
+    bound counts from the ``now_ms`` passed to ``connect``. If it runs out
+    while the first request is still held, the call ends with one
+    DISCONNECTED event with ``DisconnectReason.CHANNEL_BUSY`` and nothing is
+    keyed; if a retry is held when it runs out, the reason is
+    ``HANDSHAKE_FAILED``. Replies to the peer never wait.
     """
 
-    def __init__(self, callsign, profile=None, speed_level=0, turnaround_ms=0):
+    def __init__(self, callsign, profile=None, speed_level=0, turnaround_ms=0, *, busy_wait_ms=0):
         self._h = ctypes.c_void_p()
         self._tx_buf = None
+        # Checked before the handle exists, so ctypes never wraps the value.
+        if isinstance(busy_wait_ms, bool) or not isinstance(busy_wait_ms, int):
+            raise TypeError("busy_wait_ms must be an int, not %s" % type(busy_wait_ms).__name__)
+        if not 0 <= busy_wait_ms <= _ffi.BUSY_WAIT_MS_MAX:
+            raise ValueError("busy_wait_ms must be between 0 and 4294967295")
         cfg = _ffi.LinkConfigStruct()
         cfg.struct_size = ctypes.sizeof(_ffi.LinkConfigStruct)
         cfg.callsign = callsign.encode("utf-8")
@@ -213,6 +233,12 @@ class Link:
         if not handle:
             raise CoppaError(ERR_INVALID_PARAM, last_error() or strerror(ERR_INVALID_PARAM))
         self._h = ctypes.c_void_p(handle)
+        if busy_wait_ms > 0:
+            try:
+                _check(_ffi.lib.coppa_link_set_busy_wait(self._h, busy_wait_ms))
+            except BaseException:
+                self.close()
+                raise
 
     def _handle(self):
         if not self._h:
@@ -302,6 +328,18 @@ class Link:
     def state(self):
         """The current LinkState."""
         return LinkState(_check(_ffi.lib.coppa_link_state(self._handle())))
+
+    @property
+    def channel_busy(self):
+        """True while this link's channel detector hears another station.
+
+        It starts False, needs about 250 ms of disagreeing audio to change,
+        and keeps its last reading while the link transmits or gets no
+        receive samples. It works whether or not ``busy_wait_ms`` is set, and
+        can read False while a call still waits out the clear time after a
+        busy reading.
+        """
+        return bool(_check(_ffi.lib.coppa_link_channel_busy(self._handle())))
 
     @property
     def pending_bytes(self):

@@ -237,6 +237,8 @@ jobs:
   # Open-ended fuzzing is fuzz-deep.yml (workflow_dispatch only). Budget and measurements:
   # docs/testing/full-ci.md, "COP-310 fuzz smoke".
   fuzz-smoke:
+    needs: probe-prior-ci
+    if: ${{ !cancelled() && needs.probe-prior-ci.outputs.already_proven != 'true' }}
     name: Fuzz smoke
     runs-on: ubuntu-latest
     timeout-minutes: 10

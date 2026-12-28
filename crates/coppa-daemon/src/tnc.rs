@@ -1320,7 +1320,7 @@ fn run_demod_worker(
             if last_input.elapsed() >= STALLED_INPUT_CLEAR {
                 channel_busy.store(false, Ordering::Release);
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            audio_in.wait_for_data(std::time::Duration::from_millis(100));
         }
     }
     channel_busy.store(false, Ordering::Release);

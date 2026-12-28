@@ -66,6 +66,7 @@ and a hardware simulator.
 Every table holds 8 trials per cell, 336 trials in all. With 8 trials, an
 interval is wide wherever trials vary. The black-box self-test of coppad and
 the Watterson cross-check against documented presets are below (COP-214).
+No hardware-simulator trial is recorded yet (COP-136).
 
 ## Tables
 
@@ -195,6 +196,27 @@ overflow ticks count 20 ms relay intervals during the trial. Source:
 | coppad 0.18.0, VARA-style host, HF_STANDARD | WGN, 30 dB, 2 KB | 3 | 2/3 | 1590 (0-4899) | 7.1 s | 59.8 s | 0 | 355 ms | 0 / 0 |
 | coppad 0.18.0, VARA-style host, HF_STANDARD | MPG, 20 dB, 2 KB | 3 | 0/3 | 89 (0-246) | 7.2 s | 607.2 s | 0 | 355 ms | 0 / 0 |
 <!-- compare:end blackbox-selftest -->
+
+## Hardware simulator
+
+`coppa-bench compare hardware` drives two coppad stations whose audio runs
+through an external channel simulator instead of `coppa-channel`. The
+operator sets the simulator to one cell's channel and SNR, then records that
+cell (COP-136). The run book is `docs/testing/hardware-matrix.md`.
+
+Each trial sends the same seeded payload as the library and black-box trials
+with the same seed and scores it the same way: only bytes that match the
+payload in order count, and a trial completes only when every byte matches.
+The SNR is the simulator's own setting and reference, not the clean-signal
+reference of the library rows. Both coppads keep running across the trials of
+one cell; the run book restarts them between cells. Each row names its setup,
+and `results/compare/hardware-setup-<name>.toml` records that setup's
+simulator, firmware, stations and level setting. Rows from different setups
+are never pooled. Source: `results/compare/hardware.csv`.
+
+<!-- compare:begin hardware -->
+Not recorded yet.
+<!-- compare:end hardware -->
 
 ## Channel cross-check
 
