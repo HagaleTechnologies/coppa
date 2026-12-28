@@ -200,21 +200,22 @@ impl BusyGate {
         // `PENDING_FLOOR_RISE_DB` above the one from before the run began: the
         // live floor keeps folding the run's own segments in and, against it, an
         // occupant only moderately above the background stops reading busy
-        // before the hold completes. `band_occupancy` compares against
-        // `noise_floor() + margin`, so the capped floor goes in through the
-        // margin (exactly `MARGIN_DB` when the cap does not bind).
+        // before the hold completes. `band_occupancy_then_update` compares
+        // against `noise_floor() + margin` before folding this block in, so the
+        // capped floor goes in through the margin (exactly `MARGIN_DB` when the
+        // cap does not bind). It transforms the segment once for both the
+        // occupancy and the floor update (COP-289).
         let live_floor = self.sensor.noise_floor();
         let floor = match self.pending_floor_db {
             Some(start) => live_floor.min(start + PENDING_FLOOR_RISE_DB),
             None => live_floor,
         };
-        let occupancy = self.sensor.band_occupancy(
+        let occupancy = self.sensor.band_occupancy_then_update(
             samples,
             BAND_LOW_HZ,
             BAND_HIGH_HZ,
             MARGIN_DB + (floor - live_floor),
         );
-        self.sensor.update(samples);
 
         let reads_busy = occupancy >= MIN_OCCUPIED_FRACTION;
         if reads_busy == self.busy {

@@ -242,24 +242,49 @@ pub fn timing_offset_samples(fft_size: usize, pilots: &[(usize, Complex32)]) -> 
     if fft_size == 0 || pilots.len() < 2 {
         return None;
     }
-    let mut sorted: Vec<(usize, Complex32)> = pilots.to_vec();
-    sorted.sort_by_key(|&(k, _)| k);
+    // Callers ordinarily pass pilots already in carrier order; borrow them then
+    // and only copy-and-sort otherwise. A stable sort of sorted input is the
+    // identity, so both paths see the same sequence.
+    let owned: Vec<(usize, Complex32)>;
+    let sorted: &[(usize, Complex32)] = if pilots.is_sorted_by_key(|&(k, _)| k) {
+        pilots
+    } else {
+        let mut v = pilots.to_vec();
+        v.sort_by_key(|&(k, _)| k);
+        owned = v;
+        &owned
+    };
 
     // Modal (most common exact) gap between consecutive pilots -- ordinarily
     // every gap in one of Coppa's evenly-spaced combs is identical, but an
     // arithmetic mean would let a single irregular/clipped edge pilot (see
     // this function's doc) skew the reference gap away from EVERY actual
     // pair, so this counts exact-gap frequency instead and takes the winner.
-    use std::collections::BTreeMap;
-    let mut gap_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    // Ties on count go to the larger gap. Counting rescans the windows for
+    // each candidate gap: O(n^2) on a handful of pilots, and no allocation.
+    let mut best: Option<(usize, usize)> = None; // (gap, count)
     for w in sorted.windows(2) {
         let (k0, _) = w[0];
         let (k1, _) = w[1];
-        if k1 > k0 {
-            *gap_counts.entry(k1 - k0).or_insert(0) += 1;
+        if k1 <= k0 {
+            continue;
+        }
+        let gap = k1 - k0;
+        let count = sorted
+            .windows(2)
+            .filter(|v| v[1].0.saturating_sub(v[0].0) == gap)
+            .count();
+        let better = match best {
+            None => true,
+            Some((best_gap, best_count)) => {
+                count > best_count || (count == best_count && gap > best_gap)
+            }
+        };
+        if better {
+            best = Some((gap, count));
         }
     }
-    let (&ref_gap, _) = gap_counts.iter().max_by_key(|&(_, &count)| count)?;
+    let (ref_gap, _) = best?;
 
     let mut acc = Complex32::new(0.0, 0.0);
     for w in sorted.windows(2) {
@@ -788,5 +813,156 @@ mod tests {
             spread < poor_like.delay_spread_ms(fft_size, sample_rate),
             "tight (Good-like) spread {spread} should be less than the Poor-like spread"
         );
+    }
+
+    /// Test-local copy of `timing_offset_samples` as it was before it stopped
+    /// allocating: always copy and sort, count gaps in a `BTreeMap`.
+    fn reference_timing_offset_samples(
+        fft_size: usize,
+        pilots: &[(usize, Complex32)],
+    ) -> Option<f32> {
+        if fft_size == 0 || pilots.len() < 2 {
+            return None;
+        }
+        let mut sorted: Vec<(usize, Complex32)> = pilots.to_vec();
+        sorted.sort_by_key(|&(k, _)| k);
+
+        use std::collections::BTreeMap;
+        let mut gap_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for w in sorted.windows(2) {
+            let (k0, _) = w[0];
+            let (k1, _) = w[1];
+            if k1 > k0 {
+                *gap_counts.entry(k1 - k0).or_insert(0) += 1;
+            }
+        }
+        let (&ref_gap, _) = gap_counts.iter().max_by_key(|&(_, &count)| count)?;
+
+        let mut acc = Complex32::new(0.0, 0.0);
+        for w in sorted.windows(2) {
+            let (k0, h0) = w[0];
+            let (k1, h1) = w[1];
+            if k1.saturating_sub(k0) == ref_gap {
+                acc += h1 * h0.conj();
+            }
+        }
+        if acc.norm_sqr() < 1e-20 {
+            return None;
+        }
+        Some(-acc.arg() * fft_size as f32 / (std::f32::consts::TAU * ref_gap as f32))
+    }
+
+    fn shuffle(rng: &mut StdRng, v: &mut [(usize, Complex32)]) {
+        for i in (1..v.len()).rev() {
+            let j = rng.random_range(0..=i);
+            v.swap(i, j);
+        }
+    }
+
+    fn assert_matches_reference(fft_size: usize, pilots: &[(usize, Complex32)], what: &str) {
+        let got = timing_offset_samples(fft_size, pilots).map(f32::to_bits);
+        let want = reference_timing_offset_samples(fft_size, pilots).map(f32::to_bits);
+        assert_eq!(got, want, "{what}: pilots={pilots:?}");
+    }
+
+    /// AC10: the non-allocating `timing_offset_samples` returns the same bits as
+    /// the copy-sort-and-`BTreeMap` original for sorted and shuffled pilots,
+    /// duplicate indices, tied gap counts, fewer than two pilots and a zero
+    /// correlation.
+    #[test]
+    fn timing_offset_samples_matches_reference() {
+        let fft_size = 960;
+        let mut rng = StdRng::seed_from_u64(0xC0FFEE);
+        for trial in 0..400 {
+            let len = trial % 17;
+            let mut pilots: Vec<(usize, Complex32)> = (0..len)
+                .map(|_| {
+                    (
+                        rng.random_range(0..64usize),
+                        complex_gaussian(&mut rng, 1.0),
+                    )
+                })
+                .collect();
+            pilots.sort_by_key(|&(k, _)| k);
+            assert_matches_reference(fft_size, &pilots, "sorted random");
+            shuffle(&mut rng, &mut pilots);
+            assert_matches_reference(fft_size, &pilots, "shuffled random");
+        }
+
+        // An evenly spaced comb with a linear phase ramp and a clipped last pilot,
+        // like `CoppaPilotPattern`'s odd symbols.
+        let ramp = |k: usize| Complex32::from_polar(1.0, -0.05 * k as f32);
+        let mut comb: Vec<(usize, Complex32)> = [6usize, 18, 30, 42, 47]
+            .iter()
+            .map(|&k| (k, ramp(k)))
+            .collect();
+        assert_matches_reference(fft_size, &comb, "sorted comb");
+        comb.reverse();
+        assert_matches_reference(fft_size, &comb, "reversed comb");
+
+        // Duplicate indices: zero gaps are skipped, and with every index equal
+        // there is no positive gap at all.
+        let dup = |ks: &[usize], rng: &mut StdRng| -> Vec<(usize, Complex32)> {
+            ks.iter()
+                .map(|&k| (k, complex_gaussian(rng, 1.0)))
+                .collect()
+        };
+        for ks in [
+            &[5usize, 5][..],
+            &[5, 5, 5, 5],
+            &[0, 12, 12, 24, 36, 36],
+            &[3, 3, 9, 15, 15, 21],
+        ] {
+            let mut pilots = dup(ks, &mut rng);
+            assert_matches_reference(fft_size, &pilots, "duplicates sorted");
+            pilots.reverse();
+            assert_matches_reference(fft_size, &pilots, "duplicates reversed");
+            shuffle(&mut rng, &mut pilots);
+            assert_matches_reference(fft_size, &pilots, "duplicates shuffled");
+        }
+        assert_eq!(
+            timing_offset_samples(fft_size, &dup(&[7, 7, 7], &mut rng)),
+            None,
+            "no positive gap must yield None"
+        );
+
+        // Two gaps tied on count: today's BTreeMap + max_by_key picks the larger
+        // gap. Gaps 4,4,10,10 (tie between 4 and 10) and 10,4,10,4.
+        for ks in [
+            &[0usize, 4, 8, 18, 28][..],
+            &[0, 10, 14, 24, 28],
+            &[0, 3, 10],
+            &[0, 10, 13],
+            &[0, 2, 5, 7, 10, 12],
+        ] {
+            let mut pilots: Vec<(usize, Complex32)> = ks.iter().map(|&k| (k, ramp(k))).collect();
+            assert_matches_reference(fft_size, &pilots, "tied sorted");
+            shuffle(&mut rng, &mut pilots);
+            assert_matches_reference(fft_size, &pilots, "tied shuffled");
+        }
+        // Check the tie-break directly: gaps 3 and 7 tie at one each; the larger
+        // gap (7) is the reference, so only the pair (0, 7) contributes.
+        let tied = [
+            (0usize, Complex32::new(1.0, 0.0)),
+            (7, Complex32::from_polar(1.0, -0.7)),
+            (10, Complex32::from_polar(1.0, 2.0)),
+        ];
+        let est = timing_offset_samples(fft_size, &tied).expect("tied gaps estimate");
+        let want = 0.7 * fft_size as f32 / (std::f32::consts::TAU * 7.0);
+        assert!(
+            (est - want).abs() < 1e-3,
+            "tie-break picked wrong gap: {est}"
+        );
+
+        // Zero correlation: all-zero channel estimates give a zero accumulator.
+        let zero: Vec<(usize, Complex32)> =
+            (0..4).map(|i| (i * 12, Complex32::new(0.0, 0.0))).collect();
+        assert_matches_reference(fft_size, &zero, "zero correlation");
+        assert_eq!(timing_offset_samples(fft_size, &zero), None);
+
+        // Fewer than two pilots, and a zero FFT size.
+        assert_matches_reference(fft_size, &[], "empty");
+        assert_matches_reference(fft_size, &[(3, Complex32::new(1.0, 0.0))], "single");
+        assert_matches_reference(0, &comb, "zero fft_size");
     }
 }

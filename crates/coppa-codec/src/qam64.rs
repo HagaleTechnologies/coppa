@@ -160,6 +160,14 @@ impl ConstellationMapper for Qam64Mapper {
         let (llr_b3, llr_b4, llr_b5) = Self::pam8_llrs(symbol.im, nv);
         vec![llr_b0, llr_b1, llr_b2, llr_b3, llr_b4, llr_b5]
     }
+
+    fn demap_soft_into(&self, symbol: Complex32, noise_variance: f32, out: &mut Vec<f32>) {
+        // Same expressions, in the same order, as `demap_soft` above.
+        let nv = noise_variance.max(1e-10);
+        let (llr_b0, llr_b1, llr_b2) = Self::pam8_llrs(symbol.re, nv);
+        let (llr_b3, llr_b4, llr_b5) = Self::pam8_llrs(symbol.im, nv);
+        out.extend_from_slice(&[llr_b0, llr_b1, llr_b2, llr_b3, llr_b4, llr_b5]);
+    }
 }
 
 #[cfg(test)]

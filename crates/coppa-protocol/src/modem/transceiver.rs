@@ -1334,7 +1334,7 @@ impl CoppaTransceiver {
                 Some(&v) if v > 1e-6 => v,
                 _ => fallback_nv,
             };
-            llrs.extend(comp.mapper.demap_soft(sym, nv));
+            comp.mapper.demap_soft_into(sym, nv, &mut llrs);
         }
         llrs.truncate(coded_bits_needed);
         llrs.resize(coded_bits_needed, 0.0);
@@ -1424,7 +1424,7 @@ impl CoppaTransceiver {
                         Some(&v) if v > 1e-6 => v,
                         _ => fallback_nv2,
                     };
-                    llrs2.extend(comp.mapper.demap_soft(sym, nv));
+                    comp.mapper.demap_soft_into(sym, nv, &mut llrs2);
                 }
                 llrs2.truncate(coded_bits_needed);
                 llrs2.resize(coded_bits_needed, 0.0);
@@ -1563,7 +1563,7 @@ impl CoppaTransceiver {
                     Some(&v) if v > 1e-6 => v,
                     _ => fallback_nv,
                 };
-                llrs.extend(comp.mapper.demap_soft(sym, nv));
+                comp.mapper.demap_soft_into(sym, nv, &mut llrs);
             }
             llrs.truncate(CODED_BLOCK_LEN);
             llrs.resize(CODED_BLOCK_LEN, 0.0);
