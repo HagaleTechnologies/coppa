@@ -260,8 +260,9 @@ impl SpectrumSensor {
         select.clear();
         select.extend_from_slice(spectrum);
         let quartile = select.len() / 4;
+        // 25th percentile ≈ noise floor
         let (_, &mut median, _) = select
-            .select_nth_unstable_by(quartile, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal)); // 25th percentile ≈ noise floor
+            .select_nth_unstable_by(quartile, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
 
         // EWMA update
         if *accum_count == 1 {
