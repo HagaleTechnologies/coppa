@@ -334,6 +334,28 @@ impl Slicer {
     }
 }
 
+/// Entries in the receive oscillator table. 240 samples at 48 kHz hold a
+/// whole number of cycles of both tones (6 of 1200 Hz, 11 of 2200 Hz), so a
+/// 240-entry table is an exact oscillator.
+const OSCILLATOR_PERIOD: usize = 240;
+
+/// The receive oscillator: entry `k` is `[sin 1200 Hz, cos 1200 Hz,
+/// sin 2200 Hz, cos 2200 Hz]` at sample `k` of 48 kHz, computed in `f64`.
+fn oscillator_table() -> Vec<[f32; 4]> {
+    (0..OSCILLATOR_PERIOD)
+        .map(|k| {
+            let at = |hz: f64| std::f64::consts::TAU * hz * k as f64 / 48_000.0;
+            let (mark, space) = (at(1200.0), at(2200.0));
+            [
+                mark.sin() as f32,
+                mark.cos() as f32,
+                space.sin() as f32,
+                space.cos() as f32,
+            ]
+        })
+        .collect()
+}
+
 /// Streaming IL2P receiver. Input is mono 48 kHz audio; output excludes FCS.
 /// Four staggered timing loops follow tone transitions throughout each packet.
 #[derive(Debug)]
@@ -342,7 +364,8 @@ pub struct Demodulator {
     window: [f32; 4],
     timing: [f32; 4],
     previous_bit: u8,
-    phase: [f32; 2],
+    oscillator: Vec<[f32; 4]>,
+    osc_index: usize,
     samples: usize,
     slicers: [Slicer; 4],
     frames: Vec<Vec<u8>>,
@@ -361,7 +384,8 @@ impl Demodulator {
             window: [0.0; 4],
             timing: [0.0, 10.0, 20.0, 30.0],
             previous_bit: 0,
-            phase: [0.0; 2],
+            oscillator: oscillator_table(),
+            osc_index: 0,
             samples: 0,
             slicers: std::array::from_fn(|_| Slicer::default()),
             frames: Vec::new(),
@@ -371,14 +395,13 @@ impl Demodulator {
     /// Consume an arbitrary chunk, retaining bounded partial-frame state.
     pub fn process(&mut self, samples: &[f32]) {
         for &s in samples {
-            let products = [
-                s * self.phase[0].sin(),
-                s * self.phase[0].cos(),
-                s * self.phase[1].sin(),
-                s * self.phase[1].cos(),
-            ];
-            self.phase[0] = (self.phase[0] + TAU * 1200.0 / 48000.0) % TAU;
-            self.phase[1] = (self.phase[1] + TAU * 2200.0 / 48000.0) % TAU;
+            let o = self.oscillator[self.osc_index];
+            self.osc_index = if self.osc_index + 1 == OSCILLATOR_PERIOD {
+                0
+            } else {
+                self.osc_index + 1
+            };
+            let products = [s * o[0], s * o[1], s * o[2], s * o[3]];
             // A sliding one-symbol correlator supplies a tone decision every
             // sample. Its delay is half a symbol, shared by both the transition
             // detector and the bit sampler below.
@@ -447,6 +470,23 @@ mod tests {
         f.extend([0x61, 3, 0xf0]);
         f.extend((0..n).map(|i| i as u8));
         f
+    }
+    #[test]
+    fn oscillator_table_matches_direct_trig() {
+        let table = oscillator_table();
+        assert_eq!(table.len(), OSCILLATOR_PERIOD);
+        for k in 0..480 {
+            let o = table[k % OSCILLATOR_PERIOD];
+            let at = |hz: f64| std::f64::consts::TAU * hz * k as f64 / 48_000.0;
+            for (got, want) in [
+                (o[0], at(1200.0).sin()),
+                (o[1], at(1200.0).cos()),
+                (o[2], at(2200.0).sin()),
+                (o[3], at(2200.0).cos()),
+            ] {
+                assert!((got as f64 - want).abs() <= 1e-6, "k {k}: {got} vs {want}");
+            }
+        }
     }
     #[test]
     fn boundary_matrix_both_fec_modes() {

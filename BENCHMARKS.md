@@ -768,3 +768,69 @@ argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
 host's, so a 3.3% share here corresponds to a share in the same band there.
 The 601-tap RX band-pass's share of the shortened decode (56-63% on the
 research host) is COP-284's, not this change's.
+
+## COP-287 engine construction and level change cost
+
+Ticket: adaptive sessions should change speed level without rebuilding the
+whole modem, so that a rate change costs no CPU or memory spike. Before this
+change `CoppaCore::set_speed_level` rebuilt both transceivers on every call.
+With both engine halves resident, a level change that keeps the OFDM
+profile records the level and returns. This covers changes on a pinned
+`OfdmBand::Hf` or `OfdmBand::Vhf` engine and level-derived changes on one
+side of level 5. The NR LDPC code, the floor tone table and the bulk-bias
+calibration are each built once per process and shared, so every remaining
+rebuild and every construction after the first is cheaper.
+
+Reproduce with `cargo run --release -p coppa-bench --example
+engine_build_cost`. This run used a shared 32-core x86_64 container and the
+release profile with fat LTO and one codegen unit. Each alternating setter
+row measures five transitions in each direction after the warm-up.
+
+```text
+COP-287 engine construction and setter cost (mean of 10 calls after one warm-up)
+cold first with_config HF 4                      5.769 ms     441 events     4334 KiB  (median of 5 processes: 6.42, 5.77, 6.32, 5.62, 5.18)
+warm with_config HF 4                            0.754 ms     166 events     1030 KiB
+warm with_config VHF 9                           0.094 ms     111 events      491 KiB
+set_speed_level 4 and 5, HF band                  0.000 ms       0 events        0 KiB
+set_speed_level(current), HF band                0.000 ms       0 events        0 KiB
+set_speed_level 4 and 5, level-derived           0.441 ms     132 events      636 KiB
+set_cp_profile long and short                    0.755 ms     159 events      900 KiB
+set_ofdm_band HF and VHF                         0.453 ms     132 events      636 KiB
+```
+
+Earlier runs on a host with a load average of 27-34 gave cold medians of
+6.138 ms (5.90-7.01), 5.21 ms (4.64-5.36) and 5.95 ms (4.61-6.16). Warm HF
+construction took 0.711 ms, 0.794 ms and 0.544 ms in those runs.
+
+Baseline at `d8ffa1d` on the same host class, release, mean over 10 calls
+after one warm-up (from the COP-287 plan's probe):
+
+| Call | ms | events | KiB |
+| -- | -- | -- | -- |
+| cold first `with_config(Hf, 4)` | 9.5-10.4 (6 processes, median 9.7) | 761 | 7516 |
+| warm `with_config(Hf, 4)` | 7.9-11.5 | 690 | 7265 |
+| warm `with_config(Vhf, 9)` | 8.1 | 635 | 5111 |
+| `set_speed_level` 4 and 5, Hf band | 8.3-10.1 | 690 | 7265 |
+| `set_speed_level(current)`, Hf band | 9.9 | 690 | 7265 |
+| `set_cp_profile` long and short | 8.3 | 696 | 6892 |
+| `set_speed_level` 4 and 5, level-derived | 7.8 | 659 | 6178 |
+
+In the `cargo test` profile, `tests/reconfigure_cost.rs` guards the same
+numbers by allocation count, which does not depend on the host: 101 in-band
+level changes make 0 events with a median of about 80 ns, and warm HF
+construction makes 166 events (1029 KiB) against 802 events (8207 KiB) at
+`d8ffa1d`.
+
+**Raspberry Pi 4 estimate, not a measurement.** No Pi was available to this
+change. The ticket's numbers give the factor: `eb4f0ae` took 121 ms on a
+Pi 4 and 46.6 ms on the research host, and the research host took 11.3 ms
+against this host's 8.3 ms for the same warm rebuild at `d8ffa1d`, so a Pi 4
+is about 3.5x this host overall. The LDPC inversion scales worse: the
+ticket's Pi 5 profile puts it at 32% of a 74-83 ms rebuild, about 6.2 ms per
+build on a Pi 5 and about 9.6 ms on a Pi 4 (the 121/78 Pi 4/Pi 5 ratio),
+against 1.0 ms here. On that basis `d8ffa1d`'s cold construction is roughly
+35-58 ms on a Pi 4, at or over the ticket's 40 ms bar. The new cold
+construction (about 5-6 ms here) projects to 23.6-27.1 ms on a Pi 4 using
+`9.6 + (x86_ms - 1.0) * 3.5`, with one LDPC build at the Pi 4 rate and
+the rest at 3.5x. The in-band level change measured about 80 ns on the
+x86_64 runner. Both Pi 4 timing targets still need hardware measurements.

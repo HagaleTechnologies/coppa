@@ -324,7 +324,7 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
 - **The SAFETY-comment lint does not reach the exported FFI function bodies (COP-265, 2026-12-12).** `coppa-ffi` denies `clippy::undocumented_unsafe_blocks` in its own `[lints]` table, so every explicit `unsafe {}` block in it needs a `// SAFETY:` comment. (`coppa-audio` has no unsafe code since COP-266 and inherits the workspace's `unsafe_code = "forbid"`.) In `coppa-ffi` all 196 explicit blocks are in the test module. The crate is Rust 2021, where the body of an `unsafe fn` is already an unsafe context, so the raw-pointer work inside the 25 `pub unsafe extern "C" fn`s and 3 private `unsafe fn`s needs no block and no comment: `cargo clippy -p coppa-ffi --lib -- -W unsafe_op_in_unsafe_fn` counts 65 such operations in 28 functions. Their contracts are the `# Safety` doc sections only. Enabling `unsafe_op_in_unsafe_fn` there is the separate G#54 item in `docs/reviews/2026-09-05-dim-G-rust-library.md`.
 - **The Python binding (`bindings/python`) is Linux-tested only and unpublished (COP-139, 2026-11-03).** It is a plain directory used through `PYTHONPATH`, with no `pyproject.toml` or PyPI package. CI runs its tests on Ubuntu only; the two-process test uses `subprocess.Popen(pass_fds=...)`, which Windows lacks. It wraps the link API only, not the engine API (`coppa_encode_bytes` and friends), and it is not the WebSocket/VARA Python client H-125 also asks for.
 - **`coppa_engine_new_with` now rejects a `sample_rate` other than 0 and 48000 (behaviour change, COP-139, 2026-11-03).** Before, a caller that passed 44100 got a handle that silently ran at 48 kHz. It now gets `NULL`, and `coppa_last_error()` reads `coppa_engine_new_with: sample_rate 44100 is not supported: coppa runs at 48000 Hz (pass 0 or 48000)`.
-- **coppa's AFSK 1200 TNC decodes 1000 packets on WA8LMF TNC Test CD track 2, as many as Direwolf 1.7 (COP-113, 2026-11-09; COP-99's 95 percent bar of 950 is met).** On the 25:50 de-emphasized traffic recording, fed through the TNC's 44.1-to-48 kHz resampler, coppa's demodulator decodes 1000 packets with a valid FCS, and 998 to 1000 when the input starts up to 35 samples later. Dire Wolf 1.7 decodes 1000 as `direwolf` (its default profile `A+`) and 982 as `atest` (its default profile `A`). COP-112 measured 412 (41.2 percent) with the fixed-window receiver that COP-113 replaced. What remains: the comparison is by count, not by frame identity; it used one Direwolf build on one platform; and no sound card, KISS stage or RF was tested. The six-slicer receiver costs about 0.88 s of one x86_64 core per 100 s of audio (113 times real time), about 17 times the old receiver's 0.05 s. Its cost on ARM, such as a Raspberry Pi, was not measured. Method and pins: `docs/testing/tnc-direwolf-wa8lmf.md`. Reproduce with `tools/tnc-bench/run.sh`.
+- **coppa's AFSK 1200 TNC decodes 1002 packets on WA8LMF TNC Test CD track 2, as many as Direwolf 1.7 (COP-113, 2026-11-09; COP-288, 2026-12-28; COP-99's 95 percent bar of 950 is met).** On the 25:50 de-emphasized traffic recording, fed through the TNC's 44.1-to-48 kHz resampler, coppa's demodulator decodes 1002 packets with a valid FCS, and 1000 to 1002 when the input starts up to 35 samples later (COP-113's receiver: 1000, and 998 to 1000). Dire Wolf 1.7 decodes 1000 as `direwolf` (its default profile `A+`) and 982 as `atest` (its default profile `A`). COP-112 measured 412 (41.2 percent) with the fixed-window receiver that COP-113 replaced. What remains: the comparison is by count, not by frame identity; it used one Direwolf build on one platform; and no sound card, KISS stage or RF was tested. The receiver's CPU cost is in the COP-288 idle AFSK receive path entry below. Method and pins: `docs/testing/tnc-direwolf-wa8lmf.md`. Reproduce with `tools/tnc-bench/run.sh`.
 - **Streaming-receive sync front end (COP-126).** `StreamingReceiver` now runs `SyncDetector::new_prefiltered`: a 121-tap 250-2850 Hz band-pass decimated by 4 ahead of the plateau search, with full-rate timing refinement, which moved the 50% sync point on full-band AWGN from about 12.3 dB to about 2.3 dB (levels 1-2, `hf_standard`; BENCHMARKS.md "COP-126"). Remaining gaps: the band is fixed for every HF profile, so `hf_narrow` (carriers 350-800 Hz) gains less (1/20 detected at 3 dB versus 15-19/20 on the other HF profiles in the plan-phase probe); false alarms were measured only on 300 s each of white noise, SSB-band noise and a tone with noise (0 candidates), not on real voice or digital interference; and the streaming path has no Watterson-channel sweep.
 
 - **IL2P is verified against Direwolf 1.7 on clean 1200-baud audio only (COP-115).** Automatic RX handles type-0 and type-1 UI/I/S/U, both tone polarities and both FEC levels. Opt-in TX uses maximum FEC, type-1 lossless UI or transparent type 0. Type 1 allows 1023 information bytes; type 0 allows 1023 complete AX.25 bytes. The 1.7 format has no trailing CRC: RS may miscorrect beyond its correction bound, so some damaged frames can be delivered undetected. No v0.6 trailing-CRC format, 9600-baud IL2P, noisy-channel 95-percent result, carrier sense or live RF test is claimed. See `docs/testing/tnc-direwolf-il2p.md` for byte-equality evidence and fixture pins.
@@ -707,6 +707,43 @@ stall scenario does (`docs/testing/bpq-session.md`).
   [the efficiency log](benchmarks/2026-12-28-cop-283-efficiency.md).
   The Pi 4 kernel-time bar still needs a board run.
 
+- **COP-288 idle AFSK receive path.** The AX.25 demodulator
+  (`afsk::Demodulator`) now evaluates its 417-tap band-pass only at every
+  fourth 48 kHz sample, folded on its symmetry, and runs the mixer, one
+  4-channel 25-tap matched filter, the level trackers and the six slicers at
+  12 kHz. Magnitudes use `sqrt(i*i + q*q)` instead of `hypot`, and each slicer
+  decides on the soft value interpolated at the decision instant. The IL2P
+  receiver reads a 240-entry oscillator table instead of calling `sin`, `cos`
+  and `fmod` per sample. On the x86-64 container class (AMD Ryzen 9 5950X,
+  shared, load average 13-17), 20 s of -26 dBFS noise in 1024-sample reads
+  costs 1.20-1.25 ms of thread CPU per audio second through the AX.25
+  demodulator alone and 1.65-1.70 ms through it plus the IL2P receiver, down
+  from 8.45-8.80 and 9.85-10.05 ms at `eb48839`. These ranges cover four runs
+  per tree with `afsk_idle_cost.rs`. Across three alternating runs per tree,
+  the median CPU cost fell from 8.49 to 1.25 ms for AX.25 (6.8x) and from
+  10.00 to 1.65 ms for the pair (6.1x). The release test
+  checks 2.6 ms per audio second for both figures: the ticket's bar of 1% of
+  one Raspberry Pi 4 core (10 ms) divided by 3.84, the largest Pi 4 to x86
+  ratio measured on the old receiver (the ticket comment's full-clock Pi 4
+  figures, 32.6-33.5 and 36.8-39.0 ms, against 8.75-9.57 and 10.15-10.57 ms
+  on this host class in planning). On aarch64 and arm the same test checks
+  10 ms directly. No Pi has run the new receivers, so their Pi 4 figure,
+  about 0.6-0.7% of a core for the pair and 0.4-0.5% for AX.25 alone, is an
+  estimate by that ratio; the old code's `hypotf` was 12% of its Pi 4 profile
+  against about 3% on x86, so the real ratio is more likely lower. On track 2
+  (`tools/tnc-bench/run.sh`) coppa decodes 1002 packets, 1000 to 1002 across
+  the eight start offsets, against 1000 and 998 to 1000 before. What remains:
+  the constants were checked on one tuning track; informally, in planning, through the
+  same offsets, track 1 went from 1020 (1020-1022) to 1022 (1020-1024), track
+  3 stayed at 100 and track 4 went from 108 (108-109) to 108 (107-108, 107 at
+  offsets 5, 20 and 35). The 25-tap matched filter is a narrow optimum
+  (23 taps gave 996-999, 29 gave 997-998; see the constants in
+  `crates/coppa-codec/src/afsk.rs`). Frame end positions are now resolved to
+  4 input samples, inside the merge's 10-symbol tolerance. The busy detector
+  (COP-289) and process polling (COP-292) are outside this bar, and on a Pi 4
+  whose governor holds the lowest clock step `top` reads roughly three times
+  these figures.
+
 - **COP-289 idle busy detector.** `SpectrumSensor` keeps up to 8 FFT plans and
   Hann windows, most recently used first, plus its buffer and scratch, behind a
   `Mutex`; `BusyGate` transforms each segment once instead of twice; and the
@@ -945,10 +982,12 @@ stall scenario does (`docs/testing/bpq-session.md`).
 - A frame that decoded only by HARQ combining with an earlier copy can fail
   on replay when that copy is in an earlier file, because a replay of one
   file has nothing to combine it with.
-- After a receiver rebuild (for example a speed level change), the logged
+- After a receiver rebuild (a CP or band change, a `reconfigure`, or a level
+  change that moves a level-derived engine between HF and VHF), the logged
   `sample` of a later frame can differ from the `frame_start` that `coppa rx`
   reports by a few samples. The planning probe measured 1 and 10 samples.
-  Offsets before the first rebuild match exactly.
+  Offsets before the first rebuild match exactly. Since COP-287 a level change
+  within one profile does not rebuild.
 - Spans received in short-CP mode do not replay, because `coppa rx` has no CP
   option. A `receiver` line in the log marks where the CP mode changed.
 - Floor frames are logged with only `sample_end`, the position where decoding

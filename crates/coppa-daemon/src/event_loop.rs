@@ -2014,8 +2014,10 @@ impl EventLoop {
                     );
                     return;
                 }
-                // A level change reconfigures the receiver (dropping a frame
-                // mid-decode), so an unchanged level is not re-applied.
+                // A level change that crosses the HF/VHF boundary reconfigures
+                // the receiver (dropping a frame mid-decode); within one
+                // profile it is free (COP-287). An unchanged level is not
+                // re-applied.
                 if self.engine.speed_level() != requested {
                     if let Err(e) = self.apply_speed_level(requested) {
                         tracing::warn!(level = requested, error = %e, "set_speed_level refused");
@@ -3344,11 +3346,10 @@ impl EventLoop {
             // level, which the encoder must be kept in sync with for every
             // fresh send (not only when actually probing). Guarded against
             // the common case where `level` already matches the engine's
-            // current speed level -- `CoppaCore::set_speed_level` does a full
-            // `reconfigure` (rebuilds the transceiver and streaming receiver)
-            // every time, so calling it unconditionally on every fresh send
-            // is real, avoidable per-frame cost whenever the level hasn't
-            // actually changed.
+            // current speed level -- since COP-287 an in-profile
+            // `CoppaCore::set_speed_level` is free, but a level-derived
+            // engine crossing the HF/VHF boundary still rebuilds, so the
+            // guard stays.
             if self.engine.speed_level() != level {
                 if let Err(e) = self.apply_rate_loop_level(level) {
                     tracing::warn!(error = %e, "Failed to apply speed level for queued TX frame");

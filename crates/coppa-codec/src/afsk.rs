@@ -3,12 +3,14 @@
 //! Implements HDLC framing (flags + bit stuffing), NRZI encoding,
 //! and continuous-phase FSK audio generation at 48 kHz.
 //!
-//! The streaming demodulator band-pass filters the input, mixes each tone to
-//! baseband through a root-raised-cosine matched filter, and tracks each
-//! tone's level. Six parallel slicers (one on the level-normalised tones,
-//! five on fixed mark-to-space gains) each recover their own symbol clock
-//! and run their own HDLC and FX.25 receiver. A merge step delivers each
-//! reception once.
+//! The streaming demodulator band-pass filters the input at 48 kHz and
+//! evaluates that filter only at every fourth sample. At the resulting
+//! 12 kHz (10 samples per symbol) it mixes each tone to baseband through a
+//! root-raised-cosine matched filter and tracks each tone's level. Six
+//! parallel slicers (one on the level-normalised tones, five on fixed
+//! mark-to-space gains) each recover their own symbol clock at 12 kHz and run
+//! their own HDLC and FX.25 receiver. A merge step delivers each reception
+//! once.
 use std::{collections::VecDeque, f32::consts::PI};
 
 pub use crate::hdlc::append_fcs;
@@ -208,28 +210,46 @@ const BANDPASS_HIGH_HZ: f64 = 2386.0;
 const BANDPASS_TAPS: usize = 417;
 // Unity gain at the centre of the band, half-way between the tones.
 const BANDPASS_CENTRE_HZ: f64 = 1700.0;
+// Everything after the band-pass runs at 12 kHz, 10 samples per symbol.
+// Both AFSK tones are below the 6 kHz Nyquist limit. The band-pass limits
+// aliasing. Its gain is about -21 dB at 2.5 kHz and -68 dB at 10.8 kHz.
+// Residual energy at 10.8 kHz folds to 1.2 kHz after decimation.
+// The filter sees every input sample and is evaluated every fourth sample.
+const DECIMATION: usize = 4;
+const DECIMATED_SPS: u32 = SAMPLES_PER_SYMBOL / DECIMATION as u32; // 10
+const _: () = assert!(SAMPLES_PER_SYMBOL as usize % DECIMATION == 0);
 // Root-raised-cosine matched filter on each tone's I and Q: roll-off 0.2,
-// 2.8 symbols wide (113 taps at 40 samples per symbol).
+// 2.4 symbols wide (25 taps at 10 samples per symbol). The length is a
+// narrow, tuned optimum. On track 2 with the interpolated decision (see
+// `Lane::step`), 23 taps gave 996-999 packets across start offsets, 25 gave
+// 1001-1002, 27 gave 1000-1001 and 29 gave 997-998; without the
+// interpolated decision, 29 taps gave 996. Re-run the bench before changing
+// it (COP-288).
 const RRC_ROLL_OFF: f64 = 0.2;
-const RRC_TAPS: usize = 113;
-// Delay from the input to the front end's output, in samples: half of each
-// linear-phase filter.
+const RRC_TAPS: usize = 25;
+// Delay from the input to the front end's output, in input samples: half of
+// each linear-phase filter, the matched filter's counted at 4 input samples
+// per tap.
 #[cfg(test)]
-const FRONT_END_DELAY: u64 = ((BANDPASS_TAPS - 1) / 2 + (RRC_TAPS - 1) / 2) as u64;
-// 240 samples hold a whole number of cycles of both tones at 48 kHz (6 of
-// 1200 Hz, 11 of 2200 Hz), so a 240-entry table is an exact oscillator.
-const MIXER_PERIOD: usize = 240;
-// Per-tone level tracker: fast attack, slow decay (profile A).
-const LEVEL_ATTACK: f32 = 0.70;
-const LEVEL_DECAY: f32 = 0.000_09;
+const FRONT_END_DELAY: u64 = ((BANDPASS_TAPS - 1) / 2 + (RRC_TAPS - 1) / 2 * DECIMATION) as u64;
+// 60 samples hold a whole number of cycles of both tones at 12 kHz (6 of
+// 1200 Hz, 11 of 2200 Hz), so a 60-entry table is an exact oscillator.
+const MIXER_PERIOD: usize = 60;
+// Per-tone level tracker: fast attack, slow decay. Profile A's rates are
+// 0.70 and 0.000 09 per 48 kHz sample; these are the same rates per 12 kHz
+// sample, 1 - (1 - r)^4. Keeping the per-sample values cost a packet on
+// track 2.
+const LEVEL_ATTACK: f32 = 0.991_9;
+const LEVEL_DECAY: f32 = 0.000_36;
 // Tracked levels below this are flushed to zero. Through long digital
 // silence the slow decay would otherwise stall in subnormal floats, which
 // are slow on x86. Real audio never comes near this level.
 const LEVEL_FLOOR: f32 = 1e-30;
-// Symbol clock: on every change of the decision, the clock's distance from
-// the half-symbol point shrinks by this factor (profile A while receiving).
+// Symbol clock, counted in 12 kHz samples: on every change of the decision,
+// the clock's distance from the half-symbol point shrinks by this factor
+// (profile A while receiving).
 const DPLL_INERTIA: f32 = 0.74;
-const SYMBOL_PERIOD: f32 = SAMPLES_PER_SYMBOL as f32;
+const SYMBOL_PERIOD: f32 = DECIMATED_SPS as f32;
 const TRANSITION_TARGET: f32 = SYMBOL_PERIOD / 2.0;
 // Gain slicers decide on `mark - g * space`. These are steps 2 to 6 of the
 // geometric ladder 0.5 * 8^(k/8), k = 0..=8. With the level-normalised lane
@@ -268,12 +288,57 @@ impl Fir {
         Self { taps, ring, pos: 0 }
     }
 
+    /// Writes `x` and returns the output: the reference for the filters'
+    /// equivalence tests.
+    #[cfg(test)]
     fn push(&mut self, x: f32) -> f32 {
+        self.write(x);
+        self.output()
+    }
+
+    /// Writes `x` into the ring without computing an output.
+    fn write(&mut self, x: f32) {
         let n = self.taps.len();
         self.pos = if self.pos == 0 { n - 1 } else { self.pos - 1 };
         self.ring[self.pos] = x;
         self.ring[self.pos + n] = x;
-        // window[k] is the sample k pushes ago.
+    }
+
+    /// [`Fir::output`] for symmetric taps of odd length: pairs tap `k` with
+    /// tap `n - 1 - k`, so it multiplies about half as often. Differs from
+    /// the direct dot product only in rounding.
+    fn output_symmetric(&self) -> f32 {
+        let n = self.taps.len();
+        let half = n / 2;
+        // window[k] is the sample k writes ago.
+        let window = &self.ring[self.pos..self.pos + n];
+        let front = &window[..half];
+        let back = &window[n - half..];
+        let mut acc = [0.0_f32; 8];
+        let taps = self.taps[..half].chunks_exact(8);
+        let rest = taps.remainder();
+        let fronts = front.chunks_exact(8);
+        let front_tail = fronts.remainder();
+        // Walking `back` from its end pairs window[k] with window[n - 1 - k].
+        let backs = back.rchunks_exact(8);
+        let back_tail = backs.remainder();
+        for ((t, f), b) in taps.zip(fronts).zip(backs) {
+            for i in 0..8 {
+                acc[i] += t[i] * (f[i] + b[7 - i]);
+            }
+        }
+        let mut y = acc.iter().sum::<f32>();
+        for (k, (t, f)) in rest.iter().zip(front_tail).enumerate() {
+            y += t * (f + back_tail[back_tail.len() - 1 - k]);
+        }
+        y + self.taps[half] * window[half]
+    }
+
+    /// The direct dot product of the taps with the last `n` samples.
+    #[cfg(test)]
+    fn output(&self) -> f32 {
+        let n = self.taps.len();
+        // window[k] is the sample k writes ago.
         let window = &self.ring[self.pos..self.pos + n];
         let mut acc = [0.0_f32; 8];
         let taps = self.taps.chunks_exact(8);
@@ -288,6 +353,65 @@ impl Fir {
         let mut y = acc.iter().sum::<f32>();
         for (t, s) in rest.iter().zip(tail) {
             y += t * s;
+        }
+        y
+    }
+}
+
+/// Four FIR filters with shared taps over one interleaved double-length
+/// ring. Each channel's output is bit-identical to a [`Fir`] with the same
+/// taps: the same eight accumulators by tap index, summed in the same order.
+struct QuadFir {
+    taps: Vec<f32>,
+    ring: Vec<[f32; 4]>,
+    pos: usize,
+}
+
+impl std::fmt::Debug for QuadFir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuadFir")
+            .field("taps", &self.taps.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuadFir {
+    fn new(taps: Vec<f32>) -> Self {
+        let ring = vec![[0.0; 4]; 2 * taps.len()];
+        Self { taps, ring, pos: 0 }
+    }
+
+    fn push(&mut self, x: [f32; 4]) -> [f32; 4] {
+        let n = self.taps.len();
+        self.pos = if self.pos == 0 { n - 1 } else { self.pos - 1 };
+        self.ring[self.pos] = x;
+        self.ring[self.pos + n] = x;
+        // window[k] is the sample k pushes ago.
+        let window = &self.ring[self.pos..self.pos + n];
+        let mut acc = [[0.0_f32; 4]; 8];
+        let taps = self.taps.chunks_exact(8);
+        let rest = taps.remainder();
+        let samples = window.chunks_exact(8);
+        let tail = samples.remainder();
+        for (t, s) in taps.zip(samples) {
+            for i in 0..8 {
+                for c in 0..4 {
+                    acc[i][c] += t[i] * s[i][c];
+                }
+            }
+        }
+        // `Iterator::sum` for f32 starts from -0.0; start there too so each
+        // channel matches `Fir` bit for bit.
+        let mut y = [-0.0_f32; 4];
+        for a in &acc {
+            for c in 0..4 {
+                y[c] += a[c];
+            }
+        }
+        for (t, s) in rest.iter().zip(tail) {
+            for c in 0..4 {
+                y[c] += t * s[c];
+            }
         }
         y
     }
@@ -320,7 +444,7 @@ fn bandpass_taps() -> Vec<f32> {
 /// Root-raised-cosine impulse response, taps normalised to sum to 1.
 fn matched_filter_taps() -> Vec<f32> {
     let beta = RRC_ROLL_OFF;
-    let period = SAMPLES_PER_SYMBOL as f64;
+    let period = DECIMATED_SPS as f64;
     let mid = (RRC_TAPS / 2) as f64;
     let pi = std::f64::consts::PI;
     let taps: Vec<f64> = (0..RRC_TAPS)
@@ -363,8 +487,9 @@ struct MixerEntry {
     space_sin: f32,
 }
 
+/// The mixer runs at the decimated rate, 12 kHz.
 fn mixer_table() -> Vec<MixerEntry> {
-    let fs = SAMPLE_RATE as f64;
+    let fs = (SAMPLE_RATE as usize / DECIMATION) as f64;
     (0..MIXER_PERIOD)
         .map(|k| {
             let mark = std::f64::consts::TAU * MARK_FREQ as f64 * k as f64 / fs;
@@ -434,6 +559,8 @@ struct Lane {
     clock: f32,
     prev_sign: bool,
     prev_symbol: bool,
+    /// The previous decimated sample's soft decision, for interpolation.
+    prev_soft: f32,
     rx: BitReceiver,
 }
 
@@ -444,20 +571,30 @@ impl Lane {
             clock: 0.0,
             prev_sign: true,
             prev_symbol: true, // initial NRZI state = mark
+            prev_soft: 1.0,
             rx: BitReceiver::new(),
         }
     }
 
-    /// Advances the lane by one sample. `sample` is the input sample count
-    /// so far, recorded against any bit decided now.
+    /// Advances the lane by one decimated sample (four input samples).
+    /// `sample` is the input sample count so far, recorded against any bit
+    /// decided now.
+    ///
+    /// At 10 samples per symbol the decision instant usually falls between
+    /// two samples. When the clock wraps, it has run `clock` samples past
+    /// that instant, so the lane decides on the soft value interpolated
+    /// linearly between the previous sample and this one at that instant
+    /// (Gardner, "Interpolation in Digital Modems", 1993). Deciding on the
+    /// current sample instead lost packets on track 2 (COP-288).
     fn step(&mut self, soft: f32, sample: u64) {
         let sign = soft > 0.0;
         self.clock += 1.0;
         if self.clock >= SYMBOL_PERIOD {
             self.clock -= SYMBOL_PERIOD;
+            let decided = self.prev_soft + (soft - self.prev_soft) * (1.0 - self.clock) > 0.0;
             // NRZI decode: same symbol as previous = 1, a change = 0.
-            let bit = u8::from(sign == self.prev_symbol);
-            self.prev_symbol = sign;
+            let bit = u8::from(decided == self.prev_symbol);
+            self.prev_symbol = decided;
             self.rx.sample = sample;
             self.rx.receive_bit(bit);
         }
@@ -466,6 +603,7 @@ impl Lane {
             self.clock = TRANSITION_TARGET + (self.clock - TRANSITION_TARGET) * DPLL_INERTIA;
         }
         self.prev_sign = sign;
+        self.prev_soft = soft;
     }
 }
 
@@ -511,10 +649,8 @@ impl Merge {
 #[derive(Debug)]
 pub struct Demodulator {
     bandpass: Fir,
-    mark_i: Fir,
-    mark_q: Fir,
-    space_i: Fir,
-    space_q: Fir,
+    // Matched filters on [mark I, mark Q, space I, space Q].
+    matched: QuadFir,
     mixer: Vec<MixerEntry>,
     mixer_index: usize,
     mark_level: ToneLevel,
@@ -523,6 +659,8 @@ pub struct Demodulator {
     merge: Merge,
     // Input samples consumed so far.
     sample: u64,
+    // Input samples written to the band-pass since its last output.
+    since_output: usize,
     // Delivered frames with the input sample where each ended.
     frames: Vec<(Vec<u8>, u64)>,
 }
@@ -537,13 +675,15 @@ impl Demodulator {
     /// Creates a demodulator in the idle state: no frame in progress, NRZI
     /// reference set to mark, and no decoded frames queued.
     pub fn new() -> Self {
-        let rrc = matched_filter_taps();
+        let bandpass = bandpass_taps();
+        // `Fir::output_symmetric` needs symmetric taps of odd length.
+        debug_assert!(
+            bandpass.len() % 2 == 1 && bandpass.iter().eq(bandpass.iter().rev()),
+            "band-pass taps must be symmetric with odd length"
+        );
         Self {
-            bandpass: Fir::new(bandpass_taps()),
-            mark_i: Fir::new(rrc.clone()),
-            mark_q: Fir::new(rrc.clone()),
-            space_i: Fir::new(rrc.clone()),
-            space_q: Fir::new(rrc),
+            bandpass: Fir::new(bandpass),
+            matched: QuadFir::new(matched_filter_taps()),
             mixer: mixer_table(),
             mixer_index: 0,
             mark_level: ToneLevel::default(),
@@ -552,6 +692,7 @@ impl Demodulator {
             lanes: std::array::from_fn(|i| Lane::new(i.checked_sub(1).map(|g| SLICER_GAINS[g]))),
             merge: Merge::default(),
             sample: 0,
+            since_output: 0,
             frames: Vec::new(),
         }
     }
@@ -563,17 +704,27 @@ impl Demodulator {
             // for hundreds of samples; treat it as silence instead.
             let x = if x.is_finite() { x } else { 0.0 };
             self.sample += 1;
-            let bp = self.bandpass.push(x);
+            self.bandpass.write(x);
+            // Evaluate the band-pass, and run everything after it, only at
+            // every DECIMATION-th input sample.
+            self.since_output += 1;
+            if self.since_output < DECIMATION {
+                continue;
+            }
+            self.since_output = 0;
+            let bp = self.bandpass.output_symmetric();
             let m = self.mixer[self.mixer_index];
             self.mixer_index = (self.mixer_index + 1) % MIXER_PERIOD;
-            let mark = self
-                .mark_i
-                .push(bp * m.mark_cos)
-                .hypot(self.mark_q.push(bp * m.mark_sin));
-            let space = self
-                .space_i
-                .push(bp * m.space_cos)
-                .hypot(self.space_q.push(bp * m.space_sin));
+            let [mark_i, mark_q, space_i, space_q] = self.matched.push([
+                bp * m.mark_cos,
+                bp * m.mark_sin,
+                bp * m.space_cos,
+                bp * m.space_sin,
+            ]);
+            // Squares of a finite input above about 1.8e19 overflow to
+            // infinity, which `ToneLevel::norm` turns into 0.
+            let mark = (mark_i * mark_i + mark_q * mark_q).sqrt();
+            let space = (space_i * space_i + space_q * space_q).sqrt();
             let norm_mark = self.mark_level.norm(mark);
             let norm_space = self.space_level.norm(space);
             for lane in &mut self.lanes {
@@ -1284,7 +1435,7 @@ mod tests {
     #[test]
     fn matched_filter_taps_sum_to_one_and_are_symmetric() {
         let taps = matched_filter_taps();
-        assert_eq!(taps.len(), 113);
+        assert_eq!(taps.len(), RRC_TAPS);
         let sum: f32 = taps.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "sum {sum}");
         for i in 0..taps.len() {
@@ -1299,7 +1450,10 @@ mod tests {
         assert_eq!(table.len(), MIXER_PERIOD);
         for k in 0..480 {
             let e = table[k % MIXER_PERIOD];
-            let at = |f: f32| std::f64::consts::TAU * f as f64 * k as f64 / SAMPLE_RATE as f64;
+            let at = |f: f32| {
+                std::f64::consts::TAU * f as f64 * k as f64
+                    / (SAMPLE_RATE as usize / DECIMATION) as f64
+            };
             for (got, want) in [
                 (e.mark_cos, at(MARK_FREQ).cos()),
                 (e.mark_sin, at(MARK_FREQ).sin()),
@@ -1323,6 +1477,84 @@ mod tests {
         let mut level = ToneLevel::default();
         assert_eq!(level.norm(f32::NAN), 0.0);
         assert!(level.peak.is_finite() && level.valley.is_finite());
+    }
+
+    #[test]
+    fn huge_finite_input_does_not_disable_the_receiver() {
+        // Squaring these overflows to infinity in the magnitude; the
+        // receiver must still decode a frame that follows.
+        let frame = append_fcs(b"N0CALL>APRS:after a huge sample");
+        let mut demod = Demodulator::new();
+        let huge = [
+            1e30,
+            -1e30,
+            f32::MAX,
+            -f32::MAX,
+            f32::MAX,
+            f32::MAX,
+            -1e30,
+            1e30,
+        ];
+        demod.process(&huge);
+        demod.process(&vec![0.0; 4800]);
+        demod.process(&modulate(&frame));
+        demod.process(&vec![0.0; 4800]);
+        assert_eq!(demod.take_frames(), vec![frame]);
+        assert!(demod.mark_level.peak.is_finite() && demod.mark_level.valley.is_finite());
+        assert!(demod.space_level.peak.is_finite() && demod.space_level.valley.is_finite());
+    }
+
+    /// Uniform samples in [-0.5, 0.5) from a xorshift32 stream.
+    fn xorshift_samples(state: &mut u32) -> f32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        (*state as f32 / u32::MAX as f32) - 0.5
+    }
+
+    #[test]
+    fn bandpass_taps_are_symmetric_with_odd_length() {
+        // `Fir::output_symmetric` relies on both.
+        let taps = bandpass_taps();
+        assert_eq!(taps.len() % 2, 1);
+        for i in 0..taps.len() {
+            assert_eq!(
+                taps[i].to_bits(),
+                taps[taps.len() - 1 - i].to_bits(),
+                "tap {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn symmetric_bandpass_matches_direct_dot_product() {
+        let mut fir = Fir::new(bandpass_taps());
+        let mut state = 0x1234_5678_u32;
+        let mut worst = 0.0_f32;
+        for _ in 0..10_000 {
+            fir.write(xorshift_samples(&mut state));
+            worst = worst.max((fir.output() - fir.output_symmetric()).abs());
+        }
+        assert!(worst < 1e-5, "worst difference {worst}");
+    }
+
+    #[test]
+    fn quad_fir_matches_four_firs_bit_for_bit() {
+        let taps = matched_filter_taps();
+        let mut quad = QuadFir::new(taps.clone());
+        let mut single: Vec<Fir> = (0..4).map(|_| Fir::new(taps.clone())).collect();
+        let mut state = 0x1234_5678_u32;
+        for n in 0..10_000 {
+            let v: [f32; 4] = std::array::from_fn(|_| xorshift_samples(&mut state));
+            let y = quad.push(v);
+            for c in 0..4 {
+                assert_eq!(
+                    y[c].to_bits(),
+                    single[c].push(v[c]).to_bits(),
+                    "sample {n}, channel {c}"
+                );
+            }
+        }
     }
 
     #[test]

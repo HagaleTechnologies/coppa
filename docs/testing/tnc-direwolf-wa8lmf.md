@@ -1,4 +1,4 @@
-# coppa's AFSK 1200 TNC against Direwolf on WA8LMF TNC Test CD track 2: measurement record (COP-112, COP-113)
+# coppa's AFSK 1200 TNC against Direwolf on WA8LMF TNC Test CD track 2: measurement record (COP-112, COP-113, COP-288)
 
 This records the baseline that COP-99 measures against: how many AX.25 packets coppa's AFSK
 1200 demodulator decodes from track 2 of the WA8LMF TNC Test CD, next to Direwolf's count from
@@ -10,6 +10,9 @@ the AFSK demodulator, not about RF performance.
 - Date: 2026-11-09. One Linux x86_64 container (Ubuntu 24.04.5 LTS), no sound card, no radios.
 - coppa: `coppa-bench --example afsk_vs_direwolf`, release build, on the COP-113 branch (main
   at `f6e9951` plus COP-113's receiver change, uncommitted when it ran).
+- Current: COP-288 (2026-12-28), on the COP-288 branch (main at `eb48839` plus COP-288's
+  receiver change, uncommitted when it ran), same container class and the same pins. See
+  [the COP-288 run](#cop-288-run-current).
 - History: COP-112 (2026-11-03, main at `2526b50`) measured 412 packets, 41.2 percent of
   `direwolf`, with a spread of 388 to 416, using the fixed-window receiver that COP-113
   replaced.
@@ -88,6 +91,39 @@ embedded in the beacons and will be igated."
 
 ## Results
 
+### COP-288 run (current)
+
+COP-288 made the receiver evaluate its band-pass at every fourth 48 kHz sample and run the rest
+of the chain at 12 kHz (see the COP-288 entry in [LIMITATIONS](../LIMITATIONS.md)). Verbatim
+report lines of `tools/tnc-bench/run.sh` on 2026-12-28 (scratch and package paths shortened):
+
+```text
+$ tools/tnc-bench/run.sh --iso …/TNC_Test_2.iso --direwolf …/usr/bin/direwolf --atest …/usr/bin/atest
+tnc-bench: TNC_Test_2.iso sha256 OK
+tnc-bench: track 2 is Audio-Tracks/02_100-Mic-E-Bursts-DE-emphasized.flac, sha256 OK
+tnc-bench: flac 1.4.3 decoded track2.wav, sha256 OK
+tnc-bench: coppa eb48839 (uncommitted changes), direwolf …/usr/bin/direwolf, atest …/usr/bin/atest
+tnc-bench: building and running coppa-bench --example afsk_vs_direwolf (release)
+input: track2.wav, 44100 Hz, 2 channels, 16-bit, 1549.9 s
+coppa:    1002 packets (AFSK 1200 demodulator, resampled 44100 -> 48000 Hz)
+coppa by start offset: 0:1002 5:1000 10:1001 15:1002 20:1001 25:1001 30:1002 35:1001 (spread 1000 to 1002)
+direwolf: 1000 packets (Dire Wolf version 1.7, profile A+)
+atest:    982 packets (profile A)
+coppa / direwolf: 100.2% (95% bar: 950 packets, met)
+coppa / atest:    102.0% (95% bar: 933 packets, met)
+```
+
+The run exited 0. The same script on unmodified `eb48839`, in the same session, printed the
+COP-113 counts below to the packet (1000, spread 998 to 1000).
+
+| Decoder | Settings | Packets | coppa as a percentage of it | 95 percent bar |
+|---|---|---:|---:|---|
+| coppa AFSK 1200 demodulator | input resampled 44100 to 48000 Hz | 1002 | | |
+| Dire Wolf 1.7, `direwolf` | its default profile, `A+` | 1000 | 100.2 | 950, met |
+| Dire Wolf 1.7, `atest` | its default profile, `A` | 982 | 102.0 | 933, met |
+
+### COP-113 run (history)
+
 Verbatim `tools/tnc-bench/run.sh --keep` output, stderr and stdout together (scratch and
 package paths shortened):
 
@@ -124,8 +160,9 @@ stricter bar.
 
 coppa's count depends a little on where the input starts. With the input starting 0, 5, 10,
 15, 20, 25, 30 and 35 samples later (all under one 1200-baud symbol at 44.1 kHz), coppa decodes
-1000, 1000, 999, 998, 999, 999, 999 and 1000 packets: a spread of 998 to 1000, or 2 packets.
-The headline count is the one at offset 0. A change smaller than this spread does not show an
+1002, 1000, 1001, 1002, 1001, 1001, 1002 and 1001 packets (COP-288): a spread of 1000 to 1002,
+or 2 packets. COP-113's receiver decoded 1000, 1000, 999, 998, 999, 999, 999 and 1000, a
+spread of 998 to 1000. The headline count is the one at offset 0. A change smaller than this spread does not show an
 improvement. COP-112's spread was 28 packets, because its receiver never aligned its symbol
 window to the signal.
 
@@ -137,8 +174,11 @@ window to the signal.
 - No frame-by-frame comparison of which packets each decoder finds.
 - COP-112's gap (412 packets) was closed by COP-113's receiver in
   `crates/coppa-codec/src/afsk.rs`: a band-pass pre-filter, a matched filter and a level
-  tracker per tone, and six slicers that each recover their own symbol clock. This record
-  states counts only.
+  tracker per tone, and six slicers that each recover their own symbol clock. COP-288 kept
+  that structure but runs everything after the 48 kHz band-pass at 12 kHz, with a 25-tap
+  matched filter and an interpolated decision in each slicer. This record states counts
+  only; the receiver's CPU cost is in the COP-288 entry of
+  [LIMITATIONS](../LIMITATIONS.md).
 
 ## Reproduce
 

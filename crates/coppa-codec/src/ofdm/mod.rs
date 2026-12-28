@@ -152,7 +152,7 @@ impl OfdmProfile {
 /// Defines the physical-layer parameters for HF and VHF operating modes,
 /// including FFT geometry, cyclic prefix, carrier allocation, and protocol
 /// identifiers used in the Coppa framing header.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoppaProfile {
     /// FFT size (total number of subcarriers including guard bands).
     pub fft_size: usize,

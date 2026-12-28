@@ -261,3 +261,7 @@ path = "diagnostics/floor_mode.rs"
 [[example]]
 name = "floor_candidate"
 path = "diagnostics/floor_candidate.rs"
+
+[[example]]
+name = "engine_build_cost"
+path = "diagnostics/engine_build_cost.rs"
