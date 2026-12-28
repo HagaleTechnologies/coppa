@@ -57,6 +57,11 @@ const GROUP_DELAY: u64 = (HILBERT_TAPS as u64 - 1) / 2;
 const STRIDE: u64 = 16;
 /// Plateau open/close threshold on the normalized Schmidl-Cox metric M.
 const PLATEAU_THRESHOLD: f32 = 0.5;
+/// Recheck a potential plateau when either window's energy falls below this
+/// fraction of the peak since the last direct sum. Rounding residue in the
+/// sliding sums can dominate the true window energy after a frame ends and
+/// make the normalized metric report a plateau in silence.
+const SUM_DRIFT_FRACTION: f32 = 1e-3;
 /// Tap count of `new_prefiltered`'s coarse-stage band-pass (odd, so it is
 /// linear phase with a whole-sample group delay of 60). 121 taps came within
 /// 0.01 dB of the sync threshold a full-rate filter reaches, and the decimated
@@ -183,9 +188,10 @@ pub struct SyncCandidate {
     pub confirm_xcorr: f32,
 }
 
-/// Streaming preamble sync detector: O(1) per-sample cost, thresholded
-/// confirmation, strongest-path timing (falling back to first-path only when
-/// the two are separated by more than half the cyclic prefix — see
+/// Streaming preamble sync detector with O(1) sliding updates, low-energy
+/// rechecks, thresholded confirmation, and strongest-path timing.
+/// It falls back to first-path timing when the paths are separated by more
+/// than half the cyclic prefix (see
 /// `docs/adr/004-strongest-path-timing.md`).
 #[derive(Debug)]
 pub struct SyncDetector {
@@ -219,6 +225,8 @@ pub struct SyncDetector {
     p: Complex32,
     e1: f32,
     e2: f32,
+    /// Largest window energy at a metric evaluation since the last direct sum.
+    energy_peak: f32,
     /// Current Schmidl-Cox window-start index (valid once bootstrapped), in
     /// coarse-stage samples.
     d: u64,
@@ -294,6 +302,7 @@ impl SyncDetector {
             p: Complex32::new(0.0, 0.0),
             e1: 0.0,
             e2: 0.0,
+            energy_peak: 0.0,
             d: 0,
             in_plateau: false,
             plateau_best_m: 0.0,
@@ -517,19 +526,7 @@ impl SyncDetector {
 
         if !self.bootstrapped {
             if self.ring.len() == two_l {
-                let mut p = Complex32::new(0.0, 0.0);
-                let mut e1 = 0.0f32;
-                let mut e2 = 0.0f32;
-                for m in 0..l {
-                    let a = self.ring[m];
-                    let b = self.ring[m + l];
-                    p += a.conj() * b;
-                    e1 += a.norm_sqr();
-                    e2 += b.norm_sqr();
-                }
-                self.p = p;
-                self.e1 = e1;
-                self.e2 = e2;
+                self.sum_ring();
                 self.d = 0;
                 self.bootstrapped = true;
                 self.evaluate_metric(out);
@@ -558,8 +555,12 @@ impl SyncDetector {
         if self.d % self.coarse.stride != 0 {
             return;
         }
-        let denom = (self.e1 * self.e2).max(1e-20);
-        let m = self.p.norm_sqr() / denom;
+        self.energy_peak = self.energy_peak.max(self.e1).max(self.e2);
+        let mut m = self.metric();
+        if m >= PLATEAU_THRESHOLD && self.e1.min(self.e2) <= SUM_DRIFT_FRACTION * self.energy_peak {
+            self.sum_ring();
+            m = self.metric();
+        }
 
         if m >= PLATEAU_THRESHOLD {
             if !self.in_plateau || m > self.plateau_best_m {
@@ -585,6 +586,32 @@ impl SyncDetector {
                 self.pending.push_back((coarse_peak, cfo_hz));
             }
         }
+    }
+
+    /// The normalized Schmidl-Cox metric `M = |P|^2/(E1*E2)` from the current
+    /// sums.
+    fn metric(&self) -> f32 {
+        let denom = (self.e1 * self.e2).max(1e-20);
+        self.p.norm_sqr() / denom
+    }
+
+    /// Rebuild the sliding sums and their energy peak from the current ring.
+    fn sum_ring(&mut self) {
+        let l = self.coarse.lag;
+        let mut p = Complex32::new(0.0, 0.0);
+        let mut e1 = 0.0f32;
+        let mut e2 = 0.0f32;
+        for m in 0..l {
+            let a = self.ring[m];
+            let b = self.ring[m + l];
+            p += a.conj() * b;
+            e1 += a.norm_sqr();
+            e2 += b.norm_sqr();
+        }
+        self.p = p;
+        self.e1 = e1;
+        self.e2 = e2;
+        self.energy_peak = e1.max(e2);
     }
 
     /// Fine CFO estimate (`estimate_cfo_fine`) from the ring's CURRENT
@@ -1879,6 +1906,21 @@ mod tests {
                 raw[0].frame_start, pre[0].frame_start,
                 "{name}: raw {raw:?} vs prefiltered {pre:?}"
             );
+        }
+    }
+
+    #[test]
+    fn narrow_frame_is_detected_once_with_trailing_silence() {
+        let profile = CoppaProfile::hf_narrow();
+        let (_, clean) = leading_clean_frame(&profile);
+        // Gain 0.26 reproduced the macOS test's extra candidate at sample 105675.
+        // At gain 0.85, the extra candidate appeared only with the narrow TX filter.
+        for gain in [0.26, 0.85] {
+            let signal: Vec<_> = clean.iter().map(|sample| sample * gain).collect();
+            let mut detector = SyncDetector::new_prefiltered(profile.clone(), 1);
+            let found = push_chunked(&mut detector, &signal, 512);
+            assert_eq!(found.len(), 1, "gain {gain}: {found:?}");
+            assert!(!detector.in_plateau, "gain {gain}: plateau open in silence");
         }
     }
 
