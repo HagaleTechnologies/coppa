@@ -374,6 +374,7 @@ JavaScript can only use the query form). The path is not checked.
 | Upgrade with no token, or a wrong one | `401 Unauthorized`, `www-authenticate: Bearer` |
 | Upgrade with the token given twice, once wrong (`?token=<good>&token=bad`) | `401` |
 | Upgrade with the right token and an `Origin` not in `websocket_allowed_origins` | `403 Forbidden` |
+| Upgrade with the right token and an `Origin` equal to the address and port the connection reached, with `[host] websocket_allow_address_origin = true` | `101 Switching Protocols` |
 | Upgrade with the right token and no `Origin` (a script) | `101 Switching Protocols` |
 | Plain `GET /` or `GET /index.html` | `200` with the operator page, no token needed |
 | Plain `GET /nope` | `404 Not Found` |

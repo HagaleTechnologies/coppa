@@ -16,6 +16,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+<<<<<<< HEAD
 - COP-290: a warm level 4 frame makes 25 allocation events to encode and
   253 to decode, down from 361 and 3,204, and the 44.1 kHz resamplers make
   none in steady state. New public methods, all additive:
@@ -26,6 +27,27 @@ Older releases have no entry here. Their on-air breaks are listed in
   vector. All are bit-identical to the allocating methods. A `coppa-bench`
   test fails when either level 4 count reaches its budget (40 and 300). The
   wire format and the C ABI are unchanged.
+=======
+- COP-176: two image packages and one new daemon key. `contrib/digipi/`
+  holds a DigiPi launcher, systemd unit, config template and installer; the
+  three Linux release archives now carry it, and
+  `docs/tutorials/digipi.md` is the guide. `contrib/buildroot/package/coppa/`
+  is a Buildroot package for the X6100 image that installs the armv7 release
+  binary and starts coppad at boot, receive only (`docs/tutorials/x6100.md`);
+  `release.py buildroot-hash` writes its hash file from the published
+  archive. The new `[host] websocket_allow_address_origin` key (off by
+  default, restart-only) lets a browser open the dashboard by the IP address
+  and port the connection reached, for a phone on the radio's Wi-Fi; host
+  names and `https` never match it, and the token is still required. Neither
+  package has run on its device, and neither has been offered upstream yet
+  (`docs/tutorials/upstream-packages.md`). Host-API version: the WebSocket
+  handshake accepts one more origin form when the key is on; nothing else
+  changes.
+- COP-310: gated CI now runs fixed-seed fuzz smoke across production
+  over-the-air and host-port parsers. Removed legacy `fuzz_frame_parse` and
+  `fuzz_viterbi` targets. A non-default, doc-hidden `_fuzzing` feature exposes
+  codec decoders to `fuzz/` without changing the default API.
+>>>>>>> eb48839bab6078623a7f762abd65086ffe5ec81c
 - COP-171: each release also carries coppa's C library for phone apps, built
   in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
   `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64

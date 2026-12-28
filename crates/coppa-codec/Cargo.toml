@@ -27,3 +27,7 @@ workspace = true
 # preamble searches, read by `crates/coppa-protocol/examples/confirm_perf.rs`.
 # Additive and non-default: zero code when off.
 perf-instrument = []
+# COP-310: forwarding-only entry points to the crate-private HDLC, FX.25 and
+# IL2P decoders, for fuzz/. Non-default: zero code when off. The leading
+# underscore keeps cargo-semver-checks from treating it as public API.
+_fuzzing = []

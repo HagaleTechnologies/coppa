@@ -1,0 +1,114 @@
+#!/bin/sh
+#
+# S97coppad: start coppad, the Coppa OFDM HF modem daemon, at boot on the
+# X6100 image (COP-176). The Buildroot package contrib/buildroot/package/coppa/
+# installs it as /etc/init.d/S97coppad, so it runs after the GUI (S95gui) and
+# the radio's web server (S96webserver).
+#
+# On first start it creates /mnt/coppa/coppad.toml on the DATA partition (which
+# survives firmware updates) from /usr/share/coppa/coppad.toml.default, with a
+# generated dashboard token in place of @TOKEN@. It never rewrites that file
+# afterwards, so the token and any edits survive later boots.
+#
+# Overrides (the tests set them; the image needs none):
+#   COPPA_DATA_DIR        directory holding coppad.toml   (default /mnt/coppa)
+#   COPPA_DEFAULT_CONFIG  the packaged default config
+#                         (default /usr/share/coppa/coppad.toml.default)
+#   COPPA_PIDFILE         coppad's pidfile                (default /var/run/coppad.pid)
+#   COPPA_LOG             file coppad's output goes to    (default /var/log/coppad.log)
+#   COPPAD                the coppad binary               (default /usr/bin/coppad)
+
+DATA_DIR="${COPPA_DATA_DIR:-/mnt/coppa}"
+DEFAULT_CONFIG="${COPPA_DEFAULT_CONFIG:-/usr/share/coppa/coppad.toml.default}"
+PIDFILE="${COPPA_PIDFILE:-/var/run/coppad.pid}"
+LOG="${COPPA_LOG:-/var/log/coppad.log}"
+COPPAD="${COPPAD:-/usr/bin/coppad}"
+CONFIG="$DATA_DIR/coppad.toml"
+
+# How long stop waits for coppad to release the audio device and exit.
+STOP_WAIT=20
+
+# 32 random bytes as 64 lowercase hex characters. BusyBox has no openssl.
+make_token() {
+	head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+# Create $CONFIG from the default once; keep an existing one untouched.
+create_config() {
+	[ -f "$CONFIG" ] && return 0
+	if [ ! -f "$DEFAULT_CONFIG" ]; then
+		echo "S97coppad: $DEFAULT_CONFIG is missing" >&2
+		return 1
+	fi
+	mkdir -p "$DATA_DIR" || return 1
+	token=$(make_token)
+	if [ "${#token}" -ne 64 ]; then
+		echo "S97coppad: could not read a token from /dev/urandom" >&2
+		return 1
+	fi
+	tmp="$CONFIG.tmp"
+	if ! (umask 077 && sed "s/@TOKEN@/$token/" "$DEFAULT_CONFIG" >"$tmp"); then
+		rm -f "$tmp"
+		return 1
+	fi
+	mv -f "$tmp" "$CONFIG"
+}
+
+running_pid() {
+	[ -f "$PIDFILE" ] || return 1
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+start() {
+	printf 'Starting coppad: '
+	if running_pid >/dev/null; then
+		echo "OK (already running)"
+		return 0
+	fi
+	# coppad runs in the foreground; start-stop-daemon backgrounds it and
+	# records its pid (the shell execs coppad, so the pid is coppad's).
+	if create_config &&
+		start-stop-daemon -S -b -q -m -p "$PIDFILE" -x /bin/sh -- \
+			-c "exec \"$COPPAD\" --config \"$CONFIG\" >>\"$LOG\" 2>&1"; then
+		echo "OK"
+	else
+		echo "FAIL"
+		return 1
+	fi
+}
+
+stop() {
+	printf 'Stopping coppad: '
+	pid=$(running_pid)
+	# SIGTERM: coppad releases PTT and closes the audio device on its way out.
+	start-stop-daemon -K -q -s TERM -p "$PIDFILE"
+	waited=0
+	while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do
+		if [ "$waited" -ge "$STOP_WAIT" ]; then
+			echo "FAIL (pid $pid still running after ${STOP_WAIT} s)"
+			return 1
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+	rm -f "$PIDFILE"
+	echo "OK"
+}
+
+case "$1" in
+start)
+	start
+	;;
+stop)
+	stop
+	;;
+restart | reload)
+	stop
+	start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

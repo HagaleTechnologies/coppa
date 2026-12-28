@@ -20,6 +20,9 @@ Subcommands:
   deb          build a Debian package candidate
   sums         write SHA256SUMS for the archives in a directory
   notes        render the release notes template
+  buildroot-hash
+               print the X6100 Buildroot package's coppa.hash from the
+               published armv7 release archive (COP-176)
 
 The asset names and the archive layout are a public contract: the
 [package.metadata.binstall] blocks in crates/coppa-cli and crates/coppa-daemon
@@ -101,6 +104,16 @@ DOC_FILES = (
     "contrib/coppad@.service",
     "contrib/io.github.hagaletechnologies.coppad.plist",
 )
+# COP-176: the DigiPi package, copied into the three Linux archives only, by
+# path in the archive and mode. contrib/digipi/install.sh installs it from an
+# extracted archive.
+LINUX_DOC_FILES = (
+    ("contrib/digipi/README.md", 0o644),
+    ("contrib/digipi/coppa.service", 0o644),
+    ("contrib/digipi/coppa.sh", 0o755),
+    ("contrib/digipi/coppad.toml.template", 0o644),
+    ("contrib/digipi/install.sh", 0o755),
+)
 NOTICES_NAME = "THIRD-PARTY-LICENSES.txt"
 
 # The developer archive (COP-277): the C library prefix that
@@ -166,7 +179,14 @@ def archive_members(version: str, target: str) -> list[str]:
     """Every file path in the archive, below the top directory, sorted."""
     ext = binary_ext(target)
     names = [f"{b}{ext}" for b in BINARIES] + list(DOC_FILES) + [NOTICES_NAME]
+    names += [rel for rel, _ in linux_doc_files(target)]
     return sorted(names)
+
+
+def linux_doc_files(target: str) -> tuple[tuple[str, int], ...]:
+    """The DigiPi files (path, mode) an archive for `target` carries: all of
+    them for a Linux target, none for Windows or macOS."""
+    return LINUX_DOC_FILES if target in LINUX_TARGETS else ()
 
 
 def check_dev_target(target: str) -> None:
@@ -350,6 +370,8 @@ def collect_inputs(
         inputs.append((f"{b}{ext}", bin_dir / f"{b}{ext}", 0o755))
     for rel in DOC_FILES:
         inputs.append((rel, repo_root / rel, 0o644))
+    for rel, mode in linux_doc_files(target):
+        inputs.append((rel, repo_root / rel, mode))
     inputs.append((NOTICES_NAME, notices, 0o644))
     missing = [str(src) for _, src, _ in inputs if not src.is_file()]
     if missing:
@@ -777,6 +799,57 @@ def cmd_notes(args: argparse.Namespace) -> None:
     sys.stdout.write(render_notes(args.version, args.first, Path(args.template)))
 
 
+# ---------------------------------------------------------------- buildroot-hash
+
+# COP-176: the X6100 Buildroot package (contrib/buildroot/package/coppa/)
+# installs this target's release archive, and its coppa.hash needs the
+# archive's sha256 and the licence files' sha256, which exist only once the
+# release does.
+BUILDROOT_TARGET = "armv7-unknown-linux-gnueabihf"
+BUILDROOT_LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", NOTICES_NAME)
+BUILDROOT_ARCHIVE_RE = re.compile(
+    r"^coppa-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-"
+    + re.escape(BUILDROOT_TARGET)
+    + re.escape(archive_suffix(BUILDROOT_TARGET))
+    + "$"
+)
+
+
+def buildroot_hash(archive: Path) -> str:
+    """The Buildroot `.hash` file for the X6100 package, from the published
+    armv7 archive: its own sha256, then each licence file's sha256 read from
+    inside it."""
+    match = BUILDROOT_ARCHIVE_RE.match(archive.name)
+    if match is None or asset_name(match.group(1), BUILDROOT_TARGET) != archive.name:
+        raise ReleaseError(
+            f"buildroot-hash: {archive.name} is not the {BUILDROOT_TARGET} release archive; "
+            "the X6100 package uses that one"
+        )
+    root = top_dir(match.group(1), BUILDROOT_TARGET)
+    try:
+        lines = [
+            "# Computed by tools/release/release.py buildroot-hash from the published release archive",
+            f"sha256  {hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}",
+        ]
+        with tarfile.open(archive, "r:gz") as tar:
+            for rel in BUILDROOT_LICENSE_FILES:
+                try:
+                    member = tar.getmember(f"{root}/{rel}")
+                except KeyError:
+                    raise ReleaseError(f"buildroot-hash: {archive.name} has no {root}/{rel}") from None
+                data = tar.extractfile(member)
+                if data is None:
+                    raise ReleaseError(f"buildroot-hash: {root}/{rel} in {archive.name} is not a file")
+                lines.append(f"sha256  {hashlib.sha256(data.read()).hexdigest()}  {rel}")
+    except (OSError, tarfile.TarError) as err:
+        raise ReleaseError(f"buildroot-hash: cannot read {archive}: {err}") from None
+    return "\n".join(lines) + "\n"
+
+
+def cmd_buildroot_hash(args: argparse.Namespace) -> None:
+    sys.stdout.write(buildroot_hash(Path(args.archive)))
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -858,6 +931,12 @@ def parser() -> argparse.ArgumentParser:
     n.add_argument("--first", action="store_true", help="first release: link the full history")
     n.add_argument("--template", default=str(NOTES_TEMPLATE), help=argparse.SUPPRESS)
     n.set_defaults(func=cmd_notes)
+
+    b = sub.add_parser("buildroot-hash",
+                       help="print the X6100 Buildroot package's coppa.hash for a release archive")
+    b.add_argument("--archive", required=True,
+                   help="the published armv7-unknown-linux-gnueabihf release archive")
+    b.set_defaults(func=cmd_buildroot_hash)
     return p
 
 

@@ -1,0 +1,23 @@
+[Unit]
+Description=coppa - Coppa OFDM HF modem (coppad)
+Documentation=https://github.com/HagaleTechnologies/coppa/blob/main/docs/tutorials/digipi.md
+Requires=rigctld.service
+After=network.target sound.target rigctld.service
+
+[Service]
+# DigiPi runs one sound-card program at a time: stop the others first, the
+# same list as DigiPi's mercury.service plus mercury. "-" tolerates a unit
+# this DigiPi does not have.
+ExecStartPre=-+/usr/bin/systemctl stop fldigi sstv wsjtx mercury tnc300b digipeater ardop tnc node js8call winlinkrms tracker webchat
+ExecStart=/home/pi/coppa.sh
+User=pi
+WorkingDirectory=/home/pi/
+Environment=NO_COLOR=1
+# A failed modem shows red in the DigiPi menu instead of restarting.
+Restart=no
+# SIGTERM reaches coppad, which releases PTT; the PTT guardian is left alone.
+KillMode=process
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

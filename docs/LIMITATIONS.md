@@ -1040,6 +1040,49 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   unproven commit still running fully) are recorded under the ticket and run
   after the change merges.
 
+## COP-176 image packages
+
+COP-176 added a DigiPi package (`contrib/digipi/`, guide `docs/tutorials/digipi.md`) and an
+X6100 Buildroot package (`contrib/buildroot/package/coppa/`, guide `docs/tutorials/x6100.md`).
+Their upstream pull requests are recorded in `docs/tutorials/upstream-packages.md`.
+
+- **Neither package has run on its device or over the air.** Tests render the DigiPi config and
+  the X6100 init script's config and run them through `coppad --check`, and start coppad on ALSA
+  `null` PCMs named like the X6100's. No DigiPi, no X6100, no Buildroot build and no radio were
+  used, and no Winlink session has been carried by either package.
+- **The X6100 package is receive only.** The X6100 GUI is the only program that keys the radio
+  (CAT PTT over its own i2c link) and documents no PTT interface for other programs, and the
+  GUI's rule is that nothing transmits on its own. The default config sets `ptt_method = "none"`,
+  VARA off and an empty callsign. Finding an undocumented interface would mean reading the GUI's
+  copyleft source, which the clean-room policy forbids. A rigctld-protocol PTT listener in the
+  GUI would need no coppad change.
+- **Cortex-A7 CPU load and the X6100's 16 kHz audio path are unmeasured.** The image's
+  `mixcapture` and `mixplayback` PCMs are `plug` over `dsnoop` and `dmix` of `hw:0,0` at
+  16000 Hz; coppad runs at 48 kHz, so ALSA resamples both ways. Whether an X6100's CPU keeps up
+  with receive while the GUI runs is not known.
+- **The X6100 token sits on the DATA partition.** `/mnt/coppa/coppad.toml` holds the dashboard
+  token in plain text next to the image's SSH key backup. Anyone who can read the SD card, or
+  browse `/mnt` through the radio's own web server on port 80, can read it.
+- **coppad runs as root on the X6100.** `S97coppad` starts it through `start-stop-daemon`
+  without a user, so the WebSocket dashboard on `0.0.0.0:8400` and the mDNS responder run with
+  root rights on the radio. A bug in coppad's WebSocket or HTTP handling would be reachable from
+  the radio's Wi-Fi with those rights. The package creates no unprivileged user with access to
+  the image's ALSA devices; doing so needs a build on the image, which COP-176 did not have.
+- **DigiPi PTT depends on DigiPi's rigctld.** `coppa.service` requires `rigctld.service`. If
+  rigctld is not answering within 15 s, the launcher starts coppad without PTT control
+  (`active=none`), and it stays without PTT until coppa restarts, even once rigctld answers;
+  stop and start coppa after fixing rigctld.
+- **A Pi Zero 2 W is unmeasured.** DigiPi runs on it, and the armv7 build may run there, but no
+  CPU or timing figure exists for it. ARMv6 boards (Pi Zero W, Pi 1) have no build at all.
+- **Both stations must run coppa.** coppa is not RF-compatible with VARA, so a VARA station or a
+  VARA RMS gateway cannot hear a DigiPi or X6100 running coppa. The only Pat throughput figure is
+  the dated 17 B/s in `docs/PAT.md`, measured before COP-38.
+- **The address-origin rule trusts the address a connection reached.** With
+  `[host] websocket_allow_address_origin = true` (both packaged configs), a page served from
+  `http://<host IP>:<port>` may open the WebSocket with the token. A host name never matches, so
+  a DNS-rebinding page cannot use the rule, but any page served from that exact address and port
+  can.
+
 ## COP-275 channel monitor
 
 coppad's opt-in `monitor` WebSocket stream and the dashboard's Monitor tab list
@@ -1070,3 +1113,5 @@ every coppa MAC frame the station decodes or keys. The message is described in
   rebuild another pair's block, byte stream or files.
 - **A TX frame is reported when it is keyed.** If the transmission is cut short
   by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.
+
+- **COP-310 fuzz scope.** The gated fuzz smoke job covers production byte parsers, but not the WebSocket/dashboard port (COP-335), in-demodulator AFSK/G3RUH FX.25 tag and flag search, or OFDM/floor/LDPC sample paths. Only pure-code targets repeat exactly: the OFDM Golay HashMap uses random hashing, and the loopback TCP targets vary with scheduling. A failing input still represents a real crash.

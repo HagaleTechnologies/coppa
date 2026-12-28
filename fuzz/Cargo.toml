@@ -10,17 +10,10 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 coppa-protocol = { path = "../crates/coppa-protocol" }
-coppa-codec = { path = "../crates/coppa-codec" }
-
-[[bin]]
-name = "fuzz_frame_parse"
-path = "fuzz_targets/fuzz_frame_parse.rs"
-doc = false
-
-[[bin]]
-name = "fuzz_viterbi"
-path = "fuzz_targets/fuzz_viterbi.rs"
-doc = false
+coppa-codec = { path = "../crates/coppa-codec", features = ["_fuzzing"] }
+coppa-host = { path = "../crates/coppa-host", features = ["kiss-tnc", "ardop"] }
+coppa-engine = { path = "../crates/coppa-engine" }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 
 [[bin]]
 name = "fuzz_callsign"
@@ -30,4 +23,44 @@ doc = false
 [[bin]]
 name = "fuzz_outer_packet"
 path = "fuzz_targets/fuzz_outer_packet.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mac_stack"
+path = "fuzz_targets/fuzz_mac_stack.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_floor_broadcast"
+path = "fuzz_targets/fuzz_floor_broadcast.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ofdm_header"
+path = "fuzz_targets/fuzz_ofdm_header.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ax25_link"
+path = "fuzz_targets/fuzz_ax25_link.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_kiss"
+path = "fuzz_targets/fuzz_kiss.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_agw"
+path = "fuzz_targets/fuzz_agw.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_host_ports"
+path = "fuzz_targets/fuzz_host_ports.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_decompress"
+path = "fuzz_targets/fuzz_decompress.rs"
 doc = false

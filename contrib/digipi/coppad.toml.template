@@ -1,0 +1,34 @@
+# Written by /home/pi/coppa.sh from coppad.toml.template on every start.
+# Edit /home/pi/.config/coppa/coppad.toml.template, not this file.
+#
+# coppa.sh fills in the callsign and grid from /home/pi/localize.env, the
+# first USB sound card, this host's name and the dashboard token (generated
+# once into ~/.config/coppa/websocket-token). Every key is documented in
+# coppad.toml.example and docs/OPERATING.md.
+[audio]
+input_device_id = "alsa:plughw:CARD=@CARD@,DEV=0"
+output_device_id = "alsa:plughw:CARD=@CARD@,DEV=0"
+
+[radio]
+# DigiPi's rigctld.service drives the radio's CAT port; Pat uses the same one.
+ptt_method = "rigctld"
+rigctld_address = "127.0.0.1:4532"
+
+[host]
+# Pat's "varahf" transport on DigiPi already points at localhost:8300.
+bind_address = "127.0.0.1"
+vara_enabled = true
+vara_command_port = 8300
+vara_data_port = 8301
+# The operator dashboard, reachable from a phone on DigiPi's Wi-Fi.
+websocket_enabled = true
+websocket_bind_address = "0.0.0.0"
+websocket_port = 8400
+websocket_token = "@TOKEN@"
+websocket_allowed_origins = ["http://@HOSTNAME@.local:8400"]
+websocket_allow_address_origin = true
+
+[engine]
+profile = "HF_STANDARD"
+callsign = "@CALLSIGN@"
+grid = "@GRID@"

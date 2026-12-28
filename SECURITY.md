@@ -48,6 +48,8 @@ most security-relevant surfaces are:
 - The C FFI in `coppa-ffi`.
 - The frame/decode path, which parses untrusted over-the-air data.
 
+Gated CI fuzzes production over-the-air parsers and the KISS, AGWPE, VARA and ARDOP host-port parsers; see `fuzz/README.md`.
+
 Reports against these surfaces are especially welcome.
 
 ## What to expect

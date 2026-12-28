@@ -4,6 +4,7 @@ use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -1099,10 +1100,16 @@ fn opt_in_stream(json: &str) -> Option<OptInStream> {
 /// sends one -- must name one of `allowed_origins` exactly (ASCII case
 /// ignored). Checked during the HTTP upgrade, so a refused client never
 /// becomes a WebSocket. An empty token matches nothing.
+///
+/// COP-176: with [`WsAuth::allow_address_origin`], an `Origin` equal to
+/// `http://` plus the IP address and port the connection reached is also
+/// allowed (the page a phone opens by the host's address). The token is still
+/// required.
 #[derive(Clone)]
 pub struct WsAuth {
     token: String,
     allowed_origins: Vec<String>,
+    allow_address_origin: bool,
 }
 
 impl WsAuth {
@@ -1119,7 +1126,20 @@ impl WsAuth {
                 .into_iter()
                 .map(|o| o.as_ref().to_ascii_lowercase())
                 .collect(),
+            allow_address_origin: false,
         }
+    }
+
+    /// COP-176: also allow a browser page whose origin is `http://` plus the
+    /// IP address and port the connection reached, for example
+    /// `http://192.168.1.40:8400`. Only an IP literal equal to the accepted
+    /// connection's local address, with its local port, matches: a host name
+    /// never does (so DNS rebinding cannot use the rule), `https` never does,
+    /// and the token is still required. Off unless called with `true`.
+    #[must_use]
+    pub fn allow_address_origin(mut self, allow: bool) -> Self {
+        self.allow_address_origin = allow;
+        self
     }
 }
 
@@ -1128,6 +1148,7 @@ impl std::fmt::Debug for WsAuth {
         f.debug_struct("WsAuth")
             .field("token", &"<redacted>")
             .field("allowed_origins", &self.allowed_origins)
+            .field("allow_address_origin", &self.allow_address_origin)
             .finish()
     }
 }
@@ -1165,20 +1186,32 @@ impl WsRejection {
 /// COP-53: decide whether a WebSocket upgrade request may proceed. The
 /// origin is checked first, so a page from a disallowed origin is refused
 /// even if the token leaked to it. `None` (a server built without
-/// [`WebSocketServer::with_auth`]) refuses everything.
-fn authorize_handshake(auth: Option<&WsAuth>, request: &Request) -> Result<(), WsRejection> {
+/// [`WebSocketServer::with_auth`]) refuses everything. `local` is the address
+/// the connection reached, used only by the COP-176 address-origin rule; with
+/// `None` that rule matches nothing.
+fn authorize_handshake(
+    auth: Option<&WsAuth>,
+    request: &Request,
+    local: Option<SocketAddr>,
+) -> Result<(), WsRejection> {
     let Some(auth) = auth else {
         return Err(WsRejection::TokenMissingOrInvalid);
     };
+    let address = local
+        .filter(|_| auth.allow_address_origin)
+        .map(address_origin);
     let mut origins = request.headers().get_all(header::ORIGIN).iter();
     if let Some(first) = origins.next() {
         let allowed = origins.next().is_none()
             && first.to_str().is_ok_and(|o| {
                 !o.eq_ignore_ascii_case("null")
-                    && auth
+                    && (auth
                         .allowed_origins
                         .iter()
                         .any(|a| a.eq_ignore_ascii_case(o))
+                        || address
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(o)))
             });
         if !allowed {
             return Err(WsRejection::OriginNotAllowed);
@@ -1197,6 +1230,25 @@ fn authorize_handshake(auth: Option<&WsAuth>, request: &Request) -> Result<(), W
         Ok(())
     } else {
         Err(WsRejection::TokenMissingOrInvalid)
+    }
+}
+
+/// COP-176: the origin a browser sends for a page opened by `local`'s IP
+/// address and port over plain `http`. An IPv4-mapped IPv6 address (a
+/// listener on `[::]` accepting IPv4) is written as plain IPv4; any other IPv6
+/// address is bracketed in its RFC 5952 form, as browsers serialize it.
+/// Port 80, the `http` default, is omitted, as browsers omit it.
+fn address_origin(local: SocketAddr) -> String {
+    let host = match local.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => format!("[{ip}]"),
+        },
+    };
+    match local.port() {
+        80 => format!("http://{host}"),
+        port => format!("http://{host}:{port}"),
     }
 }
 
@@ -1243,12 +1295,15 @@ fn token_eq(presented: &str, expected: &str) -> bool {
 /// answers with the rejection's status instead of `101`.
 struct HandshakeGate<'a> {
     auth: Option<&'a WsAuth>,
+    /// COP-176: the address this connection reached, for the address-origin
+    /// rule; `None` when the socket could not report it.
+    local: Option<SocketAddr>,
     rejection: &'a mut Option<(WsRejection, Option<String>)>,
 }
 
 impl Callback for HandshakeGate<'_> {
     fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-        match authorize_handshake(self.auth, request) {
+        match authorize_handshake(self.auth, request, self.local) {
             Ok(()) => Ok(response),
             Err(r) => {
                 *self.rejection = Some((r, origin_for_log(request)));
@@ -1471,6 +1526,9 @@ impl WebSocketServer {
 
         loop {
             let (mut stream, peer) = listener.accept().await?;
+            // COP-176: the address and port this connection reached, for the
+            // address-origin rule.
+            let local = stream.local_addr().ok();
             // Cap concurrent connections; drop the client if at capacity.
             let permit = match semaphore.clone().try_acquire_owned() {
                 Ok(p) => p,
@@ -1540,6 +1598,7 @@ impl WebSocketServer {
                 let mut rejection: Option<(WsRejection, Option<String>)> = None;
                 let gate = HandshakeGate {
                     auth: auth.as_deref(),
+                    local,
                     rejection: &mut rejection,
                 };
                 let ws = match accept_hdr_async_with_config(stream, gate, Some(ws_config)).await {
@@ -1762,7 +1821,7 @@ mod tests {
     fn handshake_from_untrusted_origin_without_token_is_forbidden() {
         let req = request("/", &[("Origin", "https://evil.example")]);
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -1778,7 +1837,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -1787,7 +1846,7 @@ mod tests {
     fn handshake_from_allowed_origin_without_token_is_unauthorized() {
         let req = request("/", &[("Origin", "http://localhost:3000")]);
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -1799,7 +1858,7 @@ mod tests {
             &[("Origin", "http://localhost:3000")],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -1808,21 +1867,21 @@ mod tests {
     fn handshake_from_allowed_origin_with_query_token_is_accepted() {
         let uri = format!("/?token={TOKEN}");
         let req = request(&uri, &[("Origin", "http://localhost:3000")]);
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
     }
 
     #[test]
     fn handshake_without_origin_with_bearer_token_is_accepted() {
         let bearer = bearer();
         let req = request("/", &[("Authorization", bearer.as_str())]);
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
     }
 
     #[test]
     fn handshake_without_origin_or_token_is_unauthorized() {
         let req = request("/", &[]);
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -1836,7 +1895,7 @@ mod tests {
             &[("Origin", "null"), ("Authorization", bearer.as_str())],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth), &req),
+            authorize_handshake(Some(&auth), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -1851,7 +1910,7 @@ mod tests {
                 ("Authorization", bearer.as_str()),
             ],
         );
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
 
         let upper = WsAuth::new(TOKEN, ["HTTP://localhost:3000"]);
         let req = request(
@@ -1861,7 +1920,7 @@ mod tests {
                 ("Authorization", bearer.as_str()),
             ],
         );
-        assert_eq!(authorize_handshake(Some(&upper), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&upper), &req, None), Ok(()));
     }
 
     #[test]
@@ -1876,7 +1935,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            authorize_handshake(Some(&auth()), &req),
+            authorize_handshake(Some(&auth()), &req, None),
             Err(WsRejection::OriginNotAllowed)
         );
     }
@@ -1885,19 +1944,19 @@ mod tests {
     fn handshake_bearer_scheme_is_case_insensitive() {
         let lower = format!("bearer {TOKEN}");
         let req = request("/", &[("Authorization", lower.as_str())]);
-        assert_eq!(authorize_handshake(Some(&auth()), &req), Ok(()));
+        assert_eq!(authorize_handshake(Some(&auth()), &req, None), Ok(()));
     }
 
     #[test]
     fn handshake_token_only_counts_in_the_token_query_parameter() {
         let wrong_key = format!("/?xtoken={TOKEN}");
         assert_eq!(
-            authorize_handshake(Some(&auth()), &request(&wrong_key, &[])),
+            authorize_handshake(Some(&auth()), &request(&wrong_key, &[]), None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
         let second = format!("/?a=1&token={TOKEN}");
         assert_eq!(
-            authorize_handshake(Some(&auth()), &request(&second, &[])),
+            authorize_handshake(Some(&auth()), &request(&second, &[]), None),
             Ok(())
         );
     }
@@ -1906,7 +1965,7 @@ mod tests {
     fn handshake_with_several_tokens_needs_every_one_to_match() {
         let many = format!("/?token=guess-0000000000001&token={TOKEN}");
         assert_eq!(
-            authorize_handshake(Some(&auth()), &request(&many, &[])),
+            authorize_handshake(Some(&auth()), &request(&many, &[]), None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
         let bearer = bearer();
@@ -1914,7 +1973,8 @@ mod tests {
         assert_eq!(
             authorize_handshake(
                 Some(&auth()),
-                &request(&both, &[("Authorization", bearer.as_str())])
+                &request(&both, &[("Authorization", bearer.as_str())]),
+                None
             ),
             Ok(())
         );
@@ -1925,7 +1985,7 @@ mod tests {
         let bearer = bearer();
         let req = request("/", &[("Authorization", bearer.as_str())]);
         assert_eq!(
-            authorize_handshake(None, &req),
+            authorize_handshake(None, &req, None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
     }
@@ -1934,13 +1994,215 @@ mod tests {
     fn empty_configured_token_never_matches() {
         let empty = WsAuth::new("", Vec::<String>::new());
         assert_eq!(
-            authorize_handshake(Some(&empty), &request("/?token=", &[])),
+            authorize_handshake(Some(&empty), &request("/?token=", &[]), None),
             Err(WsRejection::TokenMissingOrInvalid)
         );
         assert_eq!(
-            authorize_handshake(Some(&empty), &request("/", &[("Authorization", "Bearer ")])),
+            authorize_handshake(
+                Some(&empty),
+                &request("/", &[("Authorization", "Bearer ")]),
+                None
+            ),
             Err(WsRejection::TokenMissingOrInvalid)
         );
+    }
+
+    // COP-176: the address-origin rule, one case per row of the plan's table.
+    // The connection reached 192.168.1.40:8400 unless a test says otherwise.
+
+    fn ip(addr: &str) -> Option<SocketAddr> {
+        Some(addr.parse().unwrap())
+    }
+
+    fn address_auth() -> WsAuth {
+        WsAuth::new(TOKEN, Vec::<String>::new()).allow_address_origin(true)
+    }
+
+    fn with_origin_and_token(origin: &str) -> Request {
+        let bearer = bearer();
+        request(
+            "/",
+            &[("Origin", origin), ("Authorization", bearer.as_str())],
+        )
+    }
+
+    #[test]
+    fn address_origin_is_refused_while_the_rule_is_off() {
+        let off = WsAuth::new(TOKEN, Vec::<String>::new());
+        assert_eq!(
+            authorize_handshake(
+                Some(&off),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+        // `allow_address_origin(false)` is the same as never calling it.
+        let off = off.allow_address_origin(false);
+        assert_eq!(
+            authorize_handshake(
+                Some(&off),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn address_origin_admits_the_exact_ip_and_port() {
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Ok(())
+        );
+        // Port 80 is the http default, which browsers leave out of the origin.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40"),
+                ip("192.168.1.40:80")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:80"),
+                ip("192.168.1.40:80")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+        // The configured list still works alongside the rule.
+        let both = WsAuth::new(TOKEN, ["http://coppad.local:8400"]).allow_address_origin(true);
+        assert_eq!(
+            authorize_handshake(
+                Some(&both),
+                &with_origin_and_token("http://coppad.local:8400"),
+                ip("192.168.1.40:8400")
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn address_origin_refuses_host_names_other_ports_other_ips_and_https() {
+        for origin in [
+            "http://radio.example:8400",
+            "http://192.168.1.40:8401",
+            "http://192.168.1.41:8400",
+            "https://192.168.1.40:8400",
+            "http://192.168.1.40",
+            "http://192.168.1.40:8400/",
+            "null",
+        ] {
+            assert_eq!(
+                authorize_handshake(
+                    Some(&address_auth()),
+                    &with_origin_and_token(origin),
+                    ip("192.168.1.40:8400")
+                ),
+                Err(WsRejection::OriginNotAllowed),
+                "{origin}"
+            );
+        }
+        // A loopback connection does not admit the `localhost` host name.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://localhost:8400"),
+                ip("127.0.0.1:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn address_origin_still_needs_the_token() {
+        let no_token = request("/", &[("Origin", "http://192.168.1.40:8400")]);
+        assert_eq!(
+            authorize_handshake(Some(&address_auth()), &no_token, ip("192.168.1.40:8400")),
+            Err(WsRejection::TokenMissingOrInvalid)
+        );
+        let wrong = request(
+            "/?token=wrong-token-0000000",
+            &[("Origin", "http://192.168.1.40:8400")],
+        );
+        assert_eq!(
+            authorize_handshake(Some(&address_auth()), &wrong, ip("192.168.1.40:8400")),
+            Err(WsRejection::TokenMissingOrInvalid)
+        );
+        assert_eq!(WsRejection::TokenMissingOrInvalid.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn address_origin_matches_an_ipv4_mapped_local_address() {
+        // A listener on `[::]` reports an IPv4 client's local address as
+        // `::ffff:a.b.c.d`; the browser's origin is plain IPv4.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                ip("[::ffff:192.168.1.40]:8400")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://[::ffff:192.168.1.40]:8400"),
+                ip("[::ffff:192.168.1.40]:8400")
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn address_origin_matches_a_bracketed_ipv6_address() {
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://[2001:db8::5]:8400"),
+                ip("[2001:db8::5]:8400")
+            ),
+            Ok(())
+        );
+        // ASCII case is ignored, as for listed origins.
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://[2001:DB8::5]:8400"),
+                ip("[2001:db8::5]:8400")
+            ),
+            Ok(())
+        );
+        for origin in ["http://2001:db8::5:8400", "http://[2001:db8::6]:8400"] {
+            assert_eq!(
+                authorize_handshake(
+                    Some(&address_auth()),
+                    &with_origin_and_token(origin),
+                    ip("[2001:db8::5]:8400")
+                ),
+                Err(WsRejection::OriginNotAllowed),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_origin_needs_a_local_address() {
+        assert_eq!(
+            authorize_handshake(
+                Some(&address_auth()),
+                &with_origin_and_token("http://192.168.1.40:8400"),
+                None
+            ),
+            Err(WsRejection::OriginNotAllowed)
+        );
+        assert_eq!(WsRejection::OriginNotAllowed.status().as_u16(), 403);
     }
 
     #[test]
