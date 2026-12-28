@@ -85,6 +85,11 @@ impl LdpcCodec {
 /// Cache **one** `NrLdpc` instance and reuse it for every speed level and
 /// every frame -- see `nr_bg2` for the (Zc=176, fixed) lifted-graph
 /// construction cost this amortizes.
+///
+/// COP-287: the first [`NrLdpc::new`] in a process builds the code (the
+/// GF(2) inversion); every later call clones that shared copy (3
+/// allocations, about 62 KiB), so the several transceivers and floor codecs
+/// an engine holds stop rebuilding the same immutable tables.
 #[derive(Debug, Clone)]
 pub struct NrLdpc {
     encoder: encoder::NrBg2Encoder,
@@ -98,9 +103,19 @@ impl Default for NrLdpc {
 }
 
 impl NrLdpc {
-    /// Build the lifted BG2 encoder and decoder (Zc = 176). This is the
-    /// expensive step; build once and reuse.
+    /// The lifted BG2 encoder and decoder (Zc = 176).
+    ///
+    /// COP-287: the first call in a process builds the code (the GF(2)
+    /// inversion, the expensive step); later calls clone the shared copy (3
+    /// allocations, about 62 KiB). The code has no interior mutability, so a
+    /// clone behaves exactly like a fresh build.
     pub fn new() -> Self {
+        static SHARED: std::sync::OnceLock<NrLdpc> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Self::build).clone()
+    }
+
+    /// Build the code from scratch (the old body of [`Self::new`]).
+    fn build() -> Self {
         Self {
             encoder: encoder::NrBg2Encoder::new(),
             decoder: decoder::NrBg2Decoder::new(),

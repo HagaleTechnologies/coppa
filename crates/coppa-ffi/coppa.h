@@ -629,11 +629,20 @@ COPPA_API struct coppa_engine_t *coppa_engine_new_with(const struct coppa_config
 /**
  * Change an existing engine handle's configured speed level.
  *
- * Rebuilds the engine's transceiver/streaming receiver for the new level
- * (see `CoppaCore::set_speed_level`) — any samples already buffered inside
- * the streaming receiver but not yet resolved into a completed frame are
- * discarded as a result. Frames already queued for [`coppa_next_frame`]
- * (fully decoded before this call) are **not** affected.
+ * COP-287: when the new level uses the same OFDM profile as the current
+ * one, this only changes the level of the next encoded frame. Nothing is
+ * rebuilt, and samples buffered inside the streaming receiver are kept, so
+ * a frame that is half received still decodes. That is every level change
+ * on a handle created from a named profile, and any change that keeps a
+ * default (level-derived) handle on the same side of level 5.
+ *
+ * When the level moves a default handle between the HF and VHF profiles
+ * (between levels 4 and 5), the engine rebuilds its transceiver and
+ * streaming receiver for the new profile (see `CoppaCore::set_speed_level`),
+ * and samples buffered inside the streaming receiver but not yet resolved
+ * into a completed frame are discarded. Frames already queued for
+ * [`coppa_next_frame`] (fully decoded before this call) are **not**
+ * affected in either case.
  *
  * Returns `0` on success, `-1` if `handle` is null, `-6` if `level` is not
  * a valid wire speed level (1-9) or is level 9 on an HF-profile handle,
