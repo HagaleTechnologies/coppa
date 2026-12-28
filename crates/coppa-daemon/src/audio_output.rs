@@ -108,6 +108,7 @@ impl PendingOutput {
 pub struct TxOutput {
     pending: PendingOutput,
     producer: Option<AudioRingProducer>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl TxOutput {
@@ -130,6 +131,9 @@ impl TxOutput {
         }
         let target = self.pending.push(samples);
         self.flush();
+        if !self.pending.is_empty() {
+            self.wake.notify_one();
+        }
         Some(target)
     }
 
@@ -147,6 +151,9 @@ impl TxOutput {
         let target = self.pending.push(samples);
         feedback.finish_through(target);
         self.flush();
+        if !self.pending.is_empty() {
+            self.wake.notify_one();
+        }
         Some(target)
     }
 
@@ -171,6 +178,10 @@ impl TxOutput {
     /// Samples not yet accepted by the ring.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.wake.clone()
     }
 
     /// The ring's overflow counter (always zero for paced TX).
@@ -435,7 +446,16 @@ impl OutputWorker {
                 break;
             }
             match self.step(&mut outer, &mut sink, &progress) {
-                Ok(0) => std::thread::sleep(Duration::from_millis(2)),
+                Ok(0) => {
+                    if self.offset == self.len
+                        && !self.sink_flush_pending
+                        && self.feedback.played() >= self.read_total
+                    {
+                        outer.wait_for_data(Duration::from_millis(100));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::error!(error = %e, "Audio output failed; TX output stopped");

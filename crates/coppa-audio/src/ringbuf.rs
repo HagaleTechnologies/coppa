@@ -2,12 +2,34 @@
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+struct Wake {
+    generation: AtomicU64,
+    mutex: Mutex<()>,
+    condvar: Condvar,
+    async_notify: Arc<Notify>,
+}
+
+impl Wake {
+    fn notify(&self) {
+        let _guard = self
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.generation.fetch_add(1, Ordering::Release);
+        self.condvar.notify_one();
+        self.async_notify.notify_one();
+    }
+}
 
 /// Producer side of an audio ring buffer.
 pub struct AudioRingProducer {
     inner: Producer<f32>,
     overflow_count: Arc<AtomicU64>,
+    wake: Arc<Wake>,
 }
 
 /// Consumer side of an audio ring buffer.
@@ -19,20 +41,29 @@ pub struct AudioRingConsumer {
     /// Task 7's streaming migration, which checks this each poll and logs a
     /// warning when it grows (silent RX sample loss was a Phase-0-era finding).
     overflow_count: Arc<AtomicU64>,
+    wake: Arc<Wake>,
 }
 
 /// Create a split audio ring buffer with the given capacity in samples.
 pub fn audio_ring(capacity: usize) -> (AudioRingProducer, AudioRingConsumer) {
     let (producer, consumer) = RingBuffer::new(capacity);
     let overflow_count = Arc::new(AtomicU64::new(0));
+    let wake = Arc::new(Wake {
+        generation: AtomicU64::new(0),
+        mutex: Mutex::new(()),
+        condvar: Condvar::new(),
+        async_notify: Arc::new(Notify::new()),
+    });
     (
         AudioRingProducer {
             inner: producer,
             overflow_count: overflow_count.clone(),
+            wake: wake.clone(),
         },
         AudioRingConsumer {
             inner: consumer,
             overflow_count,
+            wake,
         },
     )
 }
@@ -50,6 +81,9 @@ impl AudioRingProducer {
         }
         for &sample in &samples[..to_write] {
             let _ = self.inner.push(sample);
+        }
+        if to_write > 0 {
+            self.wake.notify();
         }
         to_write
     }
@@ -70,7 +104,38 @@ impl AudioRingProducer {
     }
 }
 
+impl Drop for AudioRingProducer {
+    fn drop(&mut self) {
+        self.wake.notify();
+    }
+}
+
 impl AudioRingConsumer {
+    /// Sleep until samples arrive, the producer leaves, or the timeout expires.
+    /// The generation check under the mutex closes the notify-before-wait race.
+    pub fn wait_for_data(&self, timeout: Duration) {
+        if self.available() > 0 || self.is_abandoned() {
+            return;
+        }
+        let seen = self.wake.generation.load(Ordering::Acquire);
+        let guard = self
+            .wake
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.available() == 0
+            && !self.is_abandoned()
+            && self.wake.generation.load(Ordering::Acquire) == seen
+        {
+            drop(self.wake.condvar.wait_timeout(guard, timeout));
+        }
+    }
+
+    /// Notification for an asynchronous owner of this ring.
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.wake.async_notify.clone()
+    }
+
     /// Read samples from the ring buffer into the provided slice.
     /// Returns the number of samples actually read (may be less than buf.len()).
     pub fn read(&mut self, buf: &mut [f32]) -> usize {
@@ -130,6 +195,35 @@ mod tests {
         let read = rx.read(&mut buf);
         assert_eq!(read, 5);
         assert_eq!(buf, data);
+    }
+
+    #[test]
+    fn sleeping_consumer_wakes_on_write() {
+        let (mut producer, consumer) = audio_ring(8);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            consumer.wait_for_data(Duration::from_secs(2));
+            done_tx.send(consumer.available()).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        producer.write(&[0.5]);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn sleeping_consumer_wakes_when_producer_goes_away() {
+        let (producer, consumer) = audio_ring(8);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            consumer.wait_for_data(Duration::from_secs(2));
+            done_tx.send(consumer.is_abandoned()).unwrap();
+        });
+        drop(producer);
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        worker.join().unwrap();
     }
 
     #[test]

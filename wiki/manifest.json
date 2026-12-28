@@ -243,7 +243,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:361179f4b19ba14748cdb2170820bffa1ddfef9450187b27dd9751a0fcc78e61",
+      "hash": "sha256:6fec36588f87aceb194e9964e2b9723dc8ce0f9391c60a001a761004af6f1ef3",
       "id": "audio-device-loss",
       "kind": "gotcha",
       "links": [

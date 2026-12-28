@@ -657,6 +657,16 @@ stall scenario does (`docs/testing/bpq-session.md`).
   reads a 10 ms tick clock, so its value is quantized to 0.5 ms per audio
   second. Each `FloorStream` now holds about 2.1 MB of cached bank state.
 
+- **COP-292 idle daemon wakeups.** Audio rings now notify sleeping readers;
+  the output worker, TNC demodulator and capture reader wait for input instead
+  of polling every 2-10 ms, and the modem TX feeder waits while its queue is
+  empty. The modem event loop wakes on input ring writes instead of a 20 ms
+  timer. The input pump and modem decode still wake separate threads for each
+  capture chunk, so the Pi 4 targets of at most 150 wakeups/s and 1% kernel
+  CPU, and the TNC target of at most 1.15 times demodulator CPU, remain
+  unverified until measured on hardware. No device-based idle or PTT latency
+  measurement was available in the implementation container.
+
 - **Full-CI hosted verdict budget (COP-200).** Local optimized groups pass below 25 minutes, but three same-revision hosted workflow verdicts below 30 minutes remain unverified. Other required jobs, runner queue time and cold caches can affect the complete result. See [full-CI measurements](testing/full-ci.md).
 - **Fast-tier duration (COP-203).** ci.yml's platform and feature jobs take 40-63.5 minutes, mostly `cargo test --workspace --lib`. The required `CI` verdict waits for them, so it cannot arrive under 30 minutes. The fan-in waits up to 75 minutes. Cutting that wall time is not done. See [the fast-tier wait](testing/full-ci.md#fast-tier-wait).
 - **coppa-daemon lib test duration (COP-239).** In a debug build the daemon lib binary took 3819.89 s on a 2-CPU quota, and most of that was CPU-bound DSP in paired-audio simulations that already run on a paused clock, which a paused clock cannot shorten. `cargo test` now builds dependencies and the DSP-path crates at opt-level 2, with debug assertions and overflow checks still on: the binary took 301.99 s on a 2-CPU quota in planning and 109.77 s on a 6-CPU quota in the implement phase, a per-test sum of 560.9 s against 7635 s (see [the duration record](testing/daemon-lib-durations.md)). `cargo build` and `cargo test` no longer share dependency artifacts, so running both compiles dependencies twice, and the cold compile cost at base is unmeasured. The effect on ci.yml's hosted fast tier is unmeasured, and it still skips `floor_connect::cop222_`. The websocket chat retransmit test still sleeps one RTO on the real thread. COP-249 removed the duplicate daemon-module tests from the binary; see [the daemon-unit counts](testing/full-ci.md#cop-249-daemon-unit-deduplication).

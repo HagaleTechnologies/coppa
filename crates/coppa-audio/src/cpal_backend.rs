@@ -426,6 +426,10 @@ impl CpalSource {
 
 impl AudioSource for CpalSource {
     fn read(&mut self, buf: &mut [f32]) -> Result<usize> {
+        if self.stream.is_some() && self.failure.reason().is_none() {
+            self.consumer
+                .wait_for_data(std::time::Duration::from_millis(100));
+        }
         read_capture(
             &mut self.consumer,
             self.stream.is_some(),
