@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release tooling for coppa (COP-47).
+"""Release tooling for coppa (COP-47; mobile libraries COP-171).
 
 Used by .github/workflows/release.yml and tested by test_release.py.
 Standard library only (Python 3.11+ for tomllib).
@@ -7,11 +7,16 @@ Standard library only (Python 3.11+ for tomllib).
 Subcommands:
   version      print the workspace version; optionally check a release tag
   asset-name   print the archive name for a version and target (--dev: the
-               developer archive, Linux targets only)
-  assets       print every archive name a release publishes, sorted
+               developer archive, Linux targets only; --mobile: the iOS or
+               Android library, COP-171)
+  assets       print every archive name a release publishes (ten), sorted
   package      build one release archive from two binaries and the repo docs
   package-dev  build one developer archive (COP-277) from a C library prefix
                that `tools/ffi/install.sh --relocatable` staged
+  package-android  build the Android AAR (COP-171) from the libraries that
+               tools/ffi/package-android.sh staged
+  package-ios  zip the CoppaFFI.xcframework that tools/ffi/package-ios.sh
+               assembled (COP-171)
   deb          build a Debian package candidate
   sums         write SHA256SUMS for the archives in a directory
   notes        render the release notes template
@@ -66,6 +71,23 @@ LINUX_TARGETS = (
     "aarch64-unknown-linux-gnu",
     "armv7-unknown-linux-gnueabihf",
 )
+
+# The mobile C libraries (COP-171): an Android AAR and an iOS XCFramework zip.
+MOBILE_PLATFORMS = ("android", "ios")
+ANDROID_ABIS = ("arm64-v8a", "x86_64")
+ANDROID_LIB = "libcoppa_ffi.so"
+ANDROID_PACKAGE = "io.github.hagaletechnologies.coppa.ffi"
+ANDROID_MIN_SDK = 24
+ANDROID_MANIFEST = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
+    f'    package="{ANDROID_PACKAGE}">\n'
+    f'    <uses-sdk android:minSdkVersion="{ANDROID_MIN_SDK}" />\n'
+    "</manifest>\n"
+)
+JAR_MANIFEST = "Manifest-Version: 1.0\r\nCreated-By: coppa release.py\r\n\r\n"
+XCFRAMEWORK_DIR = "CoppaFFI.xcframework"
+XCFRAMEWORK_SLICES = ("ios-arm64", "ios-arm64-simulator")
 
 # The binaries every archive carries: the CLI and the daemon.
 BINARIES = ("coppa", "coppad")
@@ -184,10 +206,25 @@ def dev_asset_name(version: str, target: str) -> str:
     return f"{dev_top_dir(version, target)}.tar.gz"
 
 
+def check_mobile_platform(platform: str) -> None:
+    if platform not in MOBILE_PLATFORMS:
+        raise ReleaseError("mobile assets are built for: " + ", ".join(MOBILE_PLATFORMS))
+
+
+def mobile_asset_name(version: str, platform: str) -> str:
+    """The iOS XCFramework zip or the Android AAR (COP-171)."""
+    check_version_string(version)
+    check_mobile_platform(platform)
+    suffix = "android.aar" if platform == "android" else "ios.xcframework.zip"
+    return f"coppa-ffi-{version}-{suffix}"
+
+
 def all_asset_names(version: str) -> list[str]:
-    """Every archive a release publishes: five program archives, three developer archives."""
+    """Every archive a release publishes: five program archives, three developer
+    archives and two mobile libraries (ten)."""
     names = [asset_name(version, t) for t in TARGETS]
     names += [dev_asset_name(version, t) for t in LINUX_TARGETS]
+    names += [mobile_asset_name(version, p) for p in MOBILE_PLATFORMS]
     return sorted(names)
 
 
@@ -290,7 +327,13 @@ def cmd_version(args: argparse.Namespace) -> None:
 
 
 def cmd_asset_name(args: argparse.Namespace) -> None:
-    if args.dev:
+    if args.mobile is not None:
+        if args.target is not None or args.dev:
+            raise ReleaseError("use --mobile without --target or --dev")
+        print(mobile_asset_name(args.version, args.mobile))
+    elif args.target is None:
+        raise ReleaseError("asset-name needs --target or --mobile")
+    elif args.dev:
         print(dev_asset_name(args.version, args.target))
     else:
         print(asset_name(args.version, args.target))
@@ -517,6 +560,145 @@ def cmd_package_dev(args: argparse.Namespace) -> None:
     print(path)
 
 
+# ---------------------------------------------------------------- mobile (COP-171)
+
+
+def zip_date_time(mtime: int) -> tuple[int, int, int, int, int, int]:
+    # ZIP timestamps start in 1980 and have two-second resolution.
+    stamp = time.gmtime(max(mtime, 315532800))
+    return (stamp.tm_year, stamp.tm_mon, stamp.tm_mday, stamp.tm_hour, stamp.tm_min,
+            stamp.tm_sec - stamp.tm_sec % 2)
+
+
+def write_entries_zip(path: Path, entries: Sequence[tuple[str, bytes | None, int]],
+                      mtime: int) -> None:
+    """A reproducible zip: `entries` are (name, data, mode), with data None for
+    a directory (its name ends in /). Written in tree order (a directory, then
+    what it holds), every timestamp from `mtime`, Unix modes kept."""
+    date_time = zip_date_time(mtime)
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, data, mode in sorted(entries, key=lambda entry: entry[0].split("/")):
+            zi = zipfile.ZipInfo(name, date_time=date_time)
+            zi.create_system = 3  # Unix, so the mode bits below are honoured.
+            if data is None:
+                zi.external_attr = ((0o040000 | mode) << 16) | 0x10  # MS-DOS directory flag
+                zi.compress_type = zipfile.ZIP_STORED
+                zf.writestr(zi, b"")
+            else:
+                zi.external_attr = (0o100000 | mode) << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(zi, data)
+
+
+def zip_bytes(entries: Sequence[tuple[str, bytes | None, int]], mtime: int) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="coppa-zip-") as tmp:
+        path = Path(tmp) / "out.zip"
+        write_entries_zip(path, entries, mtime)
+        return path.read_bytes()
+
+
+def licence_inputs(repo_root: Path, notices: Path) -> list[tuple[str, Path]]:
+    inputs = [(name, repo_root / name) for name in LICENSE_FILES]
+    inputs.append((NOTICES_NAME, notices))
+    missing = [str(src) for _, src in inputs if not src.is_file()]
+    if missing:
+        raise ReleaseError("missing archive input: " + ", ".join(missing))
+    return inputs
+
+
+def check_android_stage(stage: Path) -> None:
+    """The stage holds exactly <abi>/libcoppa_ffi.so for each Android ABI."""
+    if not stage.is_dir():
+        raise ReleaseError(f"stage {stage} is not a directory")
+    want = {f"{abi}/{ANDROID_LIB}" for abi in ANDROID_ABIS}
+    found: set[str] = set()
+    other: list[str] = []
+    for path in sorted(stage.rglob("*")):
+        rel = path.relative_to(stage).as_posix()
+        if path.is_symlink():
+            other.append(rel)
+        elif path.is_dir():
+            if rel not in ANDROID_ABIS:
+                other.append(rel + "/")
+        elif path.is_file():
+            found.add(rel)
+        else:
+            other.append(rel)
+    problems = []
+    missing = sorted(want - found)
+    extra = sorted((found - want) | set(other))
+    if missing:
+        problems.append("missing " + ", ".join(missing))
+    if extra:
+        problems.append("unexpected " + ", ".join(extra))
+    if problems:
+        raise ReleaseError(
+            f"stage {stage} is not a tools/ffi/package-android.sh stage: " + "; ".join(problems)
+        )
+
+
+def cmd_package_android(args: argparse.Namespace) -> None:
+    name = mobile_asset_name(args.version, "android")
+    stage = Path(args.jni)
+    check_android_stage(stage)
+    licences = licence_inputs(Path(args.repo_root), Path(args.notices))
+    mtime = source_date_epoch()
+    classes = zip_bytes([("META-INF/MANIFEST.MF", JAR_MANIFEST.encode("ascii"), 0o644)], mtime)
+    entries: list[tuple[str, bytes | None, int]] = [
+        ("AndroidManifest.xml", ANDROID_MANIFEST.encode("utf-8"), 0o644),
+        ("R.txt", b"", 0o644),
+        ("classes.jar", classes, 0o644),
+    ]
+    entries += [(f"META-INF/{rel}", src.read_bytes(), 0o644) for rel, src in licences]
+    entries += [(f"jni/{abi}/{ANDROID_LIB}", (stage / abi / ANDROID_LIB).read_bytes(), 0o755)
+                for abi in ANDROID_ABIS]
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / name
+    write_entries_zip(path, entries, mtime)
+    print(path)
+
+
+def check_xcframework_dir(framework: Path) -> list[Path]:
+    """The framework's files and directories, below it, sorted; refuses anything
+    but Info.plist and the two slice directories at the top."""
+    if framework.name != XCFRAMEWORK_DIR:
+        raise ReleaseError(f"{framework} is not named {XCFRAMEWORK_DIR}")
+    if not framework.is_dir():
+        raise ReleaseError(f"{framework} is not a directory")
+    if not (framework / "Info.plist").is_file():
+        raise ReleaseError(f"{framework} has no Info.plist")
+    top = sorted(p.name for p in framework.iterdir())
+    want = sorted(["Info.plist", *XCFRAMEWORK_SLICES])
+    if top != want:
+        raise ReleaseError(f"{framework} holds {top}, expected {want}")
+    paths = sorted(framework.rglob("*"))
+    links = [p.relative_to(framework).as_posix() for p in paths if p.is_symlink()]
+    if links:
+        raise ReleaseError(f"{framework} holds symbolic links: {', '.join(links)}")
+    return paths
+
+
+def cmd_package_ios(args: argparse.Namespace) -> None:
+    name = mobile_asset_name(args.version, "ios")
+    framework = Path(args.xcframework)
+    paths = check_xcframework_dir(framework)
+    licences = licence_inputs(Path(args.repo_root), Path(args.notices))
+    entries: list[tuple[str, bytes | None, int]] = [(f"{XCFRAMEWORK_DIR}/", None, 0o755)]
+    for path in paths:
+        rel = f"{XCFRAMEWORK_DIR}/{path.relative_to(framework).as_posix()}"
+        if path.is_dir():
+            entries.append((rel + "/", None, 0o755))
+        else:
+            entries.append((rel, path.read_bytes(), 0o644))
+    entries += [(f"{XCFRAMEWORK_DIR}/{rel}", src.read_bytes(), 0o644) for rel, src in licences]
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / name
+    write_entries_zip(path, entries, source_date_epoch())
+    print(path)
+
+
 # ---------------------------------------------------------------- Debian candidate
 
 DEB_ARCH = dict(zip(LINUX_TARGETS, ("amd64", "arm64", "armhf")))
@@ -582,14 +764,14 @@ def cmd_deb(args: argparse.Namespace) -> None:
 
 
 def is_archive(name: str) -> bool:
-    return name.startswith("coppa-") and (name.endswith(".tar.gz") or name.endswith(".zip"))
+    return name.startswith("coppa-") and name.endswith((".tar.gz", ".zip", ".aar"))
 
 
 def cmd_sums(args: argparse.Namespace) -> None:
     directory = Path(args.dir)
     names = sorted(p.name for p in directory.iterdir() if p.is_file() and is_archive(p.name))
     if not names:
-        raise ReleaseError(f"no coppa-*.tar.gz or coppa-*.zip archives in {directory}")
+        raise ReleaseError(f"no coppa-*.tar.gz, coppa-*.zip or coppa-*.aar archives in {directory}")
     lines = []
     for name in names:
         digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
@@ -683,9 +865,11 @@ def parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("asset-name", help="print the archive name")
     a.add_argument("--version", required=True)
-    a.add_argument("--target", required=True)
+    a.add_argument("--target")
     a.add_argument("--dev", action="store_true",
                    help="the developer archive (C library), Linux targets only")
+    a.add_argument("--mobile", metavar="PLATFORM",
+                   help="the mobile C library: " + " or ".join(MOBILE_PLATFORMS))
     a.set_defaults(func=cmd_asset_name)
 
     e = sub.add_parser("assets", help="print every archive name a release publishes")
@@ -710,6 +894,24 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--out", required=True, help="directory to write the archive into")
     x.add_argument("--repo-root", default=str(REPO_ROOT), help=argparse.SUPPRESS)
     x.set_defaults(func=cmd_package_dev)
+
+    m = sub.add_parser("package-android", help="build the Android AAR (COP-171)")
+    m.add_argument("--version", required=True)
+    m.add_argument("--jni", required=True,
+                   help="stage written by tools/ffi/package-android.sh (<abi>/libcoppa_ffi.so)")
+    m.add_argument("--notices", required=True, help="third-party licence file")
+    m.add_argument("--out", required=True, help="directory to write the AAR into")
+    m.add_argument("--repo-root", default=str(REPO_ROOT), help=argparse.SUPPRESS)
+    m.set_defaults(func=cmd_package_android)
+
+    i = sub.add_parser("package-ios", help="zip the iOS XCFramework (COP-171)")
+    i.add_argument("--version", required=True)
+    i.add_argument("--xcframework", required=True,
+                   help="CoppaFFI.xcframework assembled by tools/ffi/package-ios.sh")
+    i.add_argument("--notices", required=True, help="third-party licence file")
+    i.add_argument("--out", required=True, help="directory to write the zip into")
+    i.add_argument("--repo-root", default=str(REPO_ROOT), help=argparse.SUPPRESS)
+    i.set_defaults(func=cmd_package_ios)
 
     d = sub.add_parser("deb", help="build a Debian package candidate")
     d.add_argument("--version", required=True)

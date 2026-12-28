@@ -62,6 +62,7 @@ When you add a file under `docs/`, add a line here.
 - [testing/daemon-lib-durations.md](testing/daemon-lib-durations.md): the slowest coppa-daemon lib tests and their wall times (COP-239).
 - [testing/c-abi-check.md](testing/c-abi-check.md): the C ABI compatibility check (COP-178).
 - [testing/cable-loop-turnaround.md](testing/cable-loop-turnaround.md): the cable-loop turnaround acceptance record (H-090 stage d).
+- [testing/hardware-matrix.md](testing/hardware-matrix.md): the run book for the IONOS hardware-simulator matrix, the VHF-FM two-rig test and the HF NVIS test (COP-136, H-107).
 - [testing/pat-session.md](testing/pat-session.md): a Pat Winlink session over coppa (COP-46).
 - [testing/bpq-session.md](testing/bpq-session.md): a LinBPQ session over coppa (COP-172).
 - [testing/tnc-direwolf-wa8lmf.md](testing/tnc-direwolf-wa8lmf.md): the AFSK 1200 TNC against Direwolf on the WA8LMF test CD (COP-112, COP-113).

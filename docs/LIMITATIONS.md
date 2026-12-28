@@ -320,7 +320,7 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
   or RF performance. At 9600 the `g` reply's baud code is 3, taken from Direwolf's
   `src/server.c` comment, and no AGWPE client has been run against a 9600 TNC (COP-164).
   See [TNC setup](TNC.md#optional-connectionless-agwpe).
-- **C ABI packaging shipped for Linux only (COP-139, 2026-11-03; COP-277, 2026-12-24).** Since COP-277, `tools/ffi/install.sh` builds the library with SONAME `libcoppa_ffi.so.1` and installs it with `coppa.pc`, and each Linux release carries a `coppa-dev-<version>-<target>.tar.gz` developer archive. The in-tree `target/` library still has no SONAME, so `-Ltarget/debug -lcoppa_ffi` keeps working. The remaining packaging gaps are in the COP-277 bullet at the end of this file. `coppa_config_t` has no `struct_size` until the next ABI major, because adding one is a semver major for the CI gate (`constructible_struct_adds_field`, measured) and a binary break for every C caller of `coppa_engine_new_with`; the new `coppa_link_config_t` starts with one. See `docs/DECISIONS/2026-11-03-c-abi-versioning.md`.
+- **C ABI packaging ships for Linux, iOS and Android only (COP-139, 2026-11-03; COP-277, 2026-12-24; COP-171, 2026-12-27).** Since COP-171 each release also carries the same library as an iOS XCFramework and an Android AAR; their gaps are in the COP-171 section at the end of this file. Since COP-277, `tools/ffi/install.sh` builds the library with SONAME `libcoppa_ffi.so.1` and installs it with `coppa.pc`, and each Linux release carries a `coppa-dev-<version>-<target>.tar.gz` developer archive. The in-tree `target/` library still has no SONAME, so `-Ltarget/debug -lcoppa_ffi` keeps working. The remaining packaging gaps are in the COP-277 bullet at the end of this file. `coppa_config_t` has no `struct_size` until the next ABI major, because adding one is a semver major for the CI gate (`constructible_struct_adds_field`, measured) and a binary break for every C caller of `coppa_engine_new_with`; the new `coppa_link_config_t` starts with one. See `docs/DECISIONS/2026-11-03-c-abi-versioning.md`.
 - **The SAFETY-comment lint does not reach the exported FFI function bodies (COP-265, 2026-12-12).** `coppa-ffi` denies `clippy::undocumented_unsafe_blocks` in its own `[lints]` table, so every explicit `unsafe {}` block in it needs a `// SAFETY:` comment. (`coppa-audio` has no unsafe code since COP-266 and inherits the workspace's `unsafe_code = "forbid"`.) In `coppa-ffi` all 196 explicit blocks are in the test module. The crate is Rust 2021, where the body of an `unsafe fn` is already an unsafe context, so the raw-pointer work inside the 25 `pub unsafe extern "C" fn`s and 3 private `unsafe fn`s needs no block and no comment: `cargo clippy -p coppa-ffi --lib -- -W unsafe_op_in_unsafe_fn` counts 65 such operations in 28 functions. Their contracts are the `# Safety` doc sections only. Enabling `unsafe_op_in_unsafe_fn` there is the separate G#54 item in `docs/reviews/2026-09-05-dim-G-rust-library.md`.
 - **The Python binding (`bindings/python`) is Linux-tested only and unpublished (COP-139, 2026-11-03).** It is a plain directory used through `PYTHONPATH`, with no `pyproject.toml` or PyPI package. CI runs its tests on Ubuntu only; the two-process test uses `subprocess.Popen(pass_fds=...)`, which Windows lacks. It wraps the link API only, not the engine API (`coppa_encode_bytes` and friends), and it is not the WebSocket/VARA Python client H-125 also asks for.
 - **`coppa_engine_new_with` now rejects a `sample_rate` other than 0 and 48000 (behaviour change, COP-139, 2026-11-03).** Before, a caller that passed 44100 got a handle that silently ran at 48 kHz. It now gets `NULL`, and `coppa_last_error()` reads `coppa_engine_new_with: sample_rate 44100 is not supported: coppa runs at 48000 Hz (pass 0 or 48000)`.
@@ -657,6 +657,30 @@ stall scenario does (`docs/testing/bpq-session.md`).
   reads a 10 ms tick clock, so its value is quantized to 0.5 ms per audio
   second. Each `FloorStream` now holds about 2.1 MB of cached bank state.
 
+- **COP-292 idle daemon wakeups.** Audio rings notify sleeping readers;
+  the output worker, TNC demodulator and capture reader wait for input instead
+  of polling every 2-10 ms, and the modem TX feeder waits while its queue is
+  empty. The modem event loop wakes on input ring writes instead of a 20 ms
+  timer. The capture reader waits for 20 ms of audio rather than the first
+  write, so a callback that delivers one period in pieces wakes the input pump
+  once. Measured on a shared x86 host with release `coppad`
+  (`cpal-backend,kiss-tnc`), one station on a `tools/pat-loop`-style ALSA
+  file-PCM cable fed paced -26 dBFS noise, 40 s windows of per-thread
+  voluntary switches: the idle modem daemon wakes 414 times/s (451 before the
+  20 ms capture wait), against the ticket's at most 150. TNC mode wakes 210
+  times/s (255 before), and its process CPU is 1.27 times the demodulator
+  thread's (1.28 before), against at most 1.15. COP-292's validation measured
+  1047 and 877 at `bee6794`, before COP-292, on another host. The bars are
+  unmet because the two ALSA callback threads take 100/s of the 150 on this
+  cable, and each 20 ms chunk still wakes the input pump thread, a
+  blocking-pool decode thread, and the event loop and runtime driver threads
+  about twice each (100/s on each). The output worker also
+  wakes every 100 ms while idle, which is how it notices a lost output device
+  without a transmission. Meeting 150/s needs one receive thread that reads
+  the capture source and decodes, waking the event loop only when there is
+  work. The Pi 4 kernel-time bar (at most 1% of one core) is unmeasured; it
+  belongs to COP-283's in-repo efficiency command.
+
 - **Full-CI hosted verdict budget (COP-200).** Local optimized groups pass below 25 minutes, but three same-revision hosted workflow verdicts below 30 minutes remain unverified. Other required jobs, runner queue time and cold caches can affect the complete result. See [full-CI measurements](testing/full-ci.md).
 - **Fast-tier duration (COP-203).** ci.yml's platform and feature jobs take 40-63.5 minutes, mostly `cargo test --workspace --lib`. The required `CI` verdict waits for them, so it cannot arrive under 30 minutes. The fan-in waits up to 75 minutes. Cutting that wall time is not done. See [the fast-tier wait](testing/full-ci.md#fast-tier-wait).
 - **coppa-daemon lib test duration (COP-239).** In a debug build the daemon lib binary took 3819.89 s on a 2-CPU quota, and most of that was CPU-bound DSP in paired-audio simulations that already run on a paused clock, which a paused clock cannot shorten. `cargo test` now builds dependencies and the DSP-path crates at opt-level 2, with debug assertions and overflow checks still on: the binary took 301.99 s on a 2-CPU quota in planning and 109.77 s on a 6-CPU quota in the implement phase, a per-test sum of 560.9 s against 7635 s (see [the duration record](testing/daemon-lib-durations.md)). `cargo build` and `cargo test` no longer share dependency artifacts, so running both compiles dependencies twice, and the cold compile cost at base is unmeasured. The effect on ci.yml's hosted fast tier is unmeasured, and it still skips `floor_connect::cop222_`. The websocket chat retransmit test still sleeps one RTO on the real thread. COP-249 removed the duplicate daemon-module tests from the binary; see [the daemon-unit counts](testing/full-ci.md#cop-249-daemon-unit-deduplication).
@@ -833,6 +857,24 @@ stall scenario does (`docs/testing/bpq-session.md`).
 
 - **`coppa-bench compare` publishes coppa rows only, with 8 trials in each of its 42 cells.** [docs/benchmarks/comparison.md](benchmarks/comparison.md) holds 8 trials per cell of the `link-l2` row (library `Link`, level 2, floor off) on WGN, MPG and MPP at 30 to 0 dB, for 2 KB and 16 KB transfers. COP-215 recorded the fading 16 KB cells, so the bare `compare` runs no trial on the committed data. With 8 trials a cell's 95% interval is wide wherever trials vary. The numbers come from two library `Link`s in virtual time, not from coppad, and the two stacks were seen to disagree under fading during COP-170 research. The runner writes the payload at the caller's CONNECTED, which avoids the half-open state that waiting for both ends hits under fading (COP-169 section). Each row's SNR reference is the clean frame power at that row's level, so rows at different levels see different absolute noise at one SNR label. The page's numbers were recorded on Linux x86_64 and are bit-reproducible there only. COP-214 adds a Linux ALSA FIFO black-box harness with an integrity probe and VARA-style, ARDOP and KISS adapters. The published self-test uses two unmodified coppad processes; its real-time results can vary with scheduling. The KISS adapter sends a datagram only while fewer than eight, coppad's queue depth, are unaccounted for at the receiver, and presumes the oldest lost after 60 s with nothing received. A KISS modem with a shorter queue, or one that pauses or takes longer than 60 s to send a datagram, can still drop datagrams before they reach the channel. The Watterson cross-check is now recorded in `results/compare/channel-check.csv` (COP-214): Good, Moderate and Poor met the delay, path-power, Doppler and 3 kHz noise tolerances at 48 kHz. The documented codec2 Poor delay is 1 ms, half coppa MPP's 2 ms; PathSim defines no matching preset delay, so its offset is not measured.
 
+- **COP-136 hardware simulator harness.** `coppa-bench compare hardware`
+  is tested only against scripted VARA-style stations
+  (`crates/coppa-bench/tests/compare_hardware.rs`). No simulator, sound card
+  or radio has run it, and no stage of the run book
+  (`docs/testing/hardware-matrix.md`) has run, so the comparison page's
+  "Hardware simulator" region shows no rows. One rehearsal ran it on
+  2026-12-27 in a Linux container against two release coppads joined by
+  `tools/pat-loop/relay.py`, which adds no noise or fading: WGN, 30 dB, 2 KB,
+  2 trials, both `complete` with all 2048 bytes (connect 6.3 s and 3.6 s,
+  wall 36.4 s and 33.7 s). Its rows were written outside the repository and
+  are not a stage 1 result. A hardware row's SNR is the
+  simulator's own setting, and the IONOS manual pages read so far do not
+  define its signal reference, so a library row and a hardware row at the
+  same nominal SNR can differ by that reference. Both coppads keep running
+  across the trials of one cell, unlike the black-box self-test, which
+  starts fresh ones for each trial; the run book restarts them between
+  cells.
+
 - **Debian appliance candidate (COP-123, 2026-11-19).** The release workflow builds three `.deb` candidates and the setup server has process-level tests on Linux with no sound card. This phase did not install a candidate on a systemd host or test a physical radio. Publication is pending the maintainer's release decision. See `docs/tutorials/debian-appliance.md`.
 
 - **Daemon telemetry test timing (COP-216, COP-219, COP-238, COP-250, COP-268).** macOS Platform Checks for PRs #272 and #278 failed when wall-clock quiet windows ended before the CONNECT_REQ PTT bracket arrived. Under CPU load, the later retry could also appear during the host-data check. The connecting test uses COP-219's `await_ptt_bracket` to wait for `PTT ON` followed by `PTT OFF` and report the lines seen if the bracket is missing. COP-216 pauses the Tokio clock in both host-data tests, so the 15 s bracket deadline and the 1500 ms quiet windows for host data use virtual time. The macOS Platform Check for PR #296 failed when a 2 s `read_line` wait in `connect_gets_ok_before_its_outcome` expired before the daemon's `OK`. COP-238 pauses the clock in that test and moves it to OS-assigned ports. COP-250 moves `disconnect_gets_ok`, `pat_startup_commands_each_get_their_reply`, `replies_go_only_to_the_client_that_asked` and `iamalive_reaches_the_command_port_while_running` to a paused Tokio clock and OS-assigned command and data ports. A paused clock does not protect a wait from a reply that is still crossing the loopback socket. Tokio advances a paused clock to the next timer whenever the runtime is idle, and that check cannot see bytes the kernel has not yet delivered. `connect_gets_ok_before_its_outcome` failed this way on PR #335's macOS Platform Check (job 152361457547), and on Linux a proxy that delays each reply by 100 µs reproduces the failure. COP-268 reads the replies in that test, in `disconnect_gets_ok`, `pat_startup_commands_each_get_their_reply` and `replies_go_only_to_the_client_that_asked`, and the `VERSION` greeting of every test that uses `connect_bridged_vara_client_ephemeral`, with `read_reply_line`. That wait keeps the runtime busy, so virtual time does not move until the line arrives, and it fails after 10 s of real time, not counting time the thread spends frozen. `connect_gets_ok_before_its_outcome` is no longer exposed: on Linux it passes with 3 s of added delay per reply and with 40 s thread freezes. Its 300 ms quiet windows still use virtual time, so a late stray line can slip past them, but they cannot fail a correct daemon. Two paused tests are still exposed because their waits need virtual time to pass: `iamalive_reaches_the_command_port_while_running` fails from 5 ms of added reply delay, and the `await_ptt_bracket` wait in `host_data_while_connecting_is_not_transmitted` fails at 100 ms. The golden-WAV SNR window and `read_line` waits in tests that still use a live clock remain subject to wall-clock delays.
@@ -907,9 +949,12 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
 
 ## COP-277 C library packaging
 
-- **C library packaging covers Linux only (COP-277, 2026-12-24).**
+- **C library packaging covers Linux, plus iOS and Android as mobile
+  libraries (COP-277, 2026-12-24; COP-171, 2026-12-27).**
   `tools/ffi/install.sh` and the `coppa-dev-<version>-<target>.tar.gz`
-  archives cover x86-64, aarch64 and armv7 Linux. What is not covered:
+  archives cover x86-64, aarch64 and armv7 Linux. The iOS and Android
+  libraries and their gaps are in "COP-171 mobile libraries" below. What is
+  not covered:
   - There is no macOS or Windows install path and no macOS or Windows
     developer archive. The script exits 2 on any system other than Linux.
   - The aarch64 and armv7 libraries run only under qemu-user in the release
@@ -927,6 +972,36 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   - The Python binding is not tested against an installed library. Its
     `ctypes.util.find_library` fallback is untested.
   See `docs/DECISIONS/2026-12-24-c-library-install-and-developer-archives.md`.
+
+## COP-171 mobile libraries
+
+- **The release builds the iOS and Android libraries, but no sample host or
+  phone has run them yet (COP-171, 2026-12-27).** Each release carries
+  `coppa-ffi-<version>-ios.xcframework.zip` (static, arm64 device and arm64
+  simulator, iOS 15.0) and `coppa-ffi-<version>-android.aar` (shared,
+  arm64-v8a and x86_64, API 24, 16 KB pages). `tools/ffi/mobile.py` checks
+  their architecture, platform, minimum OS, SONAME, page alignment, linked
+  libraries and exports. What is not done yet:
+  - The Kotlin sample (`bindings/kotlin-sample/lib`) runs its link exercise,
+    `ModemPump` and the 2 KB audio-deadline bench on a desktop JVM only, and
+    ci.yml runs its tests (not the bench) on every pull request. Its Android
+    app, the Swift sample (`bindings/swift-sample`) and the CI jobs that would
+    run them on an Android emulator and an iOS simulator are not in the
+    repository yet.
+  - The Kotlin sample's Gradle build pins its plugin and JNA by version, not
+    by checksum, and there is no Gradle wrapper (clean-room policy decision
+    5). `tools/ffi/install-gradle.sh` pins Gradle itself by sha256.
+  - No phone has run the libraries (COP-340).
+  - The XCFramework has no x86_64 simulator slice and no macOS slice; the
+    AAR has no 32-bit ABIs and no Prefab package for NDK C/C++ builds.
+  - At speed levels 1-4, `coppa_next_frame` returns a frame only after 20 ms
+    more audio follows it (measured in the COP-171 plan phase). `coppa.h`
+    does not say so.
+  - `coppa_link_process` took up to 12.5 ms per call from C on a desktop
+    Ryzen 9 5950X (COP-171 plan phase). An app that calls it from a 20 ms
+    audio callback on a phone has little margin; call it from a worker
+    thread instead.
+  See `docs/DECISIONS/2026-12-27-mobile-libraries-and-sample-hosts.md`.
 
 ## COP-311 push short-circuit
 

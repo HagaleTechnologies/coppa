@@ -11,7 +11,7 @@ use coppa_bench::compare::render::{
     anchor, data_regions, first_difference, recorded_version, regions, render_page,
 };
 use coppa_bench::compare::trial::{read_csv, Outcome, HEADER};
-use coppa_bench::compare::{default_out_dir, default_page, repo_root};
+use coppa_bench::compare::{default_out_dir, default_page, hardware, repo_root};
 
 /// Reads a committed file as LF text. COP-261's `.gitattributes` pins LF for
 /// the comparison page and `results/compare/`, but other files these tests
@@ -613,6 +613,33 @@ fn audit_published_csvs(dir: &Path) {
                 }
                 continue;
             }
+            // COP-136: hardware-simulator rows. The setup column names the
+            // bench; the version reply column must be coppad's.
+            if path.file_name().is_some_and(|name| name == "hardware.csv") {
+                let text = read(&path);
+                let mut lines = text.lines();
+                assert_eq!(
+                    lines.next(),
+                    Some(hardware::CSV_HEADER),
+                    "{}: not a hardware CSV header",
+                    path.display()
+                );
+                for row in lines {
+                    let fields: Vec<_> = row.split(',').collect();
+                    assert_eq!(
+                        fields.len(),
+                        hardware::CSV_COLUMNS,
+                        "{}: malformed row {row}",
+                        path.display()
+                    );
+                    assert!(
+                        fields[4].starts_with("VERSION Coppa"),
+                        "{}: foreign version reply in {row}",
+                        path.display()
+                    );
+                }
+                continue;
+            }
             assert!(
                 path.file_name()
                     .and_then(|name| name.to_str())
@@ -1074,6 +1101,75 @@ fn page_records_clean_room_provenance() {
     }
 }
 
+/// A hardware row as `compare hardware` writes it (COP-136 Design section 3).
+const HARDWARE_ROW: &str = "ionos-1,Teensy IONOS HF rev 2.03,3000,HF_STANDARD,VERSION Coppa 0.20.0,mpg,20,2048,0,0x17120000,600,complete,7.100,2048,true,91.300,1345.892,0,98.400,0xb3f15e0c,1798380000";
+
+/// COP-136 AC8: a `hardware.csv` whose rows are coppad rows passes the audit.
+#[test]
+fn audit_accepts_coppa_hardware_rows() {
+    let dir = audit_dir("hardware-coppa");
+    let second = HARDWARE_ROW.replacen(",0,0x17120000,", ",1,0x17120001,", 1);
+    fs::write(
+        dir.0.join("hardware.csv"),
+        format!("{}\n{HARDWARE_ROW}\n{second}\n", hardware::CSV_HEADER),
+    )
+    .unwrap();
+    assert_eq!(HARDWARE_ROW.split(',').count(), hardware::CSV_COLUMNS);
+    audit_published_csvs(&dir.0);
+}
+
+/// COP-136 AC8: a hardware row another modem answered fails the audit.
+#[test]
+#[should_panic(expected = "foreign version reply")]
+fn audit_rejects_a_foreign_hardware_row() {
+    let dir = audit_dir("hardware-foreign");
+    let foreign = HARDWARE_ROW.replacen("VERSION Coppa 0.20.0", "VERSION FooModem 2.1", 1);
+    fs::write(
+        dir.0.join("hardware.csv"),
+        format!("{}\n{HARDWARE_ROW}\n{foreign}\n", hardware::CSV_HEADER),
+    )
+    .unwrap();
+    audit_published_csvs(&dir.0);
+}
+
+/// COP-136 AC9: the run book names the exact matrix the code runs.
+#[test]
+fn hardware_runbook_names_the_grid() {
+    let runbook = read(&repo_root().join("docs/testing/hardware-matrix.md"));
+    let words = runbook.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snrs: Vec<String> = SNRS_DB.iter().map(ToString::to_string).collect();
+    let (last, rest) = snrs.split_last().unwrap();
+    let snr_list = format!("{} and {last} dB", rest.join(", "));
+    assert_eq!(snr_list, "30, 25, 20, 15, 10, 5 and 0 dB");
+    let sizes: Vec<String> = SIZES.iter().map(ToString::to_string).collect();
+    let mut expected: Vec<&str> = vec![
+        "WGN",
+        "MPG",
+        "MPP",
+        "0.5 ms",
+        "0.1 Hz",
+        "2 ms",
+        "1 Hz",
+        &snr_list,
+        "600 s",
+        "1800 s",
+        "coppa-bench compare hardware",
+        "tools/compare/hardware-setup.example.toml",
+        "VHF_FAST",
+        "band = \"2m\"",
+        "Pat",
+        "results/ota/",
+        "No stage has run yet.",
+    ];
+    expected.extend(sizes.iter().map(String::as_str));
+    for text in expected {
+        assert!(
+            words.contains(text),
+            "docs/testing/hardware-matrix.md lacks {text:?}"
+        );
+    }
+}
+
 /// The text of one `## ` section of a Markdown page, heading included. The
 /// heading must start a line, so `### Status` or prose quoting a heading
 /// cannot stand in for it.
@@ -1143,9 +1239,31 @@ fn docs_point_at_the_comparison_page() {
             "LIMITATIONS.md lacks {expected}"
         );
     }
+    // COP-136 (AC10): the hardware harness and its run book are documented,
+    // and LIMITATIONS says what has not run.
+    for (name, text) in [
+        ("BENCHMARKS.md", &benchmarks),
+        ("crates/coppa-bench/README.md", &readme),
+        ("CHANGELOG.md", &changelog),
+    ] {
+        assert!(
+            text.contains("compare hardware"),
+            "{name} lacks compare hardware"
+        );
+    }
+    assert!(
+        limitations.contains("COP-136"),
+        "LIMITATIONS.md lacks COP-136"
+    );
+    let docs_index = read(&root.join("docs/README.md"));
+    assert!(
+        docs_index.contains("testing/hardware-matrix.md"),
+        "docs/README.md lacks testing/hardware-matrix.md"
+    );
     let page = read(&default_page());
     let status = section(&page, "## Status");
     assert!(status.contains("(COP-214)"), "page Status: {status}");
+    assert!(status.contains("(COP-136)"), "page Status: {status}");
     assert!(!status.contains("Still to come"), "page Status: {status}");
 }
 

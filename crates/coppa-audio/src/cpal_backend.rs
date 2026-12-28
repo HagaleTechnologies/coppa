@@ -426,6 +426,16 @@ impl CpalSource {
 
 impl AudioSource for CpalSource {
     fn read(&mut self, buf: &mut [f32]) -> Result<usize> {
+        // COP-292: wait for 20 ms of audio (or a full `buf`), not the first
+        // write, so a callback that delivers one period in several pieces
+        // wakes the input pump once per chunk. The ring fills at the
+        // device's rate, which `new` and `from_device` do not store in
+        // `sample_rate`.
+        if self.stream.is_some() && self.failure.reason().is_none() {
+            let wanted = capture_wait_samples(self.config.sample_rate, buf.len());
+            self.consumer
+                .wait_for_samples(wanted, std::time::Duration::from_millis(100));
+        }
         read_capture(
             &mut self.consumer,
             self.stream.is_some(),
@@ -656,6 +666,12 @@ fn output_error_callback(
 /// COP-292 rule: a read that blocks until audio arrives must also wake on
 /// the failure flag and on the producer's abandonment, or a lost device
 /// leaves the reader blocked forever.
+/// Samples a capture read waits for: 20 ms at the device's rate, capped at
+/// the caller's buffer (COP-292).
+fn capture_wait_samples(device_rate: u32, buf_len: usize) -> usize {
+    buf_len.min((device_rate / 50).max(1) as usize)
+}
+
 fn read_capture(
     consumer: &mut AudioRingConsumer,
     stream_running: bool,
@@ -1258,6 +1274,14 @@ impl AudioSink for LiveSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_wait_is_20_ms_at_the_device_rate() {
+        assert_eq!(capture_wait_samples(48_000, 1024), 960);
+        assert_eq!(capture_wait_samples(8_000, 1024), 160);
+        assert_eq!(capture_wait_samples(48_000, 256), 256);
+        assert_eq!(capture_wait_samples(0, 1024), 1);
+    }
 
     #[test]
     fn cpal_types_are_send() {

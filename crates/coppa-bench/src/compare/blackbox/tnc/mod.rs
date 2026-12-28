@@ -28,6 +28,17 @@ impl Host {
         })
     }
 
+    /// Make dropping this host reset its data connection instead of closing
+    /// it cleanly. coppad's VARA-style data port keeps a cleanly closed
+    /// client's slot (16 per port) until it next writes to that client, so a
+    /// host that only sends would use up one slot per connection. A reset is
+    /// a read error there, which ends that client's handler and frees its
+    /// slot.
+    pub fn reset_data_on_drop(&self) -> Result<()> {
+        socket2::SockRef::from(&self.data).set_linger(Some(Duration::ZERO))?;
+        Ok(())
+    }
+
     pub fn command(&mut self, line: &str) -> Result<()> {
         self.command.write_all(line.as_bytes())?;
         self.command.write_all(b"\r")?;

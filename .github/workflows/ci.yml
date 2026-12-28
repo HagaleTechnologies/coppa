@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: "1.98.0"
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # COP-47: no libudev-dev. serialport builds without its libudev feature,
       # so the --all-features check and rustdoc below prove none is needed.
@@ -59,6 +59,15 @@ jobs:
       # Compiling is not running: see coppa-protocol's "Portability" docs.
       - name: Library crates compile for wasm32-unknown-unknown
         run: cargo check --target wasm32-unknown-unknown -p coppa-dsp -p coppa-codec -p coppa-protocol -p coppa-ml -p coppa-engine
+      # COP-171: the C library compiles for the four mobile targets the release
+      # workflow builds (iOS device and simulator, Android arm64-v8a and x86_64).
+      # Checking needs no linker; the release jobs link with Xcode and the NDK.
+      - name: coppa-ffi compiles for iOS and Android (COP-171)
+        run: |
+          set -euo pipefail
+          for t in aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android x86_64-linux-android; do
+            cargo check --locked -p coppa-ffi --target "$t"
+          done
       # COP-63: a per-crate aarch64-linux build of the CLI or daemon must not
       # reach alsa-sys unless the crate's own cpal-backend feature asks for it.
       # The --workspace checks cannot see this, because they build coppa-audio
@@ -124,6 +133,14 @@ jobs:
       # COP-139: scenario 1, two Python processes hold a link over a socketpair.
       - name: Python binding tests
         run: COPPA_LIB="$PWD/target/debug/libcoppa_ffi.so" python3 -m unittest discover -s bindings/python/tests -v
+      # COP-171: the Kotlin sample's binding, link exercise, ModemPump and
+      # ring tests on the JVM, against the same in-tree debug library. Gradle
+      # comes from the sha256-pinned installer (the sample has no wrapper).
+      # The 2 KB deadline bench is opt-in (-Pcoppa.bench=true) and not run here.
+      - name: Kotlin sample tests on the JVM (COP-171)
+        run: |
+          gradle_bin=$(tools/ffi/install-gradle.sh "$RUNNER_TEMP/gradle")
+          "$gradle_bin/gradle" --no-daemon -p bindings/kotlin-sample/lib test -PcoppaLibDir="$PWD/target/debug"
       # COP-277: install the library with tools/ffi/install.sh into an empty
       # prefix (SONAME libcoppa_ffi.so.1, coppa.pc), then build and run C and
       # C++ programs with only pkg-config, shared and static. It runs after
@@ -137,8 +154,13 @@ jobs:
         run: |
           command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
           shellcheck tools/ffi/install.sh tools/release/smoke-linux.sh \
+<<<<<<< HEAD
             contrib/digipi/coppa.sh contrib/digipi/install.sh \
             contrib/buildroot/package/coppa/S97coppad
+=======
+            tools/ffi/install-android-ndk.sh tools/ffi/install-gradle.sh tools/ffi/package-android.sh \
+            tools/ffi/package-ios.sh
+>>>>>>> 122ee298fce71c05161621ab5126afebd38ea094
       # COP-73: run the tutorial's loopback/tx/rx shell blocks and require
       # every stdout line to appear verbatim in the doc, so the tutorial
       # cannot drift from the CLI again (this class has recurred 3 times).

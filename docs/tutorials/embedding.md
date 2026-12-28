@@ -207,8 +207,9 @@ The `waterfall_bracket_level_N` tests there check one SNR point below and one ab
 
 The sections above are for Rust programs. C and C++ programs use `coppa-ffi`, coppa's C
 library. On Linux you can install it from a checkout or download a developer archive, and then
-build with pkg-config. macOS and Windows have no install path yet; see
-[docs/LIMITATIONS.md](../LIMITATIONS.md).
+build with pkg-config. iOS and Android apps use the release's XCFramework and AAR (see
+[Use the library on iOS and Android](#use-the-library-on-ios-and-android)). macOS and Windows
+have no install path yet; see [docs/LIMITATIONS.md](../LIMITATIONS.md).
 
 ### Install it from a checkout
 
@@ -317,6 +318,61 @@ only the minor version. A new ABI major gives a new SONAME, so an old program fa
 instead of calling functions whose layout changed. `coppa_abi_version()` returns the ABI the
 loaded library implements. See
 [docs/DECISIONS/2026-11-03-c-abi-versioning.md](../DECISIONS/2026-11-03-c-abi-versioning.md).
+
+## Use the library on iOS and Android
+
+Each release carries the C library for phone apps, built in CI from the tag:
+
+- `coppa-ffi-<version>-ios.xcframework.zip` holds `CoppaFFI.xcframework`, with static
+  libraries for arm64 devices and the arm64 simulator (iOS 15.0 or later), `coppa.h` and a
+  module map for the module `CoppaFFI`.
+- `coppa-ffi-<version>-android.aar` holds `jni/arm64-v8a/libcoppa_ffi.so` and
+  `jni/x86_64/libcoppa_ffi.so` (API 24 or later, 16 KB page aligned) and no Java classes.
+
+On iOS, add the XCFramework to a Swift package as a binary target, using the checksum
+`SHA256SUMS` lists for the zip:
+
+```swift
+.binaryTarget(
+    name: "CoppaFFI",
+    url: "https://github.com/HagaleTechnologies/coppa/releases/download/v<version>/coppa-ffi-<version>-ios.xcframework.zip",
+    checksum: "<sha256 of the zip>"
+),
+```
+
+In an Xcode app project without SwiftPM, drag `CoppaFFI.xcframework` into the target's
+"Frameworks, Libraries, and Embedded Content" and set it to "Do Not Embed" (it is a static
+library). Either way, `import CoppaFFI` gives Swift every function in `coppa.h`. The static
+libraries need only `-lSystem -lc -lm`, which every iOS app links.
+
+On Android, add the AAR to an app module and limit the APK to the two ABIs it carries:
+
+```kotlin
+android {
+    defaultConfig {
+        minSdk = 24
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+}
+dependencies {
+    implementation(files("libs/coppa-ffi-<version>-android.aar"))
+}
+```
+
+Call the library through JNI or JNA (`Native.register("coppa_ffi")`). The AAR does not bundle
+a binding.
+
+Keep coppa off the audio thread. `coppa_link_process` can take several milliseconds per call
+(up to 12.5 ms measured on a desktop CPU), which is too close to a 20 ms audio callback on a
+phone. Let the audio callback only copy samples into and out of ring buffers, and call
+`coppa_link_process` from one worker thread. Pass the worker's audio clock (blocks processed
+times the block length) as `now_ms` to `coppa_link_process`, `coppa_link_connect` and
+`coppa_link_disconnect`, so the times one link sees never decrease. The library runs at
+48 kHz only: `coppa_engine_new_with` rejects any other `sample_rate`.
+
+The Kotlin sample in [`bindings/kotlin-sample`](../../bindings/kotlin-sample/README.md) does
+all of this: a JNA binding, `ModemPump` between the audio callback and the link, and a bench
+that runs a 2 KB transfer with 20 ms callbacks and records each callback's cost.
 
 ## What the library does not do
 

@@ -16,6 +16,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+<<<<<<< HEAD
 - COP-176: two image packages and one new daemon key. `contrib/digipi/`
   holds a DigiPi launcher, systemd unit, config template and installer; the
   three Linux release archives now carry it, and
@@ -31,6 +32,24 @@ Older releases have no entry here. Their on-air breaks are listed in
   (`docs/tutorials/upstream-packages.md`). Host-API version: the WebSocket
   handshake accepts one more origin form when the key is on; nothing else
   changes.
+=======
+- COP-171: each release also carries coppa's C library for phone apps, built
+  in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
+  `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64
+  simulator, iOS 15.0 or later, module `CoppaFFI`), and
+  `coppa-ffi-<version>-android.aar` holds the shared library for arm64-v8a and
+  x86_64 (API 24 or later, 16 KB page aligned). The new release jobs "Build
+  the iOS XCFramework" and "Build the Android AAR" check every library with
+  `tools/ffi/mobile.py` (architecture, platform, minimum OS, SONAME, linked
+  libraries and exports against `coppa.h`), and `publish` now expects ten
+  archives. The C ABI stays 1.3 and the wire format is unchanged. The Kotlin
+  sample (`bindings/kotlin-sample/lib`) binds the library with JNA, runs the
+  encode/decode and link exercise, keeps coppa off the audio thread with
+  `ModemPump`, and measures a paced 2 KB transfer with 20 ms callbacks on a
+  desktop JVM; ci.yml runs its tests on every pull request. Its Android app
+  and the Swift sample are not in this release yet, and no phone has run the
+  libraries (COP-340).
+>>>>>>> 122ee298fce71c05161621ab5126afebd38ea094
 - COP-309: the library link (`coppa_engine::link::Link`, `coppa_link_*` and
   `coppa.Link`) can hold a call while another station is on the air. The
   link feeds the receive audio it already gets to the same busy detector
@@ -73,6 +92,16 @@ Older releases have no entry here. Their on-air breaks are listed in
   reason 6 only after the app sets a positive wait.
 
 ## Unreleased: 0.20.0
+
+- COP-136: `coppa-bench compare hardware` drives two running coppad stations
+  wired through an external channel simulator and appends each trial to
+  `results/compare/hardware.csv`, with the same seeds, payloads and scoring as
+  the library and black-box rows. The comparison page gains a "Hardware
+  simulator" region, which reads "Not recorded yet." because no simulator
+  run has been made. `docs/testing/hardware-matrix.md` is the run book for the
+  IONOS matrix, the VHF-FM two-rig test and the HF NVIS test with Pat. No
+  public API outside `coppa-bench` changes (`coppa-bench` is not
+  semver-checked).
 
 - COP-329: coppad now refuses the WebSocket example token once printed in
   `docs/OPERATING.md` with `[host] websocket_token is an example value published
