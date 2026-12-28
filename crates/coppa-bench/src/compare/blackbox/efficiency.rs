@@ -194,21 +194,90 @@ impl Observations {
     }
 }
 
+/// Blocks the relay wrote to, and dropped from, one station's capture FIFO.
+#[derive(Clone, Copy, Debug)]
+struct CaptureCount {
+    delivered: u64,
+    dropped: u64,
+}
+
+impl CaptureCount {
+    fn read(relay: &Relay, station: usize) -> Self {
+        Self {
+            delivered: relay.counts.capture_ticks[station].load(Ordering::Relaxed),
+            dropped: relay.counts.capture_drops[station].load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Seconds of audio the cable delivered to one station's capture between two
+/// counts, at 50 blocks a second. The relay drops a block only when the
+/// capture FIFO is full, which means the receiver fell a whole pipe buffer
+/// (64 KiB, about 0.34 s of f32 48 kHz audio) behind the cable clock. So any
+/// drop, or delivered audio short of `min_audio_s`, rejects the window. A
+/// stall that starts in the window's last 0.34 s fills the buffer without a
+/// drop and is not caught.
+fn capture_audio_s(start: CaptureCount, end: CaptureCount, min_audio_s: f64) -> Result<f64> {
+    let dropped = end.dropped - start.dropped;
+    ensure!(
+        dropped == 0,
+        "capture stalled: the cable dropped {dropped} blocks"
+    );
+    let audio_s = (end.delivered - start.delivered) as f64 / 50.0;
+    ensure!(
+        audio_s > 0.0 && audio_s >= min_audio_s,
+        "capture stalled: the cable delivered {audio_s:.2} s of audio, under {min_audio_s:.2} s"
+    );
+    Ok(audio_s)
+}
+
+/// One station's counters at the end of its window, with the window's own
+/// wall and audio durations.
+struct StationEnd {
+    snapshot: Snapshot,
+    wall_s: f64,
+    audio_s: f64,
+}
+
 struct StationSample {
     pid: u32,
+    index: usize,
+    wall: Instant,
+    capture: CaptureCount,
     start: Snapshot,
     observed: Observations,
 }
 
 impl StationSample {
-    fn start(pid: u32) -> Result<Self> {
+    /// Marks the station's wall and audio start just before reading its
+    /// counters, so the window encloses the counter interval.
+    fn start(pid: u32, relay: &Relay, index: usize) -> Result<Self> {
+        let wall = Instant::now();
+        let capture = CaptureCount::read(relay, index);
         let start = Snapshot::read(pid)?;
         let mut observed = Observations::default();
         observed.record(&start);
         Ok(Self {
             pid,
+            index,
+            wall,
+            capture,
             start,
             observed,
+        })
+    }
+
+    /// Reads the station's counters, then marks its wall and audio end.
+    /// Requires live audio for at least 90% of the station's wall window.
+    fn finish(&self, relay: &Relay) -> Result<StationEnd> {
+        let snapshot = Snapshot::read(self.pid)?;
+        let wall_s = self.wall.elapsed().as_secs_f64();
+        let capture = CaptureCount::read(relay, self.index);
+        let audio_s = capture_audio_s(self.capture, capture, 0.9 * wall_s)?;
+        Ok(StationEnd {
+            snapshot,
+            wall_s,
+            audio_s,
         })
     }
 
@@ -219,11 +288,12 @@ impl StationSample {
 
     fn report(
         mut self,
-        end: &Snapshot,
+        station: &StationEnd,
         window: &WindowReport<'_>,
         side: char,
         out: &mut impl Write,
     ) -> Result<()> {
+        let end = &station.snapshot;
         ensure!(
             self.start.process.start_tick == end.process.start_tick,
             "process PID was replaced"
@@ -256,13 +326,13 @@ impl StationSample {
              delivered_bytes={} allocs=na bytes=na peak_bytes=na \
              freq_min_khz={} freq_max_khz={} governor={} load1_start={} load1_end={} \
              cgroup_throttled_delta={}",
-            window.wall_s,
-            window.audio_s,
+            station.wall_s,
+            station.audio_s,
             decimal(cpu_ms),
-            decimal(cpu_ms.map(|ms| ms / window.audio_s)),
+            decimal(cpu_ms.map(|ms| ms / station.audio_s)),
             decimal(kernel_ms),
             opt(switches),
-            decimal(switches.map(|n| n as f64 / window.wall_s)),
+            decimal(switches.map(|n| n as f64 / station.wall_s)),
             tasks.len(),
             self.observed.seen.len(),
             self.observed.max_unread,
@@ -298,8 +368,6 @@ fn decimal(value: Option<f64>) -> String {
 
 struct WindowReport<'a> {
     case: &'a str,
-    wall_s: f64,
-    audio_s: f64,
     delivered: usize,
     host_start: HostContext,
     host_end: HostContext,
@@ -495,15 +563,17 @@ fn run_case(case: &str, binary: &Path, out: &mut impl Write) -> Result<()> {
 
     let payload = super::super::link_stack::payload(NOISE_SEED, 3000);
     let mut received = Vec::with_capacity(payload.len());
+    // Host context is read outside every station's window. Each station's
+    // window starts just before its own counter snapshot.
+    let host_start = HostContext::sample();
     let mut samples: Vec<_> = stations
         .iter()
-        .map(|p| {
-            StationSample::start(p.station.pid())
+        .enumerate()
+        .map(|(i, p)| {
+            StationSample::start(p.station.pid(), &relay, i)
                 .with_context(|| format!("station {} start counters", p.side))
         })
         .collect::<Result<_>>()?;
-    let host_start = HostContext::sample();
-    let ticks_start = ticks(&relay);
     let wall_start = Instant::now();
     let limit = if session {
         Duration::from_secs(120)
@@ -579,34 +649,25 @@ fn run_case(case: &str, binary: &Path, out: &mut impl Write) -> Result<()> {
         "station B received {}/3000 bytes before the deadline",
         received.len()
     );
-    let wall_s = wall_start.elapsed().as_secs_f64();
-    let elapsed_ticks = ticks(&relay)[..stations.len()]
-        .iter()
-        .zip(ticks_start)
-        .map(|(end, start)| end - start)
-        .min()
-        .context("no cable station")?;
-    ensure!(
-        !relay.is_dead() && elapsed_ticks > 0,
-        "cable did not deliver audio"
-    );
+    ensure!(!relay.is_dead(), "cable relay stopped");
+    // Each station's window ends just after its own counter snapshot.
+    let endpoints: Vec<_> = stations
+        .iter_mut()
+        .zip(&samples)
+        .map(|(p, counters)| {
+            p.station
+                .check_running()
+                .and_then(|()| counters.finish(&relay))
+                .map(|end| (p.side, end))
+                .with_context(|| format!("station {} end counters", p.side))
+        })
+        .collect::<Result<_>>()?;
     let report = WindowReport {
         case,
-        wall_s,
-        audio_s: elapsed_ticks as f64 / 50.0,
         delivered: received.len(),
         host_start,
         host_end: HostContext::sample(),
     };
-    let endpoints: Vec<_> = stations
-        .iter_mut()
-        .map(|p| {
-            p.station
-                .check_running()
-                .and_then(|()| Snapshot::read(p.station.pid()).map(|end| (p.side, end)))
-                .with_context(|| format!("station {} end counters", p.side))
-        })
-        .collect::<Result<_>>()?;
     drop(stations);
     relay.stop()?;
     for ((side, end), counters) in endpoints.iter().zip(samples) {
@@ -716,5 +777,38 @@ mod tests {
         assert_eq!(tasks[0].switches, Some(7));
         assert_eq!(delta(None, Some(1)), None);
         assert_eq!(delta(Some(4), Some(3)), None);
+    }
+
+    #[test]
+    fn capture_window_rejects_drops_and_short_audio() {
+        let count = |delivered, dropped| CaptureCount { delivered, dropped };
+        let audio_s = capture_audio_s(count(10, 2), count(1010, 2), 18.0).unwrap();
+        assert!((audio_s - 20.0).abs() < 1e-9, "{audio_s}");
+        let dropped = capture_audio_s(count(10, 2), count(1010, 3), 18.0).unwrap_err();
+        assert!(
+            dropped.to_string().contains("dropped 1 blocks"),
+            "{dropped}"
+        );
+        let short = capture_audio_s(count(10, 0), count(810, 0), 18.0).unwrap_err();
+        assert!(short.to_string().contains("16.00 s"), "{short}");
+        assert!(capture_audio_s(count(10, 0), count(10, 0), 0.0).is_err());
+    }
+
+    /// A station that stops reading its capture fills the FIFO, so the relay
+    /// drops blocks and the window is rejected instead of measured.
+    #[test]
+    fn stalled_capture_rejects_the_window() {
+        let scratch = Scratch::create().unwrap();
+        let cable = Cable::create(&scratch.0).unwrap();
+        let relay = Relay::start_noisy(&cable.dir, idle_noise(1, NOISE_SEED)).unwrap();
+        let counters = StationSample::start(std::process::id(), &relay, 0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while CaptureCount::read(&relay, 0).dropped == counters.capture.dropped {
+            assert!(Instant::now() < deadline, "relay never filled the FIFO");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let error = counters.finish(&relay).err().expect("stalled window");
+        assert!(error.to_string().contains("dropped"), "{error}");
+        relay.stop().unwrap();
     }
 }

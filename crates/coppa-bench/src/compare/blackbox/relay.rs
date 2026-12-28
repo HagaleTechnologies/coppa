@@ -65,7 +65,11 @@ pub mod io {
         pub starved: AtomicU64,
         pub overflow: AtomicU64,
         pub counting: AtomicBool,
+        /// Blocks written to each station's capture FIFO, by station.
         pub capture_ticks: [AtomicU64; 2],
+        /// Blocks the relay could not write whole because that station's
+        /// capture FIFO was full, counted at all times, by station.
+        pub capture_drops: [AtomicU64; 2],
         power: Mutex<[(f64, u64); 2]>,
     }
 
@@ -351,8 +355,11 @@ pub mod io {
             for (i, audio) in [&ab, &ba].into_iter().enumerate() {
                 if write_samples(&mut outputs[i], native.format, audio)? {
                     counts.capture_ticks[1 - i].fetch_add(1, Ordering::Relaxed);
-                } else if counting && (i == 0 || seen[1]) {
-                    counts.overflow.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counts.capture_drops[1 - i].fetch_add(1, Ordering::Relaxed);
+                    if counting && (i == 0 || seen[1]) {
+                        counts.overflow.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             next += period;

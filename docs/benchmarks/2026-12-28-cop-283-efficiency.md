@@ -218,8 +218,18 @@ governor next to every row.
 The bench launches the release daemon and CLI over the userspace ALSA
 file-PCM cable. Idle cases use seeded -26 dBFS noise, a five-second warm-up,
 and a 20-second measurement window. The clean HF standard session measures
-from dial through delivery and checks all 3,000 bytes. Audio time counts
-successful 20 ms capture writes and uses one timeline for the paired case.
+from dial through delivery and checks all 3,000 bytes. Each station's window
+starts just before its start counters and ends just after its end counters.
+Its `audio_s` counts the 20 ms blocks the cable wrote to that station's
+capture in that window. A case fails if the cable dropped a capture block in
+the window, which means the receiver fell a 64 KiB pipe buffer (about 0.34 s)
+behind, or if the audio covers less than 90% of the station's wall window. A
+stall that starts in the last 0.34 s is not caught.
+
+The output below predates those checks and the per-station windows. A rerun
+with them on the same host class (load 20-24, bench binary built with the dev
+profile, release children) passed all three cases with `audio_s` within
+0.02 s of `wall_s`.
 
 ```sh
 cargo build --release -p coppa-daemon -p coppa-cli --features cpal-backend,kiss-tnc

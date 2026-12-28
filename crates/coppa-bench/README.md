@@ -147,8 +147,11 @@ All three cases run by default. Use `--workload coppad-idle`,
 `--workload coppad-session`, or `--workload tnc-idle` to select one case.
 The mode reports each station's process CPU and kernel time, voluntary
 context switches, sampled clock range, and per-thread deltas. The idle
-cases measure 20 seconds after a 5-second warm-up. The HF session counts
-the cable audio once and verifies exact delivery of 3,000 bytes. The heap
+cases measure 20 seconds after a 5-second warm-up. The HF session verifies
+exact delivery of 3,000 bytes. Each station's rates use its own window,
+which encloses its counter snapshots. A case fails if the cable dropped a
+block from a station's capture, or delivered less than 90% of the window's
+wall time as audio. The heap
 fields are `na` for child processes. Thread coverage counts reflect the tasks
 observed at the window endpoints and the one-second samples.
 
