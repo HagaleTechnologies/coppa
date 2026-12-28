@@ -95,6 +95,25 @@ use num_complex::Complex32;
 
 use super::delay_domain::tau_basis;
 
+/// [`tau_basis`] behind a call the optimizer cannot inline, so every `sin`/`cos`
+/// the tracker evaluates is one scalar call whatever loop it sits in.
+///
+/// On aarch64-apple-darwin, LLVM vectorizes an inlined `tau_basis` loop into
+/// `llvm.sin`/`llvm.cos` on `<4 x float>` and lowers that to one
+/// `__sincosf_stret` call per lane, passing lane 0 in a vector register that
+/// still holds the other lanes. In the test build, the fixed-array tracker's
+/// `update` loop ran 4 lanes wide while the `Vec` copy's ran its scalar
+/// remainder for every tap count up to 8, and on PR #374's macOS job their
+/// smoothed taps ended 2 ULP apart. The same test passed bit for bit on x86-64
+/// and on aarch64 Linux under qemu, where the libcall is glibc's `sincosf`.
+/// Every other tracker operation is plain IEEE arithmetic in source order, so
+/// making every basis evaluation this one scalar call makes the result
+/// independent of how a caller's loop was compiled.
+#[inline(never)]
+fn tau(nc: usize, k: usize, ell: usize) -> Complex32 {
+    tau_basis(nc, k, ell)
+}
+
 /// Gaussian-Doppler power-PSD sigma (Hz) used to derive the AR(1) coefficient `a`
 /// (see [`ar1_coefficient`]). A single fixed constant, not a per-preset lookup.
 ///
@@ -358,10 +377,10 @@ fn update(
     for &(k, z, w) in obs {
         let winv = w / sigma_v2.max(1e-12);
         for i in 0..l {
-            let bi = tau_basis(nc, k, i);
+            let bi = tau(nc, k, i);
             b_vec[i] += bi.conj() * z * winv;
             for j in 0..l {
-                a_mat[i * l + j] += bi.conj() * tau_basis(nc, k, j) * winv;
+                a_mat[i * l + j] += bi.conj() * tau(nc, k, j) * winv;
             }
         }
     }
@@ -466,7 +485,7 @@ impl TrackedTaps {
         self.taps[..self.l]
             .iter()
             .enumerate()
-            .map(|(ell, &h)| h * tau_basis(self.nc, carrier, ell))
+            .map(|(ell, &h)| h * tau(self.nc, carrier, ell))
             .fold(Complex32::new(0.0, 0.0), |acc, v| acc + v)
     }
 
@@ -496,7 +515,7 @@ impl TrackedTaps {
         let l = self.l;
         let mut b = [C_ZERO; MAX_TAPS];
         for (ell, bv) in b[..l].iter_mut().enumerate() {
-            *bv = tau_basis(self.nc, carrier, ell);
+            *bv = tau(self.nc, carrier, ell);
         }
         let mut acc = Complex32::new(0.0, 0.0);
         for i in 0..l {
@@ -684,10 +703,13 @@ impl KalmanLagSmoother {
 /// Test-only reference: the `Vec`-based tracker exactly as it stood before the
 /// fixed-size-array rewrite (COP-290 Phase 5), copied verbatim (doc comments
 /// dropped). `array_tracker_matches_vec_reference_bit_for_bit` checks the array
-/// implementation against it bit for bit.
+/// implementation against it bit for bit. The one change: `tau_basis` here names
+/// the out-of-line [`super::tau`] the array tracker calls, so both evaluate the
+/// basis through the same compiled scalar call (see `tau`'s doc for the macOS
+/// result this prevents).
 #[cfg(test)]
 mod vec_reference {
-    use super::tau_basis;
+    use super::tau as tau_basis;
     use num_complex::Complex32;
 
     #[derive(Debug, Clone)]
