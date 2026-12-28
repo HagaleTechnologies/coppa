@@ -53,10 +53,12 @@ pub struct TciTxProgress {
 
 enum Outbound {
     Text(String),
+    Reconnect { session: u64, reason: &'static str },
     Shutdown,
 }
 struct RadioState {
     connected: bool,
+    losses: u64,
     ptt: Option<bool>,
     ptt_epoch: u64,
     may_be_keyed: bool,
@@ -70,6 +72,7 @@ struct RadioState {
 struct Shared {
     radio: Mutex<RadioState>,
     changed: Condvar,
+    frequency_query: Mutex<()>,
     rx: Mutex<RxQueue>,
     rx_changed: Condvar,
     tx: Mutex<TxQueue>,
@@ -293,12 +296,24 @@ impl PttControl for TciPtt {
         }
     }
     fn query_frequency(&mut self) -> Result<u64> {
-        let epoch = self.handle.shared.radio.lock().unwrap().frequency_epoch;
-        self.request(&format_command("VFO", &["0", "0"]))?;
-        let deadline = Instant::now() + self.handle.shared.reply_timeout;
-        let mut state = self.handle.shared.radio.lock().unwrap();
+        let shared = &self.handle.shared;
+        let _query = shared
+            .frequency_query
+            .try_lock()
+            .map_err(|_| anyhow!("a TCI VFO query is already pending"))?;
+        let mut state = shared.radio.lock().unwrap();
+        if !state.connected {
+            bail!("TCI connection is down");
+        }
+        let epoch = state.frequency_epoch;
+        let session = state.losses;
+        self.handle
+            .send
+            .send(Outbound::Text(format_command("VFO", &["0", "0"])))
+            .map_err(|_| anyhow!("TCI client stopped"))?;
+        let deadline = Instant::now() + shared.reply_timeout;
         loop {
-            if !state.connected {
+            if !state.connected || state.losses != session {
                 bail!("TCI connection is down");
             }
             if state.frequency_epoch > epoch {
@@ -308,14 +323,18 @@ impl PttControl for TciPtt {
             }
             let now = Instant::now();
             if now >= deadline {
-                bail!("TCI server did not answer VFO:0,0;");
+                let reason = "TCI server did not answer VFO:0,0;";
+                // VFO replies have no request ID. Block new queries before
+                // releasing the lock and discard this socket with its late reply.
+                state.connected = false;
+                shared.changed.notify_all();
+                let _ = self
+                    .handle
+                    .send
+                    .send(Outbound::Reconnect { session, reason });
+                bail!("{reason}");
             }
-            let (next, _) = self
-                .handle
-                .shared
-                .changed
-                .wait_timeout(state, deadline - now)
-                .unwrap();
+            let (next, _) = shared.changed.wait_timeout(state, deadline - now).unwrap();
             state = next;
         }
     }
@@ -577,6 +596,7 @@ async fn run(
     let shared = Arc::new(Shared {
         radio: Mutex::new(RadioState {
             connected: true,
+            losses: 0,
             ptt: None,
             ptt_epoch: 0,
             may_be_keyed: false,
@@ -588,6 +608,7 @@ async fn run(
             stopped: false,
         }),
         changed: Condvar::new(),
+        frequency_query: Mutex::new(()),
         rx: Mutex::new(RxQueue::new(rate, options.rx_queue_seconds)),
         rx_changed: Condvar::new(),
         tx: Mutex::new(TxQueue::new(rate, options.tx_queue_seconds)),
@@ -647,6 +668,11 @@ async fn run(
                         }
                         if let Err(error) = send_text(&mut ws, &text).await { break format!("{error:#}"); }
                     },
+                    Some(Outbound::Reconnect { session, reason }) => {
+                        if session == losses {
+                            break reason.into();
+                        }
+                    }
                     Some(Outbound::Shutdown) | None => {
                         let keyed = shared.radio.lock().unwrap().may_be_keyed;
                         if keyed { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "TRX:0,false;")).await; }
@@ -687,11 +713,13 @@ async fn run(
         let keyed = {
             let mut state = shared.radio.lock().unwrap();
             state.connected = false;
+            state.losses = losses;
             state.ptt = None;
             state.frequency = None;
             state.tx_enable = false;
             state.may_be_keyed
         };
+        drop(ws);
         shared.changed.notify_all();
         link.send_replace(TciLink {
             connected: false,
@@ -720,7 +748,6 @@ async fn run(
                     ws = next_ws;
                     {
                         let mut state = shared.radio.lock().unwrap();
-                        state.connected = true;
                         state.ptt = None;
                         state.frequency = None;
                         state.tx_enable = true;
@@ -729,6 +756,7 @@ async fn run(
                     for text in &initial {
                         update_text(&shared, text);
                     }
+                    shared.radio.lock().unwrap().connected = true;
                     shared.changed.notify_all();
                     link.send_replace(TciLink {
                         connected: true,
