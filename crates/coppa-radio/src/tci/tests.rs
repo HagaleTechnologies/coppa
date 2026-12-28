@@ -1,0 +1,680 @@
+use super::*;
+use crate::{PttControl, PttState};
+use std::net::TcpListener;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::{accept, Message};
+
+fn fake() -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        ws.send(Message::Text(
+            "PROTOCOL:Fake,2.1;TX_ENABLE:0,true;VFO:0,0,14105000;READY;".into(),
+        ))
+        .unwrap();
+        let mut seen = Vec::new();
+        let mut keyed = false;
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    let text = text.to_string();
+                    seen.push(text.clone());
+                    match text.as_str() {
+                        "AUDIO_SAMPLERATE;" => ws
+                            .send(Message::Text("AUDIO_SAMPLERATE:48000;".into()))
+                            .unwrap(),
+                        "AUDIO_STREAM_SAMPLE_TYPE;" => ws
+                            .send(Message::Text("AUDIO_STREAM_SAMPLE_TYPE:float32;".into()))
+                            .unwrap(),
+                        "AUDIO_STREAM_CHANNELS;" => ws
+                            .send(Message::Text("AUDIO_STREAM_CHANNELS:1;".into()))
+                            .unwrap(),
+                        "TRX:0,true,tci;" | "TRX:0,true;" => {
+                            keyed = true;
+                            ws.send(Message::Text("TRX:0,true;".into())).unwrap();
+                        }
+                        "TRX:0,false;" => {
+                            keyed = false;
+                            ws.send(Message::Text("TRX:0,false;".into())).ok();
+                        }
+                        "TRX:0;" => {
+                            let _ = ws.send(Message::Text(format!("TRX:0,{keyed};").into()));
+                        }
+                        "VFO:0,0;" => {
+                            let _ = ws.send(Message::Text("VFO:0,0,14105000;".into()));
+                        }
+                        "AUDIO_STOP:0;" => break,
+                        _ => {}
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        seen
+    });
+    (address, thread)
+}
+
+#[test]
+fn connect_negotiates_float32_mono_48k_and_starts_audio() {
+    let (address, thread) = fake();
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    assert_eq!(client.audio_rate(), Some(48_000));
+    assert_eq!(client.server().as_deref(), Some("Fake,2.1"));
+    assert!(client.rx_audio().is_some());
+    assert!(client.tx_audio().is_some());
+    drop(client);
+    let seen = thread.join().unwrap();
+    assert!(seen.contains(&"AUDIO_START:0;".to_string()));
+    assert!(seen.contains(&"AUDIO_STOP:0;".to_string()));
+    assert!(!seen.contains(&"VFO:0,0;".to_string()));
+}
+
+#[test]
+fn connect_with_audio_off_never_starts_audio_and_keys_without_the_tci_source() {
+    let (address, thread) = fake();
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    assert_eq!(ptt.query_frequency().unwrap(), 14_105_000);
+    ptt.set_ptt(PttState::Tx).unwrap();
+    ptt.set_ptt(PttState::Rx).unwrap();
+    drop(ptt);
+    drop(client);
+    let seen = thread.join().unwrap();
+    assert!(seen.contains(&"TRX:0,true;".to_string()));
+    assert!(!seen.contains(&"AUDIO_START:0;".to_string()));
+}
+
+#[test]
+fn tx_queue_accounts_every_sample_as_consumed_or_discarded() {
+    let mut tx = queue::TxQueue::new(48_000, 2);
+    tx.write(&vec![1.0; 10_000], true);
+    assert_eq!(tx.len(), 10_000);
+    let mut sent = vec![0.0; 3_000];
+    tx.pop_into(&mut sent, true, 48_000);
+    assert!(sent.iter().all(|v| *v == 1.0));
+    assert_eq!(tx.consumed + tx.discard(), 10_000);
+}
+
+#[test]
+fn tx_write_drops_instead_of_blocking_while_down_or_starved() {
+    let mut tx = queue::TxQueue::new(48_000, 2);
+    let start = std::time::Instant::now();
+    tx.write(&vec![1.0; 20_000], false);
+    assert!(start.elapsed() < Duration::from_millis(50));
+    assert_eq!(tx.discard(), 20_000);
+}
+
+fn scripted_server(
+    reply: &'static str,
+    options: TciOptions,
+) -> (
+    Result<TciClient, anyhow::Error>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        if reply != "no-ready" {
+            ws.send(Message::Text("READY;".into())).unwrap();
+        }
+        loop {
+            let Ok(message) = ws.read() else {
+                break;
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let answer = match text.as_str() {
+                "AUDIO_SAMPLERATE;" => {
+                    if reply == "24k" {
+                        "AUDIO_SAMPLERATE:24000;"
+                    } else {
+                        "AUDIO_SAMPLERATE:48000;"
+                    }
+                }
+                "AUDIO_STREAM_SAMPLE_TYPE;" => {
+                    if reply == "int16" {
+                        "AUDIO_STREAM_SAMPLE_TYPE:int16;"
+                    } else {
+                        "AUDIO_STREAM_SAMPLE_TYPE:float32;"
+                    }
+                }
+                "AUDIO_STREAM_CHANNELS;" => {
+                    if reply == "stereo" {
+                        "AUDIO_STREAM_CHANNELS:2;"
+                    } else {
+                        "AUDIO_STREAM_CHANNELS:1;"
+                    }
+                }
+                _ => continue,
+            };
+            if ws.send(Message::Text(answer.into())).is_err() {
+                break;
+            }
+        }
+    });
+    (TciClient::connect(&address, options), thread)
+}
+
+#[test]
+fn connect_fails_when_the_server_sends_no_ready() {
+    let (result, thread) = scripted_server(
+        "no-ready",
+        TciOptions {
+            ready_timeout: Duration::from_millis(100),
+            ..Default::default()
+        },
+    );
+    assert!(format!("{:#}", result.err().unwrap()).contains("READY"));
+    thread.join().unwrap();
+}
+
+#[test]
+fn connect_fails_on_a_two_channel_or_non_float32_reply() {
+    for (reply, expected) in [("stereo", "CHANNELS:2"), ("int16", "SAMPLE_TYPE:int16")] {
+        let (result, thread) = scripted_server(reply, TciOptions::default());
+        assert!(format!("{:#}", result.err().unwrap()).contains(expected));
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn a_24_khz_reply_is_accepted_and_reported() {
+    let (result, thread) = scripted_server("24k", TciOptions::default());
+    let client = result.unwrap();
+    assert_eq!(client.audio_rate(), Some(24_000));
+    drop(client);
+    thread.join().unwrap();
+}
+
+fn session<F>(action: F) -> (String, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(&mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        ws.send(Message::Text(
+            "PROTOCOL:Fake,2.1;TX_ENABLE:0,true;READY;".into(),
+        ))
+        .unwrap();
+        loop {
+            let Ok(message) = ws.read() else {
+                return;
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            match text.as_str() {
+                "AUDIO_SAMPLERATE;" => {
+                    let _ = ws.send(Message::Text("AUDIO_SAMPLERATE:48000;".into()));
+                }
+                "AUDIO_STREAM_SAMPLE_TYPE;" => {
+                    let _ = ws.send(Message::Text("AUDIO_STREAM_SAMPLE_TYPE:float32;".into()));
+                }
+                "AUDIO_STREAM_CHANNELS;" => {
+                    let _ = ws.send(Message::Text("AUDIO_STREAM_CHANNELS:1;".into()));
+                }
+                "AUDIO_START:0;" => break,
+                _ => {}
+            }
+        }
+        action(&mut ws);
+    });
+    (address, thread)
+}
+
+fn header(stream_type: u32, length: u32) -> Vec<u8> {
+    let mut bytes = vec![0; 64];
+    bytes[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&length.to_le_bytes());
+    bytes[24..28].copy_from_slice(&stream_type.to_le_bytes());
+    bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn invalid_rx_blocks_are_dropped_and_valid_ones_delivered() {
+    let (address, thread) = session(|ws| {
+        let mut bad = header(1, 2);
+        bad.extend_from_slice(&1f32.to_le_bytes());
+        let _ = ws.send(Message::Binary(bad.into()));
+        let mut good = header(1, 2);
+        good.extend_from_slice(&1.25f32.to_le_bytes());
+        good.extend_from_slice(&(-2.5f32).to_le_bytes());
+        let _ = ws.send(Message::Binary(good.into()));
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    let mut rx = client.rx_audio().unwrap();
+    let mut out = [0.0; 2];
+    for _ in 0..20 {
+        if rx.read(&mut out).unwrap() == 2 {
+            break;
+        }
+    }
+    assert_eq!(out, [1.25, -2.5]);
+    drop(rx);
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn tx_chrono_with_an_oversized_length_is_ignored() {
+    let (address, thread) = session(|ws| {
+        let _ = ws.send(Message::Binary(header(3, 4097).into()));
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        assert!((0..4).all(|_| !matches!(ws.read(), Ok(Message::Binary(_)))));
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    thread.join().unwrap();
+    drop(client);
+}
+
+#[test]
+fn tx_chrono_is_answered_with_silence_until_the_radio_reports_transmit() {
+    let (address, thread) = session(|ws| {
+        let _ = ws.send(Message::Binary(header(3, 8).into()));
+        let bytes = loop {
+            match ws.read().unwrap() {
+                Message::Binary(bytes) => break bytes,
+                _ => continue,
+            }
+        };
+        assert_eq!(&bytes[24..28], &2u32.to_le_bytes());
+        assert_eq!(&bytes[64..], &[0; 32]);
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    let mut tx = client.tx_audio().unwrap();
+    assert_eq!(tx.write(&[1.0; 8]).unwrap(), 8);
+    thread.join().unwrap();
+    drop(tx);
+    drop(client);
+}
+
+#[test]
+fn tx_chrono_is_answered_with_queued_audio_once_keyed_and_progress_counts_it() {
+    let (address, thread) = session(|ws| {
+        loop {
+            let Ok(message) = ws.read() else {
+                return;
+            };
+            if let Message::Text(text) = message {
+                if text.starts_with("TRX:0,true") {
+                    let _ = ws.send(Message::Text("TRX:0,true;".into()));
+                    break;
+                }
+            }
+        }
+        let _ = ws.send(Message::Binary(header(3, 8).into()));
+        let mut got = false;
+        for _ in 0..5 {
+            if let Ok(Message::Binary(bytes)) = ws.read() {
+                assert_eq!(&bytes[24..28], &2u32.to_le_bytes());
+                got = bytes[64..]
+                    .chunks_exact(4)
+                    .any(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()) != 0.0);
+                break;
+            }
+        }
+        assert!(got);
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    let mut ptt = client.ptt();
+    let mut tx = client.tx_audio().unwrap();
+    tx.write(&[1.0; 8]).unwrap();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(tx.progress().unwrap().consumed, 8);
+    thread.join().unwrap();
+    drop(tx);
+    drop(ptt);
+    drop(client);
+}
+
+fn control_session<F>(initial: &'static str, action: F) -> (String, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(&mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        ws.send(Message::Text(initial.into())).unwrap();
+        action(&mut ws);
+    });
+    (address, thread)
+}
+
+#[test]
+fn set_ptt_rx_is_an_error_when_the_server_does_not_confirm() {
+    let (address, thread) = control_session("READY;TX_ENABLE:0,true;", |ws| {
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        while ws.read().is_ok() {}
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            reply_timeout: Duration::from_millis(150),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    assert!(ptt.set_ptt(PttState::Rx).is_err());
+    drop(ptt);
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn set_ptt_tx_is_refused_while_the_server_reports_tx_enable_false() {
+    let (address, thread) = control_session("TX_ENABLE:0,false;READY;", |ws| {
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        while ws.read().is_ok() {}
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    assert!(format!("{:#}", ptt.set_ptt(PttState::Tx).unwrap_err()).contains("TX_ENABLE"));
+    drop(ptt);
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn query_frequency_reads_vfo_fresh_and_errors_while_down() {
+    let (address, thread) = control_session("VFO:0,0,14105000;READY;", |ws| {
+        let mut reads = 0;
+        loop {
+            let Ok(message) = ws.read() else {
+                break;
+            };
+            if let Message::Text(text) = message {
+                if text == "VFO:0,0;" {
+                    reads += 1;
+                    let value = "VFO:0,0,7074000;";
+                    let _ = ws.send(Message::Text(value.into()));
+                    if reads == 2 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    assert_eq!(ptt.query_frequency().unwrap(), 7_074_000);
+    thread.join().unwrap();
+    for _ in 0..20 {
+        if !client.link().borrow().connected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ptt.query_frequency().is_err());
+    drop(ptt);
+    drop(client);
+}
+
+#[test]
+fn dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio() {
+    let (address, thread) = control_session("TX_ENABLE:0,true;READY;", |ws| {
+        let mut keyed = false;
+        let mut off_seen = false;
+        loop {
+            let Ok(message) = ws.read() else {
+                break;
+            };
+            if let Message::Text(text) = message {
+                if text.starts_with("TRX:0,true") {
+                    keyed = true;
+                    let _ = ws.send(Message::Text("TRX:0,true;".into()));
+                }
+                if text == "TRX:0;" {
+                    let _ = ws.send(Message::Text(format!("TRX:0,{keyed};").into()));
+                }
+                if text == "TRX:0,false;" {
+                    off_seen = true;
+                    break;
+                }
+            }
+        }
+        assert!(off_seen);
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    drop(ptt);
+    drop(client);
+    thread.join().unwrap();
+}
+
+fn reconnect_server(key_before_drop: bool) -> (String, std::thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        ws.send(Message::Text("TX_ENABLE:0,true;READY;".into()))
+            .unwrap();
+        let mut keyed = false;
+        // The client's heartbeat pings keep reads from timing out, so the
+        // first connection ends on a deadline as well.
+        let started = std::time::Instant::now();
+        loop {
+            if started.elapsed() >= Duration::from_secs(3) {
+                break;
+            }
+            let Ok(message) = ws.read() else {
+                break;
+            };
+            if let Message::Text(text) = message {
+                if text == "TRX:0;" {
+                    let _ = ws.send(Message::Text(format!("TRX:0,{keyed};").into()));
+                }
+                if text.starts_with("TRX:0,true") {
+                    keyed = true;
+                    let _ = ws.send(Message::Text("TRX:0,true;".into()));
+                }
+                if text == "TRX:0,false;" {
+                    keyed = false;
+                    let _ = ws.send(Message::Text("TRX:0,false;".into()));
+                }
+                if keyed == key_before_drop && text.starts_with("TRX:0,") {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        drop(ws);
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = accept(stream).unwrap();
+        if !key_before_drop {
+            ws.send(Message::Text("READY;".into())).unwrap();
+        }
+        let first = loop {
+            let Ok(message) = ws.read() else {
+                panic!("no reconnect command");
+            };
+            if let Message::Text(text) = message {
+                break text.to_string();
+            }
+        };
+        if key_before_drop {
+            let _ = ws.send(Message::Text("TRX:0,false;READY;".into()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        first
+    });
+    (address, thread)
+}
+
+#[test]
+fn reconnect_sends_transmit_off_first_when_it_may_have_keyed() {
+    let (address, thread) = reconnect_server(true);
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ptt = client.ptt();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    let first = thread.join().unwrap();
+    assert_eq!(first, "TRX:0,false;");
+    drop(ptt);
+    drop(client);
+}
+
+#[test]
+fn reconnect_after_a_confirmed_unkey_does_not_send_transmit_off() {
+    let (address, thread) = reconnect_server(false);
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let first = thread.join().unwrap();
+    assert_ne!(first, "TRX:0,false;");
+    drop(client);
+}
+
+#[test]
+fn link_watch_counts_each_loss() {
+    let (address, thread) = reconnect_server(false);
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let watcher = client.link();
+    let _ = thread.join().unwrap();
+    for _ in 0..100 {
+        if watcher.borrow().losses >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(watcher.borrow().losses >= 2);
+    drop(client);
+}
+
+#[test]
+fn an_oversized_message_drops_the_connection_without_buffering_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = accept(stream).unwrap();
+        ws.send(Message::Text("READY;".into())).unwrap();
+        ws.send(Message::Binary(vec![0; 1_048_576].into())).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let client = TciClient::connect(
+        &address,
+        TciOptions {
+            audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let watcher = client.link();
+    for _ in 0..100 {
+        if watcher.borrow().losses > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(watcher.borrow().losses > 0);
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn healthy_full_queue_retains_audio_and_a_new_key_resets_starvation() {
+    let mut tx = queue::TxQueue::new(4, 1);
+    assert_eq!(tx.write(&[1.0; 6], true), 4);
+    let mut played = [0.0; 4];
+    tx.pop_into(&mut played, true, 4);
+    assert_eq!(played, [1.0; 4]);
+    std::thread::sleep(Duration::from_millis(1100));
+    tx.on_key();
+    assert_eq!(tx.write(&[2.0; 2], true), 2);
+    let mut next = [0.0; 2];
+    tx.pop_into(&mut next, true, 4);
+    assert_eq!(next, [2.0; 2]);
+    assert_eq!(tx.consumed, 6);
+    assert_eq!(tx.discard(), 0);
+}

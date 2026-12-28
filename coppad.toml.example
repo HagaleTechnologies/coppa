@@ -14,6 +14,10 @@
 # Use coppa --config PATH or COPPA_CONFIG to select a specific file.
 
 [audio]
+# Audio path: "cpal" (default, a sound card) or "tci" (the radio's own TCI
+# audio stream; needs [radio] ptt_method = "tci" and tci_address, and
+# coppad built with --features tci). The sound-card keys below then do not apply.
+# backend = "tci"
 # Preferred hardware sample rate in Hz. If unsupported, coppad selects a
 # supported f32 rate nearest the engine's profile rate and resamples audio.
 # The modem engine always runs at its profile rate (normally 48000 Hz).
@@ -35,6 +39,9 @@ input_channel = 0
 output_channel = 0
 
 [radio]
+# Example TCI (ExpertSDR3, Thetis; coppad built with --features tci):
+#   ptt_method = "tci"
+#   tci_address = "127.0.0.1:40001"   # the SDR program's TCI server, host:port or ws://host:port
 # PTT method: "none", "vox", "rigctld", "serial:<port>:<dtr|rts>",
 # "gpio:<chip>:<line>", or "cm108:<hidraw-path>[:<gpio>]". A bare "serial",
 # "gpio" or "cm108" (missing the required arguments)

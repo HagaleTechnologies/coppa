@@ -894,6 +894,8 @@ pub enum DaemonEvent {
     /// failure, no playback progress, or `max_tx_duration_s`). Feedback for
     /// any generation but the newest is stale and ignored.
     TxComplete { generation: u64, completed: bool },
+    /// COP-282: the TCI radio link dropped during a transmission.
+    RadioLinkLost { reason: String },
     /// Shutdown signal received.
     Shutdown,
     /// COP-85: a SIGHUP reload, carrying the re-read configuration file
@@ -1367,6 +1369,13 @@ pub struct EventLoop {
     last_spectrum_broadcast: Instant,
 }
 
+#[cfg(not(feature = "tci"))]
+enum NoTci {}
+#[cfg(feature = "tci")]
+type MaybeTci = coppa_radio::tci::TciClient;
+#[cfg(not(feature = "tci"))]
+type MaybeTci = NoTci;
+
 impl EventLoop {
     /// Create a new event loop with the given configuration.
     ///
@@ -1376,12 +1385,24 @@ impl EventLoop {
     /// profile has no frequency source at or above 29.7 MHz -- see
     /// `check_frequency_gate_at_startup`.
     pub fn new(config: DaemonConfig) -> Result<Self> {
+        Self::build(config, None)
+    }
+
+    #[cfg(feature = "tci")]
+    pub fn with_tci(config: DaemonConfig, client: coppa_radio::tci::TciClient) -> Result<Self> {
+        Self::build(config, Some(client))
+    }
+
+    fn build(
+        config: DaemonConfig,
+        #[cfg_attr(not(feature = "tci"), allow(unused_variables))] tci: Option<MaybeTci>,
+    ) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let radio_frequency = config
             .radio
             .frequency_config()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut ptt = Self::create_ptt(&config)?;
+        let mut ptt = Self::create_ptt(&config, tci.as_ref())?;
         // COP-31: every backend assumes RX at construction; make the rig match, so
         // a restart un-keys a transmitter an earlier run left keyed (and a Linux
         // serial open's DTR assertion is undone). Before the frequency gate: even a
@@ -1398,9 +1419,11 @@ impl EventLoop {
             .radio
             .ptt_config()
             .map_err(|e| anyhow::anyhow!("invalid [radio] ptt_method: {e}"))?;
+        let tci_address = config.radio.tci_url().unwrap_or_default();
         let ptt_startup = crate::startup_report::PttStartup::new(
             configured,
             &config.radio.rigctld_address,
+            &tci_address,
             ptt.is_rigctld(),
             release,
             config.radio.ptt_invert,
@@ -1630,7 +1653,10 @@ impl EventLoop {
     /// serial PTT it is a startup error (COP-144, see
     /// `RadioConfig::ptt_invert_error`), and with any other method it only
     /// logs a warning.
-    fn create_ptt(config: &DaemonConfig) -> Result<PttBackend> {
+    fn create_ptt(
+        config: &DaemonConfig,
+        #[cfg_attr(not(feature = "tci"), allow(unused_variables))] tci: Option<&MaybeTci>,
+    ) -> Result<PttBackend> {
         let parsed = config
             .radio
             .ptt_config()
@@ -1644,6 +1670,25 @@ impl EventLoop {
         let inverted = config.radio.ptt_invert;
 
         match parsed {
+            crate::config::PttConfig::Tci => {
+                #[cfg(feature = "tci")]
+                {
+                    Ok(PttBackend::Other(Box::new(
+                        tci.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "PTT method 'tci' needs the TCI connection coppad opens at startup"
+                            )
+                        })?
+                        .ptt(),
+                    )))
+                }
+                #[cfg(not(feature = "tci"))]
+                {
+                    Err(anyhow::anyhow!(
+                        "PTT method 'tci' requires coppad to be built with --features tci"
+                    ))
+                }
+            }
             crate::config::PttConfig::None => Ok(PttBackend::Other(Box::new(NullPtt::new()))),
             crate::config::PttConfig::Vox => {
                 Ok(PttBackend::Other(Box::new(coppa_radio::VoxPtt::new())))
@@ -5580,6 +5625,9 @@ impl EventLoop {
                 }
                 self.stop_running().await;
             }
+            Some(DaemonEvent::RadioLinkLost { reason }) => {
+                self.handle_radio_link_lost(reason).await;
+            }
             Some(DaemonEvent::Reload(file)) => {
                 self.apply_reload(*file);
             }
@@ -5604,6 +5652,18 @@ impl EventLoop {
             }) => {
                 self.handle_tx_complete(generation, completed).await;
             }
+        }
+    }
+
+    /// Cancel the keyed interval after a radio link loss, leaving the daemon alive
+    /// so the TCI client can reconnect and release the radio.
+    async fn handle_radio_link_lost(&mut self, reason: String) {
+        if self.is_transmitting {
+            tracing::error!(%reason, "Radio connection lost during a transmission; failing it");
+            self.tx_generation += 1;
+            self.handle_tx_complete(self.tx_generation, false).await;
+        } else {
+            tracing::debug!(%reason, "Radio connection lost while idle");
         }
     }
 
@@ -11194,14 +11254,14 @@ mod tests {
     fn test_create_ptt_explicit_none_succeeds() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "none".to_string();
-        assert!(EventLoop::create_ptt(&config).is_ok());
+        assert!(EventLoop::create_ptt(&config, None).is_ok());
     }
 
     #[test]
     fn test_create_ptt_unknown_method_is_hard_error() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "carrier-pigeon".to_string();
-        let err = EventLoop::create_ptt(&config)
+        let err = EventLoop::create_ptt(&config, None)
             .err()
             .expect("unrecognized PTT method must be a hard error, not a silent NullPtt");
         assert!(err.to_string().contains("carrier-pigeon"));
@@ -11212,7 +11272,7 @@ mod tests {
     fn test_create_ptt_gpio_open_failure_names_the_os_error() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "gpio:999999".to_string();
-        let err = EventLoop::create_ptt(&config)
+        let err = EventLoop::create_ptt(&config, None)
             .err()
             .expect("an unexportable GPIO pin must be a startup error");
         let msg = err.to_string();
@@ -11276,7 +11336,7 @@ mod tests {
         let missing = HidrawStandIn::missing("no-such-hidraw");
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = missing.method();
-        let err = EventLoop::create_ptt(&config)
+        let err = EventLoop::create_ptt(&config, None)
             .err()
             .expect("a missing hidraw node must be a startup error");
         let msg = err.to_string();
@@ -11297,7 +11357,7 @@ mod tests {
         let stand_in = HidrawStandIn::new("keys");
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = stand_in.method();
-        let mut ptt = EventLoop::create_ptt(&config).unwrap();
+        let mut ptt = EventLoop::create_ptt(&config, None).unwrap();
         ptt.set_ptt(PttState::Tx).unwrap();
         assert_eq!(stand_in.read(), [0, 0, 4, 4, 0]);
         ptt.set_ptt(PttState::Rx).unwrap();
@@ -11340,7 +11400,7 @@ mod tests {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "none".to_string();
         config.radio.ptt_invert = true;
-        assert!(EventLoop::create_ptt(&config).is_ok());
+        assert!(EventLoop::create_ptt(&config, None).is_ok());
     }
 
     /// COP-144 option A: inverted serial PTT is refused before the port is
@@ -11350,7 +11410,7 @@ mod tests {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "serial:/dev/ttyUSB0:rts".to_string();
         config.radio.ptt_invert = true;
-        let Err(error) = EventLoop::create_ptt(&config) else {
+        let Err(error) = EventLoop::create_ptt(&config, None) else {
             panic!("inverted serial PTT must be a startup error");
         };
         let message = format!("{error:#}");
@@ -11373,7 +11433,7 @@ mod tests {
     fn create_ptt_chardev_with_no_such_chip_fails_naming_it() {
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "gpio:coppa-test-no-such-chip:3".to_string();
-        let msg = EventLoop::create_ptt(&config)
+        let msg = EventLoop::create_ptt(&config, None)
             .err()
             .expect("a missing GPIO chip must be a startup error")
             .to_string();
@@ -11409,7 +11469,7 @@ mod tests {
         // "serial:..." config must still fail loudly, not fall back silently.
         let mut config = DaemonConfig::default();
         config.radio.ptt_method = "serial:/dev/ttyUSB0:dtr".to_string();
-        let result = EventLoop::create_ptt(&config);
+        let result = EventLoop::create_ptt(&config, None);
         #[cfg(not(feature = "serial-ptt"))]
         assert!(
             result.is_err(),
@@ -27717,6 +27777,55 @@ mod tests {
                 .unwrap();
             event_loop.run().await.unwrap();
             assert!(rec.states().is_empty(), "{:?}", rec.states());
+        }
+
+        // ── COP-282: a lost radio connection ──
+
+        #[tokio::test]
+        async fn radio_link_lost_mid_transmission_cancels_it_and_releases_ptt() {
+            let logs = LogCapture::default();
+            let _guard = logs.install();
+            let mut rig = TxRig::new(tx_config());
+            let rec = RecordingPtt::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            let mut vara = capture_vara(&mut rig.event_loop);
+            rig.event_loop
+                .transmit_samples(&vec![0.25f32; 48_000 * 5])
+                .await;
+            assert!(rig.event_loop.is_transmitting);
+            rig.event_loop
+                .dispatch_event(Some(DaemonEvent::RadioLinkLost {
+                    reason: "TCI connection to ws://127.0.0.1:9 lost: test".into(),
+                }))
+                .await;
+            assert_eq!(rec.states(), [PttState::Tx, PttState::Rx]);
+            assert_eq!(ptt_lines(&mut vara), [true, false]);
+            assert!(!rig.event_loop.is_transmitting);
+            assert_eq!(rig.event_loop.tx_output().pending_len(), 0);
+            assert!(!rig.event_loop.shutdown_flag.load(Ordering::Acquire));
+            let contents = logs.contents();
+            assert!(
+                contents.contains("Radio connection lost during a transmission; failing it"),
+                "{contents}"
+            );
+            assert!(
+                contents.contains("TCI connection to ws://127.0.0.1:9 lost: test"),
+                "{contents}"
+            );
+        }
+
+        #[tokio::test]
+        async fn radio_link_lost_while_idle_touches_nothing() {
+            let mut event_loop = EventLoop::new(tx_config()).unwrap();
+            let rec = RecordingPtt::default();
+            event_loop.ptt = PttBackend::Other(Box::new(rec.clone()));
+            event_loop
+                .dispatch_event(Some(DaemonEvent::RadioLinkLost {
+                    reason: "test".into(),
+                }))
+                .await;
+            assert!(rec.states().is_empty());
+            assert!(!event_loop.shutdown_flag.load(Ordering::Acquire));
         }
 
         // ── COP-304: a lost audio device ──

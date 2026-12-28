@@ -48,7 +48,7 @@ env:
   # One feature list for every OS, package-qualified (decision D4). A unit
   # test in tools/release/test_release.py fails when coppad gains a feature
   # that is neither listed here nor excluded on purpose.
-  RELEASE_FEATURES: coppa-cli/cpal-backend,coppa-cli/kiss-tnc,coppa-daemon/cpal-backend,coppa-daemon/websocket,coppa-daemon/serial-ptt,coppa-daemon/gpio-ptt,coppa-daemon/kiss-tnc,coppa-daemon/ardop,coppa-daemon/mdns
+  RELEASE_FEATURES: coppa-cli/cpal-backend,coppa-cli/kiss-tnc,coppa-daemon/cpal-backend,coppa-daemon/websocket,coppa-daemon/serial-ptt,coppa-daemon/gpio-ptt,coppa-daemon/kiss-tnc,coppa-daemon/ardop,coppa-daemon/mdns,coppa-daemon/tci
 
 jobs:
   verify:
@@ -412,7 +412,7 @@ jobs:
             wait "$pid" 2>/dev/null || true
             head -n 1 "$tmp/coppad.log"
             head -n 1 "$tmp/coppad.log" | grep -qF "version=\"$VERSION\""
-            head -n 1 "$tmp/coppad.log" | grep -qF 'features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,websocket'
+            head -n 1 "$tmp/coppad.log" | grep -qF 'features=ardop,cpal-backend,gpio-ptt,kiss-tnc,mdns,serial-ptt,tci,websocket'
           }
           smoke arm64
           if arch -x86_64 /usr/bin/true 2>/dev/null; then

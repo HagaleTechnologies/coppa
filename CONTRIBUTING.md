@@ -41,7 +41,7 @@ cargo fmt --all -- --check
   before pushing; it is
   faster feedback than waiting for `ci-full.yml`.
 - To exercise feature-gated code, use CI's feature set:
-  `--features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns`. `cpal-backend` needs
+  `--features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns,tci`. `cpal-backend` needs
   `libasound2-dev`. The `serial-ptt` feature (and so `--all-features`) also needs `libudev-dev`.
 
 ## Submitting changes
@@ -72,7 +72,7 @@ cargo fmt --all -- --check
 - Rustdoc must build without warnings. CI runs
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, which needs
   `libudev-dev`. Without it, run
-  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns`.
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features cpal-backend,websocket,kiss-tnc,gpio-ptt,ardop,mdns,tci`.
   Do not link a private item from public docs; write its name in backticks instead. Escape
   indices in math as `\[k\]` so rustdoc does not read them as links.
 - The [embedding guide](docs/tutorials/embedding.md) is doctested: the root crate includes it

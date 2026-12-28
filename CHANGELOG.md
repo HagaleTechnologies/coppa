@@ -16,6 +16,8 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+- COP-282: `coppad` gains `[audio] backend = "tci"`, `[radio] tci_address` and TCI PTT behind the `tci` feature, which release binaries include. Receive and transmit audio, PTT and fresh `FREQ` reads share one WebSocket. `coppa_radio::tci_protocol` and feature-gated `coppa_radio::tci` are new, and `PttControl::query_frequency` is a provided method. Host-API, air-protocol and C ABI versions are unchanged.
+
 - COP-290: a warm level 4 frame makes 25 allocation events to encode and
   253 to decode, down from 361 and 3,204, and the 44.1 kHz resamplers make
   none in steady state. New public methods, all additive:
