@@ -45,7 +45,7 @@ use num_complex::Complex32;
 
 use coppa_dsp::fir::{design_bandpass, design_hilbert, DecimatingFir, StreamingFir};
 
-use super::sync::generate_coppa_preamble;
+use super::sync::shared_preamble;
 use super::CoppaProfile;
 
 /// Hilbert FIR tap count (odd; group delay = (HILBERT_TAPS-1)/2 = 64 samples).
@@ -194,9 +194,10 @@ pub struct SyncDetector {
     /// identity stage (full rate, no filter); `new_prefiltered` may install a
     /// band-pass decimated stage.
     coarse: CoarseStage,
-    /// Cached clean 2-symbol preamble (length `2*symbol_len`), used for confirm
-    /// + first-path cross-correlation.
-    reference: Vec<f32>,
+    /// Cached clean 2-symbol preamble (length `2*symbol_len`), used for the
+    /// confirm and first-path cross-correlations. Shared process-wide per
+    /// profile and version (`sync::shared_preamble`).
+    reference: Arc<[f32]>,
     ref_energy: f32,
 
     /// Pure O(1) delay line producing x[n - GROUP_DELAY], kept exactly
@@ -210,7 +211,9 @@ pub struct SyncDetector {
     hilbert: StreamingFir,
 
     /// Ring of up to `2*coarse.lag + 1` most recent analytic samples, used to
-    /// maintain the O(1) sliding Schmidl-Cox sums.
+    /// maintain the O(1) sliding Schmidl-Cox sums. Created with capacity
+    /// `2*coarse.lag + 2`, so neither `push_back` nor `make_contiguous` (in
+    /// `estimate_fine_from_ring`) ever reallocates it.
     ring: VecDeque<Complex32>,
     bootstrapped: bool,
     p: Complex32,
@@ -262,7 +265,7 @@ impl SyncDetector {
     pub fn new(profile: CoppaProfile, version: u8) -> Self {
         let symbol_len = profile.fft_size + profile.cp_samples;
         let two_l = 2 * symbol_len;
-        let reference = generate_coppa_preamble(&profile, version);
+        let reference = shared_preamble(&profile, version);
         let ref_energy: f32 = reference.iter().map(|x| x * x).sum();
 
         let hilbert_coeffs = design_hilbert(HILBERT_TAPS);
@@ -495,7 +498,7 @@ impl SyncDetector {
         let analytic = if window_len == confirm_size {
             let scratch = self
                 .confirm_scratch
-                .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference));
+                .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference[..]));
             super::sync::analytic_signal_with(&scratch.plan.analytic_fft, &raw_window)
         } else {
             super::sync::analytic_signal(&raw_window)
@@ -592,14 +595,14 @@ impl SyncDetector {
     /// coarse stage's FFT size, cyclic prefix and sample rate all scale by the
     /// same decimation factor, so the bin spacing and the estimate's ambiguity
     /// step are the same as at the full rate.
-    fn estimate_fine_from_ring(&self) -> f32 {
-        let window: Vec<Complex32> = self.ring.iter().copied().collect();
-        super::sync::estimate_cfo_fine(
-            &window,
-            0,
-            self.coarse.fft_size + self.coarse.cp_samples,
-            self.coarse.sample_rate,
-        )
+    ///
+    /// Reads the ring in place: `make_contiguous` rotates the storage without
+    /// allocating (the ring never outgrows its capacity) and leaves the
+    /// logical order, which every other ring access uses, unchanged.
+    fn estimate_fine_from_ring(&mut self) -> f32 {
+        let symbol_len = self.coarse.fft_size + self.coarse.cp_samples;
+        let sample_rate = self.coarse.sample_rate;
+        super::sync::estimate_cfo_fine(self.ring.make_contiguous(), 0, symbol_len, sample_rate)
     }
 
     /// Try to resolve any pending candidates now that more history may have
@@ -700,7 +703,7 @@ impl SyncDetector {
         let analytic = if window_len == confirm_size {
             let scratch = self
                 .confirm_scratch
-                .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference));
+                .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference[..]));
             super::sync::analytic_signal_with(&scratch.plan.analytic_fft, &raw_window)
         } else {
             super::sync::analytic_signal(&raw_window)
@@ -983,7 +986,7 @@ impl SyncDetector {
 
         let scratch = self
             .confirm_scratch
-            .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference));
+            .get_or_insert_with(|| ConfirmScratch::new(confirm_size, &self.reference[..]));
         let mut real_winner = HypothesisWinner::new(base_cfo);
         let mut mag_winner = HypothesisWinner::new(base_cfo);
         for &j in js {
@@ -1574,6 +1577,7 @@ mod tests {
     use crate::ofdm::coppa_modem::CoppaModem;
     use crate::ofdm::coppa_modem::SPEED_LEVELS;
     use crate::ofdm::frame::{CoppaFrameType, CoppaHeader};
+    use crate::ofdm::sync::generate_coppa_preamble;
     use num_complex::Complex32;
 
     /// `SyncDetector` is public API: dropping one of these auto traits is a
@@ -2800,5 +2804,74 @@ mod tests {
             "wrong frames per injected offset (of {}): {counts:?}",
             expected.len()
         );
+    }
+
+    /// AC10: the fine CFO estimate read from the ring in place
+    /// (`make_contiguous`) equals the estimate from a collected copy of the
+    /// same window, bit for bit, once the ring's storage has wrapped. Covers
+    /// the full-rate detector and the decimated prefiltered one.
+    #[test]
+    fn fine_estimate_from_contiguous_ring_matches_collected_window() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        let profile = CoppaProfile::hf_standard();
+        let fs = profile.sample_rate as f32;
+        let preamble = generate_coppa_preamble(&profile, 1);
+        let shifted = super::super::sync::remove_cfo(&preamble, -7.0, fs);
+        let mut rng = StdRng::seed_from_u64(10);
+        let noise: Vec<f32> = (0..7_000)
+            .map(|_| 0.05 * rng.random_range(-1.0f32..1.0))
+            .collect();
+        let mut stream = noise.clone();
+        stream.extend(&shifted);
+        stream.extend(&noise);
+
+        for prefiltered in [false, true] {
+            let mut det = if prefiltered {
+                SyncDetector::new_prefiltered(profile.clone(), 1)
+            } else {
+                SyncDetector::new(profile.clone(), 1)
+            };
+            let max_len = 2 * det.coarse.lag + 1;
+            assert!(
+                det.ring.capacity() >= max_len,
+                "ring capacity {} below its maximum length {max_len}",
+                det.ring.capacity()
+            );
+            let symbol_len = det.coarse.fft_size + det.coarse.cp_samples;
+            let sample_rate = det.coarse.sample_rate;
+            let mut wrapped_checks = 0usize;
+            let mut nonzero_checks = 0usize;
+            for chunk in stream.chunks(97) {
+                det.push(chunk);
+                if !det.bootstrapped || det.ring.as_slices().1.is_empty() {
+                    continue;
+                }
+                let collected: Vec<Complex32> = det.ring.iter().copied().collect();
+                let capacity = det.ring.capacity();
+                let expected =
+                    super::super::sync::estimate_cfo_fine(&collected, 0, symbol_len, sample_rate);
+                let actual = det.estimate_fine_from_ring();
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "prefiltered={prefiltered}: in-place {actual} != collected {expected}"
+                );
+                assert_eq!(det.ring.capacity(), capacity, "make_contiguous reallocated");
+                assert!(
+                    det.ring.iter().copied().eq(collected.iter().copied()),
+                    "make_contiguous changed the ring's logical order"
+                );
+                wrapped_checks += 1;
+                if expected != 0.0 {
+                    nonzero_checks += 1;
+                }
+            }
+            assert!(
+                wrapped_checks > 10 && nonzero_checks > 10,
+                "prefiltered={prefiltered}: too few wrapped checks \
+                 ({wrapped_checks}, {nonzero_checks} non-zero)"
+            );
+        }
     }
 }

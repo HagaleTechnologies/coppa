@@ -69,6 +69,14 @@ impl ConstellationMapper for QpskMapper {
         const LLR_SCALE: f32 = 2.0 * std::f32::consts::SQRT_2;
         vec![LLR_SCALE * symbol.im / nv, LLR_SCALE * symbol.re / nv]
     }
+
+    fn demap_soft_into(&self, symbol: Complex32, noise_variance: f32, out: &mut Vec<f32>) {
+        // Same expressions, in the same order, as `demap_soft` above.
+        let nv = noise_variance.max(1e-10);
+        const LLR_SCALE: f32 = 2.0 * std::f32::consts::SQRT_2;
+        out.push(LLR_SCALE * symbol.im / nv);
+        out.push(LLR_SCALE * symbol.re / nv);
+    }
 }
 
 #[cfg(test)]

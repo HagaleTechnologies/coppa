@@ -657,6 +657,20 @@ stall scenario does (`docs/testing/bpq-session.md`).
   reads a 10 ms tick clock, so its value is quantized to 0.5 ms per audio
   second. Each `FloorStream` now holds about 2.1 MB of cached bank state.
 
+- **COP-290 per-frame allocations.** A warm level 4 frame makes 25
+  allocation events to encode and 253 to decode in the `cargo test` profile
+  (budgets 40 and 300, `coppa-bench/tests/alloc_per_frame.rs`), down from 361
+  and 3,204. The counts were taken on x86-64 only; no Raspberry Pi or other
+  aarch64 host has run them, and no CPU time was measured. With debug
+  assertions on, 56 of the decode's events come from `SyncDetector`'s
+  debug-only reference comparator. Fixed per-frame costs stay: `SyncDetector`
+  construction, `DelayDomainEstimator` internals, the LDPC decoder's buffers,
+  the RX band-pass output, the encoder above the modem, header FEC and the TX
+  conditioning chain, and the turbo-retry path. A level 6 frame with 8
+  codewords still makes 121 encode and 489 decode events. The idle streaming
+  receiver's per-chunk allocations are COP-347, and FX.25 receive is COP-348
+  (`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`).
+
 - **COP-292 idle daemon wakeups.** Audio rings notify sleeping readers;
   the output worker, TNC demodulator and capture reader wait for input instead
   of polling every 2-10 ms, and the modem TX feeder waits while its queue is

@@ -21,6 +21,12 @@ pub struct ResamplingSource<S> {
     hw_buf: Vec<f32>,
     /// Residual output samples from previous resample call
     residual: Vec<f32>,
+    /// Reused scratch for reads from the inner source, so a steady-state
+    /// `read` does not allocate.
+    read_buf: Vec<f32>,
+    /// Reused output block of the resampler, so a steady-state `read` does
+    /// not allocate.
+    out_buf: Vec<f32>,
 }
 
 impl<S: crate::AudioSource> ResamplingSource<S> {
@@ -48,6 +54,8 @@ impl<S: crate::AudioSource> ResamplingSource<S> {
             target_rate,
             hw_buf: Vec::new(),
             residual: Vec::new(),
+            read_buf: Vec::new(),
+            out_buf: Vec::new(),
         })
     }
 
@@ -76,26 +84,35 @@ impl<S: crate::AudioSource> crate::AudioSource for ResamplingSource<S> {
         // Read enough hardware samples to produce output
         let input_frames_needed = self.resampler.input_frames_next();
         while self.hw_buf.len() < input_frames_needed {
-            let need = input_frames_needed - self.hw_buf.len();
-            let mut tmp = vec![0.0f32; need.max(1024)];
-            let n = self.inner.read(&mut tmp)?;
+            let need = (input_frames_needed - self.hw_buf.len()).max(1024);
+            if self.read_buf.len() < need {
+                self.read_buf.resize(need, 0.0);
+            }
+            let tmp = &mut self.read_buf[..need];
+            let n = self.inner.read(tmp)?;
             if n == 0 {
                 return Ok(0);
             }
             self.hw_buf.extend_from_slice(&tmp[..n]);
         }
 
-        // Take exactly what the resampler needs
-        let input_chunk: Vec<f32> = self.hw_buf.drain(..input_frames_needed).collect();
-        let input = InterleavedSlice::new(&input_chunk, 1, input_frames_needed)
-            .map_err(|e| anyhow::anyhow!("Resample error: {}", e))?;
+        // Resample exactly what the resampler needs, straight from `hw_buf`.
+        let input =
+            InterleavedSlice::new(&self.hw_buf[..input_frames_needed], 1, input_frames_needed)
+                .map_err(|e| anyhow::anyhow!("Resample error: {}", e))?;
 
-        let resampled = self
+        let frames = self.resampler.output_frames_next();
+        self.out_buf.clear();
+        self.out_buf.resize(frames, 0.0);
+        let mut output = InterleavedSlice::new_mut(&mut self.out_buf[..], 1, frames)
+            .map_err(|e| anyhow::anyhow!("Resample error: {}", e))?;
+        let (_, out_frames) = self
             .resampler
-            .process(&input, None)
-            .map_err(|e| anyhow::anyhow!("Resample error: {}", e))?
-            .take_data();
-        let resampled = &resampled[..];
+            .process_into_buffer(&input, &mut output, None)
+            .map_err(|e| anyhow::anyhow!("Resample error: {}", e))?;
+        self.hw_buf.drain(..input_frames_needed);
+        self.out_buf.truncate(out_frames);
+        let resampled = &self.out_buf[..];
         let n = buf.len().min(resampled.len());
         buf[..n].copy_from_slice(&resampled[..n]);
 
@@ -200,11 +217,16 @@ impl<S: crate::AudioSink> ResamplingSink<S> {
         self.input_buf.resize(self.chunk_size, 0.0);
         let input = InterleavedSlice::new(&self.input_buf, 1, self.chunk_size)
             .map_err(|e| anyhow!("Resample error: {e}"))?;
-        self.pending = self
+        let frames = self.resampler.output_frames_next();
+        self.pending.clear();
+        self.pending.resize(frames, 0.0);
+        let mut output = InterleavedSlice::new_mut(&mut self.pending[..], 1, frames)
+            .map_err(|e| anyhow!("Resample error: {e}"))?;
+        let (_, out_frames) = self
             .resampler
-            .process(&input, None)
-            .map_err(|e| anyhow!("Resample error: {e}"))?
-            .take_data();
+            .process_into_buffer(&input, &mut output, None)
+            .map_err(|e| anyhow!("Resample error: {e}"))?;
+        self.pending.truncate(out_frames);
         self.generated_hw += self.pending.len() as u64;
         let mapped = self.map_engine(self.generated_hw);
         if !self.pending.is_empty() {

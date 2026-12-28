@@ -95,6 +95,25 @@ use num_complex::Complex32;
 
 use super::delay_domain::tau_basis;
 
+/// [`tau_basis`] behind a call the optimizer cannot inline, so every `sin`/`cos`
+/// the tracker evaluates is one scalar call whatever loop it sits in.
+///
+/// On aarch64-apple-darwin, LLVM vectorizes an inlined `tau_basis` loop into
+/// `llvm.sin`/`llvm.cos` on `<4 x float>` and lowers that to one
+/// `__sincosf_stret` call per lane, passing lane 0 in a vector register that
+/// still holds the other lanes. In the test build, the fixed-array tracker's
+/// `update` loop ran 4 lanes wide while the `Vec` copy's ran its scalar
+/// remainder for every tap count up to 8, and on PR #374's macOS job their
+/// smoothed taps ended 2 ULP apart. The same test passed bit for bit on x86-64
+/// and on aarch64 Linux under qemu, where the libcall is glibc's `sincosf`.
+/// Every other tracker operation is plain IEEE arithmetic in source order, so
+/// making every basis evaluation this one scalar call makes the result
+/// independent of how a caller's loop was compiled.
+#[inline(never)]
+fn tau(nc: usize, k: usize, ell: usize) -> Complex32 {
+    tau_basis(nc, k, ell)
+}
+
 /// Gaussian-Doppler power-PSD sigma (Hz) used to derive the AR(1) coefficient `a`
 /// (see [`ar1_coefficient`]). A single fixed constant, not a per-preset lookup.
 ///
@@ -196,23 +215,46 @@ pub fn ar1_coefficient(sigma_d_hz: f32, t_s: f32) -> f32 {
     (-2.0 * x * x).exp()
 }
 
+/// Largest tap count the tracker carries (`KalmanLagSmoother::new` clamps the
+/// requested `l` to `1..=MAX_TAPS`). Every per-step state, matrix and scratch
+/// vector is a fixed-size array of this many taps (or `MAX_TAPS²` entries), so
+/// `advance`, `smoothed` and `equalize_into` make no heap allocations. Matrices
+/// use row-major stride `l` (`i * l + j`) inside the first `l * l` entries.
+const MAX_TAPS: usize = 8;
+
+/// Entries in a `MAX_TAPS × MAX_TAPS` matrix buffer.
+const MAX_TAPS_SQ: usize = MAX_TAPS * MAX_TAPS;
+
+const C_ZERO: Complex32 = Complex32::new(0.0, 0.0);
+
 /// One step's posterior (filtered) state: `L` complex taps + their `L×L` Hermitian
-/// covariance (row-major).
-#[derive(Debug, Clone)]
+/// covariance (row-major, stride `L`). Only the first `L` taps and first `L*L`
+/// covariance entries are meaningful; the rest stay zero.
+#[derive(Debug, Clone, Copy)]
 struct StepState {
-    h: Vec<Complex32>,
-    p: Vec<Complex32>,
+    h: [Complex32; MAX_TAPS],
+    p: [Complex32; MAX_TAPS_SQ],
+}
+
+impl StepState {
+    const ZERO: Self = Self {
+        h: [C_ZERO; MAX_TAPS],
+        p: [C_ZERO; MAX_TAPS_SQ],
+    };
 }
 
 /// In-place LU decomposition with partial pivoting of an `l×l` complex matrix
 /// (row-major). Overwrites `a` with the multipliers (below diagonal) and `U` (on
 /// and above diagonal); returns the row-pivot permutation (`piv[i]` = original row
-/// now at position `i`). Singular pivot directions are left as zero-multiplier rows
-/// (matches `solve_ridge`'s existing rank-deficient handling: the Bayesian prior
-/// term already keeps every system here well-conditioned in practice, so this is a
-/// defensive fallback, not an expected path).
-fn lu_decompose(l: usize, a: &mut [Complex32]) -> Vec<usize> {
-    let mut piv: Vec<usize> = (0..l).collect();
+/// now at position `i`, for `i < l`). Singular pivot directions are left as
+/// zero-multiplier rows (matches `solve_ridge`'s existing rank-deficient handling:
+/// the Bayesian prior term already keeps every system here well-conditioned in
+/// practice, so this is a defensive fallback, not an expected path).
+fn lu_decompose(l: usize, a: &mut [Complex32]) -> [usize; MAX_TAPS] {
+    let mut piv = [0usize; MAX_TAPS];
+    for (i, p) in piv.iter_mut().enumerate() {
+        *p = i;
+    }
     for col in 0..l {
         let mut best = col;
         for r in (col + 1)..l {
@@ -242,9 +284,18 @@ fn lu_decompose(l: usize, a: &mut [Complex32]) -> Vec<usize> {
     piv
 }
 
-/// Solve `A x = b` from `lu_decompose`'s factors + pivot vector.
-fn lu_solve(l: usize, lu: &[Complex32], piv: &[usize], b: &[Complex32]) -> Vec<Complex32> {
-    let mut y: Vec<Complex32> = piv.iter().map(|&p| b[p]).collect();
+/// Solve `A x = b` from `lu_decompose`'s factors + pivot vector, writing `x` into
+/// the first `l` entries of `y`.
+fn lu_solve(
+    l: usize,
+    lu: &[Complex32],
+    piv: &[usize],
+    b: &[Complex32],
+    y: &mut [Complex32; MAX_TAPS],
+) {
+    for (yi, &p) in y.iter_mut().zip(&piv[..l]) {
+        *yi = b[p];
+    }
     for col in 0..l {
         let yc = y[col];
         for r in (col + 1)..l {
@@ -264,39 +315,44 @@ fn lu_solve(l: usize, lu: &[Complex32], piv: &[usize], b: &[Complex32]) -> Vec<C
         }
         y[col] = acc / d;
     }
-    y
 }
 
-/// Full matrix inverse from `lu_decompose`'s factors (solve for each unit vector).
-fn lu_invert(l: usize, lu: &[Complex32], piv: &[usize]) -> Vec<Complex32> {
-    let mut inv = vec![Complex32::new(0.0, 0.0); l * l];
+/// Full matrix inverse from `lu_decompose`'s factors (solve for each unit vector),
+/// written into `inv` (row-major, stride `l`; entries past `l*l` are zeroed).
+fn lu_invert(l: usize, lu: &[Complex32], piv: &[usize], inv: &mut [Complex32; MAX_TAPS_SQ]) {
+    *inv = [C_ZERO; MAX_TAPS_SQ];
+    let mut col = [C_ZERO; MAX_TAPS];
     for j in 0..l {
-        let mut e = vec![Complex32::new(0.0, 0.0); l];
+        let mut e = [C_ZERO; MAX_TAPS];
         e[j] = Complex32::new(1.0, 0.0);
-        let col = lu_solve(l, lu, piv, &e);
-        for i in 0..l {
-            inv[i * l + j] = col[i];
+        lu_solve(l, lu, piv, &e, &mut col);
+        for (i, &v) in col[..l].iter().enumerate() {
+            inv[i * l + j] = v;
         }
     }
-    inv
 }
 
-/// Invert an `l×l` complex matrix (convenience wrapper around decompose+invert).
-fn invert(l: usize, m: &[Complex32]) -> Vec<Complex32> {
-    let mut work = m.to_vec();
+/// Invert an `l×l` complex matrix (convenience wrapper around decompose+invert),
+/// writing the inverse into `out`. `m` is copied into a local work array.
+fn invert(l: usize, m: &[Complex32; MAX_TAPS_SQ], out: &mut [Complex32; MAX_TAPS_SQ]) {
+    let mut work = *m;
     let piv = lu_decompose(l, &mut work);
-    lu_invert(l, &work, &piv)
+    lu_invert(l, &work, &piv, out);
 }
 
 /// `predict`: `h_pred = a·h_prev`, `P_pred = a²·P_prev + Q`.
-fn predict(a: f32, q: &[f32], prev: &StepState) -> StepState {
-    let l = prev.h.len();
-    let h = prev.h.iter().map(|&hv| hv * a).collect();
-    let mut p: Vec<Complex32> = prev.p.iter().map(|&pv| pv * (a * a)).collect();
-    for i in 0..l {
-        p[i * l + i] += Complex32::new(q[i], 0.0);
+fn predict(l: usize, a: f32, q: &[f32; MAX_TAPS], prev: &StepState) -> StepState {
+    let mut out = StepState::ZERO;
+    for (o, &hv) in out.h[..l].iter_mut().zip(&prev.h[..l]) {
+        *o = hv * a;
     }
-    StepState { h, p }
+    for (o, &pv) in out.p[..l * l].iter_mut().zip(&prev.p[..l * l]) {
+        *o = pv * (a * a);
+    }
+    for (i, &qi) in q[..l].iter().enumerate() {
+        out.p[i * l + i] += Complex32::new(qi, 0.0);
+    }
+    out
 }
 
 /// `update`: Bayesian combination of the Gaussian prior `(pred.h, pred.p)` with the
@@ -309,47 +365,46 @@ fn update(
     obs: &[(usize, Complex32, f32)],
     pred: &StepState,
 ) -> StepState {
-    let lambda_prior = invert(l, &pred.p);
-    let mut a_mat = lambda_prior.clone();
-    let mut b_vec: Vec<Complex32> = (0..l)
-        .map(|i| {
-            (0..l)
-                .map(|j| lambda_prior[i * l + j] * pred.h[j])
-                .fold(Complex32::new(0.0, 0.0), |acc, v| acc + v)
-        })
-        .collect();
+    let mut lambda_prior = [C_ZERO; MAX_TAPS_SQ];
+    invert(l, &pred.p, &mut lambda_prior);
+    let mut a_mat = lambda_prior;
+    let mut b_vec = [C_ZERO; MAX_TAPS];
+    for (i, b) in b_vec[..l].iter_mut().enumerate() {
+        *b = (0..l)
+            .map(|j| lambda_prior[i * l + j] * pred.h[j])
+            .fold(Complex32::new(0.0, 0.0), |acc, v| acc + v);
+    }
     for &(k, z, w) in obs {
         let winv = w / sigma_v2.max(1e-12);
         for i in 0..l {
-            let bi = tau_basis(nc, k, i);
+            let bi = tau(nc, k, i);
             b_vec[i] += bi.conj() * z * winv;
             for j in 0..l {
-                a_mat[i * l + j] += bi.conj() * tau_basis(nc, k, j) * winv;
+                a_mat[i * l + j] += bi.conj() * tau(nc, k, j) * winv;
             }
         }
     }
     let piv = lu_decompose(l, &mut a_mat);
-    let h_post = lu_solve(l, &a_mat, &piv, &b_vec);
-    let p_post = lu_invert(l, &a_mat, &piv);
-    StepState {
-        h: h_post,
-        p: p_post,
-    }
+    let mut post = StepState::ZERO;
+    lu_solve(l, &a_mat, &piv, &b_vec, &mut post.h);
+    lu_invert(l, &a_mat, &piv, &mut post.p);
+    post
 }
 
 /// One RTS backward step: combine `filt_k` (this step's filtered state) with
 /// `smooth_next` (the already-smoothed state at `k+1`, using `pred_next` — the
 /// one-step-ahead prediction from `filt_k` — as the bridge).
 fn rts_step(
+    l: usize,
     a: f32,
     filt_k: &StepState,
     pred_next: &StepState,
     smooth_next: &StepState,
 ) -> StepState {
-    let l = filt_k.h.len();
-    let inv_pred_p = invert(l, &pred_next.p);
+    let mut inv_pred_p = [C_ZERO; MAX_TAPS_SQ];
+    invert(l, &pred_next.p, &mut inv_pred_p);
     // C = a * P_filt_k * inv(P_pred_next)
-    let mut c = vec![Complex32::new(0.0, 0.0); l * l];
+    let mut c = [C_ZERO; MAX_TAPS_SQ];
     for i in 0..l {
         for j in 0..l {
             let mut acc = Complex32::new(0.0, 0.0);
@@ -359,19 +414,31 @@ fn rts_step(
             c[i * l + j] = acc * a;
         }
     }
-    let diff_h: Vec<Complex32> = (0..l).map(|i| smooth_next.h[i] - pred_next.h[i]).collect();
-    let mut h_smooth = filt_k.h.clone();
-    for i in 0..l {
+    let mut diff_h = [C_ZERO; MAX_TAPS];
+    for ((d, &s), &p) in diff_h[..l]
+        .iter_mut()
+        .zip(&smooth_next.h[..l])
+        .zip(&pred_next.h[..l])
+    {
+        *d = s - p;
+    }
+    let mut h_smooth = filt_k.h;
+    for (i, hs) in h_smooth[..l].iter_mut().enumerate() {
         let mut acc = Complex32::new(0.0, 0.0);
         for j in 0..l {
             acc += c[i * l + j] * diff_h[j];
         }
-        h_smooth[i] += acc;
+        *hs += acc;
     }
-    let diff_p: Vec<Complex32> = (0..l * l)
-        .map(|i| smooth_next.p[i] - pred_next.p[i])
-        .collect();
-    let mut tmp = vec![Complex32::new(0.0, 0.0); l * l];
+    let mut diff_p = [C_ZERO; MAX_TAPS_SQ];
+    for ((d, &s), &p) in diff_p[..l * l]
+        .iter_mut()
+        .zip(&smooth_next.p[..l * l])
+        .zip(&pred_next.p[..l * l])
+    {
+        *d = s - p;
+    }
+    let mut tmp = [C_ZERO; MAX_TAPS_SQ];
     for i in 0..l {
         for j in 0..l {
             let mut acc = Complex32::new(0.0, 0.0);
@@ -381,7 +448,7 @@ fn rts_step(
             tmp[i * l + j] = acc;
         }
     }
-    let mut p_smooth = filt_k.p.clone();
+    let mut p_smooth = filt_k.p;
     for i in 0..l {
         for j in 0..l {
             let mut acc = Complex32::new(0.0, 0.0);
@@ -406,18 +473,19 @@ fn rts_step(
 #[derive(Debug)]
 pub struct TrackedTaps {
     nc: usize,
-    taps: Vec<Complex32>,
-    cov: Vec<Complex32>,
+    l: usize,
+    taps: [Complex32; MAX_TAPS],
+    cov: [Complex32; MAX_TAPS_SQ],
     sigma_v2: f32,
 }
 
 impl TrackedTaps {
     /// Evaluate the fitted delay-domain model at a given active-carrier index.
     pub fn h_at(&self, carrier: usize) -> Complex32 {
-        self.taps
+        self.taps[..self.l]
             .iter()
             .enumerate()
-            .map(|(ell, &h)| h * tau_basis(self.nc, carrier, ell))
+            .map(|(ell, &h)| h * tau(self.nc, carrier, ell))
             .fold(Complex32::new(0.0, 0.0), |acc, v| acc + v)
     }
 
@@ -444,8 +512,11 @@ impl TrackedTaps {
     /// tracker's own posterior tap uncertainty — just no longer what feeds the
     /// decoder.
     pub fn noise_at(&self, carrier: usize) -> f32 {
-        let l = self.taps.len();
-        let b: Vec<Complex32> = (0..l).map(|ell| tau_basis(self.nc, carrier, ell)).collect();
+        let l = self.l;
+        let mut b = [C_ZERO; MAX_TAPS];
+        for (ell, bv) in b[..l].iter_mut().enumerate() {
+            *bv = tau(self.nc, carrier, ell);
+        }
         let mut acc = Complex32::new(0.0, 0.0);
         for i in 0..l {
             for j in 0..l {
@@ -480,6 +551,22 @@ impl TrackedTaps {
     pub fn equalize(&self, carriers: &[Complex32]) -> (Vec<Complex32>, Vec<f32>) {
         let mut xhat = Vec::with_capacity(carriers.len());
         let mut noise = Vec::with_capacity(carriers.len());
+        self.equalize_into(carriers, &mut xhat, &mut noise);
+        (xhat, noise)
+    }
+
+    /// [`Self::equalize`] into caller-owned buffers: clears `xhat` and `noise`,
+    /// then pushes one `(x̂, effective noise)` pair per carrier, computed exactly
+    /// as `equalize` computes them. Allocates nothing once both buffers have
+    /// capacity for `carriers.len()` entries.
+    pub(crate) fn equalize_into(
+        &self,
+        carriers: &[Complex32],
+        xhat: &mut Vec<Complex32>,
+        noise: &mut Vec<f32>,
+    ) {
+        xhat.clear();
+        noise.clear();
         for (k, &y) in carriers.iter().enumerate() {
             let h = self.h_at(k);
             let h_sq = h.norm_sqr();
@@ -491,7 +578,6 @@ impl TrackedTaps {
                 noise.push(1e6 * self.sigma_v2);
             }
         }
-        (xhat, noise)
     }
 }
 
@@ -504,7 +590,7 @@ pub struct KalmanLagSmoother {
     l: usize,
     a: f32,
     sigma_v2: f32,
-    q: Vec<f32>,
+    q: [f32; MAX_TAPS],
     init: StepState,
     filt: Vec<StepState>,
 }
@@ -528,13 +614,27 @@ impl KalmanLagSmoother {
     /// (and how reliable) observations each window actually contributed — it just
     /// isn't allowed to swing the assumed noise floor itself window-to-window.
     pub fn new(nc: usize, l: usize, a: f32, sigma_v2: f32, h_probe: &[Complex32]) -> Self {
-        let l = l.clamp(1, 8);
-        let mut h0 = vec![Complex32::new(0.0, 0.0); l];
+        Self::with_capacity(nc, l, a, sigma_v2, h_probe, 0)
+    }
+
+    /// [`Self::new`], with room reserved for `steps` calls to [`Self::advance`]:
+    /// up to that many steps, `advance` and [`Self::smoothed`] make no heap
+    /// allocations (the per-step state is fixed-size; only the step history grows).
+    pub(crate) fn with_capacity(
+        nc: usize,
+        l: usize,
+        a: f32,
+        sigma_v2: f32,
+        h_probe: &[Complex32],
+        steps: usize,
+    ) -> Self {
+        let l = l.clamp(1, MAX_TAPS);
+        let mut h0 = [C_ZERO; MAX_TAPS];
         let n_copy = l.min(h_probe.len());
         h0[..n_copy].copy_from_slice(&h_probe[..n_copy]);
         let a2 = a * a;
-        let mut p0 = vec![Complex32::new(0.0, 0.0); l * l];
-        let mut q = vec![0.0f32; l];
+        let mut p0 = [C_ZERO; MAX_TAPS_SQ];
+        let mut q = [0.0f32; MAX_TAPS];
         for i in 0..l {
             let power = h0[i].norm_sqr().max(1e-6);
             p0[i * l + i] = Complex32::new(power, 0.0);
@@ -547,7 +647,7 @@ impl KalmanLagSmoother {
             sigma_v2: sigma_v2.max(1e-9),
             q,
             init: StepState { h: h0, p: p0 },
-            filt: Vec::new(),
+            filt: Vec::with_capacity(steps),
         }
     }
 
@@ -557,7 +657,7 @@ impl KalmanLagSmoother {
     /// [`Self::smoothed`] call for that or an earlier window.
     pub fn advance(&mut self, obs: &[(usize, Complex32, f32)]) {
         let prev = self.filt.last().unwrap_or(&self.init);
-        let pred = predict(self.a, &self.q, prev);
+        let pred = predict(self.l, self.a, &self.q, prev);
         let post = update(self.nc, self.l, self.sigma_v2, obs, &pred);
         self.filt.push(post);
     }
@@ -570,13 +670,14 @@ impl KalmanLagSmoother {
         let n = self.filt.len();
         assert!(t < n, "smoothed({t}) called before that step was advanced");
         let lag = (n - 1 - t).min(2);
-        let mut smooth = self.filt[t + lag].clone();
+        let mut smooth = self.filt[t + lag];
         for k in (t..t + lag).rev() {
-            let pred_next = predict(self.a, &self.q, &self.filt[k]);
-            smooth = rts_step(self.a, &self.filt[k], &pred_next, &smooth);
+            let pred_next = predict(self.l, self.a, &self.q, &self.filt[k]);
+            smooth = rts_step(self.l, self.a, &self.filt[k], &pred_next, &smooth);
         }
         TrackedTaps {
             nc: self.nc,
+            l: self.l,
             taps: smooth.h,
             cov: smooth.p,
             sigma_v2: self.sigma_v2,
@@ -591,9 +692,313 @@ impl KalmanLagSmoother {
         let f = &self.filt[t];
         TrackedTaps {
             nc: self.nc,
-            taps: f.h.clone(),
-            cov: f.p.clone(),
+            l: self.l,
+            taps: f.h,
+            cov: f.p,
             sigma_v2: self.sigma_v2,
+        }
+    }
+}
+
+/// Test-only reference: the `Vec`-based tracker exactly as it stood before the
+/// fixed-size-array rewrite (COP-290 Phase 5), copied verbatim (doc comments
+/// dropped). `array_tracker_matches_vec_reference_bit_for_bit` checks the array
+/// implementation against it bit for bit. The one change: `tau_basis` here names
+/// the out-of-line [`super::tau`] the array tracker calls, so both evaluate the
+/// basis through the same compiled scalar call (see `tau`'s doc for the macOS
+/// result this prevents).
+#[cfg(test)]
+mod vec_reference {
+    use super::tau as tau_basis;
+    use num_complex::Complex32;
+
+    #[derive(Debug, Clone)]
+    struct StepState {
+        h: Vec<Complex32>,
+        p: Vec<Complex32>,
+    }
+
+    fn lu_decompose(l: usize, a: &mut [Complex32]) -> Vec<usize> {
+        let mut piv: Vec<usize> = (0..l).collect();
+        for col in 0..l {
+            let mut best = col;
+            for r in (col + 1)..l {
+                if a[r * l + col].norm_sqr() > a[best * l + col].norm_sqr() {
+                    best = r;
+                }
+            }
+            if best != col {
+                for c in 0..l {
+                    a.swap(col * l + c, best * l + c);
+                }
+                piv.swap(col, best);
+            }
+            let d = a[col * l + col];
+            if d.norm_sqr() < 1e-20 {
+                continue;
+            }
+            for r in (col + 1)..l {
+                let f = a[r * l + col] / d;
+                a[r * l + col] = f;
+                for c in (col + 1)..l {
+                    let v = a[col * l + c];
+                    a[r * l + c] -= f * v;
+                }
+            }
+        }
+        piv
+    }
+
+    fn lu_solve(l: usize, lu: &[Complex32], piv: &[usize], b: &[Complex32]) -> Vec<Complex32> {
+        let mut y: Vec<Complex32> = piv.iter().map(|&p| b[p]).collect();
+        for col in 0..l {
+            let yc = y[col];
+            for r in (col + 1)..l {
+                let f = lu[r * l + col];
+                y[r] -= f * yc;
+            }
+        }
+        for col in (0..l).rev() {
+            let d = lu[col * l + col];
+            if d.norm_sqr() < 1e-20 {
+                y[col] = Complex32::new(0.0, 0.0);
+                continue;
+            }
+            let mut acc = y[col];
+            for c in (col + 1)..l {
+                acc -= lu[col * l + c] * y[c];
+            }
+            y[col] = acc / d;
+        }
+        y
+    }
+
+    fn lu_invert(l: usize, lu: &[Complex32], piv: &[usize]) -> Vec<Complex32> {
+        let mut inv = vec![Complex32::new(0.0, 0.0); l * l];
+        for j in 0..l {
+            let mut e = vec![Complex32::new(0.0, 0.0); l];
+            e[j] = Complex32::new(1.0, 0.0);
+            let col = lu_solve(l, lu, piv, &e);
+            for i in 0..l {
+                inv[i * l + j] = col[i];
+            }
+        }
+        inv
+    }
+
+    fn invert(l: usize, m: &[Complex32]) -> Vec<Complex32> {
+        let mut work = m.to_vec();
+        let piv = lu_decompose(l, &mut work);
+        lu_invert(l, &work, &piv)
+    }
+
+    fn predict(a: f32, q: &[f32], prev: &StepState) -> StepState {
+        let l = prev.h.len();
+        let h = prev.h.iter().map(|&hv| hv * a).collect();
+        let mut p: Vec<Complex32> = prev.p.iter().map(|&pv| pv * (a * a)).collect();
+        for i in 0..l {
+            p[i * l + i] += Complex32::new(q[i], 0.0);
+        }
+        StepState { h, p }
+    }
+
+    fn update(
+        nc: usize,
+        l: usize,
+        sigma_v2: f32,
+        obs: &[(usize, Complex32, f32)],
+        pred: &StepState,
+    ) -> StepState {
+        let lambda_prior = invert(l, &pred.p);
+        let mut a_mat = lambda_prior.clone();
+        let mut b_vec: Vec<Complex32> = (0..l)
+            .map(|i| {
+                (0..l)
+                    .map(|j| lambda_prior[i * l + j] * pred.h[j])
+                    .fold(Complex32::new(0.0, 0.0), |acc, v| acc + v)
+            })
+            .collect();
+        for &(k, z, w) in obs {
+            let winv = w / sigma_v2.max(1e-12);
+            for i in 0..l {
+                let bi = tau_basis(nc, k, i);
+                b_vec[i] += bi.conj() * z * winv;
+                for j in 0..l {
+                    a_mat[i * l + j] += bi.conj() * tau_basis(nc, k, j) * winv;
+                }
+            }
+        }
+        let piv = lu_decompose(l, &mut a_mat);
+        let h_post = lu_solve(l, &a_mat, &piv, &b_vec);
+        let p_post = lu_invert(l, &a_mat, &piv);
+        StepState {
+            h: h_post,
+            p: p_post,
+        }
+    }
+
+    fn rts_step(
+        a: f32,
+        filt_k: &StepState,
+        pred_next: &StepState,
+        smooth_next: &StepState,
+    ) -> StepState {
+        let l = filt_k.h.len();
+        let inv_pred_p = invert(l, &pred_next.p);
+        // C = a * P_filt_k * inv(P_pred_next)
+        let mut c = vec![Complex32::new(0.0, 0.0); l * l];
+        for i in 0..l {
+            for j in 0..l {
+                let mut acc = Complex32::new(0.0, 0.0);
+                for m in 0..l {
+                    acc += filt_k.p[i * l + m] * inv_pred_p[m * l + j];
+                }
+                c[i * l + j] = acc * a;
+            }
+        }
+        let diff_h: Vec<Complex32> = (0..l).map(|i| smooth_next.h[i] - pred_next.h[i]).collect();
+        let mut h_smooth = filt_k.h.clone();
+        for i in 0..l {
+            let mut acc = Complex32::new(0.0, 0.0);
+            for j in 0..l {
+                acc += c[i * l + j] * diff_h[j];
+            }
+            h_smooth[i] += acc;
+        }
+        let diff_p: Vec<Complex32> = (0..l * l)
+            .map(|i| smooth_next.p[i] - pred_next.p[i])
+            .collect();
+        let mut tmp = vec![Complex32::new(0.0, 0.0); l * l];
+        for i in 0..l {
+            for j in 0..l {
+                let mut acc = Complex32::new(0.0, 0.0);
+                for m in 0..l {
+                    acc += c[i * l + m] * diff_p[m * l + j];
+                }
+                tmp[i * l + j] = acc;
+            }
+        }
+        let mut p_smooth = filt_k.p.clone();
+        for i in 0..l {
+            for j in 0..l {
+                let mut acc = Complex32::new(0.0, 0.0);
+                for m in 0..l {
+                    acc += tmp[i * l + m] * c[j * l + m].conj();
+                }
+                p_smooth[i * l + j] += acc;
+            }
+        }
+        StepState {
+            h: h_smooth,
+            p: p_smooth,
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct TrackedTaps {
+        pub(super) nc: usize,
+        pub(super) taps: Vec<Complex32>,
+        pub(super) cov: Vec<Complex32>,
+        pub(super) sigma_v2: f32,
+    }
+
+    impl TrackedTaps {
+        pub fn h_at(&self, carrier: usize) -> Complex32 {
+            self.taps
+                .iter()
+                .enumerate()
+                .map(|(ell, &h)| h * tau_basis(self.nc, carrier, ell))
+                .fold(Complex32::new(0.0, 0.0), |acc, v| acc + v)
+        }
+
+        pub fn noise_at(&self, carrier: usize) -> f32 {
+            let l = self.taps.len();
+            let b: Vec<Complex32> = (0..l).map(|ell| tau_basis(self.nc, carrier, ell)).collect();
+            let mut acc = Complex32::new(0.0, 0.0);
+            for i in 0..l {
+                for j in 0..l {
+                    acc += b[i].conj() * self.cov[i * l + j] * b[j];
+                }
+            }
+            acc.re.max(1e-10)
+        }
+
+        pub fn equalize(&self, carriers: &[Complex32]) -> (Vec<Complex32>, Vec<f32>) {
+            let mut xhat = Vec::with_capacity(carriers.len());
+            let mut noise = Vec::with_capacity(carriers.len());
+            for (k, &y) in carriers.iter().enumerate() {
+                let h = self.h_at(k);
+                let h_sq = h.norm_sqr();
+                if h_sq >= 1e-4 {
+                    xhat.push(y / h);
+                    noise.push(self.sigma_v2 / h_sq);
+                } else {
+                    xhat.push(Complex32::new(0.0, 0.0));
+                    noise.push(1e6 * self.sigma_v2);
+                }
+            }
+            (xhat, noise)
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct KalmanLagSmoother {
+        nc: usize,
+        l: usize,
+        a: f32,
+        sigma_v2: f32,
+        q: Vec<f32>,
+        init: StepState,
+        filt: Vec<StepState>,
+    }
+
+    impl KalmanLagSmoother {
+        pub fn new(nc: usize, l: usize, a: f32, sigma_v2: f32, h_probe: &[Complex32]) -> Self {
+            let l = l.clamp(1, 8);
+            let mut h0 = vec![Complex32::new(0.0, 0.0); l];
+            let n_copy = l.min(h_probe.len());
+            h0[..n_copy].copy_from_slice(&h_probe[..n_copy]);
+            let a2 = a * a;
+            let mut p0 = vec![Complex32::new(0.0, 0.0); l * l];
+            let mut q = vec![0.0f32; l];
+            for i in 0..l {
+                let power = h0[i].norm_sqr().max(1e-6);
+                p0[i * l + i] = Complex32::new(power, 0.0);
+                q[i] = ((1.0 - a2) * power).max(1e-8);
+            }
+            Self {
+                nc,
+                l,
+                a,
+                sigma_v2: sigma_v2.max(1e-9),
+                q,
+                init: StepState { h: h0, p: p0 },
+                filt: Vec::new(),
+            }
+        }
+
+        pub fn advance(&mut self, obs: &[(usize, Complex32, f32)]) {
+            let prev = self.filt.last().unwrap_or(&self.init);
+            let pred = predict(self.a, &self.q, prev);
+            let post = update(self.nc, self.l, self.sigma_v2, obs, &pred);
+            self.filt.push(post);
+        }
+
+        pub fn smoothed(&self, t: usize) -> TrackedTaps {
+            let n = self.filt.len();
+            assert!(t < n, "smoothed({t}) called before that step was advanced");
+            let lag = (n - 1 - t).min(2);
+            let mut smooth = self.filt[t + lag].clone();
+            for k in (t..t + lag).rev() {
+                let pred_next = predict(self.a, &self.q, &self.filt[k]);
+                smooth = rts_step(self.a, &self.filt[k], &pred_next, &smooth);
+            }
+            TrackedTaps {
+                nc: self.nc,
+                taps: smooth.h,
+                cov: smooth.p,
+                sigma_v2: self.sigma_v2,
+            }
         }
     }
 }
@@ -1090,5 +1495,132 @@ mod tests {
         for &x in &xhat {
             assert!((x - tx_symbol).norm() < 0.05, "expected ~1.0+0j, got {x}");
         }
+    }
+
+    fn random_complex(rng: &mut StdRng, scale: f32) -> Complex32 {
+        Complex32::new(
+            rng.random_range(-1.0f32..1.0) * scale,
+            rng.random_range(-1.0f32..1.0) * scale,
+        )
+    }
+
+    fn c_bits(c: Complex32) -> (u32, u32) {
+        (c.re.to_bits(), c.im.to_bits())
+    }
+
+    /// AC9: the fixed-size-array tracker reproduces the pre-rewrite `Vec`
+    /// tracker (`vec_reference`) bit for bit — smoothed taps and covariance,
+    /// `h_at`, `noise_at`, `equalize` and `equalize_into` — across requested
+    /// tap counts 0 to 10 (clamped to 1 to 8), `nc` 48 and 52, 1 to 25 steps,
+    /// 0 to 8 observations per step and `h_probe` lengths 0 to 10.
+    #[test]
+    fn array_tracker_matches_vec_reference_bit_for_bit() {
+        let mut rng = StdRng::seed_from_u64(0xC029_0005);
+        let mut checked_steps = 0usize;
+        let mut tiny_h_branch_hits = 0usize;
+        for case in 0..400 {
+            let l_req = rng.random_range(0..=10usize);
+            let nc = if rng.random::<bool>() { 48 } else { 52 };
+            let steps = rng.random_range(1..=25usize);
+            let a = match case % 4 {
+                0 => 1.0f32,
+                _ => rng.random_range(0.3f32..1.0),
+            };
+            let sigma_v2 = 10f32.powf(rng.random_range(-10.0f32..1.0));
+            // Probe amplitudes span tiny to large, so some trackers sit in
+            // `equalize`'s |H|² < 1e-4 branch.
+            let probe_scale = 10f32.powf(rng.random_range(-3.0f32..0.5));
+            let probe_len = rng.random_range(0..=10usize);
+            let h_probe: Vec<Complex32> = (0..probe_len)
+                .map(|_| random_complex(&mut rng, probe_scale))
+                .collect();
+            let reserve = if case % 3 == 0 { 0 } else { steps };
+            let mut arr =
+                KalmanLagSmoother::with_capacity(nc, l_req, a, sigma_v2, &h_probe, reserve);
+            let mut reference =
+                vec_reference::KalmanLagSmoother::new(nc, l_req, a, sigma_v2, &h_probe);
+            for _ in 0..steps {
+                let n_obs = rng.random_range(0..=8usize);
+                let obs: Vec<(usize, Complex32, f32)> = (0..n_obs)
+                    .map(|_| {
+                        (
+                            rng.random_range(0..nc),
+                            random_complex(&mut rng, probe_scale),
+                            rng.random_range(0.0f32..4.0),
+                        )
+                    })
+                    .collect();
+                arr.advance(&obs);
+                reference.advance(&obs);
+            }
+            for t in 0..steps {
+                let got = arr.smoothed(t);
+                let want = reference.smoothed(t);
+                let l = got.l;
+                assert_eq!(l, want.taps.len(), "case {case} t {t}: tap count");
+                assert_eq!(got.nc, want.nc);
+                assert_eq!(got.sigma_v2.to_bits(), want.sigma_v2.to_bits());
+                for i in 0..l {
+                    assert_eq!(
+                        c_bits(got.taps[i]),
+                        c_bits(want.taps[i]),
+                        "case {case} t {t}: tap {i}"
+                    );
+                }
+                assert_eq!(want.cov.len(), l * l);
+                for (i, &w) in want.cov.iter().enumerate() {
+                    assert_eq!(c_bits(got.cov[i]), c_bits(w), "case {case} t {t}: cov[{i}]");
+                }
+                for k in 0..nc {
+                    assert_eq!(
+                        c_bits(got.h_at(k)),
+                        c_bits(want.h_at(k)),
+                        "case {case} t {t}: h_at({k})"
+                    );
+                    assert_eq!(
+                        got.noise_at(k).to_bits(),
+                        want.noise_at(k).to_bits(),
+                        "case {case} t {t}: noise_at({k})"
+                    );
+                    if got.h_at(k).norm_sqr() < 1e-4 {
+                        tiny_h_branch_hits += 1;
+                    }
+                }
+                let carriers: Vec<Complex32> =
+                    (0..nc).map(|_| random_complex(&mut rng, 2.0)).collect();
+                let (gx, gn) = got.equalize(&carriers);
+                let (wx, wn) = want.equalize(&carriers);
+                assert_eq!(gx.len(), wx.len());
+                assert_eq!(gn.len(), wn.len());
+                for k in 0..nc {
+                    assert_eq!(c_bits(gx[k]), c_bits(wx[k]), "case {case} t {t}: xhat[{k}]");
+                    assert_eq!(
+                        gn[k].to_bits(),
+                        wn[k].to_bits(),
+                        "case {case} t {t}: noise[{k}]"
+                    );
+                }
+                // `equalize_into` must clear whatever the buffers held.
+                let junk_len = rng.random_range(0..=3 * nc);
+                let mut xi = vec![Complex32::new(f32::NAN, -7.0); junk_len];
+                let mut ni = vec![-3.5f32; junk_len / 2 + 1];
+                got.equalize_into(&carriers, &mut xi, &mut ni);
+                assert_eq!(xi.len(), gx.len());
+                assert_eq!(ni.len(), gn.len());
+                for k in 0..nc {
+                    assert_eq!(c_bits(xi[k]), c_bits(gx[k]));
+                    assert_eq!(ni[k].to_bits(), gn[k].to_bits());
+                }
+                checked_steps += 1;
+            }
+        }
+        assert!(
+            checked_steps > 1000,
+            "too few steps compared: {checked_steps}"
+        );
+        assert!(
+            tiny_h_branch_hits > 0,
+            "no case exercised equalize's |H|^2 < 1e-4 branch"
+        );
     }
 }

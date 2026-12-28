@@ -84,6 +84,34 @@ impl ConstellationMapper for Psk8Mapper {
 
         llrs
     }
+
+    fn demap_soft_into(&self, symbol: Complex32, noise_variance: f32, out: &mut Vec<f32>) {
+        // Same loop as `demap_soft` above, into a stack array.
+        let nv = noise_variance.max(1e-10);
+        let mut llrs = [0.0f32; 3];
+
+        for (bit_pos, llr) in llrs.iter_mut().enumerate() {
+            let mut min_dist_0 = f32::MAX;
+            let mut min_dist_1 = f32::MAX;
+
+            for i in 0..8 {
+                let gray = Self::index_to_gray(i);
+                let bit_val = (gray >> (2 - bit_pos)) & 1;
+                let point = Self::constellation_point(i);
+                let dist = (symbol - point).norm_sqr();
+
+                if bit_val == 0 {
+                    min_dist_0 = min_dist_0.min(dist);
+                } else {
+                    min_dist_1 = min_dist_1.min(dist);
+                }
+            }
+
+            *llr = (min_dist_1 - min_dist_0) / nv;
+        }
+
+        out.extend_from_slice(&llrs);
+    }
 }
 
 #[cfg(test)]

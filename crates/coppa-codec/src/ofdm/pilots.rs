@@ -124,6 +124,10 @@ pub struct CoppaPilotPattern {
     num_pilots: usize,
     even_indices: Vec<usize>,
     odd_indices: Vec<usize>,
+    /// Non-pilot carrier indices for even symbols, computed once in `new`.
+    even_data: Vec<usize>,
+    /// Non-pilot carrier indices for odd symbols, computed once in `new`.
+    odd_data: Vec<usize>,
 }
 
 impl CoppaPilotPattern {
@@ -149,12 +153,27 @@ impl CoppaPilotPattern {
             (even, odd)
         };
 
+        let data_for = |pilots: &[usize]| -> Vec<usize> {
+            (0..total_carriers)
+                .filter(|i| !pilots.contains(i))
+                .collect()
+        };
+        let even_data = data_for(&even_indices);
+        let odd_data = data_for(&odd_indices);
+
         Self {
             total_carriers,
             num_pilots,
             even_indices,
             odd_indices,
+            even_data,
+            odd_data,
         }
+    }
+
+    /// Number of carriers per symbol (pilots plus data).
+    pub(crate) fn total_carriers(&self) -> usize {
+        self.total_carriers
     }
 
     /// Return pilot indices for the given symbol number (even/odd alternation).
@@ -168,10 +187,16 @@ impl CoppaPilotPattern {
 
     /// Return all non-pilot carrier indices for the given symbol number.
     pub fn data_indices(&self, symbol_num: usize) -> Vec<usize> {
-        let pilots = self.pilot_indices(symbol_num);
-        (0..self.total_carriers)
-            .filter(|i| !pilots.contains(i))
-            .collect()
+        self.data_indices_slice(symbol_num).to_vec()
+    }
+
+    /// Non-pilot carrier indices for the given symbol number, without allocating.
+    pub(crate) fn data_indices_slice(&self, symbol_num: usize) -> &[usize] {
+        if symbol_num % 2 == 0 {
+            &self.even_data
+        } else {
+            &self.odd_data
+        }
     }
 
     /// Number of data carriers per symbol (total_carriers - num_pilots).
@@ -184,34 +209,68 @@ impl CoppaPilotPattern {
     ///
     /// Returns a vector of length `total_carriers`.
     pub fn insert_pilots(&self, data: &[Complex32], symbol_num: usize) -> Vec<Complex32> {
-        let pilots = self.pilot_indices(symbol_num);
-        let data_idx = self.data_indices(symbol_num);
+        let mut output = vec![Complex32::new(0.0, 0.0); self.total_carriers()];
+        self.insert_pilots_into(data, symbol_num, &mut output);
+        output
+    }
 
-        let mut output = vec![Complex32::new(0.0, 0.0); self.total_carriers];
+    /// [`Self::insert_pilots`] into a caller-owned buffer of length `total_carriers`.
+    ///
+    /// Zero-fills `out`, writes +1.0 at the pilot positions, then fills the data
+    /// positions from `data` in order. Does not allocate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() != total_carriers`.
+    pub(crate) fn insert_pilots_into(
+        &self,
+        data: &[Complex32],
+        symbol_num: usize,
+        out: &mut [Complex32],
+    ) {
+        assert_eq!(
+            out.len(),
+            self.total_carriers,
+            "insert_pilots_into: output length must equal total_carriers"
+        );
+        out.fill(Complex32::new(0.0, 0.0));
 
-        for &idx in pilots {
+        for &idx in self.pilot_indices(symbol_num) {
             if idx < self.total_carriers {
-                output[idx] = Complex32::new(1.0, 0.0);
+                out[idx] = Complex32::new(1.0, 0.0);
             }
         }
 
-        for (slot, &idx) in data_idx.iter().enumerate() {
+        for (slot, &idx) in self.data_indices_slice(symbol_num).iter().enumerate() {
             if idx < self.total_carriers {
                 if let Some(&val) = data.get(slot) {
-                    output[idx] = val;
+                    out[idx] = val;
                 }
             }
         }
-
-        output
     }
 
     /// Extract data carriers (non-pilot positions) from a full carrier vector.
     pub fn extract_data(&self, carriers: &[Complex32], symbol_num: usize) -> Vec<Complex32> {
-        self.data_indices(symbol_num)
-            .iter()
-            .filter_map(|&idx| carriers.get(idx).copied())
-            .collect()
+        let mut out = Vec::with_capacity(self.data_indices_slice(symbol_num).len());
+        self.extract_data_into(carriers, symbol_num, &mut out);
+        out
+    }
+
+    /// [`Self::extract_data`] into a caller-owned vector, which is cleared first.
+    /// Does not allocate once `out` has enough capacity.
+    pub(crate) fn extract_data_into(
+        &self,
+        carriers: &[Complex32],
+        symbol_num: usize,
+        out: &mut Vec<Complex32>,
+    ) {
+        out.clear();
+        out.extend(
+            self.data_indices_slice(symbol_num)
+                .iter()
+                .filter_map(|&idx| carriers.get(idx).copied()),
+        );
     }
 
     /// Extract pilot carrier values along with their indices.
@@ -220,10 +279,25 @@ impl CoppaPilotPattern {
         carriers: &[Complex32],
         symbol_num: usize,
     ) -> Vec<(usize, Complex32)> {
-        self.pilot_indices(symbol_num)
-            .iter()
-            .filter_map(|&idx| carriers.get(idx).map(|&v| (idx, v)))
-            .collect()
+        let mut out = Vec::with_capacity(self.pilot_indices(symbol_num).len());
+        self.extract_pilots_into(carriers, symbol_num, &mut out);
+        out
+    }
+
+    /// [`Self::extract_pilots`] into a caller-owned vector, which is cleared first.
+    /// Does not allocate once `out` has enough capacity.
+    pub(crate) fn extract_pilots_into(
+        &self,
+        carriers: &[Complex32],
+        symbol_num: usize,
+        out: &mut Vec<(usize, Complex32)>,
+    ) {
+        out.clear();
+        out.extend(
+            self.pilot_indices(symbol_num)
+                .iter()
+                .filter_map(|&idx| carriers.get(idx).map(|&v| (idx, v))),
+        );
     }
 }
 
@@ -326,6 +400,116 @@ mod tests {
                     (orig - got).norm() < 1e-6,
                     "Data mismatch at position {i} for symbol {sym}: orig={orig:?} got={got:?}"
                 );
+            }
+        }
+    }
+
+    /// Test-local copy of the pre-table `data_indices` expression.
+    fn reference_data_indices(pattern: &CoppaPilotPattern, symbol_num: usize) -> Vec<usize> {
+        (0..pattern.total_carriers)
+            .filter(|i| !pattern.pilot_indices(symbol_num).contains(i))
+            .collect::<Vec<_>>()
+    }
+
+    fn complex_bits(v: &[Complex32]) -> Vec<(u32, u32)> {
+        v.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect()
+    }
+
+    fn pilot_bits(v: &[(usize, Complex32)]) -> Vec<(usize, u32, u32)> {
+        v.iter()
+            .map(|&(k, c)| (k, c.re.to_bits(), c.im.to_bits()))
+            .collect()
+    }
+
+    #[test]
+    fn data_indices_match_reference_filter() {
+        for total in 0..=64usize {
+            for num_pilots in 0..=total {
+                let pattern = CoppaPilotPattern::new(total, num_pilots);
+                for sym in 0..4usize {
+                    let expected = reference_data_indices(&pattern, sym);
+                    assert_eq!(
+                        pattern.data_indices_slice(sym),
+                        expected.as_slice(),
+                        "data_indices_slice total={total} pilots={num_pilots} sym={sym}"
+                    );
+                    assert_eq!(
+                        pattern.data_indices(sym),
+                        expected,
+                        "data_indices total={total} pilots={num_pilots} sym={sym}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn into_variants_match_allocating_methods() {
+        let junk = Complex32::new(-7.25, f32::NAN);
+        for total in 0..=64usize {
+            for num_pilots in 0..=total {
+                let pattern = CoppaPilotPattern::new(total, num_pilots);
+                assert_eq!(pattern.total_carriers(), total);
+                let nd = pattern.num_data();
+                let lens = [nd.saturating_sub(3), nd, nd + 5];
+                for sym in 0..4usize {
+                    for &len in &lens {
+                        let data: Vec<Complex32> = (0..len)
+                            .map(|i| Complex32::new(i as f32 + 0.5, -(i as f32) * 0.25))
+                            .collect();
+
+                        let expected = pattern.insert_pilots(&data, sym);
+                        let mut out = vec![junk; total];
+                        pattern.insert_pilots_into(&data, sym, &mut out);
+                        assert_eq!(
+                            complex_bits(&out),
+                            complex_bits(&expected),
+                            "insert_pilots_into total={total} pilots={num_pilots} sym={sym} len={len}"
+                        );
+
+                        // Carriers shorter than, equal to and longer than total, so
+                        // the `get` bounds checks in extraction are exercised too.
+                        let carriers: Vec<Complex32> = (0..len)
+                            .map(|i| Complex32::new(-(i as f32), i as f32 * 2.0 + 1.0))
+                            .collect();
+
+                        let expected = pattern.extract_data(&carriers, sym);
+                        let mut out = vec![junk; len + 7];
+                        pattern.extract_data_into(&carriers, sym, &mut out);
+                        assert_eq!(
+                            complex_bits(&out),
+                            complex_bits(&expected),
+                            "extract_data_into total={total} pilots={num_pilots} sym={sym} len={len}"
+                        );
+
+                        let expected = pattern.extract_pilots(&carriers, sym);
+                        let mut out = vec![(usize::MAX, junk); len + 3];
+                        pattern.extract_pilots_into(&carriers, sym, &mut out);
+                        assert_eq!(
+                            pilot_bits(&out),
+                            pilot_bits(&expected),
+                            "extract_pilots_into total={total} pilots={num_pilots} sym={sym} len={len}"
+                        );
+                    }
+
+                    // Full-length carrier vectors as produced by insert_pilots.
+                    let data: Vec<Complex32> = (0..nd)
+                        .map(|i| Complex32::new(i as f32, 1.0 - i as f32))
+                        .collect();
+                    let carriers = pattern.insert_pilots(&data, sym);
+                    let mut out = vec![junk; 2];
+                    pattern.extract_data_into(&carriers, sym, &mut out);
+                    assert_eq!(
+                        complex_bits(&out),
+                        complex_bits(&pattern.extract_data(&carriers, sym))
+                    );
+                    let mut out = vec![(0, junk); 1];
+                    pattern.extract_pilots_into(&carriers, sym, &mut out);
+                    assert_eq!(
+                        pilot_bits(&out),
+                        pilot_bits(&pattern.extract_pilots(&carriers, sym))
+                    );
+                }
             }
         }
     }
