@@ -8,7 +8,9 @@
 //! `CoppaTransceiver`. See the [`crate::ofdm`] module docs for how it relates
 //! to the simpler generic OFDM stack. Synchronization (preamble detection +
 //! CFO removal) is provided by [`super::sync_detector::SyncDetector`].
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use num_complex::Complex32;
 
@@ -21,7 +23,7 @@ use super::header_fec;
 use super::kalman_tracker::{self, KalmanLagSmoother};
 use super::papr_clip;
 use super::pilots::CoppaPilotPattern;
-use super::sync::{coppa_pn_sequence, generate_coppa_preamble};
+use super::sync::{coppa_pn_sequence, shared_preamble};
 use super::sync_detector::SyncDetector;
 use super::CoppaProfile;
 
@@ -366,6 +368,97 @@ pub struct CoppaModem {
     /// every subsequent one; `reequalize_with_virtual_pilots` returns empty
     /// vectors if called with no frame demodulated yet.
     last_frame_workspace: RefCell<Option<LastFrameWorkspace>>,
+    /// COP-290: this profile's preamble, shared process-wide through
+    /// [`shared_preamble`] so a frame does not re-plan an FFT to rebuild it.
+    preamble: Arc<[f32]>,
+    /// COP-290: the probe OFDM symbol (version-keyed BPSK PN on every active
+    /// carrier), constant per modem, built once in [`Self::new`].
+    probe_symbol: Vec<f32>,
+    /// COP-290: transmit scratch reused by [`Self::modulate_mapped`]. Only
+    /// that method borrows it.
+    tx_scratch: RefCell<TxScratch>,
+    /// COP-290: receive scratch. [`Self::demodulate_frame_body`] and the
+    /// public [`Self::demodulate_header`] borrow it once and hand `&mut` to
+    /// their helpers; no helper borrows it itself, so no borrow nests.
+    rx_scratch: RefCell<RxScratch>,
+}
+
+/// COP-290: FFT buffers one OFDM symbol at a time reuses: the transform's
+/// input, its output and rustfft's in-place scratch.
+struct FftScratch {
+    input: Vec<Complex32>,
+    output: Vec<Complex32>,
+    work: Vec<Complex32>,
+}
+
+impl FftScratch {
+    fn new(fft: &FftProcessor) -> Self {
+        let zero = Complex32::new(0.0, 0.0);
+        Self {
+            input: vec![zero; fft.size()],
+            output: vec![zero; fft.size()],
+            work: vec![zero; fft.scratch_len()],
+        }
+    }
+}
+
+/// COP-290: per-frame transmit buffers held across [`CoppaModem::modulate_mapped`] calls.
+struct TxScratch {
+    fft: FftScratch,
+    data: Vec<Complex32>,
+    carriers: Vec<Complex32>,
+    header_bpsk: Vec<Complex32>,
+}
+
+/// COP-290: per-frame receive buffers held across decodes. The pools hold
+/// the per-symbol carrier and pilot vectors of the frame before last, moved
+/// back here when [`LastFrameWorkspace`] is replaced.
+struct RxScratch {
+    fft: FftScratch,
+    probe_carriers: Vec<Complex32>,
+    probe_h: Vec<Complex32>,
+    derotated: Vec<Complex32>,
+    obs: Vec<(usize, Complex32, f32)>,
+    carrier_pool: Vec<Vec<Complex32>>,
+    pilot_pool: Vec<Vec<(usize, Complex32)>>,
+    sym_carriers: Vec<(usize, Vec<Complex32>)>,
+    per_symbol_pilots: Vec<Vec<(usize, Complex32)>>,
+    data_carrier_map: Vec<(usize, usize)>,
+    derotated_pilots: Vec<(usize, Complex32)>,
+    obs_flat: Vec<(usize, Complex32, f32)>,
+    obs_ends: Vec<usize>,
+    rotated: Vec<Complex32>,
+    equalized: Vec<Complex32>,
+    noise_full: Vec<f32>,
+    data: Vec<Complex32>,
+    hdr_carriers: Vec<Vec<Complex32>>,
+    hdr_pilots: Vec<Vec<(usize, Complex32)>>,
+}
+
+impl RxScratch {
+    fn new(fft: &FftProcessor) -> Self {
+        Self {
+            fft: FftScratch::new(fft),
+            probe_carriers: Vec::new(),
+            probe_h: Vec::new(),
+            derotated: Vec::new(),
+            obs: Vec::new(),
+            carrier_pool: Vec::new(),
+            pilot_pool: Vec::new(),
+            sym_carriers: Vec::new(),
+            per_symbol_pilots: Vec::new(),
+            data_carrier_map: Vec::new(),
+            derotated_pilots: Vec::new(),
+            obs_flat: Vec::new(),
+            obs_ends: Vec::new(),
+            rotated: Vec::new(),
+            equalized: Vec::new(),
+            noise_full: Vec::new(),
+            data: Vec::new(),
+            hdr_carriers: Vec::new(),
+            hdr_pilots: Vec::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for CoppaModem {
@@ -494,6 +587,14 @@ impl CoppaModem {
                 2850.0,
             ))
         });
+        let preamble = shared_preamble(&profile, version);
+        let tx_scratch = RefCell::new(TxScratch {
+            fft: FftScratch::new(&fft),
+            data: Vec::new(),
+            carriers: Vec::new(),
+            header_bpsk: Vec::new(),
+        });
+        let rx_scratch = RefCell::new(RxScratch::new(&fft));
         let mut modem = Self {
             profile,
             fft,
@@ -502,7 +603,18 @@ impl CoppaModem {
             tx_bpf,
             calibrated_bias: 0.0,
             last_frame_workspace: RefCell::new(None),
+            preamble,
+            probe_symbol: Vec::new(),
+            tx_scratch,
+            rx_scratch,
         };
+        // The probe symbol needs the FFT plan, so it is built once the struct
+        // exists and before `measure_bulk_bias` modulates its calibration frame.
+        let pn = coppa_pn_sequence(modem.version);
+        let probe_carriers: Vec<Complex32> = (0..modem.profile.total_active_carriers())
+            .map(|i| Complex32::new(pn[i % pn.len()], 0.0))
+            .collect();
+        modem.probe_symbol = modem.build_ofdm_symbol(&probe_carriers);
         modem.calibrated_bias = modem.measure_bulk_bias();
         modem
     }
@@ -639,6 +751,20 @@ impl CoppaModem {
     /// accounts for `carrier_offset`, not always bin 1) with Hermitian
     /// symmetry, IFFTs, and prepends cyclic prefix.
     pub(crate) fn build_ofdm_symbol(&self, active_carriers: &[Complex32]) -> Vec<f32> {
+        let mut fft = FftScratch::new(&self.fft);
+        let mut output = Vec::with_capacity(self.profile.fft_size + self.profile.cp_samples);
+        self.build_ofdm_symbol_into(active_carriers, &mut fft, &mut output);
+        output
+    }
+
+    /// [`Self::build_ofdm_symbol`] without allocating (COP-290): transforms in
+    /// `fft` and appends the cyclic prefix and the symbol body to `out`.
+    fn build_ofdm_symbol_into(
+        &self,
+        active_carriers: &[Complex32],
+        fft: &mut FftScratch,
+        out: &mut Vec<f32>,
+    ) {
         let n = self.profile.fft_size;
         let cp = self.profile.cp_samples;
 
@@ -647,7 +773,8 @@ impl CoppaModem {
             "active band must stay well below Nyquist"
         );
 
-        let mut freq = vec![Complex32::new(0.0, 0.0); n];
+        let freq = &mut fft.input;
+        freq.fill(Complex32::new(0.0, 0.0));
         for (i, &val) in active_carriers.iter().enumerate() {
             let bin = self.profile.first_active_bin() + i;
             if bin < n / 2 {
@@ -658,35 +785,55 @@ impl CoppaModem {
             }
         }
 
-        let time = self.fft.inverse(&freq);
+        self.fft
+            .inverse_into(&fft.input, &mut fft.output, &mut fft.work);
+        let time = &fft.output;
 
         // Prepend cyclic prefix (last cp samples of the symbol)
         let cp_start = n - cp;
-        let mut output = Vec::with_capacity(n + cp);
-        output.extend(time[cp_start..].iter().map(|s| s.re));
-        output.extend(time.iter().map(|s| s.re));
-        output
+        out.extend(time[cp_start..].iter().map(|s| s.re));
+        out.extend(time.iter().map(|s| s.re));
     }
 
     /// Demodulate one OFDM symbol: strip CP, FFT, extract active carriers.
     fn demod_ofdm_symbol(&self, samples: &[f32]) -> Vec<Complex32> {
+        let mut fft = FftScratch::new(&self.fft);
+        let mut out = Vec::new();
+        self.demod_ofdm_symbol_into(samples, &mut fft, &mut out);
+        out
+    }
+
+    /// [`Self::demod_ofdm_symbol`] into `out` without allocating once `out`
+    /// has capacity (COP-290). `out` is cleared first and left empty when
+    /// `samples` is shorter than one symbol.
+    fn demod_ofdm_symbol_into(
+        &self,
+        samples: &[f32],
+        fft: &mut FftScratch,
+        out: &mut Vec<Complex32>,
+    ) {
         let n = self.profile.fft_size;
         let cp = self.profile.cp_samples;
 
+        out.clear();
         if samples.len() < n + cp {
-            return vec![];
+            return;
         }
 
         // Strip cyclic prefix
         let data = &samples[cp..cp + n];
-        let input: Vec<Complex32> = data.iter().map(|&s| Complex32::new(s, 0.0)).collect();
-        let freq = self.fft.forward(&input);
+        for (dst, &s) in fft.input.iter_mut().zip(data) {
+            *dst = Complex32::new(s, 0.0);
+        }
+        self.fft
+            .forward_into(&fft.input, &mut fft.output, &mut fft.work);
+        let freq = &fft.output;
 
         // Extract active carriers from the profile's active band, starting at
         // first_active_bin (carrier_offset + 1).
         let total_active = self.profile.total_active_carriers();
         let first = self.profile.first_active_bin();
-        (0..total_active).map(|i| freq[first + i]).collect()
+        out.extend((0..total_active).map(|i| freq[first + i]));
     }
 
     /// Modulate a frame with pre-mapped Complex32 payload symbols.
@@ -700,56 +847,68 @@ impl CoppaModem {
         payload_symbols: &[Complex32],
         papr_target_db: f32,
     ) -> Vec<f32> {
-        let total_active = self.profile.total_active_carriers();
         let data_per_sym = self.data_carriers_per_symbol();
+        let symbol_len = self.profile.fft_size + self.profile.cp_samples;
 
-        // 1. Preamble
-        let mut samples = generate_coppa_preamble(&self.profile, self.version);
+        // COP-290: one borrow of the held transmit scratch for the whole frame;
+        // destructured so the FFT buffers and the carrier vectors are separate
+        // borrows.
+        let mut tx_scratch = self.tx_scratch.borrow_mut();
+        let TxScratch {
+            fft,
+            data,
+            carriers,
+            header_bpsk,
+        } = &mut *tx_scratch;
+        carriers.resize(self.pilots.total_carriers(), Complex32::new(0.0, 0.0));
+
+        // 3. FEC-encoded header as BPSK (same as modulate())
+        let header_bits = header_fec::encode_header(header);
+        header_bpsk.clear();
+        header_bpsk.extend(header_bits.iter().map(|&b| {
+            if b == 0 {
+                Complex32::new(1.0, 0.0)
+            } else {
+                Complex32::new(-1.0, 0.0)
+            }
+        }));
+        let num_header_syms = header_bpsk.len().div_ceil(data_per_sym);
+        let num_payload_syms = payload_symbols.len().div_ceil(data_per_sym);
+
+        // 1. Preamble (constant per profile and version, shared process-wide)
+        let mut samples = Vec::with_capacity(
+            self.preamble.len() + (1 + num_header_syms + num_payload_syms) * symbol_len,
+        );
+        samples.extend_from_slice(&self.preamble);
 
         // 2. Probe symbol: version-keyed BPSK PN on ALL active carriers. Serves as a
         // full-comb channel probe (consumed by the Phase-2 estimator; skipped by RX
         // today) and replaces the unused all-ones symbol whose impulse-like PAPR
-        // (19.8 dB) was clipped into splatter.
-        let pn = coppa_pn_sequence(self.version);
-        let probe_carriers: Vec<Complex32> = (0..total_active)
-            .map(|i| Complex32::new(pn[i % pn.len()], 0.0))
-            .collect();
-        samples.extend(self.build_ofdm_symbol(&probe_carriers));
+        // (19.8 dB) was clipped into splatter. Built once in `new`.
+        samples.extend_from_slice(&self.probe_symbol);
 
-        // 3. FEC-encoded header as BPSK (same as modulate())
-        let header_bits = header_fec::encode_header(header);
-        let header_bpsk: Vec<Complex32> = header_bits
-            .iter()
-            .map(|&b| {
-                if b == 0 {
-                    Complex32::new(1.0, 0.0)
-                } else {
-                    Complex32::new(-1.0, 0.0)
-                }
-            })
-            .collect();
-
-        let num_header_syms = header_bpsk.len().div_ceil(data_per_sym);
         for sym_idx in 0..num_header_syms {
             let start = sym_idx * data_per_sym;
             let end = (start + data_per_sym).min(header_bpsk.len());
-            let mut data = header_bpsk[start..end].to_vec();
+            data.clear();
+            data.extend_from_slice(&header_bpsk[start..end]);
             data.resize(data_per_sym, Complex32::new(1.0, 0.0));
-            let carriers = self.pilots.insert_pilots(&data, sym_idx);
-            samples.extend(self.build_ofdm_symbol(&carriers));
+            self.pilots.insert_pilots_into(data, sym_idx, carriers);
+            self.build_ofdm_symbol_into(carriers, fft, &mut samples);
         }
 
         // 4. Payload: pack pre-mapped symbols into OFDM symbols
-        let num_payload_syms = payload_symbols.len().div_ceil(data_per_sym);
         for sym_idx in 0..num_payload_syms {
             let start = sym_idx * data_per_sym;
             let end = (start + data_per_sym).min(payload_symbols.len());
-            let mut data = payload_symbols[start..end].to_vec();
+            data.clear();
+            data.extend_from_slice(&payload_symbols[start..end]);
             data.resize(data_per_sym, Complex32::new(1.0, 0.0));
             let global_sym = num_header_syms + sym_idx;
-            let carriers = self.pilots.insert_pilots(&data, global_sym);
-            samples.extend(self.build_ofdm_symbol(&carriers));
+            self.pilots.insert_pilots_into(data, global_sym, carriers);
+            self.build_ofdm_symbol_into(carriers, fft, &mut samples);
         }
+        drop(tx_scratch);
 
         // ---- TX conditioning: level sections -> RC-window edges -> clip -> BPF -> peak ----
         //
@@ -966,10 +1125,15 @@ impl CoppaModem {
         // whole buffer here lets all downstream demod use the corrected signal. The 0.5 Hz
         // floor skips a whole-buffer FFT-based de-rotation pass when the estimate is
         // noise-level (matches the task brief's `|f_hat| > 0.5 Hz` gate).
-        let corrected: Vec<f32> = if cfo_estimate.abs() > 0.5 {
-            crate::ofdm::sync::remove_cfo(samples, cfo_estimate, self.profile.sample_rate as f32)
+        // COP-290: borrow without copying when there is no CFO to remove.
+        let corrected: Cow<'_, [f32]> = if cfo_estimate.abs() > 0.5 {
+            Cow::Owned(crate::ofdm::sync::remove_cfo(
+                samples,
+                cfo_estimate,
+                self.profile.sample_rate as f32,
+            ))
         } else {
-            samples.to_vec()
+            Cow::Borrowed(samples)
         };
         let samples: &[f32] = &corrected;
 
@@ -978,6 +1142,11 @@ impl CoppaModem {
             return None;
         }
 
+        // COP-290: the one borrow of the receive scratch for this frame; every
+        // helper below takes `&mut RxScratch` instead of borrowing it again.
+        let mut rx_scratch = self.rx_scratch.borrow_mut();
+        let scratch = &mut *rx_scratch;
+
         // 1c. Delay-domain model calibration: one LS fit against the full-comb PROBE
         // symbol (index 2, i.e. the OFDM symbol immediately before `data_start` — see
         // `modulate_mapped` step 2 and `probe_calibration`'s doc), computed once per
@@ -985,13 +1154,17 @@ impl CoppaModem {
         // (the header pass, in `demodulate_header_llrs`, re-derives the same value
         // itself since `demodulate_header` is also a standalone public entry point
         // used by `StreamingReceiver` without this frame-level context).
-        let calib = self.probe_calibration(samples, data_start);
+        let calib = self.probe_calibration(samples, data_start, scratch);
         let coarse_delay = calib.coarse_delay;
         let delay_spread_ms = calib.delay_spread_ms;
 
         // 2. Protected header (2D-pooled estimation, hard-decision BPSK) -> FEC decode.
         let num_header_syms = header_fec::PROTECTED_HEADER_CODED_BITS.div_ceil(data_per_sym);
-        let header = self.demodulate_header(samples, data_start)?;
+        // COP-290: the header pass reuses `calib`; it re-derived the same value
+        // from the same `samples` and `data_start` before.
+        let header_llrs =
+            self.header_llrs_with(samples, data_start, num_header_syms, &calib, scratch)?;
+        let header = header_fec::decode_header_soft(&header_llrs)?;
 
         // Compute coded payload symbols from header's speed level.
         // 1944 = LDPC coded block length (Z=81, 24 base columns).
@@ -1024,9 +1197,14 @@ impl CoppaModem {
         let derot = coarse_delay_rotation(nc, coarse_delay);
 
         // Pass 1: demodulate every payload symbol and collect its carriers + pilots.
-        let mut sym_carriers: Vec<(usize, Vec<Complex32>)> = Vec::with_capacity(num_payload_syms);
-        let mut per_symbol_pilots: Vec<Vec<(usize, Complex32)>> =
-            Vec::with_capacity(num_payload_syms);
+        // COP-290: the outer vectors and each symbol's carrier and pilot
+        // vectors come from the receive scratch's pools.
+        let mut sym_carriers = std::mem::take(&mut scratch.sym_carriers);
+        sym_carriers.clear();
+        sym_carriers.reserve(num_payload_syms);
+        let mut per_symbol_pilots = std::mem::take(&mut scratch.per_symbol_pilots);
+        per_symbol_pilots.clear();
+        per_symbol_pilots.reserve(num_payload_syms);
 
         // Sampling-clock-offset (SCO) tracking (Phase 3 Task 6, decision 7): a
         // slow, LINEAR drift in apparent symbol timing across a long (possibly
@@ -1098,17 +1276,19 @@ impl CoppaModem {
                 break;
             }
             let sym_samples = &samples[sym_start..sym_start + symbol_len];
-            let carriers = self.demod_ofdm_symbol(sym_samples);
-            let pilot_info = self.extract_pilot_info(&carriers, global_sym);
+            let mut carriers = scratch.carrier_pool.pop().unwrap_or_default();
+            self.demod_ofdm_symbol_into(sym_samples, &mut scratch.fft, &mut carriers);
+            let mut pilot_info = scratch.pilot_pool.pop().unwrap_or_default();
+            self.pilots
+                .extract_pilots_into(&carriers, global_sym, &mut pilot_info);
 
             if sco_enabled {
-                let derotated_pilots: Vec<(usize, Complex32)> = pilot_info
-                    .iter()
-                    .map(|&(idx, h)| (idx, h * derot(idx)))
-                    .collect();
+                let derotated_pilots = &mut scratch.derotated_pilots;
+                derotated_pilots.clear();
+                derotated_pilots.extend(pilot_info.iter().map(|&(idx, h)| (idx, h * derot(idx))));
                 if let Some(tau) = super::delay_domain::timing_offset_samples(
                     self.profile.fft_size,
-                    &derotated_pilots,
+                    derotated_pilots,
                 ) {
                     // Clamp before folding into the EWMA -- see `SCO_PER_SYMBOL_CLAMP`'s
                     // doc for why an unclamped raw per-symbol estimate is unsafe.
@@ -1147,16 +1327,39 @@ impl CoppaModem {
                 &per_symbol_pilots,
                 nc,
                 coarse_delay,
+                scratch,
             )
         };
 
-        *self.last_frame_workspace.borrow_mut() = Some(LastFrameWorkspace {
+        let previous = self.last_frame_workspace.replace(Some(LastFrameWorkspace {
             order: calib.order,
             coarse_delay,
             sym_carriers,
             per_symbol_pilots,
             data_carrier_map,
-        });
+        }));
+        // COP-290: the replaced frame's vectors go back to the pools for the
+        // next decode, all cleared.
+        if let Some(previous) = previous {
+            let LastFrameWorkspace {
+                mut sym_carriers,
+                mut per_symbol_pilots,
+                mut data_carrier_map,
+                ..
+            } = previous;
+            for (_, mut carriers) in sym_carriers.drain(..) {
+                carriers.clear();
+                scratch.carrier_pool.push(carriers);
+            }
+            for mut pilots in per_symbol_pilots.drain(..) {
+                pilots.clear();
+                scratch.pilot_pool.push(pilots);
+            }
+            data_carrier_map.clear();
+            scratch.sym_carriers = sym_carriers;
+            scratch.per_symbol_pilots = per_symbol_pilots;
+            scratch.data_carrier_map = data_carrier_map;
+        }
 
         Some((header, payload_symbols, noise_variances, delay_spread_ms))
     }
@@ -1238,7 +1441,7 @@ impl CoppaModem {
                 self.estimate_and_equalize(carriers, &pooled, ws.order, ws.coarse_delay);
             let global_sym = ws.sym_carriers[i].0;
             let data = self.pilots.extract_data(&equalized, global_sym);
-            let data_indices = self.pilots.data_indices(global_sym);
+            let data_indices = self.pilots.data_indices_slice(global_sym);
             let carrier_noise: Vec<f32> = data_indices
                 .iter()
                 .map(|&idx| noise_full.get(idx).copied().unwrap_or(1e6))
@@ -1288,7 +1491,12 @@ impl CoppaModem {
     /// isn't fully within `samples` (e.g. a truncated capture) rather than failing
     /// outright — the payload/header passes still run, just with a
     /// possibly-suboptimal (not incorrect) model.
-    fn probe_calibration(&self, samples: &[f32], data_start: usize) -> ProbeCalibration {
+    fn probe_calibration(
+        &self,
+        samples: &[f32],
+        data_start: usize,
+        scratch: &mut RxScratch,
+    ) -> ProbeCalibration {
         let symbol_len = self.profile.fft_size + self.profile.cp_samples;
         let nc = self.profile.total_active_carriers();
         let probe_start = data_start.saturating_sub(symbol_len);
@@ -1301,29 +1509,37 @@ impl CoppaModem {
                 delay_spread_ms: 0.0,
             };
         }
-        let carriers = self.demod_ofdm_symbol(&samples[probe_start..probe_start + symbol_len]);
+        let RxScratch {
+            fft,
+            probe_carriers: carriers,
+            probe_h,
+            derotated,
+            obs,
+            ..
+        } = scratch;
+        self.demod_ofdm_symbol_into(
+            &samples[probe_start..probe_start + symbol_len],
+            fft,
+            carriers,
+        );
         let pn = coppa_pn_sequence(self.version);
         // Ĥ_probe(k) = Y_k / pn_k; pn_k ∈ {+1,-1}, so dividing is the same as
         // multiplying (and avoids a division).
-        let probe_h: Vec<Complex32> = carriers
-            .iter()
-            .enumerate()
-            .map(|(i, &y)| y * pn[i % pn.len()])
-            .collect();
-        let coarse_delay = self.bounded_coarse_delay(nc, &probe_h);
+        probe_h.clear();
+        probe_h.extend(
+            carriers
+                .iter()
+                .enumerate()
+                .map(|(i, &y)| y * pn[i % pn.len()]),
+        );
+        let coarse_delay = self.bounded_coarse_delay(nc, probe_h);
         let derot = coarse_delay_rotation(nc, coarse_delay);
-        let derotated: Vec<Complex32> = probe_h
-            .iter()
-            .enumerate()
-            .map(|(k, &h)| h * derot(k))
-            .collect();
-        let order = DelayDomainEstimator::select_order(nc, &derotated);
-        let obs: Vec<(usize, Complex32, f32)> = derotated
-            .iter()
-            .enumerate()
-            .map(|(k, &h)| (k, h, 1.0))
-            .collect();
-        let est = DelayDomainEstimator::fit(nc, order, &obs);
+        derotated.clear();
+        derotated.extend(probe_h.iter().enumerate().map(|(k, &h)| h * derot(k)));
+        let order = DelayDomainEstimator::select_order(nc, derotated);
+        obs.clear();
+        obs.extend(derotated.iter().enumerate().map(|(k, &h)| (k, h, 1.0)));
+        let est = DelayDomainEstimator::fit(nc, order, obs);
         let delay_spread_ms = est.delay_spread_ms(self.profile.fft_size, self.profile.sample_rate);
         ProbeCalibration {
             coarse_delay,
@@ -1429,41 +1645,57 @@ impl CoppaModem {
         per_symbol_pilots: &[Vec<(usize, Complex32)>],
         nc: usize,
         coarse_delay: f32,
+        scratch: &mut RxScratch,
     ) -> (Vec<Complex32>, Vec<f32>, Vec<(usize, usize)>) {
         let derot = coarse_delay_rotation(nc, coarse_delay);
-        let windows: Vec<Vec<(usize, Complex32, f32)>> = per_symbol_pilots
-            .iter()
-            .map(|sym_pilots| {
+        let RxScratch {
+            obs_flat,
+            obs_ends,
+            rotated,
+            equalized,
+            noise_full,
+            data,
+            data_carrier_map: held_map,
+            ..
+        } = scratch;
+        // COP-290: one flat observation buffer with per-window end offsets
+        // instead of a `Vec` per window.
+        obs_flat.clear();
+        obs_ends.clear();
+        for sym_pilots in per_symbol_pilots {
+            obs_flat.extend(
                 sym_pilots
                     .iter()
-                    .map(|&(idx, h)| (idx, h * derot(idx), 1.0))
-                    .collect()
-            })
-            .collect();
-        let mut tracker = self.build_tracker(calib);
-        for w in &windows {
-            tracker.advance(w);
+                    .map(|&(idx, h)| (idx, h * derot(idx), 1.0)),
+            );
+            obs_ends.push(obs_flat.len());
         }
-        let mut payload_symbols = Vec::new();
-        let mut noise_variances = Vec::new();
-        let mut data_carrier_map: Vec<(usize, usize)> = Vec::new();
+        let mut tracker = self.build_tracker(calib, obs_ends.len());
+        let mut start = 0;
+        for &end in obs_ends.iter() {
+            tracker.advance(&obs_flat[start..end]);
+            start = end;
+        }
+        // Returned to the caller, so sized exactly rather than held.
+        let capacity = sym_carriers.len() * self.data_carriers_per_symbol();
+        let mut payload_symbols = Vec::with_capacity(capacity);
+        let mut noise_variances = Vec::with_capacity(capacity);
+        let mut data_carrier_map = std::mem::take(held_map);
+        data_carrier_map.clear();
         for (i, (global_sym, carriers)) in sym_carriers.iter().enumerate() {
             let tt = tracker.smoothed(i);
-            let rotated_carriers: Vec<Complex32> = carriers
-                .iter()
-                .enumerate()
-                .map(|(k, &y)| y * derot(k))
-                .collect();
-            let (equalized, noise_full) = tt.equalize(&rotated_carriers);
-            let data = self.pilots.extract_data(&equalized, *global_sym);
-            let data_indices = self.pilots.data_indices(*global_sym);
+            rotated.clear();
+            rotated.extend(carriers.iter().enumerate().map(|(k, &y)| y * derot(k)));
+            tt.equalize_into(rotated, equalized, noise_full);
+            self.pilots.extract_data_into(equalized, *global_sym, data);
+            let data_indices = self.pilots.data_indices_slice(*global_sym);
             data_carrier_map.extend(data_indices.iter().map(|&idx| (i, idx)));
-            let carrier_noise: Vec<f32> = data_indices
-                .iter()
-                .map(|&idx| noise_full.get(idx).copied().unwrap_or(1e6))
-                .collect();
-            payload_symbols.extend_from_slice(&data);
-            noise_variances.extend_from_slice(&carrier_noise);
+            noise_variances.extend(
+                data_indices
+                    .iter()
+                    .map(|&idx| noise_full.get(idx).copied().unwrap_or(1e6)),
+            );
+            payload_symbols.extend_from_slice(data);
         }
         (payload_symbols, noise_variances, data_carrier_map)
     }
@@ -1511,7 +1743,7 @@ impl CoppaModem {
             let (equalized, noise_full) =
                 self.estimate_and_equalize(carriers, &pooled, calib.order, tau_by_window[i]);
             let data = self.pilots.extract_data(&equalized, *global_sym);
-            let data_indices = self.pilots.data_indices(*global_sym);
+            let data_indices = self.pilots.data_indices_slice(*global_sym);
             data_carrier_map.extend(data_indices.iter().map(|&idx| (i, idx)));
             let carrier_noise: Vec<f32> = data_indices
                 .iter()
@@ -1572,7 +1804,7 @@ impl CoppaModem {
                     .collect()
             })
             .collect();
-        let mut tracker = self.build_tracker(calib);
+        let mut tracker = self.build_tracker(calib, per_symbol_pilots.len());
         for w in &windows {
             tracker.advance(w);
         }
@@ -1590,7 +1822,7 @@ impl CoppaModem {
                 .collect();
             let (equalized, noise_full) = tt.equalize(&rotated_carriers);
             let data = self.pilots.extract_data(&equalized, *global_sym);
-            let data_indices = self.pilots.data_indices(*global_sym);
+            let data_indices = self.pilots.data_indices_slice(*global_sym);
             data_carrier_map.extend(data_indices.iter().map(|&idx| (i, idx)));
             let carrier_noise: Vec<f32> = data_indices
                 .iter()
@@ -1643,7 +1875,7 @@ impl CoppaModem {
         if data_start >= samples.len() {
             return None;
         }
-        let calib = self.probe_calibration(samples, data_start);
+        let calib = self.probe_calibration(samples, data_start, &mut RxScratch::new(&self.fft));
 
         let num_header_syms = header_fec::PROTECTED_HEADER_CODED_BITS.div_ceil(data_per_sym);
         let header = self.demodulate_header(samples, data_start)?;
@@ -1715,14 +1947,15 @@ impl CoppaModem {
     /// starting its own tracker from the same probe (see their call sites' docs for
     /// why these are two independent trackers rather than one shared across both
     /// passes).
-    fn build_tracker(&self, calib: &ProbeCalibration) -> KalmanLagSmoother {
+    fn build_tracker(&self, calib: &ProbeCalibration, steps: usize) -> KalmanLagSmoother {
         let nc = self.profile.total_active_carriers();
-        KalmanLagSmoother::new(
+        KalmanLagSmoother::with_capacity(
             nc,
             calib.order,
             self.kalman_ar1(),
             calib.noise_var,
             &calib.taps,
+            steps,
         )
     }
 
@@ -1894,23 +2127,59 @@ impl CoppaModem {
         data_start: usize,
         num_header_syms: usize,
     ) -> Option<Vec<f32>> {
+        let mut rx_scratch = self.rx_scratch.borrow_mut();
+        let scratch = &mut *rx_scratch;
+        let calib = self.probe_calibration(samples, data_start, scratch);
+        self.header_llrs_with(samples, data_start, num_header_syms, &calib, scratch)
+    }
+
+    /// [`Self::demodulate_header_llrs`] on a probe calibration the caller has
+    /// already computed for the same `samples` and `data_start`, using the
+    /// caller's receive scratch (COP-290). The header's per-symbol vectors are
+    /// reused by index, so the payload pools are untouched.
+    fn header_llrs_with(
+        &self,
+        samples: &[f32],
+        data_start: usize,
+        num_header_syms: usize,
+        calib: &ProbeCalibration,
+        scratch: &mut RxScratch,
+    ) -> Option<Vec<f32>> {
         let symbol_len = self.profile.fft_size + self.profile.cp_samples;
-        let calib = self.probe_calibration(samples, data_start);
         let coarse_delay = calib.coarse_delay;
         let l = calib.order;
+        let RxScratch {
+            fft,
+            hdr_carriers,
+            hdr_pilots,
+            obs_flat,
+            obs_ends,
+            rotated,
+            equalized,
+            noise_full,
+            data,
+            ..
+        } = scratch;
 
         // Pass 1: collect each header symbol's carriers + pilot observations.
-        let mut sym_carriers = Vec::with_capacity(num_header_syms);
-        let mut per_symbol_pilots = Vec::with_capacity(num_header_syms);
+        if hdr_carriers.len() < num_header_syms {
+            hdr_carriers.resize_with(num_header_syms, Vec::new);
+        }
+        if hdr_pilots.len() < num_header_syms {
+            hdr_pilots.resize_with(num_header_syms, Vec::new);
+        }
         for sym_idx in 0..num_header_syms {
             let sym_start = data_start + sym_idx * symbol_len;
             if sym_start + symbol_len > samples.len() {
                 return None;
             }
-            let carriers = self.demod_ofdm_symbol(&samples[sym_start..sym_start + symbol_len]);
-            per_symbol_pilots.push(self.extract_pilot_info(&carriers, sym_idx));
-            sym_carriers.push(carriers);
+            let carriers = &mut hdr_carriers[sym_idx];
+            self.demod_ofdm_symbol_into(&samples[sym_start..sym_start + symbol_len], fft, carriers);
+            self.pilots
+                .extract_pilots_into(carriers, sym_idx, &mut hdr_pilots[sym_idx]);
         }
+        let sym_carriers = &hdr_carriers[..num_header_syms];
+        let per_symbol_pilots = &hdr_pilots[..num_header_syms];
 
         // Pass 2: pool pilots over a +/-EST_WINDOW symbol window (denser comb + noise
         // averaging), then either Kalman-track (Task 7) or independently re-fit
@@ -1927,30 +2196,30 @@ impl CoppaModem {
             // pass's doc comment above for why: feeding the Kalman tracker
             // overlapping pooled windows double-counts evidence and causes runaway
             // overconfidence (measured directly during Task 7's investigation).
-            let windows: Vec<Vec<(usize, Complex32, f32)>> = per_symbol_pilots
-                .iter()
-                .map(|sym_pilots| {
+            obs_flat.clear();
+            obs_ends.clear();
+            for sym_pilots in per_symbol_pilots {
+                obs_flat.extend(
                     sym_pilots
                         .iter()
-                        .map(|&(idx, h)| (idx, h * derot(idx), 1.0))
-                        .collect()
-                })
-                .collect();
-            let mut tracker = self.build_tracker(&calib);
-            for w in &windows {
-                tracker.advance(w);
+                        .map(|&(idx, h)| (idx, h * derot(idx), 1.0)),
+                );
+                obs_ends.push(obs_flat.len());
+            }
+            let mut tracker = self.build_tracker(calib, obs_ends.len());
+            let mut start = 0;
+            for &end in obs_ends.iter() {
+                tracker.advance(&obs_flat[start..end]);
+                start = end;
             }
             for (i, carriers) in sym_carriers.iter().enumerate() {
                 let tt = tracker.smoothed(i);
-                let rotated: Vec<Complex32> = carriers
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &y)| y * derot(k))
-                    .collect();
-                let (equalized, noise_full) = tt.equalize(&rotated);
-                let data = self.pilots.extract_data(&equalized, i);
-                let data_indices = self.pilots.data_indices(i);
-                push_header_llrs(&data, &data_indices, &noise_full, &mut llrs);
+                rotated.clear();
+                rotated.extend(carriers.iter().enumerate().map(|(k, &y)| y * derot(k)));
+                tt.equalize_into(rotated, equalized, noise_full);
+                self.pilots.extract_data_into(equalized, i, data);
+                let data_indices = self.pilots.data_indices_slice(i);
+                push_header_llrs(data, data_indices, noise_full, &mut llrs);
             }
         } else {
             for (i, carriers) in sym_carriers.iter().enumerate() {
@@ -1960,8 +2229,8 @@ impl CoppaModem {
                 let (equalized, noise_full) =
                     self.estimate_and_equalize(carriers, &combined, l, coarse_delay);
                 let data = self.pilots.extract_data(&equalized, i);
-                let data_indices = self.pilots.data_indices(i);
-                push_header_llrs(&data, &data_indices, &noise_full, &mut llrs);
+                let data_indices = self.pilots.data_indices_slice(i);
+                push_header_llrs(&data, data_indices, &noise_full, &mut llrs);
             }
         }
         Some(llrs)

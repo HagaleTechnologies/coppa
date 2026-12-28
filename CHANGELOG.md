@@ -16,6 +16,16 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.21.0
 
+- COP-290: a warm level 4 frame makes 25 allocation events to encode and
+  253 to decode, down from 361 and 3,204, and the 44.1 kHz resamplers make
+  none in steady state. New public methods, all additive:
+  `coppa_dsp::fft::FftProcessor::forward_into`, `inverse_into` and
+  `scratch_len` transform into a caller's buffer with a caller's scratch, and
+  `coppa_codec::traits::ConstellationMapper::demap_soft_into` (a provided
+  method, so other implementors compile unchanged) appends LLRs to a caller's
+  vector. All are bit-identical to the allocating methods. A `coppa-bench`
+  test fails when either level 4 count reaches its budget (40 and 300). The
+  wire format and the C ABI are unchanged.
 - COP-171: each release also carries coppa's C library for phone apps, built
   in CI from the tag. `coppa-ffi-<version>-ios.xcframework.zip` holds
   `CoppaFFI.xcframework` (static libraries for arm64 iOS devices and the arm64

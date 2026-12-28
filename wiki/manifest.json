@@ -384,7 +384,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:1ab14372ca0b59b52e248b258b38f718cb649a73e6ed29871a763c99ed16da2e",
+      "hash": "sha256:607a3ff975db02897e0ecdb18202dc3fb382802c5de0844b91d5a6412c2f9ac6",
       "id": "coppa-dsp",
       "kind": "subsystem",
       "links": [
@@ -399,8 +399,8 @@
       ],
       "status": "current",
       "title": "How does coppa-dsp work and what does it expose?",
-      "verified_commit": "ed44fd6",
-      "verified_date": "2026-12-23",
+      "verified_commit": "122ee29",
+      "verified_date": "2026-12-28",
       "visibility": "public"
     },
     {
@@ -791,7 +791,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa \u2014 what is this and where do things live?",
+      "title": "Coppa — what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"

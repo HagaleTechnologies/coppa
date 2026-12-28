@@ -7,8 +7,8 @@ maintainer: agent
 sources:
   - crates/coppa-dsp/**
 verified:
-  commit: ed44fd6
-  date: 2026-12-23
+  commit: 122ee29
+  date: 2026-12-28
 links:
   - overview
   - coppa-dsp-skimmer-interface
@@ -46,6 +46,16 @@ same exact tiling and stay bit-identical, which the sync detector and the
 locked COP-191 floor sweeps (through `VirtualCable`) rely on. The accuracy
 contract is in the `filter_block` doc comment; the measurements are in
 `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
+
+`FftProcessor::forward` and `inverse` allocate their output, and rustfft
+allocates its scratch on every call. `forward_into` and `inverse_into`
+(COP-290) write into a caller's output slice and use a caller's scratch of at
+least `scratch_len()` elements, so a per-symbol loop allocates nothing. They
+are bit-identical to `forward` and `inverse`. `scratch_len()` depends on the
+CPU's FFT kernels and can be 0, so size scratch from it. `FftProcessor` holds
+no scratch itself and stays `Send + Sync`. `coppa-codec`'s `CoppaModem` keeps
+these buffers per modem; the counts are in
+`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`.
 
 All operations are on `f32` or `Complex<f32>`. There is no internal state shared
 across threads; callers own and pass their own state structs.

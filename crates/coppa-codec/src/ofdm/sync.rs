@@ -9,6 +9,8 @@
 //! transmit and as `SyncDetector`'s cached confirmation reference) and CFO
 //! estimation/removal (still applied post-sync in `coppa_modem.rs`; two-stage
 //! CFO estimation folding into `SyncDetector` itself is Task 6).
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
 use coppa_dsp::fft::FftProcessor;
 use num_complex::Complex32;
 
@@ -114,6 +116,47 @@ pub fn generate_coppa_preamble(profile: &CoppaProfile, version: u8) -> Vec<f32> 
     out.extend_from_slice(&symbol);
     out.extend_from_slice(&symbol);
     out
+}
+
+/// Every profile input [`generate_coppa_preamble`] reads, plus the version:
+/// `(fft_size, cp_samples, carrier_offset, total_active_carriers(), version)`.
+/// The comb bins ([`preamble_comb_bins`]) depend only on `carrier_offset` and
+/// `total_active_carriers()`; nothing else in the profile reaches the preamble.
+type PreambleKey = (usize, usize, usize, usize, u8);
+
+/// How many distinct preambles [`shared_preamble`] keeps. A process uses one
+/// or two profiles at a time, so this is ample; past it the oldest is dropped.
+const PREAMBLE_CACHE_CAP: usize = 8;
+
+/// [`shared_preamble`]'s entries, oldest first.
+type PreambleCache = Vec<(PreambleKey, Arc<[f32]>)>;
+
+/// The preamble [`generate_coppa_preamble`] returns for `profile` and
+/// `version`, built on first use and shared afterwards, so detectors and
+/// modems for the same profile hold one copy instead of regenerating it.
+/// An entry is immutable once built, so a poisoned lock (a panic in another
+/// thread while it held the list) leaves nothing half-written and is
+/// recovered.
+pub(crate) fn shared_preamble(profile: &CoppaProfile, version: u8) -> Arc<[f32]> {
+    static PREAMBLES: OnceLock<Mutex<PreambleCache>> = OnceLock::new();
+    let key: PreambleKey = (
+        profile.fft_size,
+        profile.cp_samples,
+        profile.carrier_offset,
+        profile.total_active_carriers(),
+        version,
+    );
+    let cache = PREAMBLES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, preamble)) = cache.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(preamble);
+    }
+    let preamble: Arc<[f32]> = generate_coppa_preamble(profile, version).into();
+    if cache.len() >= PREAMBLE_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push((key, Arc::clone(&preamble)));
+    preamble
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +486,36 @@ mod tests {
         let sym = n + cp;
         for i in 0..sym {
             assert!((pre[i] - pre[i + sym]).abs() < 1e-6);
+        }
+    }
+
+    /// AC11: the cached preamble is the generated one, bit for bit, for every
+    /// public `CoppaProfile` constructor and versions 0 to 15, and a repeat
+    /// call with the same arguments hands back the same allocation.
+    #[test]
+    fn shared_preamble_matches_generate_and_is_shared() {
+        let profiles = [
+            CoppaProfile::hf_standard(),
+            CoppaProfile::hf_robust(),
+            CoppaProfile::hf_narrow(),
+            CoppaProfile::hf_wide(),
+            CoppaProfile::hf_standard_short_cp(),
+            CoppaProfile::vhf_narrow(),
+            CoppaProfile::vhf_wide(),
+        ];
+        for p in &profiles {
+            for v in 0..=15u8 {
+                let first = shared_preamble(p, v);
+                let second = shared_preamble(p, v);
+                assert!(
+                    Arc::ptr_eq(&first, &second),
+                    "{p:?} v{v}: two calls must share one allocation"
+                );
+                let generated = generate_coppa_preamble(p, v);
+                let cached: Vec<u32> = first.iter().map(|x| x.to_bits()).collect();
+                let fresh: Vec<u32> = generated.iter().map(|x| x.to_bits()).collect();
+                assert_eq!(cached, fresh, "{p:?} v{v}: cached preamble differs");
+            }
         }
     }
 
