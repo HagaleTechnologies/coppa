@@ -677,6 +677,7 @@ version = "0.21.0"
 dependencies = [
  "cbindgen",
  "coppa-engine",
+ "coppa-ml",
 ]
 
 [[package]]
