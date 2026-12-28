@@ -65,7 +65,8 @@ means the waterfall moved and the anchors need re-measuring.
   [Log](docs/benchmarks/2026-10-23-cop-24-hf-ceiling-ssb.md).
 - **LDPC decode CPU (COP-6, 2026-08-03):** the NR BG2 decoder meets the ≤3x
   CPU budget against the old codec at five of nine levels; four levels sit
-  at 3.3-4.3x (old level numbers).
+  at 3.3-4.3x (old level numbers). These ratios were measured before COP-291
+  restructured the decoder and are not re-measured.
   [Log](docs/benchmarks/2026-08-03-cop-6-ldpc-decode-cpu.md).
 - **Connected-session throughput (COP-38, 2026-10-27):** stop-and-wait ARQ
   runs at 0.57-0.67x of the old fire-and-forget clean-link rate, simulated.
@@ -87,6 +88,7 @@ means the waterfall moved and the anchors need re-measuring.
 - **COP-274, 2026-12-24:** With compression on, a payload the envelope would not shrink now goes out raw. 16,384 random bytes take 170.6 s of data-frame airtime at level 2 instead of 302.1 s, 56.8 s at level 4 instead of 99.7 s, and 45.4 s at level 6 instead of 80.4 s, at coppad's default of up to 8 codewords per frame. ACK frames and turnaround are not counted. [Log](docs/benchmarks/2026-12-24-cop-274-raw-fallback-airtime.md).
 - **COP-290, 2026-12-28:** A warm level 4 frame now makes 25 allocation events to encode (361 before) and 253 to decode (3,204 before) in the `cargo test` profile, and both resamplers make none in steady state (1,327 and 428 per 10 s before). `alloc_per_frame.rs` fails if a count reaches its budget. Decoded and transmitted output is bit-identical and every `waterfall_bracket` cell is unchanged. Counted on x86-64 only. [Log](docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md).
 - **COP-283, 2026-12-28:** `cargo run --release -p coppa-bench -- efficiency` prints CPU per second of audio, allocations and bytes per frame and peak transient heap for 38 in-process workloads, with the clock and load at both ends of each window. A clean level 4 decode costs 0.31% of one x86-64 core in real time and at most 197 allocation events in release. The idle floor receiver and busy detector allocate nothing. `efficiency_allocations_within_ceilings` fails at twice a recorded count and names the workload; `efficiency_cpu_within_ceilings` holds release CPU ratios on Linux x86-64. On Linux, `efficiency process` measures idle HF, a 3,000-byte HF transfer, and idle TNC over the ALSA cable. Pi figures at this tree are unmeasured. [Log](docs/benchmarks/2026-12-28-cop-283-efficiency.md).
+- **COP-291, 2026-12-28:** A level 4 frame that fails LDPC decoding after all 30 iterations now decodes about 3.9x faster on x86-64 (1,058-1,128 µs against 4,105-4,218 µs for the pre-COP-291 decoder, timed interleaved in one process), with every posterior bit, iteration count and convergence flag unchanged. The level 6 Watterson decode row `hf-decode-l6-watterson` falls from a CPU ratio of 5.9955 to 3.4082 and its ceiling is re-recorded. Every `waterfall_bracket` cell is unchanged. No Raspberry Pi was measured. [Log](docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md).
 
 ## Unmet bars
 

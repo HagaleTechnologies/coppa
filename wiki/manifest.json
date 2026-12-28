@@ -629,6 +629,27 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:8eb28f173075c596d49e01b991e092066927ccbbc759deea52ae7b88c7051833",
+      "id": "ldpc-decoder-vectorization",
+      "kind": "gotcha",
+      "links": [
+        "adr-005-nr-bg2-ldpc",
+        "coppa-protocol"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/ldpc-decoder-vectorization.md",
+      "sources": [
+        "crates/coppa-protocol/src/fec/ldpc/decoder.rs",
+        "docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md"
+      ],
+      "status": "current",
+      "title": "What will bite you changing the LDPC decoder's inner loops?",
+      "verified_commit": "2a24419",
+      "verified_date": "2026-12-28",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:7163a3fc6b088923b3e2d9392c8d2f4215b3f120c2b85a81327a1019f8afa56f",
       "id": "ldpc-non-convergence",
       "kind": "gotcha",
