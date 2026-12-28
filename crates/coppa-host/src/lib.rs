@@ -99,8 +99,10 @@ pub enum HostEvent {
     /// COP-280: offer a file to the session peer (the WebSocket `file_offer`
     /// request). `data` is the decoded file, 1 to 65,536 bytes; the daemon
     /// re-checks it, sanitises `name` and answers with `file_offer` pushes.
+    /// The request id, if supplied, is echoed to the requesting client.
     FileOffer {
         client_id: u32,
+        request_id: Option<u64>,
         name: String,
         data: Vec<u8>,
     },

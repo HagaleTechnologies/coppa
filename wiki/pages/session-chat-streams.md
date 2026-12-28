@@ -7,20 +7,15 @@ maintainer: agent
 sources:
   - docs/SPEC.md
   - docs/adr/013-cop121-session-app-messages.md
-  - docs/adr/015-cop280-session-file-transfer.md
+  - docs/adr/016-cop280-session-file-transfer.md
   - crates/coppa-protocol/src/app_stream.rs
   - crates/coppa-daemon/src/event_loop.rs
   - crates/coppa-daemon/src/session_files.rs
   - crates/coppa-daemon/src/web/index.html
   - crates/coppa-daemon/tests/dashboard_touch.rs
 verified:
-<<<<<<< HEAD
-  commit: eb4f0aed5be690aa6138f7e8344afb49b59a0f5a
-  date: 2026-12-23
-=======
   commit: 4b84e10
   date: 2026-12-28
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 links:
   - coppa-protocol
   - session-fade-protection
@@ -51,7 +46,7 @@ while `app_backlog` holds nothing but DATA, so DATA is always a prefix
 DECLINE, CANCEL) go first. When host bytes and file data both wait, they
 alternate one segment each. Change one of `drain_session_link` or
 `try_send_outer_block` and you must change the other. SPEC §23.9.3 and
-ADR-015 D3 hold the rule; `next_segment_source` in `session_files.rs` is
+ADR-016 D3 hold the rule; `next_segment_source` in `session_files.rs` is
 the code.
 
 The sender's per-segment stream and its delivery count assume one segment in
@@ -63,11 +58,8 @@ On the dashboard page, `main { display: grid; }` overrides the browser's
 `[role="tabpanel"][hidden] { display: none; }` rule, or a hidden panel still
 shows.
 
-The dashboard's Files tab (COP-281) is written against COP-280's planned
-file-transfer API: the `file_*` requests and pushes and `status.files`.
-coppad does not have that API yet. Until it lands, coppad answers each file
-request with an `unknown variant` error, the tab shows "Not sent: …", and no
-offer can arrive. The browser tests replay COP-280's planned messages.
+The dashboard's Files tab (COP-281) uses the COP-280 file-transfer API.
+The browser tests replay the `file_*` pushes and `status.files`.
 
 The tab keeps two kinds of state apart. The daemon's transfer snapshot says
 what is live. Consent is local: only an Accept pressed in this page, then
@@ -80,7 +72,7 @@ request replies carry a generation number, so one begun before a reset
 changes nothing. `files_recovers_from_transfer_and_connection_errors` in
 `crates/coppa-daemon/tests/dashboard_touch.rs` pins this.
 
-The planned pushes carry no request id, so the page tells its own offer from
-another client's by size and by name, as sent or as COP-280's rule renames
-it. Two clients offering files of the same name and size at once still look
-alike. `files_ignores_another_clients_offer_of_the_same_size` pins this.
+The daemon echoes the request id on the originating client's offer (see
+[HOST-API](../../docs/HOST-API.md#files)). The page still matches by size
+and by name, as sent or as COP-280's rule renames it. Two clients offering
+files of the same name and size at once still look alike. `files_ignores_another_clients_offer_of_the_same_size` pins this.

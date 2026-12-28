@@ -27,12 +27,8 @@ pub mod logging;
 pub mod mdns;
 mod monitor;
 pub mod ptt_guardian;
-<<<<<<< HEAD
-mod session_files;
-mod session_fragments;
-=======
 pub mod recording;
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
+mod session_files;
 mod session_outer;
 pub mod signals;
 #[cfg(feature = "websocket")]

@@ -1,4 +1,4 @@
-//! COP-280: one-file transfers to the session peer (SPEC §23.9, ADR-015).
+//! COP-280: one-file transfers to the session peer (SPEC §23.9, ADR-016).
 //!
 //! The WebSocket request handlers, the file-record handling, the 120 s offer
 //! timers and the pushes. Nothing in this module touches the file system: a
@@ -59,7 +59,7 @@ impl FileView {
 }
 
 /// Append one file record to the link's stream 1 backlog and register it in
-/// the tracker at the same moment (ADR-015 D4).
+/// the tracker at the same moment (ADR-016 D4).
 fn queue_file_record(link: &mut SessionLink, record: &FileRecord, item: AppItem) {
     match record.to_record() {
         Ok(bytes) => {
@@ -141,7 +141,14 @@ impl EventLoop {
     /// COP-280: a WebSocket client's `file_offer` request. The daemon
     /// re-checks everything the WebSocket task pre-checked; a refusal is
     /// pushed as a `failed` outgoing `file_offer` and queues nothing.
-    pub(super) async fn handle_file_offer(&mut self, client_id: u32, name: String, data: Vec<u8>) {
+    pub(super) async fn handle_file_offer(
+        &mut self,
+        client_id: u32,
+        request_id: Option<u64>,
+        name: String,
+        data: Vec<u8>,
+    ) {
+        let requester = request_id.map(|id| (client_id, id));
         let id = self.take_file_id();
         let name = app_file::sanitize_file_name(name.as_bytes());
         let mut view = FileView {
@@ -161,17 +168,17 @@ impl EventLoop {
         );
         if self.pending_disconnect.is_some() {
             view.remote = self.pending_disconnect_remote().unwrap_or_default();
-            self.file_offer_publish(&view, Some(file_reason::SESSION_CLOSING));
+            self.file_offer_publish(&view, requester, Some(file_reason::SESSION_CLOSING));
             return;
         }
         let session_id = match self.established_app_session() {
             None => {
-                self.file_offer_publish(&view, Some(file_reason::NO_SESSION));
+                self.file_offer_publish(&view, requester, Some(file_reason::NO_SESSION));
                 return;
             }
             Some((_, remote, false)) => {
                 view.remote = remote;
-                self.file_offer_publish(&view, Some(file_reason::PEER_WITHOUT_FILES));
+                self.file_offer_publish(&view, requester, Some(file_reason::PEER_WITHOUT_FILES));
                 return;
             }
             Some((session_id, remote, true)) => {
@@ -180,7 +187,7 @@ impl EventLoop {
             }
         };
         if let Err(error) = app_file::check_file_size(data.len()) {
-            self.file_offer_publish(&view, Some(&error.to_string()));
+            self.file_offer_publish(&view, requester, Some(&error.to_string()));
             return;
         }
         self.ensure_session_link(session_id);
@@ -194,7 +201,7 @@ impl EventLoop {
             Some(_) => None,
         };
         if let Some(reason) = busy {
-            self.file_offer_publish(&view, Some(reason));
+            self.file_offer_publish(&view, requester, Some(reason));
             return;
         }
         let wire_id = self.take_file_wire_id();
@@ -219,7 +226,7 @@ impl EventLoop {
             acked: 0,
             remote: view.remote.clone(),
         });
-        self.file_offer_publish(&view, None);
+        self.file_offer_publish(&view, requester, None);
         self.drain_session_link().await;
     }
 
@@ -483,7 +490,7 @@ impl EventLoop {
         tracing::debug!(transfer_id = local_id, size, name = %incoming.name, "File offered");
         let view = FileView::of_in(&incoming);
         link.file_in = Some(incoming);
-        self.file_offer_publish(&view, None);
+        self.file_offer_publish(&view, None, None);
     }
 
     /// DATA from the peer (SPEC §23.9.2): accepted only for the accepted
@@ -626,7 +633,7 @@ impl EventLoop {
         }
     }
 
-    /// COP-280 (ADR-015 D4): what the peer's ACK released from stream 1.
+    /// COP-280 (ADR-016 D4): what the peer's ACK released from stream 1.
     /// Chat gets its receipt, an OFFER starts the sender's offer timer, and
     /// DATA advances the acknowledged count: at most one `file_progress`
     /// per ACK, and `delivered` once every byte is acknowledged.
@@ -675,7 +682,7 @@ impl EventLoop {
         }
     }
 
-    /// COP-280 (ADR-015 D5): the 120 s offer timers, on the 500 ms poll.
+    /// COP-280 (ADR-016 D5): the 120 s offer timers, on the 500 ms poll.
     /// The sender's starts when the peer acknowledged the OFFER; on expiry
     /// it pushes `unanswered` and withdraws the offer with CANCEL 1. The
     /// receiver's starts when the OFFER arrived; on expiry it pushes
@@ -730,7 +737,7 @@ impl EventLoop {
         }
     }
 
-    /// COP-280 (ADR-015 D6): a host DISCONNECT is draining the session. Both
+    /// COP-280 (ADR-016 D6): a host DISCONNECT is draining the session. Both
     /// directions fail now with `reason`; the DATA pull stops, and late peer
     /// DATA for the incoming transfer is dropped silently.
     pub(super) fn fail_live_files(&mut self, reason: &str) {
@@ -764,10 +771,15 @@ impl EventLoop {
     }
 
     /// Push `file_offer`: an offer queued or received (`failed` `None`), or a
-    /// refused request. The board learns a live offer first (ADR-015 D8).
+    /// refused request. The board learns a live offer first (ADR-016 D8).
     #[cfg(feature = "websocket")]
-    fn file_offer_publish(&self, view: &FileView, failed: Option<&str>) {
-        use coppa_host::websocket::{FileOfferEntry, FileTransferState, WsServerMessage};
+    fn file_offer_publish(
+        &self,
+        view: &FileView,
+        requester: Option<(u32, u64)>,
+        failed: Option<&str>,
+    ) {
+        use coppa_host::websocket::{FileOfferEntry, FileTransferState};
         let state = if failed.is_some() {
             FileTransferState::Failed
         } else {
@@ -776,21 +788,32 @@ impl EventLoop {
         if failed.is_none() {
             self.file_board_upsert(view, FileTransferState::Offered, 0);
         }
-        self.ws_push_reliable(WsServerMessage::FileOffer(FileOfferEntry {
-            transfer_id: view.id,
-            direction: file_direction(view.out),
-            name: view.name.clone(),
-            size: view.size,
-            sha256: app_file::sha256_hex(&view.sha256),
-            remote_call: view.remote.clone(),
-            timestamp_ms: crate::ws_log::timestamp_ms(),
-            state,
-            reason: failed.map(str::to_string),
-        }));
+        if let Some(push) = &self.ws_push {
+            push.push_file_offer(
+                FileOfferEntry {
+                    request_id: None,
+                    transfer_id: view.id,
+                    direction: file_direction(view.out),
+                    name: view.name.clone(),
+                    size: view.size,
+                    sha256: app_file::sha256_hex(&view.sha256),
+                    remote_call: view.remote.clone(),
+                    timestamp_ms: crate::ws_log::timestamp_ms(),
+                    state,
+                    reason: failed.map(str::to_string),
+                },
+                requester,
+            );
+        }
     }
 
     #[cfg(not(feature = "websocket"))]
-    fn file_offer_publish(&self, view: &FileView, failed: Option<&str>) {
+    fn file_offer_publish(
+        &self,
+        view: &FileView,
+        _requester: Option<(u32, u64)>,
+        failed: Option<&str>,
+    ) {
         tracing::debug!(
             transfer_id = view.id,
             out = view.out,

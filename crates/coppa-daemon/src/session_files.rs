@@ -15,7 +15,7 @@ use coppa_protocol::app_file::{
 use coppa_protocol::app_stream::DeliveryTracker;
 
 /// What a run of stream 1 bytes belongs to, so the peer's ACK can release
-/// it (ADR-015 D4). Every byte appended to `app_backlog` is registered in
+/// it (ADR-016 D4). Every byte appended to `app_backlog` is registered in
 /// the tracker at the same moment, in the same order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppItem {
@@ -39,7 +39,7 @@ pub(crate) enum DataTurn {
     File,
 }
 
-/// What the next session segment carries (ADR-015 D3).
+/// What the next session segment carries (ADR-016 D3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
     /// Stream 1 with chat or file control records waiting (any DATA prefix
@@ -53,7 +53,7 @@ pub(crate) enum Source {
     Idle,
 }
 
-/// The scheduler (ADR-015 D3, SPEC §23.9.3). `app_len` is the length of
+/// The scheduler (ADR-016 D3, SPEC §23.9.3). `app_len` is the length of
 /// `app_backlog`, `app_data_prefix` the DATA bytes at its front, `host_len`
 /// the host backlog, `file_waiting` whether an accepted outgoing file still
 /// has bytes to pull, and `last` the kind of the last data segment.
@@ -175,7 +175,7 @@ impl IncomingFileState {
 }
 
 /// Append DATA records for `file` to `app_backlog` until it holds at least
-/// `budget` bytes or the file has nothing left to pull (ADR-015 D3). Each
+/// `budget` bytes or the file has nothing left to pull (ADR-016 D3). Each
 /// record carries `min(256, bytes left, max(1, budget - backlog - 12))`
 /// bytes and is registered as [`AppItem::FileData`] in append order. The
 /// caller only pulls when `app_backlog` holds nothing but DATA, so DATA

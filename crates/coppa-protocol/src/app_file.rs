@@ -440,7 +440,7 @@ pub mod file_reason {
     /// A `file_offer` whose base64 is longer than any 64 KiB file.
     pub const BASE64_TOO_LONG: &str = "The file is over the 65536-byte limit";
     /// The session did not negotiate `app_messages`.
-    pub const PEER_WITHOUT_FILES: &str = "The peer's coppad does not accept files: it needs coppad 0.19.0 or later with its WebSocket API enabled";
+    pub const PEER_WITHOUT_FILES: &str = "The peer's coppad does not accept files: it needs coppad 0.22.0 or later with its WebSocket API enabled";
     /// An outgoing transfer is already live.
     pub const OUTGOING_BUSY: &str = "A file transfer to the peer is already in progress";
     /// The session ended with the transfer live.

@@ -186,6 +186,15 @@
           "description": "The session peer's callsign.",
           "type": "string"
         },
+        "request_id": {
+          "description": "The `file_offer` request's id, echoed only to the originating\nWebSocket client on its outgoing offer or a refusal after the ack.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "sha256": {
           "description": "The file's SHA-256, 64 lowercase hex digits; empty only on a refused\n(`failed`) request.",
           "type": "string"
@@ -894,7 +903,6 @@
           ]
         },
         {
-<<<<<<< HEAD
           "description": "COP-280: offer a file to the session peer. `data` is always base64:\n1 to 65,536 bytes once decoded, at most 87,384 base64 characters.\ncoppad computes the size and SHA-256 itself and sanitises `name`.\nNeeds a session whose peer accepts application messages\n(`status.chat` is `true`) and no other outgoing transfer. The offer\nitself arrives as a `file_offer` push.",
           "type": "object",
           "properties": {
@@ -907,22 +915,10 @@
             "type": {
               "type": "string",
               "const": "file_offer"
-=======
-          "description": "COP-275: opt in to (or, with `false`, out of) the lossy\n[`WsServerMessage::Monitor`] stream: one message for every coppa MAC\nframe this station decodes or keys. Off by default for every client.",
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "type": {
-              "type": "string",
-              "const": "monitor"
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
             }
           },
           "required": [
             "type",
-<<<<<<< HEAD
             "name",
             "data"
           ]
@@ -939,26 +935,10 @@
             "type": {
               "type": "string",
               "const": "file_accept"
-=======
-            "enabled"
-          ]
-        },
-        {
-          "description": "COP-270: turn answering inbound calls on or off for the whole daemon,\nas VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.\nEvery client then gets a `listening` push when the value changed.",
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "type": {
-              "type": "string",
-              "const": "listen"
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
             }
           },
           "required": [
             "type",
-<<<<<<< HEAD
             "transfer_id"
           ]
         },
@@ -998,9 +978,40 @@
           "required": [
             "type",
             "transfer_id"
-=======
+          ]
+        },
+        {
+          "description": "COP-275: opt in to (or, with `false`, out of) the lossy\n[`WsServerMessage::Monitor`] stream: one message for every coppa MAC\nframe this station decodes or keys. Off by default for every client.",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "monitor"
+            }
+          },
+          "required": [
+            "type",
             "enabled"
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
+          ]
+        },
+        {
+          "description": "COP-270: turn answering inbound calls on or off for the whole daemon,\nas VARA `LISTEN ON`/`OFF` does. Off ends a pending inbound attempt.\nEvery client then gets a `listening` push when the value changed.",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "listen"
+            }
+          },
+          "required": [
+            "type",
+            "enabled"
           ]
         }
       ]
@@ -1780,16 +1791,11 @@
           ]
         },
         {
-<<<<<<< HEAD
           "description": "COP-280: this station queued an offer (`\"direction\":\"out\"`,\n`\"state\":\"offered\"`), refused a `file_offer` request after its `ack`\n(`\"state\":\"failed\"` with `reason`), or received an offer\n(`\"direction\":\"in\"`, `\"state\":\"offered\"`). Reliable.",
-=======
-          "description": "COP-275: one coppa MAC frame this station decoded (`\"direction\":\"rx\"`)\nor keyed (`\"direction\":\"tx\"`), including frames between other\nstations. Sent only to a client that sent `monitor` with `enabled:\ntrue`. Lossy, like `spectrum`: a slow client skips messages.",
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
           "type": "object",
           "properties": {
             "type": {
               "type": "string",
-<<<<<<< HEAD
               "const": "file_offer"
             }
           },
@@ -1939,7 +1945,13 @@
             "remote_call",
             "timestamp_ms"
           ]
-=======
+        },
+        {
+          "description": "COP-275: one coppa MAC frame this station decoded (`\"direction\":\"rx\"`)\nor keyed (`\"direction\":\"tx\"`), including frames between other\nstations. Sent only to a client that sent `monitor` with `enabled:\ntrue`. Lossy, like `spectrum`: a slow client skips messages.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "monitor"
             }
           },
@@ -1947,7 +1959,6 @@
           "required": [
             "type"
           ]
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         }
       ]
     }

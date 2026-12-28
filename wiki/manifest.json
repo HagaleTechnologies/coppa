@@ -891,11 +891,7 @@
       "visibility": "public"
     },
     {
-<<<<<<< HEAD
-      "hash": "sha256:345617626b78e3f223319ed73415c5ee80745ac05fc054b31eeaf4be8bea78f0",
-=======
-      "hash": "sha256:de8a8ca94196a3c6ac30c5a732d7a6b618e3ebde99a544d23aff67ec239c511e",
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
+      "hash": "sha256:f9915e7fd0700e2e8f4607366ad634b8b940a17619bcc3c58b2bf6dbd70ebd2a",
       "id": "session-chat-streams",
       "kind": "gotcha",
       "links": [
@@ -909,18 +905,10 @@
       "sources": [
         "docs/SPEC.md",
         "docs/adr/013-cop121-session-app-messages.md",
-        "docs/adr/015-cop280-session-file-transfer.md",
+        "docs/adr/016-cop280-session-file-transfer.md",
         "crates/coppa-protocol/src/app_stream.rs",
         "crates/coppa-daemon/src/event_loop.rs",
-<<<<<<< HEAD
         "crates/coppa-daemon/src/session_files.rs",
-        "crates/coppa-daemon/src/web/index.html"
-      ],
-      "status": "current",
-      "title": "What will bite you about session chat streams?",
-      "verified_commit": "eb4f0aed5be690aa6138f7e8344afb49b59a0f5a",
-      "verified_date": "2026-12-23",
-=======
         "crates/coppa-daemon/src/web/index.html",
         "crates/coppa-daemon/tests/dashboard_touch.rs"
       ],
@@ -928,7 +916,6 @@
       "title": "What will bite you about session chat streams?",
       "verified_commit": "4b84e10",
       "verified_date": "2026-12-28",
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
       "visibility": "public"
     },
     {

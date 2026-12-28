@@ -78,5 +78,5 @@ request (COP-76); ping, SNR exchange and file transfer over a session. See
 
 **COP-280 update (2026-12-23):** file transfer over a session is now built
 on stream 1 with `AppProtocol::FileTransfer` records (SPEC §23.9,
-[ADR-015](015-cop280-session-file-transfer.md)). D7 still holds for chat and
+[ADR-016](016-cop280-session-file-transfer.md)). D7 still holds for chat and
 file control records; file data takes turns with host bytes instead.

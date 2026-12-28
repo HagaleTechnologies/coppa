@@ -1,4 +1,4 @@
-//! COP-280: one-file transfers over a session (SPEC §23.9, ADR-015).
+//! COP-280: one-file transfers over a session (SPEC §23.9, ADR-016).
 //!
 //! Two real `EventLoop`s with real WebSocket servers exchange real modem
 //! audio, as the chat tests do. Refusal tests inject records instead of
@@ -145,17 +145,24 @@ async fn offered(p: &mut ChatPair, data: &[u8]) -> (u64, u64) {
 #[tokio::test]
 async fn a_file_is_accepted_and_arrives_whole() {
     let mut p = connected_chat_pair().await;
+    let mut observer = open_client(p.a_dash.port).await;
     let data = noise(3_000, 0xC0_28_00_01);
     let reply = offer(&mut p.a_dash, &mut p.a, "report.txt", &data, 20).await;
     assert_eq!(reply["type"], "ack", "{reply}");
     let out = next_of(&mut p.a_dash.ws, &["file_offer"]).await;
     assert_eq!(out["direction"], "out");
+    assert_eq!(out["request_id"], reply["id"]);
+    assert_eq!(out["request_id"], 20);
+    let observed = next_of(&mut observer, &["file_offer"]).await;
+    assert_eq!(observed["transfer_id"], out["transfer_id"]);
+    assert!(observed.get("request_id").is_none());
     assert_eq!(out["size"], 3000);
     assert_eq!(out["remote_call"], "W1AW");
     assert_eq!(p.a.buffered_tx_bytes(), 0);
     assert!(relay_round(&mut p).await);
     let incoming = next_of(&mut p.b_dash.ws, &["file_offer"]).await;
     assert_eq!(incoming["direction"], "in");
+    assert!(incoming.get("request_id").is_none());
     assert_eq!(incoming["state"], "offered");
     assert_eq!(incoming["size"], 3000);
     assert_eq!(incoming["name"], "report.txt");
@@ -557,7 +564,8 @@ async fn daemon_refuses_a_file_offer_it_cannot_send() {
         unconnected_pair(0, |c| c.host.websocket_enabled = true, |_| {});
     let mut dash = attach_dashboard(&mut lone).await;
     lone.handle_host_event(HostEvent::FileOffer {
-        client_id: 1,
+        client_id: coppa_host::websocket::FIRST_CLIENT_ID,
+        request_id: Some(42),
         name: "a".into(),
         data: vec![1; 10],
     })
@@ -565,6 +573,7 @@ async fn daemon_refuses_a_file_offer_it_cannot_send() {
     let refused = next_of(&mut dash.ws, &["file_offer"]).await;
     assert_eq!(refused["state"], "failed");
     assert_eq!(refused["reason"], file_reason::NO_SESSION);
+    assert_eq!(refused["request_id"], 42);
     assert_eq!(transmitted(&mut lone_out), 0);
 
     let mut p = connected_chat_pair().await;
@@ -572,6 +581,7 @@ async fn daemon_refuses_a_file_offer_it_cannot_send() {
         Some(OutgoingFile::accepted(1, 1, vec![1; 10], "W1AW"));
     p.a.handle_host_event(HostEvent::FileOffer {
         client_id: 1,
+        request_id: None,
         name: "b".into(),
         data: vec![2; 10],
     })
@@ -579,6 +589,7 @@ async fn daemon_refuses_a_file_offer_it_cannot_send() {
     let refused = next_of(&mut p.a_dash.ws, &["file_offer"]).await;
     assert_eq!(refused["state"], "failed");
     assert_eq!(refused["reason"], file_reason::OUTGOING_BUSY);
+    assert!(refused.get("request_id").is_none());
     assert_eq!(transmitted(&mut p.a_out), 0);
 
     // During a DISCONNECT drain.
@@ -591,6 +602,7 @@ async fn daemon_refuses_a_file_offer_it_cannot_send() {
     let _ = transmitted(&mut p.a_out);
     p.a.handle_host_event(HostEvent::FileOffer {
         client_id: 1,
+        request_id: None,
         name: "c".into(),
         data: vec![3; 10],
     })

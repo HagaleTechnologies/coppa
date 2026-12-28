@@ -1095,12 +1095,8 @@ decoded coppa frames is the opt-in `monitor` stream (from 0.19.0, below).
 changes, the same moment the VARA `BUFFER` line goes out.
 
 Data, session, PTT, busy, SNR, level, heard, buffer, speed-level, `chat`,
-<<<<<<< HEAD
-`chat_receipt` and file (`file_offer`, `file_state`, `file_progress`,
+`chat_receipt`, `listening` and file (`file_offer`, `file_state`, `file_progress`,
 `file_complete`) events use a reliable queue for each client. A client either receives them in order or
-=======
-`chat_receipt` and `listening` events use a reliable queue for each client. A client either receives them in order or
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 its connection closes. If 256 pending messages fill that queue, the server
 disconnects that client; it never silently skips a state or data event.
 Replies go directly to the requesting socket. Reconnect and query `status`
@@ -1148,7 +1144,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `heard` | The same snapshot the `heard` push carries |
 | `link` | Session ARQ link: `in_flight`, `retries` (transmissions of the in-flight segment minus one), `max_retries`, `rto_ms`, `fade_hold`. Absent without a session link |
 | `chat` | `true` while a session that negotiated chat is up, `false` while a session without it is up; absent with no session. See [Chat](#chat) |
-| `files` | From 0.19.0, the live file transfers (at most one each way), each with its state and byte count; absent when there are none. See [Files](#files) |
+| `files` | From 0.22.0, the live file transfers (at most one each way), each with its state and byte count; absent when there are none. See [Files](#files) |
 
 Every reliable state push (`session`, `ptt`, `busy`, `snr`, `level`, `heard`,
 `buffer`, `speed_level`, `phy_mode`) has a matching `status` field, and the daemon updates
@@ -1324,10 +1320,10 @@ ids start again at 1.
 #### Files
 
 COP-280 lets a station send one file of up to 65,536 bytes to its session
-peer. Both stations must run coppad 0.19.0 or later, built with the
+peer. Both stations must run coppad 0.22.0 or later, built with the
 `websocket` feature and with `[host] websocket_enabled = true`, the same
 condition as chat: `status.chat` is `true`. The wire rules are SPEC §23.9
-and the choices ADR-015. [HOST-API.md](HOST-API.md#files) has a full
+and the choices ADR-016. [HOST-API.md](HOST-API.md#files) has a full
 accepted transfer.
 
 A client sends `file_offer` with a `name` and base64 `data`. coppad computes
@@ -1383,7 +1379,7 @@ and nothing is queued:
 | `file_offer` with empty `data` | `The file is empty` |
 | `file_offer` with bad base64 | `Invalid base64: <decoder message>` |
 | `file_offer` with no session | `No session: call a station first` |
-| `file_offer` when `status.chat` is `false` | `The peer's coppad does not accept files: it needs coppad 0.19.0 or later with its WebSocket API enabled` |
+| `file_offer` when `status.chat` is `false` | `The peer's coppad does not accept files: it needs coppad 0.22.0 or later with its WebSocket API enabled` |
 | `file_offer` while an outgoing transfer is live | `A file transfer to the peer is already in progress` |
 | `file_accept` or `file_decline` for an id that is not a waiting incoming offer | `No file offer with transfer_id 4 is waiting` |
 | `file_cancel` for an id that is not live | `No file transfer with transfer_id 9 is in progress` |
@@ -1396,7 +1392,7 @@ coppad processes wins.
 The 120 s rule: an offer nobody answers ends as `unanswered` on both
 stations. The receiver's timer starts when the offer arrives and the
 sender's when the peer's coppad acknowledges it, so the receiver's ends
-first. The sender then withdraws the offer. A coppad from 0.11.0 to 0.18.0
+first. The sender then withdraws the offer. A coppad from 0.11.0 to 0.21.0
 negotiates chat but skips file records without telling anyone, so this
 timeout is the only sign of such a peer. There is no timer once the data
 flows: a session that ends mid-transfer fails it on both stations with
@@ -1416,7 +1412,7 @@ shows as `passwd`. coppad writes nothing to disk and keeps no copy of a
 finished file: `file_complete` goes once, to the clients connected at that
 moment. Chat still goes in the next segment during a transfer, and file data
 takes turns with `send` data one segment at a time. File bytes are not
-counted in `BUFFER` or `buffer`. There is no dashboard panel for files yet.
+counted in `BUFFER` or `buffer`. The dashboard Files tab uses the same WebSocket API.
 
 ### Setting the token
 

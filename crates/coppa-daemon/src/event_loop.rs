@@ -45,15 +45,11 @@ use crate::audio_output::{
 };
 use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
-<<<<<<< HEAD
+use crate::monitor;
+use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
 use crate::session_files::{
     next_segment_source, pull_file_data, AppItem, DataTurn, IncomingFileState, OutgoingFile, Source,
 };
-use crate::session_fragments::{self, Identity, Receive};
-=======
-use crate::monitor;
-use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
 #[cfg(feature = "ardop")]
@@ -431,7 +427,7 @@ struct SessionLink {
     /// pulled when `app_backlog` holds nothing else, so DATA is a prefix.
     app_backlog_data: usize,
     /// COP-280: the kind of the last data segment, for the host/file
-    /// alternation (ADR-015 D3). Starts at `File` so host bytes go first.
+    /// alternation (ADR-016 D3). Starts at `File` so host bytes go first.
     last_data: DataTurn,
     /// COP-280: this station's one outgoing file transfer.
     file_out: Option<OutgoingFile>,
@@ -534,7 +530,7 @@ impl SessionLink {
         self.last_delivered_fragment = Identity::new(&bytes, seq).map(|id| (id, bytes));
     }
 
-    /// COP-121 (D7), COP-280 (ADR-015 D3): the stream the next segment
+    /// COP-121 (D7), COP-280 (ADR-016 D3): the stream the next segment
     /// carries. Queued chat and file control records go ahead of everything;
     /// host bytes and file DATA alternate one segment each while both wait.
     /// On file data's turn, DATA records are pulled into `app_backlog` until
@@ -1265,7 +1261,7 @@ pub struct EventLoop {
     /// run; ids are per station.
     next_chat_id: u64,
     /// COP-280: the shared live-transfer board the WebSocket task reads for
-    /// `status.files` and the answer pre-checks (ADR-015 D8).
+    /// `status.files` and the answer pre-checks (ADR-016 D8).
     #[cfg(feature = "websocket")]
     ws_file_board: Option<Arc<std::sync::Mutex<coppa_host::websocket::FileBoard>>>,
     /// COP-280: the next WebSocket `transfer_id`, one counter for both
@@ -1273,7 +1269,7 @@ pub struct EventLoop {
     next_file_id: u64,
     /// COP-280: the next 8-bit wire id for an outgoing transfer, 1 to 255.
     next_file_wire_id: u8,
-    /// COP-280 test switch: behave like a 0.11.0 to 0.18.0 coppad and skip
+    /// COP-280 test switch: behave like a 0.11.0 to 0.21.0 coppad and skip
     /// every file record (AC3).
     #[cfg(test)]
     legacy_app_records: bool,
@@ -2476,7 +2472,7 @@ impl EventLoop {
     }
 
     /// COP-280: share the WebSocket server's live-transfer board, which the
-    /// daemon updates before each file push (ADR-015 D8).
+    /// daemon updates before each file push (ADR-016 D8).
     #[cfg(feature = "websocket")]
     pub fn set_ws_file_board(
         &mut self,
@@ -2762,7 +2758,7 @@ impl EventLoop {
 
     /// COP-121 (D6): every message still unacknowledged when its link is
     /// dropped turns `failed`; nothing stays `sending` after the session.
-    /// COP-280 (ADR-015 D6): a live file transfer in either direction fails
+    /// COP-280 (ADR-016 D6): a live file transfer in either direction fails
     /// with the session-ended reason too.
     fn fail_pending_app(&mut self, link: &mut SessionLink) {
         for item in link.app_tx.fail_all() {
@@ -3887,7 +3883,7 @@ impl EventLoop {
             let Some(link) = self.session_link.as_mut() else {
                 return;
             };
-            // COP-280 (ADR-015 D3): file DATA is pulled to the optimistic
+            // COP-280 (ADR-016 D3): file DATA is pulled to the optimistic
             // raw target the cut itself starts from.
             let pull_header = MacPdu::HEADER_SIZE + TRANSPORT_HEADER_SIZE;
             let raw_budget = if floor_segment {
@@ -5934,7 +5930,7 @@ impl EventLoop {
                     // whatever `arq_enabled` says.
                     self.repeat_pending_dial().await;
                     self.check_session_retransmits().await;
-                    // COP-280 (ADR-015 D5): the 120 s offer timers.
+                    // COP-280 (ADR-016 D5): the 120 s offer timers.
                     self.check_file_timeouts().await;
                     self.retry_held_tx_drain().await;
                     // COP-43: covers a PTT release that ran no drain (e.g.
@@ -6077,10 +6073,12 @@ impl EventLoop {
             }
             HostEvent::FileOffer {
                 client_id,
+                request_id,
                 name,
                 data,
             } => {
-                self.handle_file_offer(client_id, name, data).await;
+                self.handle_file_offer(client_id, request_id, name, data)
+                    .await;
             }
             HostEvent::FileAccept {
                 client_id,
@@ -6640,7 +6638,7 @@ impl EventLoop {
                             if let Some(earlier) = self.pending_disconnect.take() {
                                 self.end_local_disconnect(earlier).await;
                             }
-                            // COP-280 (ADR-015 D6): a live transfer fails now,
+                            // COP-280 (ADR-016 D6): a live transfer fails now,
                             // with the reason the peer reports when the
                             // DISCONNECT reaches it; no CANCEL is sent.
                             self.fail_live_files(file_reason::SESSION_ENDED);

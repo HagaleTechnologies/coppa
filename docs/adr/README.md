@@ -18,17 +18,11 @@ Design decisions for coppa, one file per decision. Process and owner calls live 
 | [ADR-011 (COP-126)](011-cop126-decimated-sync-prefilter.md) | A decimated sync pre-filter on the streaming receive path | Accepted | 2026-11-03 |  |
 | [ADR-011 (COP-139)](011-cop139-library-link.md) | A sans-IO library link in coppa-engine, exposed to C and Python | Accepted | 2026-11-03 |  |
 | [ADR-012 (COP-119)](012-cop119-session-outer-code.md) | negotiated session erasure protection | Accepted | 2026-11-06 (merge date) |  |
-<<<<<<< HEAD
-| [ADR-012 (COP-128)](012-cop128-cfo-hypothesis-search.md) | Fine-stage CFO hypothesis search | Accepted | 2026-11-04 | Widens ADR-003's ±50 Hz acquisition range |
-| [ADR-013 (COP-121)](013-cop121-session-app-messages.md) | chat as a negotiated second stream inside the session ARQ | Accepted | 2026-11-08 (merge date) | Carries a COP-280 update; ADR-015 builds file transfer on its stream 1 |
-| [ADR-014 (COP-190)](014-cop190-low-rate-floor.md) | COP-190 low-rate floor — air-protocol version 2 framing | Accepted, partly superseded | 2026-11-12 | Carries COP-202 and COP-210 amendments; COP-210 supersedes COP-202's no-stagger claim |
-| [ADR-015 (COP-280)](015-cop280-session-file-transfer.md) | one-file transfers over the session application stream | Accepted | 2026-12-23 | Builds on ADR-013's stream 1 and delivery receipts |
-=======
 | [ADR-012 (COP-128)](012-cop128-cfo-hypothesis-search.md) | Fine-stage CFO hypothesis search | Accepted | 2026-11-04 | Widens ADR-003's ±50 Hz acquisition range; Selection rule amended by COP-294 |
-| [ADR-013 (COP-121)](013-cop121-session-app-messages.md) | chat as a negotiated second stream inside the session ARQ | Accepted | 2026-11-08 (merge date) |  |
+| [ADR-013 (COP-121)](013-cop121-session-app-messages.md) | chat as a negotiated second stream inside the session ARQ | Accepted | 2026-11-08 (merge date) | Carries a COP-280 update; ADR-016 builds file transfer on its stream 1 |
 | [ADR-014 (COP-190)](014-cop190-low-rate-floor.md) | COP-190 low-rate floor — air-protocol version 2 framing | Accepted, partly superseded | 2026-11-12 | Carries COP-202 and COP-210 amendments; COP-210 supersedes COP-202's no-stagger claim |
 | [ADR-015](015-cop271-session-restart-and-idle-liveness.md) | A restarted peer's connect request and idle-session liveness | Accepted | 2026-12-22 | Amends ADR-010 D2 and its Limits |
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
+| [ADR-016 (COP-280)](016-cop280-session-file-transfer.md) | one-file transfers over the session application stream | Accepted | 2026-12-23 | Builds on ADR-013's stream 1 and delivery receipts |
 
 The status column uses three values: `Accepted`, `Accepted, partly superseded` (a later ADR or
 an inline update replaces one claim, and the rest stands) and `Superseded by ADR-N` (the

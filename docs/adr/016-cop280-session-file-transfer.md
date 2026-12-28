@@ -1,8 +1,8 @@
-# ADR-015: one-file transfers over the session application stream
+# ADR-016: one-file transfers over the session application stream
 
 ## Status
 
-Accepted, COP-280, 2026-12-23. Version: 0.19.0.
+Accepted, COP-280, 2026-12-23. Version: 0.22.0.
 
 ## Context
 
@@ -10,7 +10,7 @@ COP-121 gave coppad chat with its session peer on stream 1 of the session
 ARQ (ADR-013, SPEC §23). Host-app developers then asked to send that peer a
 small file from the WebSocket API and to see it arrive whole. ADR-013 D4 had
 left `AppProtocol::FileTransfer` free for this. A coppad from 0.11.0 to
-0.18.0 skips any stream 1 record that is not `Text`, by its length, without
+0.21.0 skips any stream 1 record that is not `Text`, by its length, without
 telling anyone. All eight CONNECT capability bits are allocated. The
 normative wire definition is SPEC §23.9. The host contract is in
 `docs/HOST-API.md` and `docs/OPERATING.md` ("Files").
@@ -102,7 +102,7 @@ normative wire definition is SPEC §23.9. The host contract is in
     `app_messages` is never negotiated, so no file can start.
 12. D12: versions. The new `HostEvent`, `WsClientMessage` and
     `WsServerMessage` variants and the `Status.files` field break
-    `coppa-host`'s public API, so the workspace goes from 0.18.0 to 0.19.0.
+    `coppa-host`'s public API, so the workspace goes from 0.21.0 to 0.22.0.
     Air-protocol version 1 and host-API version 1 stay, because older
     receivers skip the new records and the WebSocket API only gains
     messages and an optional field. The C ABI does not change. The library
@@ -112,7 +112,7 @@ normative wire definition is SPEC §23.9. The host contract is in
 ## Rejected alternatives
 
 - **A capability bit for files.** None is free: all eight CONNECT flag bits
-  are allocated. The cost is that a 0.11.0 to 0.18.0 peer shows only as an
+  are allocated. The cost is that a 0.11.0 to 0.21.0 peer shows only as an
   unanswered offer after 120 s.
 - **Strict host-first or file-first link sharing.** File-first is what
   happens if DATA joins the chat backlog. A probe while planning COP-280

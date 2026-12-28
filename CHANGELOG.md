@@ -14,8 +14,10 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
-<<<<<<< HEAD
-## Unreleased: 0.19.0
+## Unreleased: 0.22.0
+
+This release also includes TCI audio, PTT and frequency control (COP-282).
+See the [0.21.0 notes](#unreleased-0210) for its configuration.
 
 - COP-280: a WebSocket client can send one file of up to 65,536 bytes to
   the session peer, and the peer's client accepts or declines it. New
@@ -24,14 +26,14 @@ Older releases have no entry here. Their on-air breaks are listed in
   `file_state`, `file_progress` and `file_complete`, the last carrying the
   whole file as base64 once the receiver's SHA-256 check passes. `status`
   gains an optional `files` array listing live transfers. Both stations need
-  coppad 0.19.0 with `[host] websocket_enabled = true` (`status.chat` is
+  coppad 0.22.0 with `[host] websocket_enabled = true` (`status.chat` is
   `true`). One transfer each way at a time; an offer nobody answers ends as
   `unanswered` after 120 s, which is also the only sign of a 0.11.0 to
-  0.18.0 peer. coppad sanitises file names, writes nothing to disk and keeps
+  0.21.0 peer. coppad sanitises file names, writes nothing to disk and keeps
   no copy. File data alternates one segment each with host data, chat still
   goes next, and file bytes are not counted in `BUFFER`. The five
   `FileTransfer` records and vectors A05 to A11 are in SPEC §23.9; the
-  choices are in ADR-015 and the gaps in `docs/LIMITATIONS.md`.
+  choices are in ADR-016 and the gaps in `docs/LIMITATIONS.md`.
 - **Rust API, breaking for exhaustive matches and struct literals:** new
   `HostEvent::FileOffer`, `FileAccept`, `FileDecline` and `FileCancel`
   variants, new `WsClientMessage` and `WsServerMessage` file variants, a new
@@ -43,14 +45,15 @@ Older releases have no entry here. Their on-air breaks are listed in
   so existing `DeliveryTracker` uses still compile.
 - **New dependency:** `sha2` 0.10.9 (`MIT OR Apache-2.0`, no default
   features) in `coppa-protocol`. 0.11 needs Rust 1.88, above the 1.85.0 MSRV.
-- **Crate version:** 0.19.0. Minor bump over 0.18.0 for the `coppa-host`
+- **Crate version:** 0.22.0. Minor bump over 0.21.0 for the `coppa-host`
   enum and struct changes above.
 - **Air-protocol version:** 1, unchanged. The new records use the existing
   `AppProtocol::FileTransfer` id on stream 1, which older receivers skip by
   length (SPEC §23.5 rule 3). No capability bit is added.
 - **Host-API version:** 1, unchanged. The file requests, pushes and the
   `status.files` field are additive.
-=======
+- **C ABI version:** unchanged.
+
 ## Unreleased: 0.21.0
 
 - COP-282: `coppad` gains `[audio] backend = "tci"`, `[radio] tci_address` and TCI PTT behind the `tci` feature, which release binaries include. Receive and transmit audio, PTT and fresh `FREQ` reads share one WebSocket. `coppa_radio::tci_protocol` and feature-gated `coppa_radio::tci` are new, and `PttControl::query_frequency` is a provided method. Host-API, air-protocol and C ABI versions are unchanged.
@@ -261,7 +264,6 @@ Older releases have no entry here. Their on-air breaks are listed in
 - **Air-protocol version:** unchanged.
 - **Host-API version:** 1, unchanged. The `monitor` request and message are
   additive.
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 - **C ABI version:** unchanged.
 
 ## Unreleased: 0.18.0

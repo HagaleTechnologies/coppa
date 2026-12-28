@@ -75,7 +75,6 @@ pub enum WsClientMessage {
     /// started, oldest first, each with its current state.
     #[serde(rename = "chat_history")]
     ChatHistory,
-<<<<<<< HEAD
     /// COP-280: offer a file to the session peer. `data` is always base64:
     /// 1 to 65,536 bytes once decoded, at most 87,384 base64 characters.
     /// coppad computes the size and SHA-256 itself and sanitises `name`.
@@ -95,7 +94,6 @@ pub enum WsClientMessage {
     /// acts as `file_decline`.
     #[serde(rename = "file_cancel")]
     FileCancel { transfer_id: u64 },
-=======
     /// COP-275: opt in to (or, with `false`, out of) the lossy
     /// [`WsServerMessage::Monitor`] stream: one message for every coppa MAC
     /// frame this station decodes or keys. Off by default for every client.
@@ -106,7 +104,6 @@ pub enum WsClientMessage {
     /// Every client then gets a `listening` push when the value changed.
     #[serde(rename = "listen")]
     Listen { enabled: bool },
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 }
 
 /// COP-83: the `level` of a `set_speed_level` request: a speed level, or the
@@ -340,17 +337,14 @@ pub enum WsServerMessage {
         /// members are `null` with no session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phy_mode: Option<PhyModeReport>,
-<<<<<<< HEAD
         /// COP-280: live file transfers (at most one each way) with their
         /// current state and byte count; absent when there are none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileSummary>,
-=======
         /// COP-270: `true` while the daemon answers inbound calls. Present
         /// once the daemon has published; absent means unknown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         listening: Option<bool>,
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
     },
     /// Data received from remote station.
     #[serde(rename = "data")]
@@ -506,7 +500,6 @@ pub enum WsServerMessage {
         id: Option<u64>,
         messages: Vec<ChatEntry>,
     },
-<<<<<<< HEAD
     /// COP-280: this station queued an offer (`"direction":"out"`,
     /// `"state":"offered"`), refused a `file_offer` request after its `ack`
     /// (`"state":"failed"` with `reason`), or received an offer
@@ -568,6 +561,12 @@ pub enum WsServerMessage {
         /// Wall-clock time the file completed (Unix epoch, ms).
         timestamp_ms: u64,
     },
+    /// COP-275: one coppa MAC frame this station decoded (`"direction":"rx"`)
+    /// or keyed (`"direction":"tx"`), including frames between other
+    /// stations. Sent only to a client that sent `monitor` with `enabled:
+    /// true`. Lossy, like `spectrum`: a slow client skips messages.
+    #[serde(rename = "monitor")]
+    Monitor(MonitorFrame),
 }
 
 /// COP-280: which way a file transfer goes.
@@ -614,6 +613,10 @@ impl FileTransferState {
 /// COP-280: one file offer, as the `file_offer` push carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FileOfferEntry {
+    /// The `file_offer` request's id, echoed only to the originating
+    /// WebSocket client on its outgoing offer or a refusal after the ack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
     /// This station's id for the transfer; ids are per station and start at
     /// 1 each time the daemon starts.
     pub transfer_id: u64,
@@ -774,13 +777,6 @@ pub fn decode_file_offer(data: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Invalid base64: {e}"))?;
     check_file_size(bytes.len()).map_err(|e| e.to_string())?;
     Ok(bytes)
-=======
-    /// COP-275: one coppa MAC frame this station decoded (`"direction":"rx"`)
-    /// or keyed (`"direction":"tx"`), including frames between other
-    /// stations. Sent only to a client that sent `monitor` with `enabled:
-    /// true`. Lossy, like `spectrum`: a slow client skips messages.
-    #[serde(rename = "monitor")]
-    Monitor(MonitorFrame),
 }
 
 /// COP-275: which way a monitored frame went.
@@ -897,7 +893,6 @@ impl MonitorFrame {
             }
         }
     }
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
 }
 
 /// COP-121: which way a chat message went.
@@ -1118,8 +1113,25 @@ impl WsPush {
             !is_lossy_telemetry(message),
             "telemetry belongs on the broadcast path"
         );
-        self.clients.lock().unwrap().retain(|id, client| {
-            match client.tx.try_send(message.clone()) {
+        self.push_each(|_| message.clone());
+    }
+
+    /// Broadcast an offer with the request id attached only for its requester.
+    pub fn push_file_offer(&self, offer: FileOfferEntry, requester: Option<(u32, u64)>) {
+        self.push_each(|client_id| {
+            let mut offer = offer.clone();
+            offer.request_id = requester
+                .filter(|&(request_client, _)| request_client == client_id)
+                .map(|(_, request_id)| request_id);
+            WsServerMessage::FileOffer(offer)
+        });
+    }
+
+    fn push_each(&self, message: impl Fn(u32) -> WsServerMessage) {
+        self.clients
+            .lock()
+            .unwrap()
+            .retain(|id, client| match client.tx.try_send(message(*id)) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!(
@@ -1130,8 +1142,7 @@ impl WsPush {
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
-            }
-        });
+            });
     }
 
     /// COP-270: send `message` to the one client `client_id` names. Returns
@@ -1298,9 +1309,7 @@ impl WsStatus {
             link: self.link.map(Box::new),
             chat: self.chat,
             phy_mode: self.phy_mode,
-<<<<<<< HEAD
             files: Vec::new(),
-=======
             listening: self.listening,
         }
     }
@@ -1311,7 +1320,6 @@ impl WsStatus {
         match &self.link_holder {
             Some(holder) => Err(link_busy_message(holder)),
             None => Ok(()),
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         }
     }
 
@@ -2129,7 +2137,7 @@ impl WebSocketServer {
                                                 }
                                                 .and_then(|bytes| file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check_offer().map(|()| bytes));
                                                 match checked {
-                                                    Ok(data) => host_event = Some(HostEvent::FileOffer {client_id, name, data}),
+                                                    Ok(data) => host_event = Some(HostEvent::FileOffer {client_id, request_id: id, name, data}),
                                                     Err(message) => error = Some(message),
                                                 }
                                             }
@@ -3015,17 +3023,15 @@ mod tests {
             r#"{"type":"phy_mode","tx":"floor","rx":"ofdm:2"}"#,
             r#"{"type":"phy_mode","tx":null,"rx":null}"#,
             r#"{"type":"status","id":4,"connected":true,"remote_call":"W1AW","cp_desync_episodes":0,"speed_level":2,"speed_level_mode":"auto","phy_mode":{"tx":"floor","rx":null}}"#,
-<<<<<<< HEAD
-            r#"{"type":"file_offer","transfer_id":1,"direction":"out","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"W1AW","timestamp_ms":1766455200000,"state":"offered"}"#,
+            r#"{"type":"file_offer","request_id":20,"transfer_id":1,"direction":"out","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"W1AW","timestamp_ms":1766455200000,"state":"offered"}"#,
             r#"{"type":"file_offer","transfer_id":4,"direction":"in","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","timestamp_ms":1766455202400,"state":"offered"}"#,
-            r#"{"type":"file_offer","transfer_id":2,"direction":"out","name":"report.txt","size":13,"sha256":"","remote_call":"W1AW","timestamp_ms":1766455203000,"state":"failed","reason":"The session is closing"}"#,
+            r#"{"type":"file_offer","request_id":21,"transfer_id":2,"direction":"out","name":"report.txt","size":13,"sha256":"","remote_call":"W1AW","timestamp_ms":1766455203000,"state":"failed","reason":"The session is closing"}"#,
             r#"{"type":"file_state","transfer_id":4,"direction":"in","state":"accepted","timestamp_ms":1766455210000}"#,
             r#"{"type":"file_state","transfer_id":1,"direction":"out","state":"declined","reason":"The peer declined the file","timestamp_ms":1766455213100}"#,
             r#"{"type":"file_state","transfer_id":1,"direction":"out","state":"delivered","timestamp_ms":1766455218500}"#,
             r#"{"type":"file_progress","transfer_id":1,"direction":"out","bytes":13,"size":13}"#,
             r#"{"type":"file_complete","transfer_id":4,"name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","data":"NzMgZGUgVkszQUJDCg==","encoding":"base64","remote_call":"VK3ABC","timestamp_ms":1766455216000}"#,
             r#"{"type":"status","id":9,"connected":true,"remote_call":"VK3ABC","cp_desync_episodes":0,"chat":true,"files":[{"transfer_id":1,"direction":"out","name":"notes.txt","size":600,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","state":"accepted","bytes":512},{"transfer_id":4,"direction":"in","name":"report.txt","size":3000,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","state":"offered","bytes":0}]}"#,
-=======
             r#"{"type":"listening","state":true}"#,
             r#"{"type":"listening","state":false}"#,
             r#"{"type":"status","id":5,"connected":false,"cp_desync_episodes":0,"listening":true}"#,
@@ -3035,7 +3041,6 @@ mod tests {
             r#"{"type":"monitor","direction":"rx","timestamp_ms":14,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"keepalive","waveform":"floor","payload_bytes":0}"#,
             r#"{"type":"monitor","direction":"rx","timestamp_ms":15,"source":"KD9XYZ","destination":"","ssid":0,"kind":"datagram","waveform":"ofdm","speed_level":3,"snr_db":18,"payload_bytes":2,"base64":"gsA="}"#,
             r#"{"type":"monitor","direction":"tx","timestamp_ms":16,"source":"VK3ABC","destination":"W1AW","ssid":0,"kind":"outer_data","waveform":"ofdm","speed_level":2,"payload_bytes":103}"#,
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         ]
     }
 
@@ -3194,16 +3199,13 @@ mod tests {
             serde_json::json!({"type":"set_speed_level","level":"auto"}),
             serde_json::json!({"type":"chat","text":"hi"}),
             serde_json::json!({"type":"chat_history"}),
-<<<<<<< HEAD
             serde_json::json!({"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg=="}),
             serde_json::json!({"type":"file_accept","transfer_id":4}),
             serde_json::json!({"type":"file_decline","transfer_id":4}),
             serde_json::json!({"type":"file_cancel","transfer_id":1}),
-=======
             serde_json::json!({"type":"listen","enabled":true}),
             serde_json::json!({"type":"listen","enabled":false}),
             serde_json::json!({"type":"monitor","enabled":true}),
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         ] {
             let parsed: WsRequest = serde_json::from_value(request.clone()).unwrap();
             assert_eq!(parsed.id, None);
@@ -3481,7 +3483,7 @@ mod tests {
             published_status(true, Some(false))
                 .check_file_offer()
                 .unwrap_err(),
-            "The peer's coppad does not accept files: it needs coppad 0.19.0 or later with its WebSocket API enabled"
+            "The peer's coppad does not accept files: it needs coppad 0.22.0 or later with its WebSocket API enabled"
         );
         assert_eq!(
             published_status(true, Some(true)).check_file_offer(),
@@ -3666,15 +3668,12 @@ mod tests {
             r#"{"type":"tune","seconds":5,"single_hz":1500,"id":4}"#,
             r#"{"type":"set_speed_level","level":3,"id":5}"#,
             r#"{"type":"set_speed_level","level":"auto","id":6}"#,
-<<<<<<< HEAD
             r#"{"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}"#,
             r#"{"type":"file_accept","transfer_id":4,"id":5}"#,
             r#"{"type":"file_decline","transfer_id":4,"id":6}"#,
             r#"{"type":"file_cancel","transfer_id":1,"id":7}"#,
-=======
             r#"{"type":"listen","enabled":false,"id":7}"#,
             r#"{"type":"monitor","enabled":true,"id":7}"#,
->>>>>>> 2bac012bf24a9a67dcbca1e932e977c9d37495b2
         ] {
             assert!(
                 validator.is_valid(&serde_json::from_str(request).unwrap()),
