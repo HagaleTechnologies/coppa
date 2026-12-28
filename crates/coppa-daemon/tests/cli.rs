@@ -1151,7 +1151,7 @@ fn an_unknown_profile_name_is_a_startup_error() {
         "[engine] profile = \"HF_STANDRD\" is not a known profile",
     );
     assert!(
-        stdout.contains("HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY"),
+        stdout.contains("HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY, HF_NARROW"),
         "{stdout}"
     );
 }
@@ -2664,4 +2664,13 @@ fn a_taken_kiss_datagram_port_is_a_startup_error() {
         ),
         "failed to bind the KISS datagram port to 127.0.0.1:",
     );
+}
+
+#[test]
+fn an_overlong_narrow_key_up_is_a_startup_error() {
+    let (_, stderr) = run_startup_error(
+        "[engine]\nprofile = \"HF_NARROW\"\n[radio]\nptt_pre_delay_ms = 3000\nmax_tx_duration_s = 10\n",
+        "[engine] profile = \"HF_NARROW\": its shortest speed level 1 frame keys the transmitter for 10.13 s",
+    );
+    assert!(stderr.contains("[radio] max_tx_duration_s = 10"));
 }

@@ -168,3 +168,7 @@ uses as the accepted connection's local address.
 `DISCONNECTED` and `NEWSTATE DISC ` even after the link has ended. Stored
 `GRIDSQUARE`, `CODEC`, `PROTOCOLMODE`, `ARQTIMEOUT`, and `CWID` settings may
 also be queried by sending the verb alone after setting a value.
+
+HF_NARROW sessions require `[engine] profile = "HF_NARROW"` on both stations.
+Host bandwidth commands are labels or no-ops and do not select the waveform.
+The VARA-style `CONNECTED` line reports `450` for HF_NARROW.

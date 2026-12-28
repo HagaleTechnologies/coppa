@@ -1079,7 +1079,8 @@ sequence (§3–§6, §9), `modulate_mapped`
    that threshold, sign preserved.
 4. **TX bandpass filter — HF profiles only** (`phy_mode == 0`): a
    **601-tap, linear-phase, Blackman-windowed-sinc bandpass**, passband
-   **250–2850 Hz** at the profile's sample rate
+   **250–2850 Hz** at the profile's sample rate, except `bandwidth_id 0`
+   (`hf_narrow`), which uses **300–850 Hz**
    (`crates/coppa-codec/src/ofdm/coppa_modem.rs:299-306`;
    `design_bandpass`, `crates/coppa-dsp/src/fir.rs:1-24`, window
    `0.42 - 0.5*cos(x) + 0.08*cos(2x)`). **Not applied** to VHF profiles
@@ -1220,8 +1221,8 @@ A conforming **transmitter** MUST:
 - [ ] For multi-codeword frames, split payload bytes per §9.1's exact
       algorithm and never exceed `MAX_CODEWORDS = 8`.
 - [ ] Apply all of §10's TX conditioning steps (section leveling, RC
-      taper, PAPR clip at the level's target, HF-only 601-tap 250–2850 Hz
-      bandpass, peak-normalize to `TX_PEAK = 0.5`).
+      taper, PAPR clip at the level's target, HF-only 601-tap bandpass (300–850 Hz on `hf_narrow`,
+      250–2850 Hz otherwise), peak-normalize to `TX_PEAK = 0.5`).
 - [ ] Use the pilot pattern of §3.3 (even/odd alternating positions, `+1`
       pilot values) on every header and payload OFDM symbol.
 - [ ] If it compresses at all (§15.5's gating is each station's own

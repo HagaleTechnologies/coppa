@@ -16,6 +16,7 @@
 
 pub mod impairments;
 pub mod persistent;
+pub mod spectrum;
 pub mod watterson;
 
 use coppa_dsp::fft::FftProcessor;

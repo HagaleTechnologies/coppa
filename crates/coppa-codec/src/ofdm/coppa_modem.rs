@@ -629,12 +629,12 @@ impl CoppaModem {
         let pilots = CoppaPilotPattern::new(total_active, profile.pilot_carriers);
         // phy_mode 0 = HF/SSB; the TX bandpass models an SSB radio's audio passband
         // and must not be applied to VHF profiles (phy_mode 1) — see the field doc.
-        let tx_bpf = (profile.phy_mode == 0).then(|| {
+        let tx_bpf = profile.tx_filter_edges_hz().map(|(low, high)| {
             coppa_dsp::fir::Fir::new(coppa_dsp::fir::design_bandpass(
                 601,
                 profile.sample_rate as f32,
-                250.0,
-                2850.0,
+                low,
+                high,
             ))
         });
         let preamble = shared_preamble(&profile, version);
@@ -2982,6 +2982,38 @@ mod tests {
             suppression_db > 25.0,
             "OOB energy must be >=25 dB under in-band average, got {suppression_db} dB"
         );
+    }
+
+    #[test]
+    fn narrow_tx_filter_contains_the_signal_in_500_hz() {
+        let profile = CoppaProfile::hf_narrow();
+        for level in 1..=4 {
+            let modem = CoppaModem::new(profile.clone(), level);
+            let header = CoppaHeader {
+                version: 1,
+                phy_mode: 0,
+                frame_type: CoppaFrameType::Data,
+                bandwidth: 0,
+                fec_type: 0,
+                speed_level: level,
+                seq_num: 0,
+                payload_len: 32,
+                codewords: 1,
+            };
+            let symbols: Vec<_> = (0usize..972)
+                .map(|i| {
+                    if (i.wrapping_mul(73) ^ (i >> 2)) & 1 == 0 {
+                        Complex32::new(1.0, 0.0)
+                    } else {
+                        Complex32::new(-1.0, 0.0)
+                    }
+                })
+                .collect();
+            let samples = modem.modulate_mapped(&header, &symbols, 6.0);
+            let fraction =
+                coppa_channel::spectrum::band_power_fraction(&samples, 48_000, 325.0, 825.0);
+            assert!(fraction >= 0.99, "level {level}: {fraction}");
+        }
     }
 
     #[test]

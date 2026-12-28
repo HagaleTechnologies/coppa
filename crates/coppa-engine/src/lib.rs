@@ -40,7 +40,7 @@ pub mod morse;
 
 pub mod profiles;
 
-pub use config::{EngineConfig, OfdmBand, HF_MAX_SPEED_LEVEL};
+pub use config::{EngineConfig, OfdmBand, HF_MAX_SPEED_LEVEL, HF_NARROW_MAX_SPEED_LEVEL};
 /// COP-278: failed-frame reports from the streaming receiver, read through
 /// [`ReceiveHalf::take_failed_frames`] and [`CoppaCore::take_failed_frames`].
 pub use coppa_protocol::modem::streaming::{FailedFrame, FrameFailureKind};
@@ -56,7 +56,7 @@ pub use link::{
     DisconnectReason, FrameSignal, Link, LinkConfig, LinkError, LinkEvent, LinkPhyMode, LinkState,
     LinkStats,
 };
-pub use profiles::{Profile, EMERGENCY, HF_ROBUST, HF_STANDARD, VHF_FAST};
+pub use profiles::{Profile, EMERGENCY, HF_NARROW, HF_ROBUST, HF_STANDARD, VHF_FAST};
 
 pub mod error;
 pub use error::EngineError;

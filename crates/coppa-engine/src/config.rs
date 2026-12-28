@@ -8,6 +8,9 @@ use coppa_protocol::cp_negotiator::CpMode;
 /// 64-QAM 5/6 cannot reliably decode there. See BENCHMARKS.md's COP-24 section.
 pub const HF_MAX_SPEED_LEVEL: u8 = 8;
 
+/// Highest speed level offered on the 450 Hz narrow profile.
+pub const HF_NARROW_MAX_SPEED_LEVEL: u8 = 4;
+
 /// Which OFDM band an engine's waveform is bound to.
 ///
 /// COP-23: before this existed, `CoppaCore::select_ofdm_profile` derived the band
@@ -27,6 +30,8 @@ pub enum OfdmBand {
     LevelDerived,
     /// Stay on HF profiles at every speed level.
     Hf,
+    /// Stay on the 450 Hz HF waveform at every speed level.
+    HfNarrow,
     /// Stay on VHF profiles at every speed level.
     Vhf,
 }
@@ -109,6 +114,7 @@ impl EngineConfig {
     pub fn from_profile(profile: &Profile) -> Self {
         let ofdm_band = match profile.ofdm_profile {
             "vhf" => OfdmBand::Vhf,
+            "hf_narrow" => OfdmBand::HfNarrow,
             _ => OfdmBand::Hf,
         };
         Self {

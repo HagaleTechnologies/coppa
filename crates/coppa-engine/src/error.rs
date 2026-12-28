@@ -24,6 +24,12 @@ pub enum EngineError {
         /// The requested VHF-only level (9).
         level: u8,
     },
+    /// The requested level is not offered on the narrow profile.
+    #[error("speed level {level} is not offered on HF_NARROW (levels 1-4)")]
+    SpeedLevelUnavailableOnNarrow {
+        /// The rejected level.
+        level: u8,
+    },
     /// Input power is below the configured squelch.
     #[error("No signal detected")]
     NoSignalDetected,

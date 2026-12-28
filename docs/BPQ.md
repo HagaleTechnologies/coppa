@@ -224,3 +224,7 @@ LinBPQ's public configuration documentation. LinBPQ ran as an unmodified
 black box. No LinBPQ source, HTML templates or external modem code was read
 or copied. The [clean-room policy](DECISIONS/2026-11-09-clean-room-and-licensing-policy.md)
 governs this boundary.
+
+HF_NARROW sessions require `[engine] profile = "HF_NARROW"` on both stations.
+Host bandwidth commands are labels or no-ops and do not select the waveform.
+The VARA-style `CONNECTED` line reports `450` for HF_NARROW.

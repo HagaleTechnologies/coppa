@@ -21,6 +21,7 @@ use coppa_protocol::modem::{
 
 use crate::config::OfdmBand;
 use crate::engine::CoppaCore;
+use crate::profiles::Profile;
 
 /// What one speed level costs on one band.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +75,19 @@ pub fn level_info(level: u8) -> Option<LevelInfo> {
         hf,
         vhf: level_on_band(level, OfdmBand::Vhf)?,
     })
+}
+
+/// Airtime and reported bandwidth for a level on a named profile.
+pub fn profile_level(profile: &Profile, level: u8) -> Option<LevelOnBand> {
+    let band = crate::config::EngineConfig::from_profile(profile).ofdm_band;
+    if !CoppaCore::level_allowed_on_band(level, band) {
+        return None;
+    }
+    let mut cell = level_on_band(level, band)?;
+    if band == OfdmBand::HfNarrow {
+        cell.bandwidth_hz = 450;
+    }
+    Some(cell)
 }
 
 fn level_on_band(level: u8, band: OfdmBand) -> Option<LevelOnBand> {
@@ -178,5 +192,20 @@ mod tests {
     fn level_info_is_none_outside_1_to_9() {
         assert_eq!(level_info(0), None);
         assert_eq!(level_info(10), None);
+    }
+}
+
+#[cfg(test)]
+mod cop279_narrow_tests {
+    use super::*;
+    use crate::profiles::HF_NARROW;
+    #[test]
+    fn narrow_ladder_matches_airtime() {
+        for (level, ms) in [(1, 6930), (2, 6930), (3, 3754), (4, 3754)] {
+            let cell = profile_level(&HF_NARROW, level).unwrap();
+            assert_eq!(cell.bandwidth_hz, 450);
+            assert!((cell.airtime_s * 1000.0 - ms as f64).abs() < 1.0);
+        }
+        assert!(profile_level(&HF_NARROW, 5).is_none());
     }
 }

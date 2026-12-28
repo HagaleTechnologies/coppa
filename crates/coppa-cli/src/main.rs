@@ -184,7 +184,7 @@ impl RxArgs {
 /// the two can never disagree about what they accept.
 #[derive(clap::Args, Debug, Default, PartialEq, Eq)]
 struct ProfilesArgs {
-    /// Show one named profile (HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY).
+    /// Show one named profile (HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY, HF_NARROW).
     #[arg(short, long, conflicts_with = "level", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     profile: Option<String>,
     /// Show one speed level (1-9).
@@ -295,6 +295,8 @@ struct LevelOutput {
     max_payload_scope: &'static str,
     hf_bandwidth_hz: Option<u32>,
     hf_airtime_ms: Option<u32>,
+    narrow_bandwidth_hz: Option<u32>,
+    narrow_airtime_ms: Option<u32>,
     vhf_bandwidth_hz: u32,
     vhf_airtime_ms: u32,
 }
@@ -310,6 +312,16 @@ impl From<&coppa_engine::ladder::LevelInfo> for LevelOutput {
             max_payload_scope: PAYLOAD_SCOPE,
             hf_bandwidth_hz: row.hf.map(|hf| hf.bandwidth_hz),
             hf_airtime_ms: row.hf.map(|hf| ms(hf.airtime_s)),
+            narrow_bandwidth_hz: coppa_engine::ladder::profile_level(
+                &coppa_engine::HF_NARROW,
+                row.level,
+            )
+            .map(|c| c.bandwidth_hz),
+            narrow_airtime_ms: coppa_engine::ladder::profile_level(
+                &coppa_engine::HF_NARROW,
+                row.level,
+            )
+            .map(|c| ms(c.airtime_s)),
             vhf_bandwidth_hz: row.vhf.bandwidth_hz,
             vhf_airtime_ms: ms(row.vhf.airtime_s),
         }
@@ -562,7 +574,7 @@ enum Commands {
         message: String,
         #[command(flatten)]
         output: OutputArgs,
-        /// Operational profile name (e.g., HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY).
+        /// Operational profile name (e.g., HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY, HF_NARROW).
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         profile: Option<String>,
         /// Speed level 1-9, overriding the profile's level but never its band (see `coppa profiles`).
@@ -640,7 +652,7 @@ enum Commands {
         single: Option<f32>,
         #[command(flatten)]
         output: OutputArgs,
-        /// Operational profile name (e.g., HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY).
+        /// Operational profile name (e.g., HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY, HF_NARROW).
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         profile: Option<String>,
         #[command(flatten)]
@@ -788,6 +800,9 @@ fn build_core(profile: Option<&str>, level: Option<u8>) -> Result<CoppaCore> {
         };
         let lowest = available.first().copied().unwrap_or(1);
         let highest = available.last().copied().unwrap_or(1);
+        if label == "HF_NARROW" && level <= coppa_engine::HF_MAX_SPEED_LEVEL {
+            anyhow::bail!("level {level} is not available on HF_NARROW, which carries levels 1-4; levels 5-8 need a 2400 Hz HF profile (use --profile HF_STANDARD)");
+        }
         anyhow::bail!(
             "level {level} is not available on {label}, which carries levels {lowest}-{highest}; \
              level {level} is VHF only (use --profile {})",
@@ -2481,6 +2496,10 @@ fn profile_on_band(
     let row = ladder.iter().find(|row| row.level == p.speed_level);
     match EngineConfig::from_profile(p).ofdm_band {
         OfdmBand::Vhf => ("VHF", row.map(|row| row.vhf)),
+        OfdmBand::HfNarrow => (
+            "NARROW",
+            coppa_engine::ladder::profile_level(p, p.speed_level),
+        ),
         _ => ("HF", row.and_then(|row| row.hf)),
     }
 }
@@ -2555,14 +2574,15 @@ fn render_ladder_header(out: &mut String, ladder: &[coppa_engine::ladder::LevelI
         .map_or(0, |hf| hf.bandwidth_hz);
     let vhf_hz = ladder.first().map_or(0, |row| row.vhf.bandwidth_hz);
     let vhf_header = format!("VHF, {vhf_hz} Hz");
-    out.push_str(&format!("{:41}AIR TIME, 1-CODEWORD FRAME\n", ""));
+    out.push_str(&format!("{:57}AIR TIME, 1-CODEWORD FRAME\n", ""));
     out.push_str(&format!(
-        "{:<7}{:<12}{:<11}{:<11}{:<15}{}\n",
+        "{:<7}{:<12}{:<11}{:<11}{:<15}{:<16}{}\n",
         "LEVEL",
         "MODULATION",
         "CODE RATE",
         "MAX BYTES",
         format!("HF, {hf_hz} Hz"),
+        "NARROW, 450 Hz",
         vhf_header,
     ));
 }
@@ -2571,13 +2591,19 @@ fn render_ladder_row(out: &mut String, row: &coppa_engine::ladder::LevelInfo) {
     let hf = row
         .hf
         .map_or_else(|| "VHF only".to_string(), |hf| airtime_ms(hf.airtime_s));
+    let narrow = coppa_engine::ladder::profile_level(&coppa_engine::HF_NARROW, row.level)
+        .map_or_else(
+            || "not offered".to_string(),
+            |cell| airtime_ms(cell.airtime_s),
+        );
     out.push_str(&format!(
-        "{:<7}{:<12}{:<11}{:<11}{:<15}{}\n",
+        "{:<7}{:<12}{:<11}{:<11}{:<15}{:<16}{}\n",
         row.level,
         row.modulation,
         format!("{}/{}", row.code_rate.0, row.code_rate.1),
         row.max_payload_bytes,
         hf,
+        narrow,
         airtime_ms(row.vhf.airtime_s),
     ));
 }
@@ -2598,7 +2624,7 @@ fn render_ladder(out: &mut String, ladder: &[coppa_engine::ladder::LevelInfo]) {
     };
     out.push_str("Speed levels: pick one with --level N on tx or loopback. HF profiles carry\n");
     out.push_str(&format!(
-        "levels 1-{hf_top}; {} {carries} 1-{vhf_top}. coppa rx detects each frame's level itself.\n\n",
+        "levels 1-{hf_top}; HF_NARROW carries 1-4; {} {carries} 1-{vhf_top}. coppa rx detects each frame's level itself.\n\n",
         join_and(&vhf_names.iter().map(|n| n.to_string()).collect::<Vec<_>>()),
     ));
     render_ladder_header(out, ladder);
@@ -2662,6 +2688,9 @@ fn render_profile_table(out: &mut String, ladder: &[coppa_engine::ladder::LevelI
             coppa_radio::band::US_WIDEBAND_MIN_HZ as f64 / 1_000_000.0
         ));
     }
+    out.push_str(
+        "HF_NARROW is 450 Hz wide and fits a 500 Hz segment; both stations must use it.\n",
+    );
 }
 
 fn render_profile_detail(name: &str, ladder: &[coppa_engine::ladder::LevelInfo]) -> Result<String> {
@@ -2695,6 +2724,9 @@ fn render_profile_detail(name: &str, ladder: &[coppa_engine::ladder::LevelInfo])
         "  Speed level: {} ({}, code rate {}/{})\n",
         p.speed_level, row.modulation, row.code_rate.0, row.code_rate.1
     ));
+    if p.name == "HF_NARROW" {
+        out.push_str("  Speed levels offered: 1-4\n");
+    }
     out.push_str(&format!("  Payload bytes per codeword: {max_bytes}\n"));
     out.push_str(&format!(
         "  Air time, 1-codeword frame: {}\n",
@@ -3169,13 +3201,19 @@ mod tests {
                 None => "VHF only".to_string(),
             };
             let vhf = format!("{} ms", (info.vhf.airtime_s * 1000.0).round());
+            let narrow = coppa_engine::ladder::profile_level(&coppa_engine::HF_NARROW, info.level)
+                .map_or_else(
+                    || "not offered".to_string(),
+                    |cell| format!("{} ms", (cell.airtime_s * 1000.0).round()),
+                );
             let expected = format!(
-                "{:<7}{:<12}{:<11}{:<11}{:<15}{}",
+                "{:<7}{:<12}{:<11}{:<11}{:<15}{:<16}{}",
                 info.level,
                 info.modulation,
                 format!("{}/{}", info.code_rate.0, info.code_rate.1),
                 info.max_payload_bytes,
                 hf,
+                narrow,
                 vhf
             );
             assert_eq!(*row, expected);
@@ -5491,5 +5529,29 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ")
             .contains("--fx25 Transmit FX.25 when the frame fits; otherwise transmit AX.25"));
+    }
+}
+
+#[cfg(test)]
+mod cop279_profile_tests {
+    use super::*;
+    #[test]
+    fn render_profiles_includes_the_narrow_column() {
+        let mut output = String::new();
+        let ladder = coppa_engine::ladder::speed_ladder();
+        render_ladder(&mut output, &ladder);
+        render_profile_table(&mut output, &ladder);
+        assert!(output.contains("NARROW, 450 Hz"));
+        assert!(output.contains("HF_NARROW"));
+        assert!(output.contains("not offered"));
+    }
+
+    #[test]
+    fn render_profile_detail_lists_narrow_limits() {
+        let ladder = coppa_engine::ladder::speed_ladder();
+        let detail = render_profile_detail("HF_NARROW", &ladder).unwrap();
+        assert!(detail.contains("HF_NARROW"));
+        assert!(detail.contains("Speed levels offered: 1-4"));
+        assert!(detail.contains("450 Hz"));
     }
 }

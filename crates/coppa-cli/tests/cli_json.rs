@@ -106,7 +106,13 @@ fn profiles_help_list_detail_and_error() {
     let text = run(&["profiles"], None);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
-    let names = ["HF_ROBUST", "HF_STANDARD", "VHF_FAST", "EMERGENCY"];
+    let names = [
+        "HF_ROBUST",
+        "HF_STANDARD",
+        "VHF_FAST",
+        "EMERGENCY",
+        "HF_NARROW",
+    ];
     let mut offset = 0;
     for name in names {
         let found = text[offset..].find(name).unwrap();
@@ -116,7 +122,7 @@ fn profiles_help_list_detail_and_error() {
     let output = run(&["profiles", "--json"], None);
     let records = json(&output);
     let records = records.as_array().unwrap();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 5);
     for (record, name) in records.iter().zip(names) {
         assert_eq!(record["name"], name);
         assert_eq!(record.as_object().unwrap().len(), 8);
@@ -141,7 +147,7 @@ fn profiles_help_list_detail_and_error() {
     assert_eq!(unknown.status.code(), Some(1));
     assert!(unknown.stdout.is_empty());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains(
-        "Unknown profile: BOGUS. Available: HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY"
+        "Unknown profile: BOGUS. Available: HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY, HF_NARROW"
     ));
 
     // `config` is now a deprecated alias for `profiles` (COP-55).
@@ -304,7 +310,7 @@ fn profiles_json_scope_and_config_alias() {
         assert_eq!(String::from_utf8_lossy(&config.stderr), "WARNING: 'coppa config' is deprecated and will be removed in the next release. Use 'coppa profiles' instead; it takes the same flags.\n");
         if flags.contains(&"--level") {
             assert_eq!(value["max_payload_scope"], "encoded_bytes_per_codeword");
-            assert_eq!(value.as_object().unwrap().len(), 9);
+            assert_eq!(value.as_object().unwrap().len(), 11);
             if flags.contains(&"1") {
                 assert_eq!(value["level"], 1);
                 assert_eq!(value["modulation"], "BPSK");
@@ -321,4 +327,35 @@ fn profiles_json_scope_and_config_alias() {
             }
         }
     }
+}
+
+#[test]
+fn level_json_carries_the_narrow_cell() {
+    let level = json(&run(&["profiles", "--level", "1", "--json"], None));
+    assert_eq!(level["narrow_bandwidth_hz"], 450);
+    assert_eq!(level["narrow_airtime_ms"], 6930);
+    let high = json(&run(&["profiles", "--level", "5", "--json"], None));
+    assert!(high["narrow_bandwidth_hz"].is_null());
+    assert!(high["narrow_airtime_ms"].is_null());
+}
+
+#[test]
+fn profiles_lists_hf_narrow() {
+    let output = run(&["profiles", "-p", "HF_NARROW", "--json"], None);
+    assert!(output.status.success());
+    let profile = json(&output);
+    assert_eq!(profile["name"], "HF_NARROW");
+    assert_eq!(profile["speed_level"], 2);
+}
+
+#[test]
+fn narrow_profile_refuses_level_5() {
+    let result = run(
+        &["tx", "CQ", "--profile", "HF_NARROW", "--level", "5"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("levels 5-8 need a 2400 Hz HF profile")
+    );
 }

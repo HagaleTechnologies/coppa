@@ -279,3 +279,7 @@ VARA command sequence against two in-process stations on every push. The
 logged an audio input overflow, which the harness counts as `FAIL`; the third reported `PASS`.
 
 For calls to a LinBPQ gateway, see [BPQ.md](BPQ.md).
+
+HF_NARROW sessions require `[engine] profile = "HF_NARROW"` on both stations.
+Host bandwidth commands are labels or no-ops and do not select the waveform.
+The VARA-style `CONNECTED` line reports `450` for HF_NARROW.

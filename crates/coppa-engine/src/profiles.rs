@@ -63,6 +63,16 @@ pub const HF_STANDARD: Profile = Profile {
     ofdm_profile: "hf",
 };
 
+/// Narrow HF profile for 500 Hz segments at normal signal levels.
+pub const HF_NARROW: Profile = Profile {
+    name: "HF_NARROW",
+    speed_level: 2,
+    compression: true,
+    sample_rate: 48_000,
+    description: "Narrow HF mode for 500 Hz segments at normal signal levels",
+    ofdm_profile: "hf_narrow",
+};
+
 impl Profile {
     /// Payload bytes per codeword at this profile's speed level, after
     /// compression and before FEC. Includes any transport framing but excludes
@@ -82,13 +92,20 @@ pub fn get_profile(name: &str) -> Option<&'static Profile> {
         "VHF_FAST" => Some(&VHF_FAST),
         "EMERGENCY" => Some(&EMERGENCY),
         "HF_STANDARD" => Some(&HF_STANDARD),
+        "HF_NARROW" => Some(&HF_NARROW),
         _ => None,
     }
 }
 
 /// List all available profile names.
 pub fn list_profiles() -> &'static [&'static str] {
-    &["HF_ROBUST", "HF_STANDARD", "VHF_FAST", "EMERGENCY"]
+    &[
+        "HF_ROBUST",
+        "HF_STANDARD",
+        "VHF_FAST",
+        "EMERGENCY",
+        "HF_NARROW",
+    ]
 }
 
 #[cfg(test)]
@@ -128,11 +145,16 @@ mod tests {
     }
 
     #[test]
-    fn test_list_profiles() {
+    fn list_profiles_has_five_names_and_each_resolves() {
         let profiles = list_profiles();
-        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles.len(), 5);
         assert!(profiles.contains(&"HF_ROBUST"));
         assert!(profiles.contains(&"EMERGENCY"));
+        assert_eq!(profiles.last(), Some(&"HF_NARROW"));
+        for name in profiles {
+            assert!(get_profile(name).is_some());
+        }
+        assert_eq!(get_profile("hf_narrow").unwrap().name, "HF_NARROW");
     }
 
     #[test]
