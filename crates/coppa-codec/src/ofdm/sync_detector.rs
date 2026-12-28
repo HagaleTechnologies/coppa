@@ -57,6 +57,23 @@ const GROUP_DELAY: u64 = (HILBERT_TAPS as u64 - 1) / 2;
 const STRIDE: u64 = 16;
 /// Plateau open/close threshold on the normalized Schmidl-Cox metric M.
 const PLATEAU_THRESHOLD: f32 = 0.5;
+/// COP-279: when `M` reaches `PLATEAU_THRESHOLD` while the smaller window
+/// energy is at most this fraction of the largest window energy seen since
+/// the sums were last computed exactly, the sums are recomputed exactly from
+/// the ring before the plateau test. The O(1) sliding updates keep the
+/// rounding residue of every sample that passed through them (measured:
+/// about 1e-6 of the frame's window energy, with `E2` at -3.8e-5 after a
+/// 45-energy `hf_narrow` frame). Once the true window energy falls to that
+/// residue, as in digital silence after a frame, `M` is residue over residue
+/// and can read far above its Cauchy-Schwarz bound of 1. That opened a
+/// plateau in the silence, and on `hf_narrow` the confirm step then accepted
+/// the frame's own tail (score 0.42) as a second preamble. A real plateau has
+/// preamble energy in both windows, so the check does not fire on one. The
+/// check covers residue up to this fraction of `energy_peak`. The residue
+/// grows with the number of sliding updates since the last exact sum, and
+/// nothing re-sums the window on a timer, so after hours of continuous input
+/// it could pass that bound and the check would stop firing.
+const SUM_DRIFT_FRACTION: f32 = 1e-3;
 /// Tap count of `new_prefiltered`'s coarse-stage band-pass (odd, so it is
 /// linear phase with a whole-sample group delay of 60). 121 taps came within
 /// 0.01 dB of the sync threshold a full-rate filter reaches, and the decimated
@@ -219,6 +236,10 @@ pub struct SyncDetector {
     p: Complex32,
     e1: f32,
     e2: f32,
+    /// Largest `e1` or `e2` seen at a metric evaluation since the sums were
+    /// last computed exactly: the scale of their rounding residue (see
+    /// `SUM_DRIFT_FRACTION`).
+    energy_peak: f32,
     /// Current Schmidl-Cox window-start index (valid once bootstrapped), in
     /// coarse-stage samples.
     d: u64,
@@ -294,6 +315,7 @@ impl SyncDetector {
             p: Complex32::new(0.0, 0.0),
             e1: 0.0,
             e2: 0.0,
+            energy_peak: 0.0,
             d: 0,
             in_plateau: false,
             plateau_best_m: 0.0,
@@ -517,19 +539,7 @@ impl SyncDetector {
 
         if !self.bootstrapped {
             if self.ring.len() == two_l {
-                let mut p = Complex32::new(0.0, 0.0);
-                let mut e1 = 0.0f32;
-                let mut e2 = 0.0f32;
-                for m in 0..l {
-                    let a = self.ring[m];
-                    let b = self.ring[m + l];
-                    p += a.conj() * b;
-                    e1 += a.norm_sqr();
-                    e2 += b.norm_sqr();
-                }
-                self.p = p;
-                self.e1 = e1;
-                self.e2 = e2;
+                self.sum_ring_exactly();
                 self.d = 0;
                 self.bootstrapped = true;
                 self.evaluate_metric(out);
@@ -558,8 +568,12 @@ impl SyncDetector {
         if self.d % self.coarse.stride != 0 {
             return;
         }
-        let denom = (self.e1 * self.e2).max(1e-20);
-        let m = self.p.norm_sqr() / denom;
+        self.energy_peak = self.energy_peak.max(self.e1).max(self.e2);
+        let mut m = self.metric();
+        if m >= PLATEAU_THRESHOLD && self.e1.min(self.e2) <= SUM_DRIFT_FRACTION * self.energy_peak {
+            self.sum_ring_exactly();
+            m = self.metric();
+        }
 
         if m >= PLATEAU_THRESHOLD {
             if !self.in_plateau || m > self.plateau_best_m {
@@ -585,6 +599,34 @@ impl SyncDetector {
                 self.pending.push_back((coarse_peak, cfo_hz));
             }
         }
+    }
+
+    /// The normalized Schmidl-Cox metric `M = |P|^2/(E1*E2)` from the current
+    /// sums.
+    fn metric(&self) -> f32 {
+        let denom = (self.e1 * self.e2).max(1e-20);
+        self.p.norm_sqr() / denom
+    }
+
+    /// Sets `p`, `e1` and `e2` by summing the ring's `2*coarse.lag` samples
+    /// directly, dropping any rounding residue the sliding updates carried,
+    /// and restarts `energy_peak` from the exact energies.
+    fn sum_ring_exactly(&mut self) {
+        let l = self.coarse.lag;
+        let mut p = Complex32::new(0.0, 0.0);
+        let mut e1 = 0.0f32;
+        let mut e2 = 0.0f32;
+        for m in 0..l {
+            let a = self.ring[m];
+            let b = self.ring[m + l];
+            p += a.conj() * b;
+            e1 += a.norm_sqr();
+            e2 += b.norm_sqr();
+        }
+        self.p = p;
+        self.e1 = e1;
+        self.e2 = e2;
+        self.energy_peak = e1.max(e2);
     }
 
     /// Fine CFO estimate (`estimate_cfo_fine`) from the ring's CURRENT
@@ -1879,6 +1921,43 @@ mod tests {
                 raw[0].frame_start, pre[0].frame_start,
                 "{name}: raw {raw:?} vs prefiltered {pre:?}"
             );
+        }
+    }
+
+    /// COP-279: the sliding Schmidl-Cox sums keep the rounding residue of a
+    /// frame after it ends, and in the digital silence that follows, the
+    /// residue alone read as a plateau. On `hf_narrow` the confirm step then
+    /// accepted the frame's tail as a second preamble. Which amplitudes hit
+    /// it depends on rounding: a gain of 0.26 reproduces on Linux the
+    /// unscaled frame's macOS failure (frame_start 105675, score 0.424).
+    /// Every gain must give the one real candidate and leave no plateau open
+    /// in the silence.
+    #[test]
+    fn digital_silence_after_a_clean_frame_opens_no_plateau() {
+        for (name, profile) in [
+            ("hf_standard", CoppaProfile::hf_standard()),
+            ("hf_robust", CoppaProfile::hf_robust()),
+            ("hf_narrow", CoppaProfile::hf_narrow()),
+            ("hf_wide", CoppaProfile::hf_wide()),
+            ("hf_standard_short_cp", CoppaProfile::hf_standard_short_cp()),
+        ] {
+            let (_, clean) = leading_clean_frame(&profile);
+            for step in 0..8u8 {
+                let gain = 0.26 + 0.1 * f32::from(step);
+                let x: Vec<f32> = clean.iter().map(|v| v * gain).collect();
+                for mut detector in [
+                    SyncDetector::new(profile.clone(), 1),
+                    SyncDetector::new_prefiltered(profile.clone(), 1),
+                ] {
+                    let found = push_chunked(&mut detector, &x, 512);
+                    assert_eq!(found.len(), 1, "{name} gain {gain}: {found:?}");
+                    assert!(
+                        !detector.in_plateau,
+                        "{name} gain {gain}: plateau open in silence (best M {})",
+                        detector.plateau_best_m
+                    );
+                }
+            }
         }
     }
 

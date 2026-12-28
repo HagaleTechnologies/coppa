@@ -1275,6 +1275,14 @@ pub struct EventLoop {
     extra_callsigns: Vec<Callsign>,
     vara_clients: HashMap<u32, VaraClientState>,
     pending_dial: Option<PendingDial>,
+    /// COP-279: the calling session and answer window
+    /// ([`Self::narrow_dial_interval`]) of the last CONNECT_REQ a narrow dial
+    /// keyed. While that session is `Connecting`, the reaper holds it for the
+    /// window plus a turnaround and 1 s after the key-up even when no repeat
+    /// is scheduled (`RETRIES 0`, a pinned level, or after the last repeat).
+    /// The flat 30 s handshake timeout is shorter than a level 1 request and
+    /// answer with station IDs and long PTT delays.
+    narrow_answer_window: Option<(u8, Duration)>,
     /// COP-210: the inbound session that replaced our own dial to the same
     /// station (a crossed call, `floor_policy::answers_simultaneous_call`).
     /// Its host saw `CONNECTING`, not `PENDING`, so it completes as the
@@ -1602,6 +1610,7 @@ impl EventLoop {
             extra_callsigns: Vec::new(),
             vara_clients: HashMap::new(),
             pending_dial: None,
+            narrow_answer_window: None,
             crossed_dial: None,
             vara_keepalive_period: VARA_KEEPALIVE_PERIOD,
             listening: listen_on_start,
@@ -3084,13 +3093,16 @@ impl EventLoop {
         let now = clock_now();
         // COP-202: a calling session with a scheduled connect repeat lives
         // past the flat handshake timeout until that repeat and its
-        // turnaround hold (`calling_handshake_timeout`); every other session
-        // uses `Session::is_timed_out`, as `cleanup_timed_out` did.
+        // turnaround hold (`calling_handshake_timeout`). COP-279: with no
+        // repeat scheduled, a narrow dial's last request gets the same hold
+        // over its answer window. Every other session uses
+        // `Session::is_timed_out`, as `cleanup_timed_out` did.
         let dialing = self
             .pending_dial
             .as_ref()
             .filter(|d| d.left > 0)
-            .map(|d| (d.session_id, d.interval + d.stagger));
+            .map(|d| (d.session_id, d.interval + d.stagger))
+            .or(self.narrow_answer_window);
         let turnaround = self.turnaround();
         let removed: Vec<u8> = self
             .session_mgr
@@ -4664,6 +4676,7 @@ impl EventLoop {
                         // COP-279: size each narrow window from the request
                         // that just keyed, which can differ from the first.
                         dial.interval = self.narrow_dial_interval(samples.len(), sent).await;
+                        self.narrow_answer_window = Some((dial.session_id, dial.interval));
                     }
                     if mode == LinkPhyMode::Floor {
                         // The floor reply cannot arrive before the floor
@@ -6472,6 +6485,7 @@ impl EventLoop {
                     self.ardop_clients.entry(client_id).or_default().refused = false;
                 }
                 self.pending_dial = None;
+                self.narrow_answer_window = None;
                 let floor = self.floor_enabled();
                 let caps = self.advertised_link_caps(floor);
                 let now = clock_now();
@@ -6547,6 +6561,21 @@ impl EventLoop {
                                                     session.touch(keyed);
                                                 }
                                             }
+                                            // COP-279: the reaper holds a narrow
+                                            // dial for this request's answer
+                                            // window with or without repeats.
+                                            let narrow_window = if self.engine.on_narrow_profile()
+                                                && sent > 0
+                                            {
+                                                Some(
+                                                    self.narrow_dial_interval(samples.len(), sent)
+                                                        .await,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            self.narrow_answer_window =
+                                                narrow_window.map(|window| (id, window));
                                             if retries > 0 && sent > 0 {
                                                 let sr = self.engine.config().sample_rate as f64;
                                                 let mut interval = coppa_protocol::session::connect_req_retry_interval(
@@ -6557,10 +6586,8 @@ impl EventLoop {
                                                 // peer's, so a clean-channel ACK lands
                                                 // before the first repeat. A pinned dial
                                                 // keeps COP-172's schedule.
-                                                if self.engine.on_narrow_profile() {
-                                                    interval = self
-                                                        .narrow_dial_interval(samples.len(), sent)
-                                                        .await;
+                                                if let Some(window) = narrow_window {
+                                                    interval = window;
                                                 } else if floor {
                                                     interval += Duration::from_secs_f64(
                                                         sent.saturating_sub(samples.len()) as f64
