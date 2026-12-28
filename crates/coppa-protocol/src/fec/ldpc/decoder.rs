@@ -401,6 +401,13 @@ struct NrEdge {
 }
 
 const NR_MAX_ROW_DEGREE: usize = 10;
+
+/// One block of lanes whose two minima and sign product `decode` keeps in
+/// registers while it walks a row's edges (COP-291). 176 = 22 x 8, so there
+/// is no tail. 4, 8 and 16 lanes measured equally fast on x86-64, and the
+/// 8-lane aarch64 code has no per-lane branches.
+const NR_LANES: usize = 8;
+const _: () = assert!(nr_bg2::ZC % NR_LANES == 0);
 const _: () = assert!(std::mem::size_of::<NrRowSpan>() == 8);
 const _: () = assert!(std::mem::size_of::<NrEdge>() == 8);
 
@@ -512,65 +519,139 @@ impl NrBg2Decoder {
         // float comparisons at all.
         let mut hard: Vec<u8> = total_llr.iter().map(|&l| (l < 0.0) as u8).collect();
 
+        // Per-row scratch, in the lane domain (index `i` is the lane within
+        // the lifted row block): `ext[k][i]` is edge `k`'s extrinsic, and
+        // `min1`/`min2`/`total_sign` are the row's two smallest extrinsic
+        // magnitudes and sign product per lane.
+        let mut ext = [[0.0f32; nr_bg2::ZC]; NR_MAX_ROW_DEGREE];
+        let mut min1 = [0.0f32; nr_bg2::ZC];
+        let mut min2 = [0.0f32; nr_bg2::ZC];
+        let mut total_sign = [0.0f32; nr_bg2::ZC];
+        let scale = self.scale;
+
+        // COP-291: the row update below is the textbook normalized min-sum
+        // check-node update, laid out so the compiler vectorises it (NEON on
+        // aarch64, SSE2 on x86-64) while every output bit, iteration count
+        // and convergence flag stays what the pre-COP-291 scalar loops gave.
+        // The bit-exactness contract:
+        //
+        // (a) Keep `.abs()` (`fabs`; a sign-select differs on -0.0),
+        //     `>= 0.0` for the sign, strict `<` in the minimum tracker,
+        //     ascending edge order `k`, `t + (new - old)` in that order, and
+        //     both clamps. No `f32::min`/`f32::max` (NaN semantics), no
+        //     `mul_add`, no reassociation.
+        // (b) Step 1 gathers every edge's extrinsic once and step 3 reuses
+        //     it. That is exact only because a base row never repeats a base
+        //     column (the assert in `with_params` and the test
+        //     `nr_bg2_rows_have_no_repeated_base_col`): the row's variable
+        //     sets are disjoint, so step 3's writes to one edge's variables
+        //     never change another edge's `total_llr[var]` within the row.
+        // (c) Step 3 picks the other edges' minimum with `e.abs() == min1`
+        //     instead of tracking the index of the minimum. The values agree:
+        //     a second edge at the minimum magnitude forces `min2 == min1`;
+        //     a NaN magnitude never equals `min1` and is never recorded as a
+        //     minimum; and both minima start at `f32::MAX`, so an edge that
+        //     never became the minimum gets the same value either way.
+        // (d) The minima and sign product live in local `[f32; NR_LANES]`
+        //     arrays and are stored once per block. A select stored back to
+        //     memory (`m2[i] = if c { x } else { m2[i] }`) compiles to
+        //     per-lane extract-and-branch on NEON and SSE2, which have no
+        //     masked store, and measured only 1.26-1.65x faster.
+        // (e) To confirm vectorisation after an edit, count the vector
+        //     compares in the aarch64 assembly with the command in
+        //     `docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md`
+        //     ("aarch64 code generation"; build with
+        //     `CARGO_PROFILE_RELEASE_LTO=false`, since fat LTO hides NEON in
+        //     `--emit asm`).
         for iter in 0..self.max_iterations {
             iterations_used = iter + 1;
             for row in &self.rows {
                 let edge_start = row.edge_start as usize;
                 let degree = usize::from(row.degree);
-                let mut min1 = [f32::MAX; nr_bg2::ZC];
-                let mut min2 = [f32::MAX; nr_bg2::ZC];
-                let mut min1_idx = [0u8; nr_bg2::ZC];
-                let mut total_sign = [1.0f32; nr_bg2::ZC];
+                let row_edges = &self.edges[edge_start..edge_start + degree];
 
-                for k in 0..degree {
-                    let edge = self.edges[edge_start + k];
+                // 1. Gather each edge's extrinsic, run by contiguous run.
+                for (k, (&edge, ext_k)) in row_edges.iter().zip(ext.iter_mut()).enumerate() {
                     let message_base = (edge_start + k) * z;
+                    let c2v = &check_to_var[message_base..message_base + z];
+                    let tl = &total_llr;
                     for_each_nr_edge_run(
                         |range, var_start| {
-                            for (offset, i) in range.enumerate() {
-                                let var = var_start + offset;
-                                let extrinsic = total_llr[var] - check_to_var[message_base + i];
-                                // Bit-exactness contract: keep `.abs()`, `>= 0.0`, strict `<`,
-                                // ascending k, and the original arithmetic order. In particular,
-                                // a sign-select replacement for `.abs()` diverges on -0.0.
-                                let sign = if extrinsic >= 0.0 { 1.0 } else { -1.0 };
-                                total_sign[i] *= sign;
-                                let magnitude = extrinsic.abs();
-                                if magnitude < min1[i] {
-                                    min2[i] = min1[i];
-                                    min1[i] = magnitude;
-                                    min1_idx[i] = k as u8;
-                                } else if magnitude < min2[i] {
-                                    min2[i] = magnitude;
-                                }
+                            let len = range.len();
+                            for ((e, &t), &c) in ext_k[range.clone()]
+                                .iter_mut()
+                                .zip(&tl[var_start..var_start + len])
+                                .zip(&c2v[range])
+                            {
+                                *e = t - c;
                             }
                         },
                         edge,
                     );
                 }
 
-                for k in 0..degree {
-                    let edge = self.edges[edge_start + k];
+                // 2. Two minima and sign product, state in registers per
+                //    block of NR_LANES lanes.
+                for block in 0..nr_bg2::ZC / NR_LANES {
+                    let lanes = block * NR_LANES..(block + 1) * NR_LANES;
+                    let mut m1 = [f32::MAX; NR_LANES];
+                    let mut m2 = [f32::MAX; NR_LANES];
+                    let mut sg = [1.0f32; NR_LANES];
+                    for ext_k in &ext[..degree] {
+                        let chunk: &[f32; NR_LANES] = ext_k[lanes.clone()]
+                            .try_into()
+                            .expect("a block is NR_LANES lanes");
+                        for l in 0..NR_LANES {
+                            let e = chunk[l];
+                            sg[l] *= if e >= 0.0 { 1.0 } else { -1.0 };
+                            let m = e.abs();
+                            let (a, b) = (m1[l], m2[l]);
+                            let (lt1, lt2) = (m < a, m < b);
+                            m2[l] = if lt1 {
+                                a
+                            } else if lt2 {
+                                m
+                            } else {
+                                b
+                            };
+                            m1[l] = if lt1 { m } else { a };
+                        }
+                    }
+                    min1[lanes.clone()].copy_from_slice(&m1);
+                    min2[lanes.clone()].copy_from_slice(&m2);
+                    total_sign[lanes].copy_from_slice(&sg);
+                }
+
+                // 3. New messages and their deltas (constant trip count), then
+                //    4. scatter the deltas into the posteriors run by run.
+                for (k, (&edge, ext_k)) in row_edges.iter().zip(ext.iter()).enumerate() {
                     let message_base = (edge_start + k) * z;
+                    let c2v: &mut [f32; nr_bg2::ZC] = (&mut check_to_var
+                        [message_base..message_base + z])
+                        .try_into()
+                        .expect("a message block is ZC lanes");
+                    let mut delta = [0.0f32; nr_bg2::ZC];
+                    for i in 0..nr_bg2::ZC {
+                        let e = ext_k[i];
+                        let sign = if e >= 0.0 { 1.0 } else { -1.0 };
+                        let min_other = if e.abs() == min1[i] { min2[i] } else { min1[i] };
+                        let new_msg = (total_sign[i] * sign * min_other * scale)
+                            .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
+                        delta[i] = new_msg - c2v[i];
+                        c2v[i] = new_msg;
+                    }
+                    let (tl, hd) = (&mut total_llr, &mut hard);
                     for_each_nr_edge_run(
                         |range, var_start| {
-                            for (offset, i) in range.enumerate() {
-                                let var = var_start + offset;
-                                let old_msg = check_to_var[message_base + i];
-                                let extrinsic = total_llr[var] - old_msg;
-                                let sign = if extrinsic >= 0.0 { 1.0 } else { -1.0 };
-                                let min_other = if k == usize::from(min1_idx[i]) {
-                                    min2[i]
-                                } else {
-                                    min1[i]
-                                };
-                                let new_msg = (total_sign[i] * sign * min_other * self.scale)
-                                    .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
-                                check_to_var[message_base + i] = new_msg;
-                                let updated = (total_llr[var] + (new_msg - old_msg))
-                                    .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
-                                total_llr[var] = updated;
-                                hard[var] = (updated < 0.0) as u8;
+                            let len = range.len();
+                            for ((t, h), &d) in tl[var_start..var_start + len]
+                                .iter_mut()
+                                .zip(hd[var_start..var_start + len].iter_mut())
+                                .zip(&delta[range])
+                            {
+                                let updated = (*t + d).clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
+                                *t = updated;
+                                *h = (updated < 0.0) as u8;
                             }
                         },
                         edge,
@@ -1299,10 +1380,18 @@ mod nr_bg2_decoder_tests {
         assert!(saw_valid && saw_invalid);
     }
 
-    /// Slow, release-only equivalence tier. Manual mutation checks must make
-    /// this test or `nr_bg2_bitexact_matches_reference_fast` fail: replacing
-    /// `.abs()` with sign-select, changing strict `<` to `<=`, changing the
-    /// scale, or dropping either clamp.
+    /// Slow, release-only equivalence tier. Manual mutation checks of
+    /// `NrBg2Decoder::decode` must make this test,
+    /// `nr_bg2_bitexact_matches_reference_fast`,
+    /// `nr_bg2_realistic_frames_match_reference` or
+    /// `nr_bg2_non_finite_inputs_match_pre_cop291` fail: replacing `.abs()`
+    /// with a sign-select in step 2, dropping the scatter clamp, dropping the
+    /// `new_msg` clamp, changing the scale, or comparing `e.abs()` against
+    /// `min2` instead of `min1` in step 3. Since COP-291, changing strict `<`
+    /// to `<=` in step 2's minimum tracker is an equivalent mutant: on a tie
+    /// both minima take the tied value, so no test can catch it. The
+    /// outcomes are recorded in
+    /// `docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md`.
     #[test]
     #[ignore = "512 full BG2 reference/production decodes; run in release mode"]
     fn nr_bg2_decode_is_bit_identical_to_reference_exhaustive() {
