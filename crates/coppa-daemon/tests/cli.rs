@@ -1427,6 +1427,99 @@ fn websocket_handshake_requires_an_allowed_origin_and_the_token() {
     );
 }
 
+/// COP-176 (AC1), end to end through the real binary: with
+/// `[host] websocket_allow_address_origin = true`, the page opened by the
+/// address the connection reached (`http://127.0.0.1:<port>`) may upgrade
+/// with the token, a host name for the same address may not, and without the
+/// key the address origin is refused as before.
+///
+/// Like the test above, CI's `cpal-backend` build compiles this out; run it
+/// with `cargo test -p coppa-daemon --features websocket --test cli`.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+#[test]
+fn websocket_address_origin_admits_the_page_opened_by_ip() {
+    let bearer = format!("Authorization: Bearer {WS_TOKEN}");
+
+    let dir = TempDir::new("ws-address-origin");
+    dir.write(
+        "station.toml",
+        &format!(
+            "[host]\nwebsocket_enabled = true\nwebsocket_port = 0\n\
+             websocket_token = \"{WS_TOKEN}\"\n\
+             websocket_allowed_origins = []\n\
+             websocket_allow_address_origin = true\n"
+        ),
+    );
+    let args = ["--config", "station.toml"];
+    let (mut daemon, _) = start_until(dir.path(), &args, &[], "Daemon ready");
+    let stdout = daemon.stdout();
+    let port = websocket_port(&stdout);
+    let listening = stdout
+        .lines()
+        .find(|line| line.contains("WebSocket server listening"))
+        .expect("listening line");
+    assert!(
+        listening.contains("allow_address_origin=true"),
+        "{listening}"
+    );
+    let cases = [
+        (format!("Origin: http://127.0.0.1:{port}"), "HTTP/1.1 101"),
+        (format!("Origin: http://localhost:{port}"), "HTTP/1.1 403"),
+    ];
+    for (origin, expected) in &cases {
+        let status = upgrade_status(
+            ("127.0.0.1", port),
+            &format!("127.0.0.1:{port}"),
+            "/ws",
+            &[origin.clone(), bearer.clone()],
+        );
+        assert!(
+            status.starts_with(expected),
+            "{origin}: expected {expected}, got {status:?}"
+        );
+    }
+    // Without the token the address origin is still refused.
+    let status = upgrade_status(
+        ("127.0.0.1", port),
+        &format!("127.0.0.1:{port}"),
+        "/ws",
+        &[format!("Origin: http://127.0.0.1:{port}")],
+    );
+    assert!(status.starts_with("HTTP/1.1 401"), "{status:?}");
+    let (stdout, stderr) = daemon.kill();
+    assert!(!stdout.contains(WS_TOKEN), "token leaked:\n{stdout}");
+    assert!(!stderr.contains(WS_TOKEN), "token leaked:\n{stderr}");
+
+    // The key absent: the same request is refused, as before COP-176.
+    let dir = TempDir::new("ws-address-origin-off");
+    dir.write(
+        "station.toml",
+        &format!(
+            "[host]\nwebsocket_enabled = true\nwebsocket_port = 0\n\
+             websocket_token = \"{WS_TOKEN}\"\n\
+             websocket_allowed_origins = []\n"
+        ),
+    );
+    let (mut daemon, _) = start_until(dir.path(), &args, &[], "Daemon ready");
+    let stdout = daemon.stdout();
+    let port = websocket_port(&stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("WebSocket server listening")
+                && line.contains("allow_address_origin=false")),
+        "{stdout}"
+    );
+    let status = upgrade_status(
+        ("127.0.0.1", port),
+        &format!("127.0.0.1:{port}"),
+        "/ws",
+        &[format!("Origin: http://127.0.0.1:{port}"), bearer],
+    );
+    assert!(status.starts_with("HTTP/1.1 403"), "{status:?}");
+    daemon.kill();
+}
+
 /// The port number from coppad's `WebSocket server listening` line: the
 /// digits after the first `:` that precedes one in its `addr` field, so it
 /// reads `127.0.0.1:N`, `0.0.0.0:N` and `[::]:N` alike.

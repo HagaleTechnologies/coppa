@@ -43,6 +43,19 @@ def parse_frontmatter(fm):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_entries_are_sorted_by_id(self):
+        # wiki-lint --manifest emits pages sorted by id, and WK-L10 compares
+        # the committed pages list with that output, order included. A new
+        # entry appended at the end instead of in id order turned the
+        # required "CI" check red on PR #369 (COP-176).
+        manifest = json.loads((WIKI / "manifest.json").read_text(encoding="utf-8"))
+        ids = [entry["id"] for entry in manifest["pages"]]
+        self.assertEqual(
+            ids,
+            sorted(ids),
+            "wiki/manifest.json pages must be sorted by id, as wiki-lint --manifest writes them",
+        )
+
     def test_every_entry_matches_its_page(self):
         manifest = json.loads((WIKI / "manifest.json").read_text(encoding="utf-8"))
         for entry in manifest["pages"]:

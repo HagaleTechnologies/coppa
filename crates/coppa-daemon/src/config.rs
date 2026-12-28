@@ -467,6 +467,14 @@ pub struct HostConfig {
     /// the WebSocket. Empty (the default) refuses every web page; scripts that
     /// send no `Origin` header need only the token.
     pub websocket_allowed_origins: Vec<String>,
+    /// COP-176: also allow a browser page whose origin is the IP address and
+    /// port this connection reached, for example `http://192.168.1.40:8400`
+    /// when a phone opens the dashboard by the address its Wi-Fi gave this
+    /// host. Host names never match this rule, so DNS rebinding cannot use it;
+    /// `https` never matches; the token is still required. Off by default.
+    /// Restart-only.
+    #[serde(default)]
+    pub websocket_allow_address_origin: bool,
     /// COP-140: advertise this daemon on the local network over mDNS as
     /// `coppad.local`, with one `_coppa._tcp` service for the WebSocket port
     /// (the operator page at `/` and the health check at `/health`), and
@@ -880,6 +888,7 @@ impl Default for HostConfig {
             websocket_port: 8400,
             websocket_token: None,
             websocket_allowed_origins: Vec::new(),
+            websocket_allow_address_origin: false,
             mdns_enabled: false,
             sessionless_tx_enabled: false,
             listen_on_start: false,
@@ -2951,6 +2960,39 @@ beacon_interval_secs = 600
         );
     }
 
+    /// COP-176 (AC3): the address-origin rule is off unless set, and a reload
+    /// that changes it is restart-only (the WebSocket server holds its WsAuth).
+    #[test]
+    fn address_origin_defaults_off_and_is_restart_only() {
+        let parsed: DaemonConfig =
+            toml::from_str("[host]\nwebsocket_enabled = false\nwebsocket_allowed_origins = []\n")
+                .unwrap();
+        assert!(!parsed.host.websocket_allow_address_origin);
+        assert!(!HostConfig::default().websocket_allow_address_origin);
+        let on: DaemonConfig =
+            toml::from_str("[host]\nwebsocket_allow_address_origin = true\n").unwrap();
+        assert!(on.host.websocket_allow_address_origin);
+        assert!(!RELOADABLE_KEYS.contains(&("host", "websocket_allow_address_origin")));
+
+        let running = DaemonConfig::default();
+        let mut file = DaemonConfig::default();
+        file.host.websocket_allow_address_origin = true;
+        let plan = plan_reload(&running, &file).unwrap();
+        assert!(plan.applied.is_empty(), "{:?}", plan.applied);
+        assert_eq!(
+            plan.restart_required,
+            ["[host] websocket_allow_address_origin"]
+        );
+        assert!(!plan.effective.host.websocket_allow_address_origin);
+
+        let plan = plan_reload(&file, &running).unwrap();
+        assert_eq!(
+            plan.restart_required,
+            ["[host] websocket_allow_address_origin"]
+        );
+        assert!(plan.effective.host.websocket_allow_address_origin);
+    }
+
     /// COP-303 (AC3): a reload keeps the running WebSocket address and lists
     /// an override change as restart-only.
     #[test]
@@ -3197,7 +3239,34 @@ beacon_interval_secs = 600
             address_line,
             "no commented websocket_bind_address line in [host]"
         );
+
+        // COP-176: the address-origin rule is documented in [host] as an
+        // opt-in, commented out, so the example keeps it off.
+        let mut table = String::new();
+        let mut address_origin_line = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start_matches('#').trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains(' ') {
+                table = trimmed.to_string();
+            }
+            if trimmed.starts_with("websocket_allow_address_origin = ") {
+                assert!(
+                    line.trim_start().starts_with('#'),
+                    "websocket_allow_address_origin must stay commented out: {line:?}"
+                );
+                assert_eq!(
+                    table, "[host]",
+                    "websocket_allow_address_origin outside [host]: {line:?}"
+                );
+                address_origin_line = true;
+            }
+        }
+        assert!(
+            address_origin_line,
+            "no commented websocket_allow_address_origin line in [host]"
+        );
         let example: DaemonConfig = toml::from_str(&text).unwrap();
+        assert!(!example.host.websocket_allow_address_origin);
         assert_eq!(example.host.websocket_bind_address, None);
         assert_eq!(example.host.bind_address, "127.0.0.1");
         assert!(text.contains("openssl rand -hex 32"));

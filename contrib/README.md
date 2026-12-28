@@ -5,6 +5,8 @@
 | [`coppad.service`](coppad.service) | systemd unit: runs coppad as the non-root user `coppa`, restarts it on failure, and leaves the PTT guardian alone on stop |
 | [`coppad@.service`](coppad@.service) | systemd template unit: `coppad@NAME` runs `coppad --instance NAME` on `/etc/coppa/coppad-NAME.toml`, for more than one coppad on one host (COP-85) |
 | [`io.github.hagaletechnologies.coppad.plist`](io.github.hagaletechnologies.coppad.plist) | macOS launchd agent: runs coppad in your login session and restarts it on failure |
+| [`digipi/`](digipi/README.md) | DigiPi package (COP-176): launcher, systemd unit, config template and installer, shipped in the Linux release archives; guide in [docs/tutorials/digipi.md](../docs/tutorials/digipi.md) |
+| [`buildroot/`](buildroot/README.md) | Buildroot package for the X6100 image (COP-176), receive only; guide in [docs/tutorials/x6100.md](../docs/tutorials/x6100.md) |
 
 Neither file has been verified on real hardware yet. For a complete walkthrough
 on a Raspberry Pi 4, see

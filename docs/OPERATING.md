@@ -382,7 +382,7 @@ key until a restart:
 
 Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_address`, `websocket_bind_address`, every
 `*_enabled` switch, `websocket_token`, `websocket_allowed_origins`,
-`mdns_enabled`, `listen_on_start`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
+`websocket_allow_address_origin`, `mdns_enabled`, `listen_on_start`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
 `frequency_hz`, `band`; `[engine] profile`, `arq_enabled`,
 `rate_loop_probe_interval`, `rate_loop_probe_offset`, `cp_gate_enabled`,
 `cp_negotiation_enabled`. A key added to the config later is restart-only
@@ -970,6 +970,16 @@ name` with `original` and `new_name`. Use the new name, and add its origin if
 you open the page by it. Set `RUST_LOG=mdns_sd=debug` to see the responder's
 own log.
 
+To open the page by the host's address instead (for example
+`http://192.168.1.40:8400/`, the address the phone's Wi-Fi gave this host,
+which can change from one network to the next), set
+`websocket_allow_address_origin = true` in `[host]` (COP-176). The page's
+upgrade is then allowed when its origin is exactly `http://` plus the IP
+address and port the connection reached, with the token. It is restart-only,
+and the startup line reads `WebSocket server listening addr=0.0.0.0:8400
+allowed_origins=1 allow_address_origin=true`. See "Allowing a browser page"
+below for what the rule refuses.
+
 ## WebSocket access
 
 The WebSocket port can key the transmitter, so `coppad` refuses a client
@@ -1326,6 +1336,24 @@ shows the page's origin:
 
 Case does not matter. `coppad` checks every entry at startup and exits with an
 error naming the bad one.
+
+`websocket_allow_address_origin = true` (COP-176, off by default,
+restart-only) also allows a page whose origin is `http://` plus the IP address
+and port the connection reached: `http://192.168.1.40:8400` for a connection
+to `192.168.1.40:8400`, `http://[2001:db8::5]:8400` for an IPv6 one, and plain
+IPv4 when a `[::]` listener accepts an IPv4 client (on port 80 the origin
+has no port, as browsers write it). It is for a phone or
+tablet that opens the dashboard by whatever address its Wi-Fi gave this host,
+which no fixed list can name. The rule refuses:
+
+- every host name, even one that resolves to this address, so a DNS-rebinding
+  page cannot use it (`http://localhost:8400` is refused on a loopback
+  connection unless it is listed);
+- another port, another IP address, and `https` (coppad has no TLS);
+- a connection whose local address the operating system did not report.
+
+The token is still required: the rule only replaces the list lookup for that
+one origin. Listed origins keep working alongside it.
 
 From an allowed page:
 

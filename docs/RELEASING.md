@@ -54,7 +54,12 @@ at most a draft, which only maintainers can see.
 2. **Update the version in the install docs** in the same PR: README
    "Install" and section 2 of
    [docs/tutorials/raspberry-pi-install.md](tutorials/raspberry-pi-install.md).
-   Both name the version as `0.13.0` in their commands and asset names.
+   Both name the version as `0.13.0` in their commands and asset names. The
+   image packages (COP-176) name it too: the `v=` line of
+   [docs/tutorials/digipi.md](tutorials/digipi.md), the version in
+   [docs/tutorials/x6100.md](tutorials/x6100.md), and `COPPA_VERSION` in
+   `contrib/buildroot/package/coppa/coppa.mk`.
+   `tools/release/test_release.py` fails until all of them match the README.
 3. **Rehearse on main** and wait for it to pass:
 
    ```bash
@@ -115,7 +120,9 @@ tag on:
 - Each archive has one top directory, `coppa-<version>-<target>/`, holding
   `coppa`, `coppad` (`.exe` on Windows), `README.md`, `LICENSE-APACHE`,
   `LICENSE-MIT`, `THIRD-PARTY-LICENSES.txt`, `coppad.toml.example` and
-  `contrib/`.
+  `contrib/`. The three Linux archives also hold `contrib/digipi/` (COP-176):
+  `README.md`, `coppa.service`, `coppad.toml.template`, and `install.sh` and
+  `coppa.sh` at mode 0755. The Windows and macOS archives do not.
 - Developer archives (COP-277) are named
   `coppa-dev-<version>-<target>.tar.gz`, for the three Linux targets only:
   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
@@ -158,6 +165,23 @@ per-version override in the metadata. `tools/release/test_release.py` checks
 that the metadata and `release.py` agree. cargo-binstall does not read the
 developer archives, so their names are a contract with C developers and
 their build scripts only.
+
+## Image packages
+
+COP-176 keeps two image packages in this repository: the DigiPi files in
+`contrib/digipi/` (shipped inside the Linux archives) and the X6100 Buildroot
+package in `contrib/buildroot/package/coppa/`. Neither image picks a release
+up by itself. After a release, a maintainer generates the Buildroot hash file
+from the published armv7 archive:
+
+```bash
+python3 tools/release/release.py buildroot-hash \
+    --archive coppa-0.13.0-armv7-unknown-linux-gnueabihf.tar.gz > coppa.hash
+```
+
+and offers each package upstream as
+[docs/tutorials/upstream-packages.md](tutorials/upstream-packages.md)
+describes, recording the outcome there.
 
 ## Pinned tools and packages
 

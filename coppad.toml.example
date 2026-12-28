@@ -168,6 +168,12 @@ websocket_port = 8400
 # Empty (the default) refuses every web page. Scripts that send no Origin
 # header need only the token.
 # websocket_allowed_origins = ["http://localhost:3000"]
+# Also allow a browser page whose origin is the IP address and port this
+# connection reached, for example "http://192.168.1.40:8400" when a phone opens
+# the dashboard by the address its Wi-Fi gave this host. Host names never match
+# this rule, so DNS rebinding cannot use it; https never matches; the token is
+# still required. Off by default. Restart-only.
+# websocket_allow_address_origin = true
 # A browser opening http://127.0.0.1:8400/ (GET /) gets an operator page from
 # this same port; loading it needs no token, and it holds none. For the page to
 # connect, add its own origin exactly as the browser's address bar shows it,

@@ -8,6 +8,9 @@ When you add a file under `docs/`, add a line here.
 
 - [tutorials/getting-started.md](tutorials/getting-started.md): build coppa, run a loopback test, encode and decode a WAV file, and check your station.
 - [tutorials/raspberry-pi-install.md](tutorials/raspberry-pi-install.md): run coppad as a service on a Raspberry Pi 4.
+- [tutorials/digipi.md](tutorials/digipi.md): install coppa on a DigiPi, start it from the DigiPi menu and connect Pat to it.
+- [tutorials/x6100.md](tutorials/x6100.md): build coppa into the X6100 Buildroot image (receive only) and open its dashboard from a phone.
+- [tutorials/upstream-packages.md](tutorials/upstream-packages.md): the DigiPi and X6100 upstream pull requests, what holds them and their outcome.
 - [tutorials/embedding.md](tutorials/embedding.md): call the modem from your own Rust program.
 - [OPERATING.md](OPERATING.md): field operation, including the startup report, PTT and TX level calibration.
 
