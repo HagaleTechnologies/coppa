@@ -1213,6 +1213,14 @@ mod nr_bg2_decoder_tests {
                     &decode_pre_cop291(&decoder, &llrs),
                     &format!("{what} vs decode_pre_cop291"),
                 );
+                println!(
+                    "level {level} at {snr_db} dB: {}",
+                    if actual.2 {
+                        format!("converged after {} iterations", actual.1)
+                    } else {
+                        "not converged".to_string()
+                    }
+                );
                 if actual.2 {
                     converged_iterations.insert(actual.1);
                 } else {

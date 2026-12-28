@@ -14,9 +14,25 @@ with every decoded block, convergence flag and iteration count unchanged.
 
 The ticket's comment (Tony Hagale, 2026-12-23) adds fading-channel figures
 and suggests level 6 at 10 dB on Watterson moderate as a point that does
-not depend on sitting at a waterfall. That point is the existing
-`hf-decode-l6-watterson` efficiency workload; its CPU ceiling is
-re-recorded below so the gain stays held. It is a guard, not the bar.
+not depend on sitting at a waterfall. Its table, quoted as the comment
+gives it (Raspberry Pi 5, `perf record -F 999`, 32 Watterson seeds plus
+AWGN in 3 kHz, "LDPC" is every sample in `fec/ldpc/decoder.rs`):
+
+| level, SNR in 3 kHz | channel | frames decoded | time per frame | LDPC share | LDPC time per frame |
+| -- | -- | -- | -- | -- | -- |
+| 4, 15 dB | AWGN | 32/32 | 64.2 ms | under 0.8% | under 0.5 ms |
+| 4, 15 dB | Watterson moderate | 20/32 | 69.8 ms | 9.6% | 6.7 ms |
+| 4, 15 dB | Watterson poor | 15/32 | 72.0 ms | 11.4% | 8.2 ms |
+| 4, 5 dB | Watterson moderate | 7/32 | 61.3 ms | 7.7% | 4.7 ms |
+| 6, 10 dB | AWGN | 32/32 | 45.1 ms | 2.5% | 1.1 ms |
+| 6, 10 dB | Watterson moderate | 8/32 | 55.6 ms | 18.5% | 10.3 ms |
+| 6, 25 dB | Watterson poor | 17/32 | 56.0 ms | 14.0% | 7.8 ms |
+| 2, 5 dB | Watterson poor | 12/32 | 98.4 ms | 3.1% | 3.0 ms |
+
+The comment's level 6, 10 dB, Watterson moderate point is the existing
+`hf-decode-l6-watterson` efficiency workload (one expected turbo retry);
+its CPU ceiling is re-recorded below so the gain stays held. It is a
+guard, not the bar.
 
 COP-291 rewrote the inside of `decode` into lane-domain loops: gather each
 edge's extrinsic once per row, track the two minima and the sign product
@@ -93,8 +109,20 @@ prototype of this change, read `hf-decode-l6-watterson` 11.343 and
 little time in the decoder, so it barely moves.
 
 `[workload.hf-decode-l6-watterson]` in `efficiency-ceilings.toml` is
-re-recorded with the after median; every other row keeps its `0329926`
-recording.
+re-recorded with the after median (limit 6.8164, twice the median); every
+other row keeps its `0329926` recording. The allocation counts for that row
+are unchanged under all three profiles: 468 (default test profile), 468
+(`--profile ci`) and 412 (release).
+
+The ceiling tests:
+
+- `cargo test -p coppa-bench --lib -- efficiency_ceilings_cover_registry efficiency_allocations_within_ceilings`:
+  2 passed.
+- `cargo test --release -p coppa-bench --lib efficiency_cpu_within_ceilings`:
+  the first run, at load 43-57 with four Cargo builds beside it, failed on
+  `floor-idle` (ratio 1.239 against its 1.102 limit), an idle-receiver row
+  that runs no LDPC decode and that this change does not touch. The next two
+  runs, at load 42-60, passed.
 
 ### Bit-exactness
 
@@ -104,7 +132,22 @@ recording.
   `decode_pre_cop291`: posterior bits, iteration count and converged flag.
   It asserts its own coverage: at least 15 frames fail, and the converged
   frames cover at least 8 distinct counts in 4..=29, one of them 20 or
-  more. It passes before and after the change.
+  more. It passes before and after the change. Its per-frame results
+  (`cargo test -p coppa-protocol --lib nr_bg2_realistic_frames_match_reference -- --nocapture`),
+  27 frames not converged and 13 distinct converged counts:
+
+  | level | SNR (dB):result per offset (F = not converged, number = converged iteration) |
+  |---|---|
+  | 1 | -7.5:F -7:F -6.5:F -6:F -5.5:10 -4.5:10 |
+  | 2 | -2.5:F -2:23 -1.5:10 -1:9 -0.5:5 0.5:4 |
+  | 3 | 0:F 0.5:F 1:12 1.5:9 2:6 3:4 |
+  | 4 | 2.25:F 2.75:F 3.25:F 3.75:F 4.25:24 5.25:4 |
+  | 5 | 5.5:F 6:F 6.5:9 7:7 7.5:6 8.5:4 |
+  | 6 | 6.25:F 6.75:F 7.25:F 7.75:11 8.25:13 9.25:4 |
+  | 7 | 9.25:F 9.75:F 10.25:F 10.75:16 11.25:6 12.25:9 |
+  | 8 | 12.25:F 12.75:F 13.25:F 13.75:F 14.25:9 15.25:4 |
+  | 9 | 15.25:F 15.75:F 16.25:F 16.75:F 17.25:28 18.25:5 |
+
 - `nr_bg2_non_finite_inputs_match_pre_cop291` injects NaN, both
   infinities, `±f32::MAX`, `±` subnormal and `±0.0` into 12 level 4 frames;
   all three decoders agree on all 12.
