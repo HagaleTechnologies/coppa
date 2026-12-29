@@ -6,6 +6,8 @@ Run `bash tools/ci/run-fuzz.sh install`, then `FUZZ_TARGETS=fuzz_mac_stack bash 
 
 To replay a CI crash, download the `fuzz-crashes` artifact and run `fuzz/target/x86_64-unknown-linux-gnu/release/<target> <crash-file>`. The `_fuzzing` feature exposes forwarding functions for crate-private HDLC, FX.25 and IL2P decoders without altering normal builds.
 
+`fuzz_websocket` reads `<selector><step><rest>`; the header comment in `fuzz_targets/fuzz_websocket.rs` explains the raw, lines and frames shapes. Its seeds carry the harness's token and origin, so change both together and regenerate with `write_fuzz_seeds`. `tests/full_ci_contract.rs` pins the short-head and 8 KiB-cap seeds.
+
 ## Parser inventory
 
 
@@ -35,3 +37,6 @@ To replay a CI crash, download the `fuzz-crashes` artifact and run `fuzz/target/
 | VARA and ARDOP command-line reader `read_command`, `WebGuard` (`vara/command.rs:196`, `ardop/command.rs:194`) | `fuzz_host_ports` (real handlers over loopback TCP) |
 | `ardop::frame::decode_tnc_frame`, `read_host_frame`, ARDOP data handler (`ardop/frame.rs:52`, `:74`, `ardop/data.rs:57`) | `fuzz_host_ports` |
 | `lz4_decompress` + `HuffmanCodec::decode`/`try_decode`, as the engine calls them (`compression/lz4.rs:19`, `huffman.rs:454`, `:526`; `coppa-engine/src/engine.rs:438-446`, `:1023`) | `fuzz_decompress` |
+| WebSocket/dashboard request head: `read_head`, `classify`, `static_answer`, `HeadError::response` (`coppa-host/src/http_route.rs:118`, `:156`, `:182`, `:95`) | `fuzz_websocket` (real `WebSocketServer` over loopback TCP) |
+| WebSocket handshake gate: `authorize_handshake`, `presented_tokens`, `token_eq` (`websocket.rs:1544`, `:1611`, `:1634`) | `fuzz_websocket` |
+| WebSocket text requests: `WsRequest` decoding and every `WsClientMessage` arm with its `WsStatus` and `FileBoard` check (`websocket.rs:2076-2163`) | `fuzz_websocket` |

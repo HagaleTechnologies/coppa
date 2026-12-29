@@ -1,0 +1,28 @@
+{"type":"mycall","callsign":"N0CALL","id":1}
+{"type":"connect","source":"N0CALL","destination":"W1AW","id":2}
+{"type":"disconnect","id":3}
+{"type":"send","data":"hello","id":4}
+{"type":"send","data":"aGVsbG8=","encoding":"base64","id":5}
+{"type":"send","data":"!!","encoding":"base64","id":6}
+{"type":"status","id":7}
+{"type":"spectrum","enabled":true,"id":8}
+{"type":"audio_level","enabled":true,"id":9}
+{"type":"log","enabled":true,"id":10}
+{"type":"monitor","enabled":true,"id":11}
+{"type":"listen","enabled":true,"id":12}
+{"type":"tune","id":13}
+{"type":"tune","seconds":5,"single_hz":1000,"id":14}
+{"type":"tune","seconds":-1,"id":15}
+{"type":"set_speed_level","level":"auto","id":16}
+{"type":"set_speed_level","level":3,"id":17}
+{"type":"set_speed_level","level":99,"id":18}
+{"type":"chat","text":"hi","id":19}
+{"type":"chat","text":" ","id":27}
+{"type":"chat_history","id":20}
+{"type":"file_offer","name":"a.txt","data":"aGk=","id":21}
+{"type":"file_offer","name":"a.txt","data":"!!","id":22}
+{"type":"file_accept","transfer_id":1,"id":23}
+{"type":"file_decline","transfer_id":1,"id":24}
+{"type":"file_cancel","transfer_id":1,"id":25}
+{"type":"nope","id":26}
+not json

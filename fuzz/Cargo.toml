@@ -11,9 +11,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 coppa-protocol = { path = "../crates/coppa-protocol" }
 coppa-codec = { path = "../crates/coppa-codec", features = ["_fuzzing"] }
-coppa-host = { path = "../crates/coppa-host", features = ["kiss-tnc", "ardop"] }
+coppa-host = { path = "../crates/coppa-host", features = ["kiss-tnc", "ardop", "websocket"] }
 coppa-engine = { path = "../crates/coppa-engine" }
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+serde_json = "1"
 
 [[bin]]
 name = "fuzz_callsign"
@@ -63,4 +64,9 @@ doc = false
 [[bin]]
 name = "fuzz_decompress"
 path = "fuzz_targets/fuzz_decompress.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_websocket"
+path = "fuzz_targets/fuzz_websocket.rs"
 doc = false

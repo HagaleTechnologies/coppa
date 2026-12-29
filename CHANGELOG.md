@@ -19,6 +19,7 @@ Older releases have no entry here. Their on-air breaks are listed in
 This release also includes TCI audio, PTT and frequency control (COP-282).
 See the [0.21.0 notes](#unreleased-0210) for its configuration.
 
+- COP-335: gated CI also fuzzes the WebSocket and dashboard port: the HTTP request head read before the token check, the handshake gate, and every WebSocket text request. No API change.
 - COP-280: a WebSocket client can send one file of up to 65,536 bytes to
   the session peer, and the peer's client accepts or declines it. New
   requests `file_offer` (name and base64 `data`), `file_accept`,

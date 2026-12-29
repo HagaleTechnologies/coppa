@@ -157,9 +157,130 @@ fn main() {
     let compressed = coppa_protocol::compression::lz4_compress(&huffman);
     assert!(coppa_protocol::compression::lz4_decompress(&compressed).is_ok());
     seeds.push(("fuzz_decompress", "compressed.bin".into(), compressed));
-    // The committed smoke corpus keeps one representative per target to keep this
-    // implementation slice at forty files. The other generated forms are checked
-    // above and can be added as a separate corpus expansion.
+    // COP-335: the WebSocket and dashboard port. `fuzz_websocket` reads
+    // `<selector><step><rest>`; the token and origin match its harness.
+    let upgrade = |path: &str, origin: &str, auth: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Origin: {origin}\r\n{auth}\r\n"
+        )
+        .into_bytes()
+    };
+    let bearer = |token: &str| format!("Authorization: Bearer {token}\r\n");
+    let masked = |first: u8, payload: &[u8]| {
+        let key = [0x37, 0xfa, 0x21, 0x3d];
+        let len = u8::try_from(payload.len())
+            .ok()
+            .filter(|n| *n < 126)
+            .unwrap();
+        let mut f = vec![first, 0x80 | len];
+        f.extend(key);
+        f.extend(payload.iter().zip(key.iter().cycle()).map(|(b, k)| b ^ k));
+        f
+    };
+    let ws = |control: &[u8], rest: &[u8]| [control, rest].concat();
+    let token = "fuzz0token0fuzz0token";
+    let origin = "http://localhost:3000";
+    let mut up = upgrade("/ws", origin, &bearer(token));
+    up.extend(masked(0x81, br#"{"type":"status","id":1}"#));
+    let requests = [
+        r#"{"type":"mycall","callsign":"N0CALL","id":1}"#,
+        r#"{"type":"connect","source":"N0CALL","destination":"W1AW","id":2}"#,
+        r#"{"type":"disconnect","id":3}"#,
+        r#"{"type":"send","data":"hello","id":4}"#,
+        r#"{"type":"send","data":"aGVsbG8=","encoding":"base64","id":5}"#,
+        r#"{"type":"send","data":"!!","encoding":"base64","id":6}"#,
+        r#"{"type":"status","id":7}"#,
+        r#"{"type":"spectrum","enabled":true,"id":8}"#,
+        r#"{"type":"audio_level","enabled":true,"id":9}"#,
+        r#"{"type":"log","enabled":true,"id":10}"#,
+        r#"{"type":"monitor","enabled":true,"id":11}"#,
+        r#"{"type":"listen","enabled":true,"id":12}"#,
+        r#"{"type":"tune","id":13}"#,
+        r#"{"type":"tune","seconds":5,"single_hz":1000,"id":14}"#,
+        r#"{"type":"tune","seconds":-1,"id":15}"#,
+        r#"{"type":"set_speed_level","level":"auto","id":16}"#,
+        r#"{"type":"set_speed_level","level":3,"id":17}"#,
+        r#"{"type":"set_speed_level","level":99,"id":18}"#,
+        r#"{"type":"chat","text":"hi","id":19}"#,
+        r#"{"type":"chat","text":" ","id":27}"#,
+        r#"{"type":"chat_history","id":20}"#,
+        r#"{"type":"file_offer","name":"a.txt","data":"aGk=","id":21}"#,
+        r#"{"type":"file_offer","name":"a.txt","data":"!!","id":22}"#,
+        r#"{"type":"file_accept","transfer_id":1,"id":23}"#,
+        r#"{"type":"file_decline","transfer_id":1,"id":24}"#,
+        r#"{"type":"file_cancel","transfer_id":1,"id":25}"#,
+        r#"{"type":"nope","id":26}"#,
+        "not json",
+    ]
+    .join("\n");
+    let pad = b"GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ";
+    let mut frames = masked(0x89, b"p");
+    frames.extend(masked(0x01, br#"{"type":"sta"#));
+    frames.extend(masked(0x80, br#"tus","id":1}"#));
+    frames.extend(masked(0x88, &1000u16.to_be_bytes()));
+    for (name, bytes) in [
+        ("short-head.bin", ws(&[0, 0], b"G")),
+        (
+            "malformed-head.bin",
+            ws(&[0, 3], b"G\x01T / HTTP/1.1\r\n\r\n"),
+        ),
+        (
+            "health.bin",
+            ws(&[0, 3], b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"),
+        ),
+        (
+            "dashboard-get.bin",
+            ws(&[0, 3], b"GET /?v=1 HTTP/1.1\r\nHost: x\r\n\r\n"),
+        ),
+        (
+            "dashboard-head.bin",
+            ws(&[0, 3], b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n"),
+        ),
+        (
+            "wrong-method.bin",
+            ws(
+                &[0, 3],
+                b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi",
+            ),
+        ),
+        (
+            "not-found.bin",
+            ws(&[0, 3], b"GET /missing HTTP/1.1\r\nHost: x\r\n\r\n"),
+        ),
+        ("upgrade.bin", ws(&[0, 6], &up)),
+        (
+            "wrong-token.bin",
+            ws(
+                &[0, 6],
+                &upgrade("/ws", origin, &bearer("fuzz0token0fuzz0WRONG")),
+            ),
+        ),
+        (
+            "bad-origin.bin",
+            ws(
+                &[0, 6],
+                &upgrade("/ws", "http://evil.example", &bearer(token)),
+            ),
+        ),
+        (
+            "query-token.bin",
+            ws(&[0, 6], &upgrade(&format!("/ws?token={token}"), origin, "")),
+        ),
+        ("no-token.bin", ws(&[0, 6], &upgrade("/ws", origin, ""))),
+        ("head-under.bin", ws(&[0x10, 15 << 3 | 6], pad)),
+        ("head-at.bin", ws(&[0x10, 16 << 3 | 6], pad)),
+        ("head-over.bin", ws(&[0x10, 17 << 3 | 6], pad)),
+        ("request-lines.bin", ws(&[1, 7], requests.as_bytes())),
+        ("request-lines-state.bin", ws(&[13, 7], requests.as_bytes())),
+        ("frames.bin", ws(&[2, 6], &frames)),
+    ] {
+        seeds.push(("fuzz_websocket", name.into(), bytes));
+    }
+    // COP-310's targets commit one representative each (that slice was held to
+    // forty files); `fuzz_websocket` commits every seed below, because each
+    // reaches a branch the others do not (docs/testing/full-ci.md, COP-335).
     let selected = [
         ("fuzz_callsign", "encoded.bin"),
         ("fuzz_outer_packet", "packet-0.bin"),
@@ -171,6 +292,24 @@ fn main() {
         ("fuzz_agw", "record.bin"),
         ("fuzz_host_ports", "vara.bin"),
         ("fuzz_decompress", "compressed.bin"),
+        ("fuzz_websocket", "short-head.bin"),
+        ("fuzz_websocket", "malformed-head.bin"),
+        ("fuzz_websocket", "health.bin"),
+        ("fuzz_websocket", "dashboard-get.bin"),
+        ("fuzz_websocket", "dashboard-head.bin"),
+        ("fuzz_websocket", "wrong-method.bin"),
+        ("fuzz_websocket", "not-found.bin"),
+        ("fuzz_websocket", "upgrade.bin"),
+        ("fuzz_websocket", "wrong-token.bin"),
+        ("fuzz_websocket", "bad-origin.bin"),
+        ("fuzz_websocket", "query-token.bin"),
+        ("fuzz_websocket", "no-token.bin"),
+        ("fuzz_websocket", "head-under.bin"),
+        ("fuzz_websocket", "head-at.bin"),
+        ("fuzz_websocket", "head-over.bin"),
+        ("fuzz_websocket", "request-lines.bin"),
+        ("fuzz_websocket", "request-lines-state.bin"),
+        ("fuzz_websocket", "frames.bin"),
     ];
     for (target, name, bytes) in seeds {
         if !selected.iter().any(|(t, n)| *t == target && *n == name) {
