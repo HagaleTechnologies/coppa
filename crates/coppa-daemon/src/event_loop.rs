@@ -14,7 +14,7 @@ use coppa_host::vara::{
 };
 use coppa_host::{HostEvent, HostResponse};
 use coppa_ml::CpRecommendation;
-use coppa_ml::{BusyGate, CpGate, RateLoop};
+use coppa_ml::{BusyGate, CpGate, RateLoop, SessionRateControl};
 use coppa_protocol::app::AppProtocol;
 use coppa_protocol::app_file::file_reason;
 use coppa_protocol::app_stream::{
@@ -482,6 +482,17 @@ struct SessionLink {
     /// retransmission re-encodes at this count, keeping the rebuilt frame
     /// byte-identical to the original transmission.
     tx_codewords: u8,
+    /// COP-305: the speed level the in-flight segment was first sent at.
+    /// Stop-and-wait keeps one segment in flight, as for `tx_codewords`; a
+    /// retransmission never goes above it.
+    tx_level: u8,
+    /// COP-305: this session's speed-level controller. Starts at the engine
+    /// level when the link is built and changes nothing until a peer ACK
+    /// carries a recommendation (Decision D3).
+    rate: SessionRateControl,
+    /// COP-305: the recommendation of the last accepted outer-code packet,
+    /// sent on the next block ACK.
+    block_suggestion: Option<u8>,
     tx_outer: Option<OuterTx>,
     fragment_tx: Option<session_fragments::Tx>,
     fragment_rx: session_fragments::Rx,
@@ -615,10 +626,16 @@ impl SessionLink {
 }
 
 /// COP-38 (D3): the session ACK frame for everything `link.rx` holds, a MAC
-/// `Ack` frame carrying a transport ACK.
-fn session_ack_frame(link: &SessionLink) -> Vec<u8> {
+/// `Ack` frame carrying a transport ACK. COP-305: `suggestion` is the
+/// receiver's recommended speed level for the frame being answered; `Some`
+/// adds it as the one optional payload byte SPEC §18.3 allows, `None` keeps
+/// the bare 7-byte transport ACK (floor frames, the P05 and P07 vectors).
+fn session_ack_frame(link: &SessionLink, suggestion: Option<u8>) -> Vec<u8> {
     let (ack_num, bitmap) = link.rx.ack_info();
-    let ack = TransportPdu::new_ack(0, ack_num, bitmap);
+    let ack = match suggestion {
+        Some(level) => TransportPdu::new_ack_with_rate(0, ack_num, bitmap, level),
+        None => TransportPdu::new_ack(0, ack_num, bitmap),
+    };
     MacPdu::new(
         MacFrameType::Ack,
         link.remote.clone(),
@@ -1296,6 +1313,19 @@ pub struct EventLoop {
     /// every file record (AC3).
     #[cfg(test)]
     legacy_app_records: bool,
+    /// COP-305: the receiver's recommended level for the frame being
+    /// dispatched (`StreamFrame::recommended_level`), set before each OFDM
+    /// MAC frame is dispatched and cleared for floor payloads. Session ACKs
+    /// carry it (SPEC §18.3).
+    rx_suggestion: Option<u8>,
+    /// COP-305 test switch: behave like a coppad built before COP-305 and
+    /// send bare session ACKs (AC4).
+    #[cfg(test)]
+    legacy_session_acks: bool,
+    /// COP-305 test record: the suggestion every data-segment session ACK
+    /// carried, in order (AC5, AC8).
+    #[cfg(test)]
+    session_ack_log: Vec<Option<u8>>,
     /// Optional map of connected VARA command-port clients' response senders, for
     /// broadcasting `VaraResponse` telemetry (SNR/PTT/BUFFER/BUSY — decision 8).
     /// Wired by `main.rs` from `VaraServer::response_senders()`.
@@ -1692,6 +1722,11 @@ impl EventLoop {
             next_file_wire_id: 1,
             #[cfg(test)]
             legacy_app_records: false,
+            rx_suggestion: None,
+            #[cfg(test)]
+            legacy_session_acks: false,
+            #[cfg(test)]
+            session_ack_log: Vec::new(),
             vara_responses: None,
             #[cfg(feature = "ardop")]
             ardop_responses: None,
@@ -2115,6 +2150,14 @@ impl EventLoop {
             Ok(rate_loop) => self.rate_loop = rate_loop,
             Err(e) => tracing::warn!(error = %e, "Failed to rebuild the HF rate loop"),
         }
+        // COP-305 (D10): the session controller follows the HF ladder too.
+        let ladder = self.engine.available_speed_levels();
+        if let Some(link) = self.session_link.as_mut() {
+            match link.rate.rebuilt_over(ladder) {
+                Ok(rate) => link.rate = rate,
+                Err(e) => tracing::warn!(error = %e, "Failed to rebuild the session rate control"),
+            }
+        }
         tracing::warn!(
             "speed level {level} selects vhf_wide ({occupied_hz} Hz occupied bandwidth) on this \
              engine because [engine] profile \"{}\" is not a built-in profile, but {}; using \
@@ -2158,6 +2201,108 @@ impl EventLoop {
         self.apply_speed_level(level)
     }
 
+    /// COP-305: a fresh session controller over the engine's ladder,
+    /// starting at `level`.
+    fn new_session_rate(&self, level: u8) -> SessionRateControl {
+        let ladder = self.engine.available_speed_levels();
+        SessionRateControl::new(ladder, RATE_LOOP_RAISE_DWELL, level).unwrap_or_else(|_| {
+            SessionRateControl::new(vec![level], RATE_LOOP_RAISE_DWELL, level)
+                .expect("a one-level ladder is non-empty and ascending")
+        })
+    }
+
+    /// COP-305 (D9): whether the session controller may choose the level:
+    /// `[session] adaptive_speed_level` is on, no level is pinned, the engine
+    /// is not on HF_NARROW and the session is not in the `rs12-6` fade mode.
+    fn session_rate_active(&self) -> bool {
+        self.config.session.adaptive_speed_level
+            && self.manual_speed_level.is_none()
+            && !self.engine.on_narrow_profile()
+            && self.session_link.is_some()
+            && self.session_fade_mode() != "rs12-6"
+    }
+
+    /// COP-305: the session controller's level when it is active and engaged.
+    fn session_rate_level(&self) -> Option<u8> {
+        if !self.session_rate_active() {
+            return None;
+        }
+        self.session_link.as_ref().and_then(|l| l.rate.level())
+    }
+
+    /// COP-305 (D10): when `link`'s controller may have moved the engine
+    /// level (the switch is on and it engaged), return the engine to the
+    /// daemon's sessionless level. Returns whether the caller should publish
+    /// the speed level.
+    fn restore_sessionless_level(&mut self, link: &SessionLink) -> bool {
+        if !(self.config.session.adaptive_speed_level && link.rate.is_engaged()) {
+            return false;
+        }
+        let level = self.rate_loop.current_level();
+        if self.engine.speed_level() != level {
+            if let Err(e) = self.apply_rate_loop_level(level) {
+                tracing::warn!(error = %e, "Failed to restore the sessionless speed level");
+            }
+        }
+        true
+    }
+
+    /// COP-305 (D5): apply the session controller's level to the engine
+    /// before a new segment is cut. Does nothing while fade hold is active,
+    /// before the controller engages, or when it is not active (D9).
+    async fn apply_session_rate_level(&mut self) {
+        if self
+            .session_link
+            .as_ref()
+            .is_some_and(|l| l.fallback.is_some())
+        {
+            return;
+        }
+        let Some(level) = self.session_rate_level() else {
+            return;
+        };
+        let current = self.engine.speed_level();
+        if level == current {
+            return;
+        }
+        if let Err(e) = self.apply_rate_loop_level(level) {
+            tracing::warn!(level, error = %e, "Failed to apply the session speed level");
+            return;
+        }
+        let applied = self.engine.speed_level();
+        if applied < current {
+            // D11: a slower level needs a longer retransmit floor.
+            self.raise_session_rto_for_level(applied);
+        }
+        tracing::debug!(from = current, to = applied, "Session speed level applied");
+        self.publish_speed_level().await;
+    }
+
+    /// COP-305 (D6): the level a plain OFDM retransmission of `frame` at
+    /// `codewords` codewords goes out at, never above the segment's
+    /// first-send level, or `None` when that is the engine level.
+    fn session_retry_level(&self, frame: &[u8], codewords: u8) -> Option<u8> {
+        let link = self.session_link.as_ref()?;
+        let encoded_len = self.engine.encoded_payload_len(frame);
+        let sent = link.tx_level;
+        let level = link.rate.retry_level(sent, |l| {
+            max_multi_payload_for_level(l, codewords).is_some_and(|budget| budget >= encoded_len)
+        });
+        // `level` is at most `sent`. When an unpin (D12) moved the engine
+        // while the segment was in flight, still retry at or below `sent`.
+        (level != self.engine.speed_level()).then_some(level)
+    }
+
+    /// COP-305 (D2): the suggestion byte a session ACK carries, or `None`
+    /// under the pre-COP-305 test switch.
+    fn session_ack_suggestion(&self, suggestion: Option<u8>) -> Option<u8> {
+        #[cfg(test)]
+        if self.legacy_session_acks {
+            return None;
+        }
+        suggestion
+    }
+
     /// COP-83: the WebSocket `set_speed_level` request. `Some(level)` pins
     /// the level every new frame uses, sessionless or in a session, until
     /// `None` returns control to the rate loop. A pin set mid-session raises
@@ -2194,11 +2339,21 @@ impl EventLoop {
             }
             None => {
                 self.manual_speed_level = None;
-                let level = self.rate_loop.current_level();
-                if self.engine.speed_level() != level {
+                // COP-305 (D12): inside an adaptive session whose controller
+                // has engaged, the session controller takes over.
+                let level = self
+                    .session_rate_level()
+                    .unwrap_or_else(|| self.rate_loop.current_level());
+                let previous = self.engine.speed_level();
+                if previous != level {
                     if let Err(e) = self.apply_speed_level(level) {
                         tracing::warn!(error = %e, "Failed to apply RateLoop's speed level after set_speed_level auto");
                     }
+                }
+                // COP-305 (D11): a slower level needs a longer session RTO.
+                let applied = self.engine.speed_level();
+                if applied < previous {
+                    self.raise_session_rto_for_level(applied);
                 }
                 tracing::info!(
                     "Speed level returned to automatic control (level {})",
@@ -3795,7 +3950,7 @@ impl EventLoop {
             }
             return;
         }
-        let ack = session_ack_frame(link);
+        let ack = session_ack_frame(link, self.session_ack_suggestion(link.block_suggestion));
         // COP-210: `encode_bytes` encodes at the engine's current level.
         let level = self.engine.speed_level();
         match self.tx_encode_bytes(&ack).await {
@@ -3860,6 +4015,9 @@ impl EventLoop {
         if matches!(outcome, InsertOutcome::Rejected(_)) {
             return;
         }
+        // COP-305: the block ACK carries the last accepted packet's
+        // recommendation.
+        link.block_suggestion = self.rx_suggestion;
         // COP-210: the block for this session is accepted.
         if self.phy_rx.is_some() {
             self.rx_reported = self.phy_rx;
@@ -3971,6 +4129,11 @@ impl EventLoop {
         // full budget first, may grow past the raw target while it still
         // fits (up to `SESSION_MAX_CHUNK_BYTES`), and the count is the
         // fewest codewords whose budget holds the encoded frame.
+        // COP-305 (D5, D7): between segments, an adaptive session takes its
+        // controller's level; a floor segment, fade hold and a pin keep theirs.
+        if !floor_segment {
+            self.apply_session_rate_level().await;
+        }
         let level = self.engine.speed_level();
         let negotiated_multi = self
             .session_link
@@ -4121,6 +4284,11 @@ impl EventLoop {
             // COP-69: remember the count the segment went out with, so a
             // retransmission re-encodes byte-identically at the same count.
             link.tx_codewords = codewords;
+            // COP-305: and the level, which a retransmission never exceeds.
+            link.tx_level = match mode {
+                LinkPhyMode::Ofdm { level } => level,
+                _ => self.engine.speed_level(),
+            };
             link.tx_outer = None;
             match link.tx.send(chunk, clock_now()) {
                 Ok(sent) => debug_assert_eq!(sent, seq),
@@ -4204,10 +4372,12 @@ impl EventLoop {
         // RS peers choose their ACK level independently of our TX level.
         // Budget both copies at the slowest HF level, including on retries
         // after the local engine moved away from the block's pinned level.
+        // COP-305 (D11): an engaged session controller means the peer picks
+        // its own ACK level too, so budget its ACK at level 1.
         let ack_level = if self
             .session_link
             .as_ref()
-            .is_some_and(|link| link.tx_outer.is_some())
+            .is_some_and(|link| link.tx_outer.is_some() || link.rate.is_engaged())
         {
             1
         } else {
@@ -4251,6 +4421,10 @@ impl EventLoop {
         let Some(mut link) = self.session_link.take_if(|l| l.session_id == session_id) else {
             return;
         };
+        // COP-305 (D10): a session's level does not outlive it.
+        if self.restore_sessionless_level(&link) {
+            self.publish_speed_level().await;
+        }
         self.fail_pending_app(&mut link);
         link.rx_block.reset();
         for key in 0x10..=u8::MAX {
@@ -4287,6 +4461,7 @@ impl EventLoop {
         // its unacknowledged chat fails rather than stay `sending`.
         if let Some(mut stale) = self.session_link.take() {
             self.fail_pending_app(&mut stale);
+            self.restore_sessionless_level(&stale);
         }
         let Some(session) = self.session_mgr.get(session_id) else {
             return;
@@ -4336,6 +4511,9 @@ impl EventLoop {
             last_peer_data: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
+            tx_level: level,
+            rate: self.new_session_rate(level),
+            block_suggestion: None,
             tx_outer: None,
             fragment_tx: None,
             fragment_rx: session_fragments::Rx::default(),
@@ -4353,6 +4531,9 @@ impl EventLoop {
     fn reset_session_link(&mut self, session_id: u8) {
         if let Some(mut link) = self.session_link.take() {
             self.fail_pending_app(&mut link);
+            // COP-305 (D10): the replaced session's level does not carry
+            // over; the next publish reports the restored level.
+            self.restore_sessionless_level(&link);
         }
         self.ensure_session_link(session_id);
     }
@@ -4971,6 +5152,14 @@ impl EventLoop {
                     .map(|data| (seq, session_stream_frame(link, link.tx_stream, seq, data)))
             })
             .collect();
+        // COP-305 (D7): one unanswered window is one controller timeout,
+        // before the floor sees it, unless the floor or fade hold already
+        // owns the level.
+        if expired && self.session_rate_active() && !self.floor.floor_active() {
+            if let Some(link) = self.session_link.as_mut().filter(|l| l.fallback.is_none()) {
+                link.rate.on_timeout();
+            }
+        }
         if expired {
             self.floor.timeout(floor_negotiated && self.floor_enabled());
         }
@@ -5109,6 +5298,11 @@ impl EventLoop {
                     let fitted =
                         self.narrow_retry_level(&frame, fallback.unwrap_or(level), codewords);
                     (fallback.is_some() || fitted != level).then_some(fitted)
+                } else if fallback.is_none() && self.session_rate_active() {
+                    // COP-305 (D6): step down before the budget is spent,
+                    // only to a level that holds the segment at its codeword
+                    // count, never above its first-send level.
+                    self.session_retry_level(&frame, codewords)
                 } else {
                     fallback
                 };
@@ -5357,7 +5551,7 @@ impl EventLoop {
                     *last_id == id && data.get(start..start + bytes.len()) == Some(bytes)
                 })
         {
-            let ack = session_ack_frame(link);
+            let ack = session_ack_frame(link, None);
             self.floor.received(LinkPhyMode::Floor);
             self.note_validated_fragment();
             self.note_peer_data();
@@ -7875,6 +8069,9 @@ impl EventLoop {
                         self.phy_rx = Some(LinkPhyMode::Ofdm {
                             level: frame.speed_level,
                         });
+                        // COP-305: the session ACK answering this frame
+                        // carries its recommendation.
+                        self.rx_suggestion = Some(recommended_level);
                         if mac_pdu.frame_type == MacFrameType::OuterData {
                             self.handle_session_outer_data(mac_pdu, frame.speed_level)
                                 .await;
@@ -8096,6 +8293,9 @@ impl EventLoop {
     /// floor frame carries no OFDM metrics, so no SNR, level or CFO
     /// telemetry is pushed for it.
     async fn dispatch_floor_payloads(&mut self, payloads: Vec<Vec<u8>>) {
+        // COP-305: a floor frame has no OFDM recommendation, so its session
+        // ACK is bare.
+        self.rx_suggestion = None;
         for payload in payloads {
             let Ok(pdu) = MacPdu::from_floor_bytes(&payload) else {
                 continue;
@@ -10467,6 +10667,11 @@ impl EventLoop {
     /// whatever its stream.
     fn deliver_session_segment(&mut self, segment: TransportPdu) -> Option<Vec<u8>> {
         let app_messages = self.session_app_messages();
+        let suggestion = self.session_ack_suggestion(self.rx_suggestion);
+        #[cfg(test)]
+        if self.session_link.is_some() {
+            self.session_ack_log.push(suggestion);
+        }
         let link = self.session_link.as_mut()?;
         let seq = segment.seq_num;
         let bytes = segment.to_bytes();
@@ -10481,7 +10686,7 @@ impl EventLoop {
         if !delivered.is_empty() {
             link.note_delivered_segment(seq, bytes);
         }
-        let ack = session_ack_frame(link);
+        let ack = session_ack_frame(link, suggestion);
         self.route_session_delivery(delivered);
         Some(ack)
     }
@@ -10653,6 +10858,22 @@ impl EventLoop {
             .process_ack(ack.ack_num, ack.ack_bitmap, clock_now());
         if acked.contains(&base) {
             link.fragment_tx = None;
+            // COP-305 (D3, AC6): only a validated ACK that newly
+            // acknowledges the in-flight segment feeds the controller; the
+            // guards above already dropped wrong-peer, wrong-SSID,
+            // duplicate and beyond-in-flight ACKs. `drain_session_link`
+            // below applies the new level to the next segment.
+            if self.config.session.adaptive_speed_level {
+                let before = link.rate.level();
+                link.rate.on_ack(ack.suggested_rate());
+                if link.rate.level() != before {
+                    tracing::debug!(
+                        suggestion = ?ack.suggested_rate(),
+                        level = ?link.rate.level(),
+                        "Session speed level changed by the peer's recommendation"
+                    );
+                }
+            }
         }
         // COP-202: a newly acknowledged exchange, in the waveform the ACK
         // arrived on (the stale-ACK guard above already ran).
@@ -15538,7 +15759,7 @@ mod tests {
                 collected.extend(data);
             }
             b.handle_ptt_change(false).await;
-            let ack = session_ack_frame(b.session_link.as_ref().unwrap());
+            let ack = session_ack_frame(b.session_link.as_ref().unwrap(), None);
             a.handle_ptt_change(false).await;
             a.handle_mac_pdu(MacPdu::from_bytes(&ack).unwrap()).await;
         }
@@ -22679,13 +22900,19 @@ mod tests {
         fn session_ack_frame_is_a_mac_ack_carrying_a_transport_ack() {
             let mut link = test_link();
             link.rx.receive(0, b"x".to_vec());
-            let mac = MacPdu::from_bytes(&session_ack_frame(&link)).unwrap();
+            let mac = MacPdu::from_bytes(&session_ack_frame(&link, None)).unwrap();
             assert_eq!(mac.frame_type, MacFrameType::Ack);
             assert_eq!(mac.src, link.local);
             assert_eq!(mac.dest, link.remote);
             let ack = TransportPdu::from_bytes(&mac.payload).unwrap();
             assert_eq!(ack.transport_type, TransportType::Ack);
             assert_eq!((ack.ack_num, ack.ack_bitmap), (1, 0));
+            assert_eq!(ack.suggested_rate(), None);
+            // COP-305: `Some` adds the receiver's recommendation byte.
+            let mac = MacPdu::from_bytes(&session_ack_frame(&link, Some(4))).unwrap();
+            let ack = TransportPdu::from_bytes(&mac.payload).unwrap();
+            assert_eq!((ack.ack_num, ack.ack_bitmap), (1, 0));
+            assert_eq!(ack.suggested_rate(), Some(4));
         }
 
         /// COP-38 (D7): a retransmission rebuilt from the segment data is
@@ -22716,8 +22943,13 @@ mod tests {
             );
             callee.rx.receive(0, b"HELLO".to_vec());
             assert_eq!(
-                hex(&session_ack_frame(&callee)),
+                hex(&session_ack_frame(&callee, None)),
                 "1158b7810830005dc0570000000002000100000000"
+            );
+            // COP-305: P30 is P05 plus the suggested-level byte.
+            assert_eq!(
+                hex(&session_ack_frame(&callee, Some(4))),
+                "1158b7810830005dc057000000000200010000000004"
             );
             assert_eq!(
                 hex(&session_data_frame(&caller, 1, b"73")),
@@ -22725,7 +22957,7 @@ mod tests {
             );
             callee.rx.receive(1, b"73".to_vec());
             assert_eq!(
-                hex(&session_ack_frame(&callee)),
+                hex(&session_ack_frame(&callee, None)),
                 "1158b7810830005dc0570000000002000200000000"
             );
             // P23 is the 0.6.0 caps, which a 0.9.0 coppad emits with
@@ -22808,6 +23040,9 @@ mod tests {
                 last_peer_data: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
+                tx_level: 2,
+                rate: SessionRateControl::new((1..=8).collect(), RATE_LOOP_RAISE_DWELL, 2).unwrap(),
+                block_suggestion: None,
                 tx_outer: None,
                 fragment_tx: None,
                 fragment_rx: session_fragments::Rx::default(),
@@ -23099,7 +23334,10 @@ mod tests {
             });
             let mut peer = EventLoop::new(cop69_station_config()).unwrap();
             peer.engine.set_speed_level(2).unwrap();
-            let ack = peer.engine.encode_bytes(&session_ack_frame(link)).unwrap();
+            let ack = peer
+                .engine
+                .encode_bytes(&session_ack_frame(link, None))
+                .unwrap();
             let floor =
                 Duration::from_secs_f64((burst.len() + 2 * ack.len()) as f64 / 48000.0 + 1.5);
             station
@@ -33314,6 +33552,8 @@ mod tests {
     mod floor_connect {
         use super::*;
         use coppa_channel::persistent::{PersistentChannel, SnrProfile};
+
+        mod session_rate;
 
         const TRIALS: usize = 10;
         const SEED_BASE: u64 = 0x1691_0000;

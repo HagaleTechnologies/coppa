@@ -929,3 +929,34 @@ frames not delivered out of 100.
 Moderate levels 3 and 4 lose more than 10% of frames on the streaming path,
 as on the batch path. One 100-frame run per cell gives a wide interval, so
 treat these as a spot check, not a qualification.
+
+## COP-305: connected-session speed-level adaptation
+
+Status: partial. The paired-daemon measurement below exists. The planned
+bench session arm (`crates/coppa-bench/src/session_rate.rs`, the
+`COPPA_CL_SESSION=1` arm of `closed_loop_arq`) and its fading-channel table
+were not built in this change. They move to a follow-up. Without them,
+Decision D8's rule cannot be applied, so `[session] adaptive_speed_level`
+ships `false` (`docs/LIMITATIONS.md`, "COP-305 connected-session speed
+level").
+
+Paired daemons, AWGN only. Two `EventLoop`s run on the virtual clock through
+the `floor_connect` harness (`PersistentChannel`, SNR relative to the clean
+floor waveform's power, seed `0x3050_1000`). A writes 20,000 incompressible
+bytes after both ends confirm. Elapsed time runs from confirmation to B's
+host holding the last byte.
+
+```text
+cargo test -p coppa-daemon --lib cop305_session_climbs_on_a_clean_channel -- --nocapture
+COP-305 AC1: 20000 B at 30 dB; adaptive 88.18 s (16 key-ups, levels [2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]); fixed level 2 258.48 s (22 key-ups); connected at 7.86 s / 7.86 s
+```
+
+| Arm, 30 dB AWGN | Data key-ups | Elapsed | Goodput |
+|---|---:|---:|---:|
+| Adaptive from level 2 | 16 | 88.18 s | 227 B/s |
+| Fixed level 2 (today's default) | 22 | 258.48 s | 77 B/s |
+
+One seed on a constant channel, so this shows the controller climbs as
+designed (one level per ACK, settling at 7 where the receiver's
+recommendation settles). It does not show adaptation helps on fading
+channels.

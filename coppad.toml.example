@@ -272,6 +272,15 @@ max_codewords_per_frame = 8
 # Bursts last up to ~16.4 s. "accept" never asks but accepts a peer's request.
 # "off" disables the mode. Older peers always use plain session frames.
 fade_protection = "accept"
+# Let a connected session change its speed level with the channel (COP-305).
+# The receiver's recommendation rides every session ACK; this station climbs
+# one level per ACK that recommends more, drops at once to a lower
+# recommendation, and steps a retransmission down before its retry budget
+# runs out. A pinned level (set_speed_level) still wins. Peers that send no
+# recommendation (library Link, coppad before 0.22.0) keep today's fixed
+# level. Off by default: not yet measured on fading channels. Restart to
+# change it. See docs/OPERATING.md, "Session speed level".
+adaptive_speed_level = false
 # ARQ window size (1-32, default 8) -- not yet a real key
 # arq_window = 8
 # Max retransmit attempts per frame (default 5) -- not yet a real key

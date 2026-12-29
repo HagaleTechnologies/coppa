@@ -553,6 +553,11 @@ coppad transmits nothing because of it.
 <- {"type":"ack","id":12}
 ```
 
+The session `ack` above has 7 payload bytes, the transport `Ack` header, as coppad before 0.22.0
+sends it. From 0.22.0 (COP-305), a session ACK that answers an OFDM frame also carries the
+receiver's recommended speed level (SPEC §18.3), so it shows `"payload_bytes":8`. An ACK that
+answers a floor frame stays at 7.
+
 More examples:
 
 ```text

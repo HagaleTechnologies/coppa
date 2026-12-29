@@ -236,3 +236,110 @@ async fn link_and_coppad_exchange_bytes_both_ways() {
     )
     .await;
 }
+
+/// COP-305 AC4 (b): an adaptive coppad and a library `Link`, which sends
+/// bare session ACKs and reads only the ACK number and bitmap. The Link
+/// tolerates coppad's suggestion byte, and coppad keeps its configured level
+/// because no recommendation ever arrives.
+#[tokio::test(start_paused = true)]
+async fn cop305_adaptive_coppad_and_link_exchange_bytes() {
+    let mut rig = Rig::new();
+    rig.station.config.session.adaptive_speed_level = true;
+    let level = rig.station.engine.speed_level();
+    rig.link.connect("N0GW", clock_now()).unwrap();
+    rig.step_until(
+        "link to coppad",
+        "the session",
+        Duration::from_secs(60),
+        false,
+        |r| {
+            r.link_events
+                .iter()
+                .any(|e| matches!(e, LinkEvent::Connected { .. }))
+                && r.host_status.iter().any(|s| s == "CONNECTED N1LIB")
+        },
+    )
+    .await;
+
+    let up: Vec<u8> = (0..1000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    rig.link.send(&up).unwrap();
+    rig.step_until(
+        "link to coppad",
+        "1000 bytes at coppad's host",
+        Duration::from_secs(300),
+        false,
+        |r| r.host_data.len() >= up.len(),
+    )
+    .await;
+    assert_eq!(rig.host_data, up, "link to coppad: the bytes differ");
+    assert!(
+        !rig.station.session_ack_log.is_empty()
+            && rig.station.session_ack_log.iter().all(Option::is_some),
+        "link to coppad: coppad's session ACKs carry a suggestion: {:?}",
+        rig.station.session_ack_log
+    );
+
+    let down: Vec<u8> = (0..1000u32)
+        .map(|i| (i.wrapping_mul(40_503) >> 7) as u8 ^ 0x5a)
+        .collect();
+    rig.station
+        .handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: down.clone(),
+        })
+        .await;
+    rig.step_until(
+        "coppad to link",
+        "1000 bytes at the link",
+        Duration::from_secs(300),
+        false,
+        |r| r.link_received.len() >= down.len(),
+    )
+    .await;
+    assert_eq!(rig.link_received, down, "coppad to link: the bytes differ");
+    rig.step_until(
+        "coppad to link",
+        "BUFFER 0",
+        Duration::from_secs(60),
+        false,
+        |r| r.station.buffered_tx_bytes() == 0,
+    )
+    .await;
+    let link = rig.station.session_link.as_ref().expect("session link");
+    assert!(
+        !link.rate.is_engaged(),
+        "coppad to link: no recommendation, so the controller never engaged"
+    );
+    assert_eq!(rig.station.engine.speed_level(), level);
+    assert_eq!(rig.station.phy_tx, Some(LinkPhyMode::Ofdm { level }));
+
+    rig.link.disconnect(clock_now()).unwrap();
+    rig.step_until(
+        "link to coppad",
+        "a clean disconnect",
+        Duration::from_secs(60),
+        true,
+        |r| {
+            r.link_events.iter().any(|e| {
+                matches!(
+                    e,
+                    LinkEvent::Disconnected {
+                        reason: DisconnectReason::Local,
+                        ..
+                    }
+                )
+            }) && r.host_status.iter().any(|s| s == "DISCONNECTED")
+        },
+    )
+    .await;
+    assert!(
+        !rig.link_events.iter().any(|e| matches!(
+            e,
+            LinkEvent::Disconnected { reason, .. } if *reason != DisconnectReason::Local
+        )),
+        "no error event: {:?}",
+        rig.link_events
+    );
+}
