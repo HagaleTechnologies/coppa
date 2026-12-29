@@ -179,7 +179,11 @@ impl AudioRingConsumer {
         self.inner.buffer().capacity()
     }
 
-    /// Notification for an asynchronous owner of this ring.
+    /// Notification for an asynchronous owner of this ring. Every write
+    /// calls `notify_one`, and when no task is waiting tokio keeps one
+    /// permit, so a later `notified()` can complete for samples the owner
+    /// has already read. An owner that reads between waits should drop that
+    /// permit before it checks `available()`, not after (COP-344).
     pub fn notifier(&self) -> Arc<Notify> {
         self.wake.async_notify.clone()
     }

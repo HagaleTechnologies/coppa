@@ -251,6 +251,19 @@ const SESSION_ACK_PROCESSING_ALLOWANCE: Duration = Duration::from_secs(1);
 /// production ring's 170 ms hold, so the loop can drain many times per job.
 const RX_DRAIN_TICK: Duration = Duration::from_millis(5);
 
+/// COP-344: drop the permit `notify_one` stored on `wake` while no task was
+/// waiting, so the next `notified()` waits for a later call. The audio input
+/// ring calls `notify_one` on every write, so a write the event loop read
+/// while it was busy (a decode job's drain, a busy wait) leaves a permit that
+/// would wake it once with nothing to read. Call this before checking the
+/// ring, never after: a write that lands after this call stores a fresh
+/// permit, and one that landed before it is visible to the check.
+fn discard_stored_wake(wake: &tokio::sync::Notify) {
+    let stored = wake.notified();
+    tokio::pin!(stored);
+    stored.as_mut().enable();
+}
+
 /// COP-68: how long a fade-held session link waits with ZERO peer evidence
 /// (no fully decoded MAC PDU from the peer, no header-only PHY decode)
 /// before tearing down. Derived like `SWITCH_PROBATION_SECS`'s margin: the
@@ -1133,6 +1146,12 @@ pub struct EventLoop {
     /// the only thing left that can release PTT.
     #[cfg(test)]
     panic_in_completion_task: bool,
+    /// COP-344 test seam: audio wakes `run` took, and how many of them found
+    /// no parked audio and an empty input ring.
+    #[cfg(test)]
+    audio_wakes: u64,
+    #[cfg(test)]
+    empty_audio_wakes: u64,
     /// COP-222 test seam: advertise the floor (bit 6) without floor
     /// fragments (bit 7), as a floor-capable coppad older than 0.18.0 does.
     #[cfg(test)]
@@ -1605,6 +1624,10 @@ impl EventLoop {
             tx_stall_clock: None,
             #[cfg(test)]
             panic_in_completion_task: false,
+            #[cfg(test)]
+            audio_wakes: 0,
+            #[cfg(test)]
+            empty_audio_wakes: 0,
             #[cfg(test)]
             omit_floor_fragments: false,
             #[cfg(all(test, feature = "websocket"))]
@@ -5873,11 +5896,12 @@ impl EventLoop {
                 self.dispatch_event(Some(event)).await;
                 continue;
             }
-            let audio_ready = !self.pending_busy_wait_audio.is_empty()
-                || self
-                    .audio_in
-                    .as_ref()
-                    .is_some_and(|ring| ring.available() > 0);
+            // COP-344: a write already read while this loop was busy must not
+            // wake it again; drop its permit before looking at the ring.
+            if let Some(wake) = &audio_wake {
+                discard_stored_wake(wake);
+            }
+            let audio_ready = self.audio_input_waiting();
             // COP-316: the retry wake wins when it and a normal source are
             // ready together; the normal sources keep their fair (unbiased)
             // order among themselves. Both selects only pick the wake source
@@ -5916,6 +5940,13 @@ impl EventLoop {
                     self.dispatch_event(event).await;
                 }
                 Wake::AudioPoll => {
+                    #[cfg(test)]
+                    {
+                        self.audio_wakes += 1;
+                        if !self.audio_input_waiting() {
+                            self.empty_audio_wakes += 1;
+                        }
+                    }
                     self.poll_audio_input().await;
                 }
                 Wake::Retransmit => {
@@ -5954,6 +5985,16 @@ impl EventLoop {
             keepalive.abort();
         }
         self.fatal.take().map_or(Ok(()), Err)
+    }
+
+    /// Whether `poll_audio_input` has work: audio parked by a busy wait, or
+    /// samples on the input ring.
+    fn audio_input_waiting(&self) -> bool {
+        !self.pending_busy_wait_audio.is_empty()
+            || self
+                .audio_in
+                .as_ref()
+                .is_some_and(|ring| ring.available() > 0)
     }
 
     /// Drain whatever samples are currently available on the audio input
@@ -18244,6 +18285,99 @@ mod tests {
         tx.send(DaemonEvent::Shutdown).await.unwrap();
 
         event_loop.run().await.unwrap();
+    }
+
+    /// COP-344: wait (real time, at most 5 s) until `ready` holds.
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("condition not reached within 5 s");
+    }
+
+    /// COP-344: a write the loop reads inside a decode job's drain leaves
+    /// no wake behind. The loop takes one wake per chunk and none that finds
+    /// nothing. Real time: the decode stall sleeps on a blocking-pool thread.
+    #[tokio::test]
+    async fn run_does_not_wake_for_audio_a_decode_job_already_read() {
+        const CHUNK: usize = 960;
+        const RING: usize = 8192;
+        let mut station = EventLoop::new(DaemonConfig::default()).unwrap();
+        station.rx_decode_stall = Some(Duration::from_millis(200));
+        let (mut producer, consumer) = coppa_audio::audio_ring(RING);
+        station.set_audio_in(consumer);
+        let tx = station.event_sender();
+        let driver = async move {
+            producer.write(&[0.0; CHUNK]);
+            // The loop has read chunk A and holds its decode for 200 ms.
+            wait_until(|| producer.available() == RING).await;
+            // Chunk B lands mid-decode; the job's drain reads and parks it.
+            producer.write(&[0.0; CHUNK]);
+            wait_until(|| producer.available() == RING).await;
+            // Both decodes end and the loop goes back to sleep.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.send(DaemonEvent::Shutdown).await.unwrap();
+            // Returned, not dropped: a dropped producer wakes the loop.
+            producer
+        };
+        let (result, _producer) = tokio::join!(station.run(), driver);
+        result.unwrap();
+        assert_eq!(station.audio_wakes, 2, "one wake for A, one for parked B");
+        assert_eq!(
+            station.empty_audio_wakes, 0,
+            "the loop woke for audio it had already read"
+        );
+    }
+
+    /// COP-344: discarding a stored wake never loses one. A write that lands
+    /// while the loop sleeps is read, every time.
+    #[tokio::test]
+    async fn run_reads_a_write_that_lands_while_it_sleeps() {
+        const CHUNK: usize = 960;
+        const RING: usize = 8192;
+        let mut station = EventLoop::new(DaemonConfig::default()).unwrap();
+        let (mut producer, consumer) = coppa_audio::audio_ring(RING);
+        station.set_audio_in(consumer);
+        let tx = station.event_sender();
+        let driver = async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                producer.write(&[0.0; CHUNK]);
+                wait_until(|| producer.available() == RING).await;
+            }
+            tx.send(DaemonEvent::Shutdown).await.unwrap();
+            producer
+        };
+        let (result, _producer) = tokio::join!(station.run(), driver);
+        result.unwrap();
+        assert_eq!(station.audio_wakes, 3);
+        assert_eq!(station.empty_audio_wakes, 0);
+    }
+
+    /// COP-344: `discard_stored_wake` drops a notification stored before it
+    /// runs and leaves one that comes after it.
+    #[tokio::test(start_paused = true)]
+    async fn discard_stored_wake_drops_only_an_earlier_notification() {
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        discard_stored_wake(&wake);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wake.notified())
+                .await
+                .is_err(),
+            "the stored permit must be gone"
+        );
+        discard_stored_wake(&wake);
+        wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wake.notified())
+                .await
+                .is_ok(),
+            "a notification after the discard must still wake"
+        );
     }
 
     #[tokio::test]
