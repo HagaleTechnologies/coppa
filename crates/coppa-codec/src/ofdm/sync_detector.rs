@@ -182,8 +182,10 @@ pub struct SyncCandidate {
     pub cfo_hz: f32,
     /// Normalized confirmation cross-correlation (0..1) — quality metric.
     /// COP-294: when the real-part and magnitude scores pick the same CFO
-    /// hypothesis this is the real-part score, bit-identical to the
-    /// pre-COP-294 detector; when they disagree it is the magnitude winner's
+    /// hypothesis this is the real-part score, which matches the pre-COP-294
+    /// detector to within `CONFIRM_SCORE_TOLERANCE` near stream start
+    /// (COP-295 computes the derotation phase in `f64`, so its bits can
+    /// differ by rounding); when they disagree it is the magnitude winner's
     /// complex-correlation magnitude score (see `SyncDetector::try_resolve_one`).
     pub confirm_xcorr: f32,
 }
@@ -228,7 +230,9 @@ pub struct SyncDetector {
     /// Largest window energy at a metric evaluation since the last direct sum.
     energy_peak: f32,
     /// Current Schmidl-Cox window-start index (valid once bootstrapped), in
-    /// coarse-stage samples.
+    /// coarse-stage samples. It starts at 0 from `new`, which is the first
+    /// window's start at bootstrap (a test can move that origin with
+    /// `starting_at`).
     d: u64,
 
     in_plateau: bool,
@@ -527,7 +531,6 @@ impl SyncDetector {
         if !self.bootstrapped {
             if self.ring.len() == two_l {
                 self.sum_ring();
-                self.d = 0;
                 self.bootstrapped = true;
                 self.evaluate_metric(out);
             }
@@ -716,10 +719,13 @@ impl SyncDetector {
             .take(window_len)
             .copied()
             .collect();
-        // Absolute (not window-local) sample index as the phase origin: this must match
-        // the convention `remove_cfo` uses when the modem later de-rotates the WHOLE
-        // buffer once with this same `cfo_hz` — a window-local origin would leave an
-        // arbitrary residual phase that a constant per-window offset can't correct.
+        // Absolute (not window-local) sample index as the phase origin. The
+        // real-part score falls with the cosine of the residual carrier phase,
+        // and the COP-285 and COP-294 pins and the golden vectors were recorded
+        // with this origin (ADR-012); COP-295 computes it exactly in `f64`. The
+        // modem's later `remove_cfo` counts from its own slice's index 0 and the
+        // decoder's pilots absorb a constant phase, so decoding does not depend
+        // on this choice; only this confirm score does.
         //
         // COP-285: a full-length confirm window reuses the lazily-planned
         // confirmation transform for the analytic-signal pass too (same size:
@@ -840,10 +846,9 @@ impl SyncDetector {
             .take(window_len)
             .copied()
             .collect();
-        // Absolute (not window-local) sample index as the phase origin: this must match
-        // the convention `remove_cfo` uses when the modem later de-rotates the WHOLE
-        // buffer once with this same `cfo_hz` — a window-local origin would leave an
-        // arbitrary residual phase that a constant per-window offset can't correct.
+        // Absolute (not window-local) sample index as the phase origin, the
+        // same as the fast path (see `try_resolve_one`): the real-part score
+        // depends on it, and the recorded pins use it (ADR-012, COP-295).
         let analytic = super::sync::analytic_signal(&raw_window);
         let search = self.confirm_hypotheses_reference(&analytic, lo, hi, fine_hz);
         let candidate = confirm_candidate(search, lo, cp);
@@ -900,7 +905,8 @@ impl SyncDetector {
                     let z = derotated[start + i];
                     let s = z.re;
                     // The pre-COP-294 accumulations, in the same order, so the
-                    // real-part score stays bit-identical.
+                    // real-part score differs from the pre-COP-294 search only
+                    // by the `f64` derotation's rounding (COP-295).
                     corr += s * r;
                     sig_e += s * s;
                     corr_im += z.im * r;
@@ -945,8 +951,8 @@ impl SyncDetector {
     /// the zero padding. A clamped-short window (rare: only when history
     /// eviction ate the front of the search range) is zero-padded to the
     /// same length. Derotation is `derotate_window_fast`: an `f64` phasor
-    /// recurrence near the start of a stream, the reference's own
-    /// `derotate_window` beyond it.
+    /// recurrence from the exact absolute phase origin at every stream
+    /// position (COP-295).
     fn confirm_hypotheses_fft(
         &mut self,
         analytic: &[Complex32],
@@ -1303,52 +1309,56 @@ struct CoarseStage {
     stride: u64,
 }
 
-/// De-rotate an analytic window by `e^{-j*2*pi*cfo_hz*t/sample_rate}` (as `sync::remove_cfo` does), using `t = abs_start + i` — the ABSOLUTE
-/// sample index — as the phase origin, not a window-local `i` starting at 0. `analytic[0]`
-/// is sample `abs_start` of the overall stream.
+/// Phase origin of one derotation window (COP-295): the phase at
+/// `abs_start` in cycles, reduced to one cycle, and the hypothesis in cycles
+/// per sample, both in `f64`. `abs_start as f64` is exact below 2^53, and
+/// within ±250 Hz the reduced phase stays within 1e-6 cycles of the exact
+/// value up to 2^40 samples (about 265 days at 48 kHz).
+fn window_phase(abs_start: u64, cfo_hz: f32, sample_rate: f32) -> (f64, f64) {
+    let cycles_per_sample = f64::from(cfo_hz) / f64::from(sample_rate);
+    let start_cycles = (cycles_per_sample * abs_start as f64).rem_euclid(1.0);
+    (start_cycles, cycles_per_sample)
+}
+
+/// De-rotate an analytic window by `e^{-j*2*pi*cfo_hz*t/sample_rate}`, using
+/// `t = abs_start + i`, the ABSOLUTE stream sample index, as the phase
+/// origin, not a window-local `i` starting at 0. `analytic[0]` is sample
+/// `abs_start` of the overall stream.
 ///
-/// Returns the full complex product (COP-294). Its real part is exactly the
-/// value the pre-COP-294 real-only version returned; the confirm step's
-/// magnitude score also needs the imaginary part. The `f32` phase origin is
-/// kept for that bit-identity; its precision loss over long uptimes is
-/// recorded in `docs/LIMITATIONS.md` (COP-295).
+/// The origin is computed exactly at any uptime (COP-295): `window_phase`
+/// reduces the phase at `abs_start` to one cycle in `f64`, and each sample's
+/// phase and `sin`/`cos` are `f64` too, so a receiver that has run for days
+/// derotates a window to within `f32` rounding of a fresh one. Before
+/// COP-295 the index and the phase were `f32`, and by 2^30 samples (6.2 h)
+/// a 150 Hz hypothesis's phasor pointed the wrong way (ADR-012).
+///
+/// Returns the full complex product (COP-294): the confirm step's real-part
+/// score reads its real part and its magnitude score the whole correlation.
 fn derotate_window(
     analytic: &[Complex32],
     abs_start: u64,
     cfo_hz: f32,
     sample_rate: f32,
 ) -> Vec<Complex32> {
-    use std::f32::consts::TAU;
+    use std::f64::consts::TAU;
+    let (start, step) = window_phase(abs_start, cfo_hz, sample_rate);
     analytic
         .iter()
         .enumerate()
         .map(|(i, &z)| {
-            let t = abs_start as f32 + i as f32;
-            let ph = -TAU * cfo_hz * t / sample_rate;
-            z * Complex32::new(ph.cos(), ph.sin())
+            let ph = -TAU * (start + step * i as f64);
+            z * Complex32::new(ph.cos() as f32, ph.sin() as f32)
         })
         .collect()
 }
 
-/// Largest phase magnitude, in radians, at which `derotate_window_fast`
-/// replaces per-sample `sin`/`cos` with a phasor recurrence (COP-285).
-/// `derotate_window` rounds each sample's `f32` phase to within half an ULP;
-/// below 1024 rad that ULP is at most 1.2e-4 rad, and the zero-mean
-/// per-sample rounding moves a 2520-sample normalized correlation by about
-/// 1e-6, an order of magnitude inside `CONFIRM_SCORE_TOLERANCE`. Larger
-/// phases (a receiver about half a second or more into its stream at the
-/// widest hypotheses) take the reference's own `derotate_window`.
-const FAST_DEROTATE_MAX_PHASE: f32 = 1024.0;
-
 /// `derotate_window` for the FFT fast path (COP-285). The per-sample
 /// `sin`/`cos` of `derotate_window` costs more than the correlations
-/// themselves, so while every phase in the window stays below
-/// `FAST_DEROTATE_MAX_PHASE` the phasor is advanced by one `f64` complex
-/// multiply per sample instead. It keeps `derotate_window`'s own `f32`
-/// constant `-TAU * cfo_hz` and absolute-sample phase origin, so the only
-/// difference is `derotate_window`'s per-sample phase rounding. Beyond the
-/// bound, or past 2^24 samples where the `f32` sample index itself rounds,
-/// it is `derotate_window`.
+/// themselves, so the phasor is advanced by one `f64` complex multiply per
+/// sample instead. It starts from the same exact `window_phase` origin at
+/// every stream position (COP-295), so it differs from `derotate_window`
+/// only by rounding: within 1e-6 per sample over a 3120-sample window
+/// (`derotation_is_exact_at_every_stream_position`).
 fn derotate_window_fast(
     analytic: &[Complex32],
     abs_start: u64,
@@ -1356,17 +1366,10 @@ fn derotate_window_fast(
     sample_rate: f32,
 ) -> Vec<Complex32> {
     use num_complex::Complex64;
-    use std::f32::consts::TAU;
-    let omega = -TAU * cfo_hz;
-    let end = abs_start as f32 + analytic.len() as f32;
-    let in_bound = abs_start + (analytic.len() as u64) < (1 << 24)
-        && (omega * end / sample_rate).abs() <= FAST_DEROTATE_MAX_PHASE;
-    if !in_bound {
-        return derotate_window(analytic, abs_start, cfo_hz, sample_rate);
-    }
-    let step = f64::from(omega) / f64::from(sample_rate);
-    let mut phasor = Complex64::from_polar(1.0, step * abs_start as f64);
-    let advance = Complex64::from_polar(1.0, step);
+    use std::f64::consts::TAU;
+    let (start, step) = window_phase(abs_start, cfo_hz, sample_rate);
+    let mut phasor = Complex64::from_polar(1.0, -TAU * start);
+    let advance = Complex64::from_polar(1.0, -TAU * step);
     analytic
         .iter()
         .map(|&z| {
@@ -1489,6 +1492,32 @@ impl SyncDetector {
             cfo_hz,
             scores: xcorr,
         }
+    }
+}
+
+/// Test-only stream-position hook (COP-295).
+#[cfg(test)]
+impl SyncDetector {
+    /// A fresh detector that numbers its samples from `origin`, as if
+    /// `origin` samples had already passed, without pushing them. Every
+    /// absolute index it reports (`frame_start`, the confirm window's phase
+    /// origin) is offset by `origin`.
+    ///
+    /// `origin` must be a multiple of `STRIDE * coarse.decimation`, so that
+    /// the metric is evaluated at the same window starts as on a detector
+    /// whose counter started at 0.
+    #[must_use]
+    fn starting_at(mut self, origin: u64) -> Self {
+        assert_eq!(self.total_pushed, 0, "starting_at needs a fresh detector");
+        assert_eq!(
+            origin % (STRIDE * self.coarse.decimation),
+            0,
+            "origin {origin} is not a multiple of STRIDE * decimation"
+        );
+        self.total_pushed = origin;
+        self.history_base = origin;
+        self.d = origin / self.coarse.decimation;
+        self
     }
 }
 
@@ -2434,34 +2463,186 @@ mod tests {
         }
     }
 
-    /// COP-285: `derotate_window_fast` stays within the reference's own
-    /// phase rounding of `derotate_window` inside its bound, and is
-    /// `derotate_window` bit for bit beyond it.
+    /// COP-295 AC3: both derotations keep the absolute phase origin and
+    /// compute it exactly at every stream position. Each equals the start-0
+    /// derotation times the constant phasor
+    /// `exp(-j*2*pi*frac(cfo_hz*abs_start/sample_rate))`, and the two agree
+    /// with each other, to within 1e-6 per sample.
     #[test]
-    fn fast_derotation_matches_reference_derotation() {
+    fn derotation_is_exact_at_every_stream_position() {
         let window: Vec<Complex32> = (0..3120)
             .map(|i| Complex32::from_polar(1.0, i as f32 * 0.37))
             .collect();
-        // Inside the bound: 190 Hz (the widest HF hypothesis) near stream
-        // start, the largest phase about 81 rad.
-        for (abs_start, cfo_hz) in [(0u64, 190.0f32), (2_000, -152.4), (10_000, 38.1)] {
-            let fast = derotate_window_fast(&window, abs_start, cfo_hz, 48_000.0);
-            let reference = derotate_window(&window, abs_start, cfo_hz, 48_000.0);
-            let worst = fast
-                .iter()
-                .zip(&reference)
-                .map(|(f, r)| (f - r).norm())
-                .fold(0.0f32, f32::max);
-            assert!(worst <= 1e-4, "{abs_start}, {cfo_hz} Hz: worst {worst}");
+        let starts: [u64; 8] = [
+            0,
+            2_000,
+            10_000,
+            1 << 24,
+            1 << 28,
+            1 << 30,
+            1 << 32,
+            1 << 40,
+        ];
+        let mut failures = Vec::new();
+        for cfo_hz in [190.0f32, -190.0, 150.0, -152.4, 38.1, 30.0, 0.1] {
+            let base = derotate_window(&window, 0, cfo_hz, 48_000.0);
+            for abs_start in starts {
+                let cycles = (f64::from(cfo_hz) / 48_000.0 * abs_start as f64).rem_euclid(1.0);
+                let ph = -std::f64::consts::TAU * cycles;
+                let rot = Complex32::new(ph.cos() as f32, ph.sin() as f32);
+                let reference = derotate_window(&window, abs_start, cfo_hz, 48_000.0);
+                let fast = derotate_window_fast(&window, abs_start, cfo_hz, 48_000.0);
+                let exact = reference
+                    .iter()
+                    .zip(&base)
+                    .map(|(r, b)| (r - b * rot).norm())
+                    .fold(0.0f32, f32::max);
+                let agree = fast
+                    .iter()
+                    .zip(&reference)
+                    .map(|(f, r)| (f - r).norm())
+                    .fold(0.0f32, f32::max);
+                if exact > 1e-6 || agree > 1e-6 {
+                    failures.push(format!(
+                        "{cfo_hz} Hz at {abs_start}: against the exact rotation {exact}, \
+                         fast against reference {agree}"
+                    ));
+                }
+            }
         }
-        // Beyond the bound: the reference's own derotation, bit for bit.
-        for (abs_start, cfo_hz) in [(1_000_000u64, 150.0f32), (20_000_000, 1.0)] {
-            assert_eq!(
-                derotate_window_fast(&window, abs_start, cfo_hz, 48_000.0),
-                derotate_window(&window, abs_start, cfo_hz, 48_000.0),
-                "{abs_start}, {cfo_hz} Hz"
-            );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// COP-295 AC1, the ticket scenario: on `hf_standard`, a frame with a
+    /// large carrier offset at 20 dB confirms at a long-uptime stream
+    /// position exactly as it does at position zero (same hypothesis, same
+    /// timing, score within 0.01), when it carries the same carrier phase
+    /// against the receiver's absolute phase reference. The frame at
+    /// position `n0` is the position-zero window rotated by
+    /// `2*pi*frac(cfo_hz*n0/48000)` for the confirmed hypothesis `cfo_hz`
+    /// (see ADR-012's COP-295 update on why the phase is matched). Checks
+    /// the FFT path and the retained reference path.
+    #[test]
+    fn long_uptime_confirm_matches_position_zero() {
+        let profile = CoppaProfile::hf_standard();
+        let (_, clean) = leading_clean_frame(&profile);
+        let cp = profile.cp_samples;
+        let win_len = generate_coppa_preamble(&profile, 1).len() + 2 * cp;
+        let positions: [u64; 5] = [1 << 24, 1 << 28, 1 << 30, 1 << 31, 1 << 32];
+        let mut detector = SyncDetector::new(profile.clone(), 1);
+        let mut failures = Vec::new();
+        for off in [150.0f32, -150.0, 30.0] {
+            let shifted = coppa_channel::frequency_shift(&clean, off, 48_000.0);
+            let noisy = coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF);
+            let found = SyncDetector::new_prefiltered(profile.clone(), 1).push(&noisy);
+            assert_eq!(found.len(), 1, "CFO {off}: {found:?}");
+            let c0 = found[0];
+            let lo = (c0.frame_start + TIMING_BACKOFF) as usize - cp;
+            let analytic0 = super::super::sync::analytic_signal(&noisy[lo..lo + win_len]);
+            for fast in [true, false] {
+                let path = if fast { "fft" } else { "reference" };
+                // (j, peak index, candidate) of one confirmation at `abs_lo`.
+                let mut confirm = |analytic: &[Complex32], abs_lo: u64| {
+                    let hi = abs_lo + 2 * cp as u64;
+                    let search = if fast {
+                        detector.confirm_hypotheses_fft(analytic, abs_lo, hi, c0.cfo_hz, win_len)
+                    } else {
+                        detector.confirm_hypotheses_reference(analytic, abs_lo, hi, c0.cfo_hz)
+                    };
+                    let (j, idx) = (search.j, search.idx);
+                    let candidate = confirm_candidate(search, abs_lo, cp as u64)
+                        .unwrap_or_else(|| panic!("CFO {off} {path} at {abs_lo}: rejected"));
+                    (j, idx, candidate)
+                };
+                let (j0, idx0, pos0) = confirm(&analytic0, lo as u64);
+                for n0 in positions {
+                    let cycles = (f64::from(pos0.cfo_hz) / 48_000.0 * n0 as f64).rem_euclid(1.0);
+                    let phi = std::f64::consts::TAU * cycles;
+                    let turn = Complex32::new(phi.cos() as f32, phi.sin() as f32);
+                    let rotated: Vec<Complex32> = analytic0.iter().map(|&z| z * turn).collect();
+                    let (j, idx, c) = confirm(&rotated, lo as u64 + n0);
+                    if j != j0
+                        || idx != idx0
+                        || c.cfo_hz.to_bits() != pos0.cfo_hz.to_bits()
+                        || c.frame_start != pos0.frame_start + n0
+                        || (c.confirm_xcorr - pos0.confirm_xcorr).abs() > 0.01
+                    {
+                        failures.push(format!(
+                            "CFO {off} {path} at {n0}: j {j}, idx {idx}, {c:?}; position zero \
+                             j {j0}, idx {idx0}, {pos0:?}"
+                        ));
+                    }
+                }
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// COP-295 AC2: a whole detector whose sample counter starts at a
+    /// long-uptime position (`starting_at`), fed a frame with no phase
+    /// matching, confirms it exactly once at the true offset, close to the
+    /// position-zero timing and with a score inside the range the same frame
+    /// spans across carrier phases at position zero (0.787 to 0.991,
+    /// timing within 7 samples; ADR-012's COP-295 update).
+    #[test]
+    fn long_uptime_detector_confirms_the_true_offset() {
+        let cases: [(&str, bool, &[f32]); 3] = [
+            (
+                "hf_standard",
+                true,
+                &[-150.0, -100.0, -30.0, 0.1, 30.0, 100.0, 150.0],
+            ),
+            ("hf_standard", false, &[-150.0, 150.0]),
+            ("vhf_wide", false, &[-150.0, -80.0, 30.0, 120.0]),
+        ];
+        let positions: [u64; 5] = [1 << 24, 1 << 28, 1 << 30, 1 << 31, 1 << 32];
+        let mut failures = Vec::new();
+        for (name, prefiltered, offsets) in cases {
+            let profile = match name {
+                "hf_standard" => CoppaProfile::hf_standard(),
+                "vhf_wide" => CoppaProfile::vhf_wide(),
+                other => panic!("unknown profile {other}"),
+            };
+            let (_, clean) = leading_clean_frame(&profile);
+            let fresh = || {
+                if prefiltered {
+                    SyncDetector::new_prefiltered(profile.clone(), 1)
+                } else {
+                    SyncDetector::new(profile.clone(), 1)
+                }
+            };
+            for &off in offsets {
+                let shifted = coppa_channel::frequency_shift(&clean, off, 48_000.0);
+                let noisy = coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF);
+                let found = push_chunked(&mut fresh(), &noisy, 512);
+                assert_eq!(found.len(), 1, "{name} {off} Hz at 0: {found:?}");
+                assert!(
+                    (found[0].cfo_hz - off).abs() <= 2.0,
+                    "{name} {off} Hz at 0: {found:?}"
+                );
+                let start0 = found[0].frame_start;
+                for n0 in positions {
+                    let got = push_chunked(&mut fresh().starting_at(n0), &noisy, 512);
+                    let ok = got.len() == 1
+                        && (got[0].cfo_hz - off).abs() <= 2.0
+                        && got[0].frame_start >= n0
+                        && (got[0].frame_start - n0).abs_diff(start0) <= 16
+                        && got[0].confirm_xcorr >= 0.70;
+                    if !ok {
+                        failures.push(format!(
+                            "{name} prefiltered={prefiltered} {off} Hz at {n0}: {got:?} \
+                             (position zero frame start {start0})"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} cases failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 
     /// COP-285: the correlation transform size is the next 5-smooth multiple

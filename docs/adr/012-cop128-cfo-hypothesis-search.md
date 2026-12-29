@@ -58,9 +58,40 @@ of a residual phase that grows with absolute stream position, so on a
 long-lived VHF receiver an alias won for about half of all clean frames.
 "Preserve the absolute sample phase origin" is qualified: the origin is kept
 so the real-part path stays bit-identical, and the magnitude selection does
-not depend on it. Its `f32` precision over long uptimes is a recorded
-limitation (COP-295). Measurements:
+not depend on it. Its `f32` precision over long uptimes was fixed by COP-295
+(next paragraph). Measurements:
 `docs/benchmarks/2026-12-24-cop-294-vhf-cfo-alias.md`.
+
+**COP-295 update (2026-12-29):** "Preserve the absolute sample phase
+origin" stands, and the origin is now computed exactly. Until COP-295 the
+confirm derotation computed the absolute sample index and the phase in
+`f32`. Past 2^24 samples (about 349 s) the index rounds, and the phase
+argument loses precision as it grows: by 2^30 samples (6.2 h) a 150 Hz
+hypothesis's phasor pointed the wrong way. `window_phase` in
+`crates/coppa-codec/src/ofdm/sync_detector.rs` now reduces the phase at the
+window start to one cycle in `f64`, and the FFT path's `f64` phasor
+recurrence starts from it at every stream position, so the 1024 rad bound
+and its fallback to per-sample `f32` `sin`/`cos` are gone. Both derotations
+stay within 2.2e-7 per sample of the exact rotation up to 2^40 samples,
+against 2.0 (the opposite direction) for 150 Hz at 2^30 before. On
+`hf_standard` at 20 dB, a phase-matched confirm at 2^30 picked 35.72 Hz for
+a +150 Hz frame and -35.68 Hz for a -150 Hz one; it now returns the
+position-zero hypothesis, timing and score. One streaming receiver fed 2^30
+samples of silence then decoded 1 of 3 frames at +150, -150 and +30 Hz; it
+now decodes 3 of 3. A whole detector started at 2^24 to 2^32 failed 27 of
+65 offset and position cases; it now passes all 65. The real-part score
+still depends on the frame's carrier phase, as it always has: 16 carrier
+phases of one +150 Hz frame at position zero score 0.787 to 0.991, with
+frame starts moving up to 7 samples. A phase-aligned real-part score and a
+magnitude-only score remove that dependence but fail 3 of 42 `rx_golden`
+vectors (`L8_poor25`, `L7_poor25`, `L9_awgn12_rtx_rv0`), so neither ships;
+the dependence is recorded in `docs/LIMITATIONS.md`. A window-local origin
+was rejected again: it moves the position-zero +150 Hz confirm from (5310,
+0.9914) to (5316, 0.8228). COP-294's bit-identity with the pre-COP-294
+real-part search becomes agreement within `CONFIRM_SCORE_TOLERANCE`, and
+every COP-285 and COP-294 pin, `rx_golden` and the waterfall brackets pass
+unchanged. Measurements:
+`docs/benchmarks/2026-12-29-cop-295-long-uptime-confirm.md`.
 
 ## Rejected alternative
 
