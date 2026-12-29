@@ -1,6 +1,9 @@
-//! End-to-end VARA host session over the narrow waveform.
+//! End-to-end VARA host session over the narrow waveform, and the published
+//! narrow airtime table it runs under.
 #![allow(clippy::disallowed_methods)]
 mod vara_loop;
+use coppa_codec::ofdm::CoppaProfile;
+use coppa_protocol::modem::airtime::multi_frame_airtime_s;
 use rand::{RngExt, SeedableRng};
 use std::time::Duration;
 use vara_loop::*;
@@ -68,4 +71,27 @@ async fn narrow_stations_hold_a_session_at_15_db() {
             }
         })
         .await;
+}
+
+/// Keeps the narrow airtime table in `docs/OPERATING.md` tied to the encoder geometry.
+#[test]
+fn operating_narrow_airtime_table_matches_the_code() {
+    let docs = include_str!("../../../docs/OPERATING.md");
+    let table = docs
+        .split("### Narrow segments (HF_NARROW)")
+        .nth(1)
+        .unwrap();
+    let profile = CoppaProfile::hf_narrow();
+    for (level, cap) in [(1, 1), (2, 1), (3, 2), (4, 2)] {
+        let line = table
+            .lines()
+            .find(|line| line.starts_with(&format!("| {level} |")))
+            .unwrap();
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        let one = multi_frame_airtime_s(level, 1, &profile).unwrap();
+        let two = multi_frame_airtime_s(level, 2, &profile).unwrap();
+        assert_eq!(cells[2], format!("{one:.2} s"));
+        assert_eq!(cells[3], format!("{two:.2} s"));
+        assert_eq!(cells[4], cap.to_string());
+    }
 }

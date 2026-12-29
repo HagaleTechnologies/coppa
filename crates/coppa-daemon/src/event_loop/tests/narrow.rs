@@ -268,6 +268,66 @@ async fn narrow_dial_interval_outlasts_the_longest_answer() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn narrow_dial_with_no_repeat_scheduled_waits_out_the_answer_window() {
+    // Codex review (PR #382): with no repeat scheduled, the reaper kept the
+    // flat 30 s handshake timeout. A level 1 request and answer with both
+    // station IDs and a 5 s PTT pre-delay take longer than that. This covers
+    // RETRIES 0, a pinned level (whose default is no repeats) and the last
+    // repeat of RETRIES 1.
+    for case in ["RETRIES 0", "pinned level 1", "last repeat"] {
+        let mut event = station();
+        event.config.radio.ptt_pre_delay_ms = 5_000;
+        event.listening = true;
+        let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+        event.set_audio_out(producer);
+        match case {
+            "pinned level 1" => event.handle_set_speed_level(Some(1)).await,
+            "RETRIES 0" => event.vara_clients.entry(1).or_default().connect_retries = Some(0),
+            _ => event.vara_clients.entry(1).or_default().connect_retries = Some(1),
+        }
+        event
+            .handle_host_event(HostEvent::ConnectRequest {
+                client_id: 1,
+                source: "N1CALL".into(),
+                destination: "N0CALL".into(),
+            })
+            .await;
+        if case == "last repeat" {
+            event.handle_ptt_change(false).await;
+            let next = event.pending_dial.as_ref().expect("a repeat").next_at;
+            tokio::time::advance(next.saturating_duration_since(clock_now())).await;
+            event.repeat_pending_dial().await;
+            assert_eq!(
+                event.pending_dial.as_ref().map(|d| d.left),
+                Some(0),
+                "{case}: the last repeat keyed"
+            );
+        } else {
+            assert!(event.pending_dial.is_none(), "{case}: one request");
+        }
+        let keyed = event.tx_keyed_since.expect("the request keyed");
+        let past_flat_timeout = keyed + Duration::from_millis(30_500);
+        tokio::time::advance(
+            past_flat_timeout.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+        event.reap_timed_out_sessions().await;
+        assert_eq!(
+            event.session_mgr.active_sessions().len(),
+            1,
+            "{case}: reaped at the flat 30 s, before the answer could arrive"
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        event.reap_timed_out_sessions().await;
+        assert!(
+            event.session_mgr.active_sessions().is_empty(),
+            "{case}: still held 90 s after the key-up"
+        );
+        event.force_release_ptt().await;
+    }
+}
+
 #[test]
 fn narrow_disconnect_timeout_covers_split_ids_on_both_sides() {
     let mut event = station();
