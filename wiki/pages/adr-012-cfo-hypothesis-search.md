@@ -9,8 +9,8 @@ sources:
   - crates/coppa-codec/src/ofdm/sync_detector.rs
   - docs/LIMITATIONS.md
 verified:
-  commit: d713756
-  date: 2026-12-24
+  commit: dd6cc29
+  date: 2026-12-29
 links:
   - adr-004-strongest-path-timing
   - adr-011-decimated-sync-prefilter
@@ -30,10 +30,13 @@ frames at a wrong offset and dropped them without a trace.
 - The confirm derotation keeps an absolute phase origin. A small residual
   frequency leaves a phase that grows with stream position, and the
   real-part score falls with its cosine. Near position zero the truth wins;
-  later an alias often does.
+  later an alias often does. Since COP-295 that origin is computed in
+  `f64` (the window-start phase reduced to one cycle), so it is exact at
+  any uptime.
 - COP-294 computes a second score in the same loop: the magnitude of the
   complex correlation, which does not depend on that phase. When both
-  scores pick the same `j`, the old real-part result is kept bit for bit.
+  scores pick the same `j`, the old real-part result is kept (bit for bit
+  until COP-295's `f64` phase, within rounding since).
   When they disagree, the magnitude winner's score, timing and CFO are used.
 - Timing after selection is unchanged: the threshold and the strongest-path
   rule of [[adr-004-strongest-path-timing]] run on the chosen score vector.
@@ -44,6 +47,8 @@ frames at a wrong offset and dropped them without a trace.
   magnitude choice with real-part timing) each failed a golden vector or an
   injected-offset case.
 
-The `f32` absolute phase still loses precision after hours of uptime at
-large offsets; see `docs/LIMITATIONS.md` (COP-295). Decision and numbers:
-`docs/adr/012-cop128-cfo-hypothesis-search.md`, BENCHMARKS.md "COP-294".
+The real-part score still depends on the frame's carrier phase (0.787 to
+0.991 across carrier phases for one +150 Hz frame); scores that remove it
+fail golden vectors. See `docs/LIMITATIONS.md` (COP-295). Decision and
+numbers: `docs/adr/012-cop128-cfo-hypothesis-search.md`, BENCHMARKS.md
+"COP-294" and "COP-295".

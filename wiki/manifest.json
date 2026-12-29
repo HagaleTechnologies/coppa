@@ -202,7 +202,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:af942e7a6de67a0d794639090e281c9b181e7e37caf3bfbc32c46c8af7006af0",
+      "hash": "sha256:793d0d5a26291792f7d033def902398c6ec2a4882a7c399d61e2c17a51a54f5c",
       "id": "adr-012-cfo-hypothesis-search",
       "kind": "decision-digest",
       "links": [
@@ -219,8 +219,8 @@
       ],
       "status": "current",
       "title": "Why does sync confirmation pick the CFO hypothesis by correlation magnitude?",
-      "verified_commit": "d713756",
-      "verified_date": "2026-12-24",
+      "verified_commit": "dd6cc29",
+      "verified_date": "2026-12-29",
       "visibility": "public"
     },
     {

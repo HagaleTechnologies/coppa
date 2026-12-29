@@ -1069,6 +1069,64 @@ mod tests {
         }
     }
 
+    /// COP-295 AC4: one streaming receiver that has already been fed 2^30
+    /// samples (6.2 h of 48 kHz audio) decodes frames at large carrier
+    /// offsets as a fresh one does. Before COP-295 the sync confirm computed
+    /// its derotation phase in `f32` from the absolute sample index, so by
+    /// this uptime it lost the +150 Hz and -150 Hz frames. Real pushes, no
+    /// counter hook.
+    #[test]
+    #[ignore = "pushes 2^30 samples (6.2 h of 48 kHz audio), about 30 s: cargo test -p coppa-protocol --lib long_running_receiver -- --ignored"]
+    fn long_running_receiver_decodes_distant_offsets_after_2_pow_30_samples() {
+        let profile = CoppaProfile::hf_standard();
+        let tx = CoppaTransceiver::new(profile.clone(), 1);
+        let mut rx = StreamingReceiver::new(profile.clone(), 1);
+
+        let silence = vec![0.0f32; 48_000];
+        let mut pushed = 0u64;
+        while pushed < 1u64 << 30 {
+            let n = ((1u64 << 30) - pushed).min(silence.len() as u64) as usize;
+            let decoded = rx.push_samples(&silence[..n]);
+            assert!(
+                decoded.is_empty(),
+                "frame decoded from silence at {pushed}: {decoded:?}"
+            );
+            pushed += n as u64;
+        }
+
+        let gap = 4 * (profile.fft_size + profile.cp_samples);
+        let offsets: [(u8, f32); 3] = [(0, 150.0), (1, -150.0), (2, 30.0)];
+        let mut stream = Vec::new();
+        for (k, off) in offsets {
+            stream.extend(std::iter::repeat_n(0.0f32, gap));
+            let frame = make_frame(&tx, 2, &[0xA0 + k; 100]);
+            let shifted = coppa_channel::frequency_shift(&frame, off, 48_000.0);
+            stream.extend(coppa_channel::awgn_seeded(&shifted, 20.0, 0xBEEF));
+        }
+        stream.extend(std::iter::repeat_n(0.0f32, gap));
+
+        let mut decoded = Vec::new();
+        for chunk in stream.chunks(4800) {
+            decoded.extend(rx.push_samples(chunk));
+        }
+        let counts: Vec<(f32, usize)> = offsets
+            .iter()
+            .map(|&(k, off)| {
+                let payload = [0xA0 + k; 100];
+                let n = decoded
+                    .iter()
+                    .filter(|f| f.payload.len() >= payload.len() && f.payload[..100] == payload)
+                    .count();
+                (off, n)
+            })
+            .collect();
+        assert!(
+            counts.iter().all(|&(_, n)| n == 1),
+            "decodes per offset after 2^30 samples (want 1 each): {counts:?}; {} frames decoded",
+            decoded.len()
+        );
+    }
+
     #[test]
     fn streaming_decodes_a_frame_with_injected_cfo() {
         let profile = CoppaProfile::hf_standard();
