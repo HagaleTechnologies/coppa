@@ -33,11 +33,13 @@ const TNC_TAIL: Duration = Duration::from_millis(50);
 /// channel allows is backpressured by the KISS server's bounded channel.
 const MAX_QUEUED_FRAMES: usize = 1;
 
-/// Longest host frame (a KISS or AGWPE payload, i.e. AX.25 without FCS) the
-/// TNC will modulate: the AGWPE body limit. The count covers the whole
-/// frame, so a two-address type-1 UI frame carries at most 1008 information
-/// bytes here; IL2P's 1023 figures are the codec's own limits. Longer
-/// frames are dropped before PTT with one warning,
+/// Longest host frame the TNC will modulate, counted as FCS-free AX.25
+/// bytes. The count covers the whole frame, so a two-address type-1 UI
+/// frame sent over KISS carries at most 1008 information bytes; IL2P's 1023
+/// figures are the codec's own limits. The AGWPE listener applies its own
+/// separate 1024-byte body limit, which counts the one-byte port prefix of
+/// raw `K`, so AGWPE frames reach this check at no more than 1023 bytes.
+/// Longer frames are dropped before PTT with one warning,
 /// so one bad frame cannot key the rig for minutes (COP-317). The KISS
 /// server's own 64 KiB disconnect threshold stays as it is: the OFDM
 /// datagram port shares that decoder and has its own per-level limit.

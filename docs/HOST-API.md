@@ -650,11 +650,13 @@ VARA path does not use it. [TNC.md](TNC.md) covers building and running it.
   up to 1023 information bytes in lossless type-1 UI frames, or 1023 total AX.25
   bytes in transparent type 0. Invalid or oversized IL2P requests are dropped
   before PTT with `TNC frame cannot be encoded as IL2P; dropping frame`.
-- A data frame longer than 1024 bytes (AX.25 without FCS) is dropped before PTT with
-  `TNC host frame is longer than 1024 bytes; dropped before PTT`. The connection stays open.
-  The AGWPE port has the same 1024-byte ceiling. The 1024 counts the whole frame, so a
-  two-address type-1 UI frame carries at most 1008 information bytes through these ports;
-  the IL2P figures above are the codec's own limits.
+- If the KISS decoder passes a data frame to the TNC, the TNC drops it before PTT when it
+  exceeds 1024 AX.25 bytes without FCS. This drop logs
+  `TNC host frame is longer than 1024 bytes; dropped before PTT` and leaves the KISS
+  connection open. A two-address type-1 UI frame uses 16 bytes for addresses, control and
+  PID, leaving up to 1008 information bytes. The IL2P figures above are the codec's own
+  limits. AGWPE counts its request body differently; see
+  [its limits](#agwpe-connectionless-afsk-tnc).
 - PTT stays keyed for at most 30 s per frame, the PTT tail included. A frame still playing
   at 30 s is cut with
   `TNC key-down reached the 30 s limit; rest of frame dropped` at ERROR and a PTT release
@@ -815,15 +817,23 @@ port 1 in clients, is supported. Other ports are consumed without reply.
 | `m` | Toggle UI monitoring, initially off |
 | `M` | Build UI frame from source, destination, PID and body; no acknowledgement |
 | `V` | As M, body starts with digipeater count then that many ten-byte callsigns |
-| `K` | Raw TX, discard first body byte, transmit remaining FCS-free AX.25 bytes unchanged |
+| `K` | Raw TX, discard first body byte (the port prefix), transmit the remaining FCS-free AX.25 bytes unchanged: up to 1023 frame bytes, or 1007 information bytes in a two-address type-1 UI frame |
 | `y` | Reply little-endian u32 pending-frame snapshot |
 
 Callsigns are 1..6 ASCII alphanumerics with optional SSID 0..15, normalized to
 uppercase. Sixteen distinct registrations are permitted per connection. Duplicates
 succeed, including across clients. Registration is not required for TX or RX.
-UI information is limited to 256 bytes and paths to eight digipeaters. Invalid
-transmit requests are consumed with a warning and never transmitted. Empty raw
-payloads are invalid. DataLen above 1024 closes the connection before body allocation.
+Commands `M` and `V` allow up to 256 information bytes, and paths of up to eight
+digipeaters. Invalid transmit requests are consumed with a warning and never
+transmitted. Empty raw payloads are invalid. AGWPE caps `DataLen` at 1024 bytes and
+closes the connection if it is larger, before body allocation and without a reply or a
+forwarded frame. Raw transmit command `K` uses one body byte for the port prefix,
+leaving up to 1023 AX.25 frame bytes without FCS. A two-address type-1 UI frame can
+therefore carry up to 1007 information bytes. For example, a port-0 `K` request whose
+body is `00`, a 16-byte AX.25 UI header and 1007 information bytes has `DataLen = 1024`
+and is forwarded as a 1023-byte frame with no acknowledgement. With 1008 information
+bytes, `DataLen = 1025` closes the connection. KISS counts its 1024-byte limit on the
+frame itself; see [KISS](#kiss-afsk-1200-tnc-mode).
 Truncated EOF affects only that client. Unknown commands, including `P` and
 connected-mode `C v c D d Y`, are consumed without reply.
 
