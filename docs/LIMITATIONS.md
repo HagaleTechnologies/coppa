@@ -1183,6 +1183,32 @@ If the server confirms 8000 or 12000 Hz instead of the requested 48000 Hz,
 coppad resamples without checking that the profile's carriers fit below half
 that rate, so a profile with carriers above 4 or 6 kHz loses them.
 
+## COP-283 process-mode efficiency measurement
+
+`coppa-bench efficiency process` measures release `coppad` and `coppa tnc`
+processes over a private ALSA file-PCM cable. A station's window fails if the
+cable dropped a block from that station's capture, or delivered less than 90%
+of the station's wall window as audio. Method and results:
+`docs/benchmarks/2026-12-28-cop-283-efficiency.md`.
+
+- **A stall near the end of a window can go undetected.** The relay aims to
+  write one 3,840-byte block every 20 ms. A write shares a pipe page only if the
+  whole block fits in the space left on the page. The FIFO keeps the size
+  Linux assigns, which can vary with page size and per-user pipe limits.
+  With 16 pages of 4 KiB, an empty FIFO has a nominal capacity of 64 KiB and
+  holds 16 blocks or 0.32 s of audio, as measured on Linux. For 16 pages of
+  16 KiB, the calculation gives 256 KiB nominal and 64 blocks or 1.28 s of
+  audio. The first refused write depends on how much is already queued and
+  when the relay writes. If there are no drops and the window meets the 90%
+  rule, the measurement can count unread audio and understate CPU time per
+  second of audio read.
+- **The 90% rule assumes the relay keeps its 20 ms cadence.** A relay thread
+  that runs late skips the periods it missed instead of catching up, so it
+  delivers fewer blocks than the wall clock allows. On a host loaded enough to
+  delay it by more than a tenth of a window, a healthy case fails. At load
+  averages of 10 to 24 on the cloud x86-64 host, `audio_s` stayed within
+  0.02 s of `wall_s`. No run above load average 24 was made.
+
 ## COP-275 channel monitor
 
 coppad's opt-in `monitor` WebSocket stream and the dashboard's Monitor tab list
