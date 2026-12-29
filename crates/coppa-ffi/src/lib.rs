@@ -707,8 +707,16 @@ unsafe fn resolve_profile(profile: *const c_char) -> Result<coppa_engine::Engine
     match coppa_engine::profiles::get_profile(name) {
         Some(p) => Ok(coppa_engine::EngineConfig::from_profile(p)),
         None => {
-            let names = coppa_engine::profiles::list_profiles();
-            let (last, rest) = names.split_last().expect("named profiles");
+            // This text is part of the C ABI 1.x contract: the ABI check runs
+            // the 1.0 caller, which compares it exactly. HF_NARROW is accepted
+            // but not listed until the next ABI major.
+            let names = [
+                coppa_engine::HF_ROBUST.name,
+                coppa_engine::HF_STANDARD.name,
+                coppa_engine::VHF_FAST.name,
+                coppa_engine::EMERGENCY.name,
+            ];
+            let (last, rest) = names.split_last().expect("four profiles");
             Err(format!(
                 "unknown profile \"{name}\" (expected {} or {last})",
                 rest.join(", ")
@@ -3369,7 +3377,7 @@ mod tests {
         assert!(unsafe { coppa_engine_new_with(&cfg) }.is_null());
         assert_eq!(
             last_error().as_deref(),
-            Some("coppa_engine_new_with: unknown profile \"NOPE\" (expected HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY or HF_NARROW)")
+            Some("coppa_engine_new_with: unknown profile \"NOPE\" (expected HF_ROBUST, HF_STANDARD, VHF_FAST or EMERGENCY)")
         );
 
         let bad = [0xFFu8, 0xFE, 0x00];

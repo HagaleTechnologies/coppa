@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-25T09:00:00Z",
-  "head_commit": "10ed023",
+  "generated_at": "2026-12-29T05:55:24Z",
+  "head_commit": "63a9f2f",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -605,6 +605,30 @@
       "visibility": "public"
     },
     {
+      "hash": "sha256:4220b18874c675c8cc86bddb58af697f6a2b6f55d21100f73700738c60a85a6a",
+      "id": "hf-narrow-sessions",
+      "kind": "gotcha",
+      "links": [
+        "overview",
+        "low-rate-floor"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/hf-narrow-sessions.md",
+      "sources": [
+        "docs/OPERATING.md",
+        "docs/LIMITATIONS.md",
+        "BENCHMARKS.md",
+        "crates/coppa-daemon/src/event_loop.rs",
+        "crates/coppa-engine/src/engine.rs"
+      ],
+      "status": "current",
+      "title": "What will bite you when running HF_NARROW sessions?",
+      "verified_commit": "0667b6183d28faabaf93123a5bf389e810705ebd",
+      "verified_date": "2026-12-28",
+      "visibility": "public"
+    },
+    {
       "hash": "sha256:e48b60bb37bc029a40161ae4f0f7f482e408412275f9d8e7e8803bc07d6070c4",
       "id": "image-packages",
       "kind": "gotcha",
@@ -836,7 +860,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa — what is this and where do things live?",
+      "title": "Coppa \u2014 what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"

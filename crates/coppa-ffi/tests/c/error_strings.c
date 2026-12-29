@@ -79,7 +79,7 @@ int main(void) {
   h = coppa_engine_new_with(&cfg);
   if (!check_null("coppa_engine_new_with(profile=NOPE)", h,
                   "coppa_engine_new_with: unknown profile \"NOPE\" (expected HF_ROBUST, "
-                  "HF_STANDARD, VHF_FAST, EMERGENCY or HF_NARROW)"))
+                  "HF_STANDARD, VHF_FAST or EMERGENCY)"))
     return 1;
 
   memset(&cfg, 0, sizeof cfg);
