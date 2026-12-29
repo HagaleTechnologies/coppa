@@ -401,6 +401,13 @@ struct NrEdge {
 }
 
 const NR_MAX_ROW_DEGREE: usize = 10;
+
+/// One block of lanes whose two minima and sign product `decode` keeps in
+/// registers while it walks a row's edges (COP-291). 176 = 22 x 8, so there
+/// is no tail. 4, 8 and 16 lanes measured equally fast on x86-64, and the
+/// 8-lane aarch64 code has no per-lane branches.
+const NR_LANES: usize = 8;
+const _: () = assert!(nr_bg2::ZC % NR_LANES == 0);
 const _: () = assert!(std::mem::size_of::<NrRowSpan>() == 8);
 const _: () = assert!(std::mem::size_of::<NrEdge>() == 8);
 
@@ -512,65 +519,139 @@ impl NrBg2Decoder {
         // float comparisons at all.
         let mut hard: Vec<u8> = total_llr.iter().map(|&l| (l < 0.0) as u8).collect();
 
+        // Per-row scratch, in the lane domain (index `i` is the lane within
+        // the lifted row block): `ext[k][i]` is edge `k`'s extrinsic, and
+        // `min1`/`min2`/`total_sign` are the row's two smallest extrinsic
+        // magnitudes and sign product per lane.
+        let mut ext = [[0.0f32; nr_bg2::ZC]; NR_MAX_ROW_DEGREE];
+        let mut min1 = [0.0f32; nr_bg2::ZC];
+        let mut min2 = [0.0f32; nr_bg2::ZC];
+        let mut total_sign = [0.0f32; nr_bg2::ZC];
+        let scale = self.scale;
+
+        // COP-291: the row update below is the textbook normalized min-sum
+        // check-node update, laid out so the compiler vectorises it (NEON on
+        // aarch64, SSE2 on x86-64) while every output bit, iteration count
+        // and convergence flag stays what the pre-COP-291 scalar loops gave.
+        // The bit-exactness contract:
+        //
+        // (a) Keep `.abs()` (`fabs`; a sign-select differs on -0.0),
+        //     `>= 0.0` for the sign, strict `<` in the minimum tracker,
+        //     ascending edge order `k`, `t + (new - old)` in that order, and
+        //     both clamps. No `f32::min`/`f32::max` (NaN semantics), no
+        //     `mul_add`, no reassociation.
+        // (b) Step 1 gathers every edge's extrinsic once and step 3 reuses
+        //     it. That is exact only because a base row never repeats a base
+        //     column (the assert in `with_params` and the test
+        //     `nr_bg2_rows_have_no_repeated_base_col`): the row's variable
+        //     sets are disjoint, so step 3's writes to one edge's variables
+        //     never change another edge's `total_llr[var]` within the row.
+        // (c) Step 3 picks the other edges' minimum with `e.abs() == min1`
+        //     instead of tracking the index of the minimum. The values agree:
+        //     a second edge at the minimum magnitude forces `min2 == min1`;
+        //     a NaN magnitude never equals `min1` and is never recorded as a
+        //     minimum; and both minima start at `f32::MAX`, so an edge that
+        //     never became the minimum gets the same value either way.
+        // (d) The minima and sign product live in local `[f32; NR_LANES]`
+        //     arrays and are stored once per block. A select stored back to
+        //     memory (`m2[i] = if c { x } else { m2[i] }`) compiles to
+        //     per-lane extract-and-branch on NEON and SSE2, which have no
+        //     masked store, and measured only 1.26-1.65x faster.
+        // (e) To confirm vectorisation after an edit, count the vector
+        //     compares in the aarch64 assembly with the command in
+        //     `docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md`
+        //     ("aarch64 code generation"; build with
+        //     `CARGO_PROFILE_RELEASE_LTO=false`, since fat LTO hides NEON in
+        //     `--emit asm`).
         for iter in 0..self.max_iterations {
             iterations_used = iter + 1;
             for row in &self.rows {
                 let edge_start = row.edge_start as usize;
                 let degree = usize::from(row.degree);
-                let mut min1 = [f32::MAX; nr_bg2::ZC];
-                let mut min2 = [f32::MAX; nr_bg2::ZC];
-                let mut min1_idx = [0u8; nr_bg2::ZC];
-                let mut total_sign = [1.0f32; nr_bg2::ZC];
+                let row_edges = &self.edges[edge_start..edge_start + degree];
 
-                for k in 0..degree {
-                    let edge = self.edges[edge_start + k];
+                // 1. Gather each edge's extrinsic, run by contiguous run.
+                for (k, (&edge, ext_k)) in row_edges.iter().zip(ext.iter_mut()).enumerate() {
                     let message_base = (edge_start + k) * z;
+                    let c2v = &check_to_var[message_base..message_base + z];
+                    let tl = &total_llr;
                     for_each_nr_edge_run(
                         |range, var_start| {
-                            for (offset, i) in range.enumerate() {
-                                let var = var_start + offset;
-                                let extrinsic = total_llr[var] - check_to_var[message_base + i];
-                                // Bit-exactness contract: keep `.abs()`, `>= 0.0`, strict `<`,
-                                // ascending k, and the original arithmetic order. In particular,
-                                // a sign-select replacement for `.abs()` diverges on -0.0.
-                                let sign = if extrinsic >= 0.0 { 1.0 } else { -1.0 };
-                                total_sign[i] *= sign;
-                                let magnitude = extrinsic.abs();
-                                if magnitude < min1[i] {
-                                    min2[i] = min1[i];
-                                    min1[i] = magnitude;
-                                    min1_idx[i] = k as u8;
-                                } else if magnitude < min2[i] {
-                                    min2[i] = magnitude;
-                                }
+                            let len = range.len();
+                            for ((e, &t), &c) in ext_k[range.clone()]
+                                .iter_mut()
+                                .zip(&tl[var_start..var_start + len])
+                                .zip(&c2v[range])
+                            {
+                                *e = t - c;
                             }
                         },
                         edge,
                     );
                 }
 
-                for k in 0..degree {
-                    let edge = self.edges[edge_start + k];
+                // 2. Two minima and sign product, state in registers per
+                //    block of NR_LANES lanes.
+                for block in 0..nr_bg2::ZC / NR_LANES {
+                    let lanes = block * NR_LANES..(block + 1) * NR_LANES;
+                    let mut m1 = [f32::MAX; NR_LANES];
+                    let mut m2 = [f32::MAX; NR_LANES];
+                    let mut sg = [1.0f32; NR_LANES];
+                    for ext_k in &ext[..degree] {
+                        let chunk: &[f32; NR_LANES] = ext_k[lanes.clone()]
+                            .try_into()
+                            .expect("a block is NR_LANES lanes");
+                        for l in 0..NR_LANES {
+                            let e = chunk[l];
+                            sg[l] *= if e >= 0.0 { 1.0 } else { -1.0 };
+                            let m = e.abs();
+                            let (a, b) = (m1[l], m2[l]);
+                            let (lt1, lt2) = (m < a, m < b);
+                            m2[l] = if lt1 {
+                                a
+                            } else if lt2 {
+                                m
+                            } else {
+                                b
+                            };
+                            m1[l] = if lt1 { m } else { a };
+                        }
+                    }
+                    min1[lanes.clone()].copy_from_slice(&m1);
+                    min2[lanes.clone()].copy_from_slice(&m2);
+                    total_sign[lanes].copy_from_slice(&sg);
+                }
+
+                // 3. New messages and their deltas (constant trip count), then
+                //    4. scatter the deltas into the posteriors run by run.
+                for (k, (&edge, ext_k)) in row_edges.iter().zip(ext.iter()).enumerate() {
                     let message_base = (edge_start + k) * z;
+                    let c2v: &mut [f32; nr_bg2::ZC] = (&mut check_to_var
+                        [message_base..message_base + z])
+                        .try_into()
+                        .expect("a message block is ZC lanes");
+                    let mut delta = [0.0f32; nr_bg2::ZC];
+                    for i in 0..nr_bg2::ZC {
+                        let e = ext_k[i];
+                        let sign = if e >= 0.0 { 1.0 } else { -1.0 };
+                        let min_other = if e.abs() == min1[i] { min2[i] } else { min1[i] };
+                        let new_msg = (total_sign[i] * sign * min_other * scale)
+                            .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
+                        delta[i] = new_msg - c2v[i];
+                        c2v[i] = new_msg;
+                    }
+                    let (tl, hd) = (&mut total_llr, &mut hard);
                     for_each_nr_edge_run(
                         |range, var_start| {
-                            for (offset, i) in range.enumerate() {
-                                let var = var_start + offset;
-                                let old_msg = check_to_var[message_base + i];
-                                let extrinsic = total_llr[var] - old_msg;
-                                let sign = if extrinsic >= 0.0 { 1.0 } else { -1.0 };
-                                let min_other = if k == usize::from(min1_idx[i]) {
-                                    min2[i]
-                                } else {
-                                    min1[i]
-                                };
-                                let new_msg = (total_sign[i] * sign * min_other * self.scale)
-                                    .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
-                                check_to_var[message_base + i] = new_msg;
-                                let updated = (total_llr[var] + (new_msg - old_msg))
-                                    .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
-                                total_llr[var] = updated;
-                                hard[var] = (updated < 0.0) as u8;
+                            let len = range.len();
+                            for ((t, h), &d) in tl[var_start..var_start + len]
+                                .iter_mut()
+                                .zip(hd[var_start..var_start + len].iter_mut())
+                                .zip(&delta[range])
+                            {
+                                let updated = (*t + d).clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
+                                *t = updated;
+                                *h = (updated < 0.0) as u8;
                             }
                         },
                         edge,
@@ -912,6 +993,366 @@ mod nr_bg2_decoder_tests {
         }
     }
 
+    /// Frozen copy of `NrBg2Decoder::decode` before COP-291. It is the
+    /// timing baseline for
+    /// `nr_bg2_failing_level4_decode_takes_at_most_half_the_pre_cop291_time`
+    /// and a second bit-exactness oracle. Do not edit.
+    fn decode_pre_cop291(decoder: &NrBg2Decoder, full_llrs: &[f32]) -> (Vec<f32>, usize, bool) {
+        let z = nr_bg2::ZC;
+        let n = decoder.num_vars();
+        assert_eq!(
+            full_llrs.len(),
+            n,
+            "expected {n} full-graph LLRs, got {}",
+            full_llrs.len()
+        );
+
+        let mut total_llr = full_llrs.to_vec();
+        let mut check_to_var = vec![0.0f32; decoder.total_edges_unlifted * z];
+        let mut converged = false;
+        let mut iterations_used = 0;
+        let mut hard: Vec<u8> = total_llr.iter().map(|&l| (l < 0.0) as u8).collect();
+
+        for iter in 0..decoder.max_iterations {
+            iterations_used = iter + 1;
+            for row in &decoder.rows {
+                let edge_start = row.edge_start as usize;
+                let degree = usize::from(row.degree);
+                let mut min1 = [f32::MAX; nr_bg2::ZC];
+                let mut min2 = [f32::MAX; nr_bg2::ZC];
+                let mut min1_idx = [0u8; nr_bg2::ZC];
+                let mut total_sign = [1.0f32; nr_bg2::ZC];
+
+                for k in 0..degree {
+                    let edge = decoder.edges[edge_start + k];
+                    let message_base = (edge_start + k) * z;
+                    for_each_nr_edge_run(
+                        |range, var_start| {
+                            for (offset, i) in range.enumerate() {
+                                let var = var_start + offset;
+                                let extrinsic = total_llr[var] - check_to_var[message_base + i];
+                                let sign = if extrinsic >= 0.0 { 1.0 } else { -1.0 };
+                                total_sign[i] *= sign;
+                                let magnitude = extrinsic.abs();
+                                if magnitude < min1[i] {
+                                    min2[i] = min1[i];
+                                    min1[i] = magnitude;
+                                    min1_idx[i] = k as u8;
+                                } else if magnitude < min2[i] {
+                                    min2[i] = magnitude;
+                                }
+                            }
+                        },
+                        edge,
+                    );
+                }
+
+                for k in 0..degree {
+                    let edge = decoder.edges[edge_start + k];
+                    let message_base = (edge_start + k) * z;
+                    for_each_nr_edge_run(
+                        |range, var_start| {
+                            for (offset, i) in range.enumerate() {
+                                let var = var_start + offset;
+                                let old_msg = check_to_var[message_base + i];
+                                let extrinsic = total_llr[var] - old_msg;
+                                let sign = if extrinsic >= 0.0 { 1.0 } else { -1.0 };
+                                let min_other = if k == usize::from(min1_idx[i]) {
+                                    min2[i]
+                                } else {
+                                    min1[i]
+                                };
+                                let new_msg = (total_sign[i] * sign * min_other * decoder.scale)
+                                    .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
+                                check_to_var[message_base + i] = new_msg;
+                                let updated = (total_llr[var] + (new_msg - old_msg))
+                                    .clamp(-NR_MSG_CLAMP, NR_MSG_CLAMP);
+                                total_llr[var] = updated;
+                                hard[var] = (updated < 0.0) as u8;
+                            }
+                        },
+                        edge,
+                    );
+                }
+            }
+
+            if decoder.check_syndrome(&hard) {
+                converged = true;
+                break;
+            }
+        }
+
+        (total_llr, iterations_used, converged)
+    }
+
+    /// Assert two `(posterior, iterations, converged)` decode results are
+    /// identical, comparing the posterior bit for bit.
+    fn assert_same_decode(
+        actual: &(Vec<f32>, usize, bool),
+        expected: &(Vec<f32>, usize, bool),
+        what: &str,
+    ) {
+        assert_eq!(actual.1, expected.1, "iterations, {what}");
+        assert_eq!(actual.2, expected.2, "converged, {what}");
+        assert_eq!(actual.0.len(), expected.0.len(), "posterior length, {what}");
+        for (index, (a, e)) in actual.0.iter().zip(&expected.0).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{what}, posterior index {index}: {a} vs {e}"
+            );
+        }
+    }
+
+    /// Full-graph decoder input for one maximum-payload frame of speed
+    /// `level` at `snr_db` (Es/N0 per complex symbol), built the way the
+    /// transceiver builds it: scramble, encode, rate-match to 1944 bits, map
+    /// with the level's own constellation, complex AWGN, soft demap,
+    /// rate-dematch, pin the known pad, prepend the punctured columns.
+    /// Uses a local xorshift so the frames do not depend on `rand` internals.
+    fn level_frame_full_llrs(level: u8, snr_db: f32, seed: u64) -> Vec<f32> {
+        use crate::fec::ldpc::rate_match::{rate_dematch, rate_match};
+        use crate::fec::ldpc::{pin_known_pad, NrLdpc};
+        use crate::fec::scrambler::scramble;
+        use crate::modem::speed_levels::{
+            k_used_for_level, max_payload_for_level, speed_level_components,
+        };
+        use num_complex::Complex32;
+
+        const E: usize = 1944;
+        let k_used = k_used_for_level(level).expect("valid level");
+        let payload_bits = max_payload_for_level(level).expect("valid level") * 8;
+        let (mapper, _) = speed_level_components(level).expect("valid level");
+
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut unit = move || ((next() >> 40) as f32 + 0.5) / (1u32 << 24) as f32;
+
+        let mut info: Vec<u8> = (0..nr_bg2::KB * nr_bg2::ZC)
+            .map(|i| {
+                if i < payload_bits {
+                    (unit() < 0.5) as u8
+                } else {
+                    0
+                }
+            })
+            .collect();
+        scramble(&mut info);
+        let mother = NrBg2Encoder::new().encode_mother(&info);
+        let matched = rate_match(&mother, k_used, E, 0);
+
+        let noise_variance = 10f32.powf(-snr_db / 10.0);
+        let axis_std = (noise_variance / 2.0).sqrt();
+        let mut gaussian = || {
+            let radius = (-2.0 * unit().ln()).sqrt();
+            let angle = 2.0 * std::f32::consts::PI * unit();
+            radius * angle.cos()
+        };
+        let mut llrs = Vec::with_capacity(E + mapper.bits_per_symbol());
+        for symbol in mapper.map_bits(&matched) {
+            let noisy = Complex32::new(
+                symbol.re + axis_std * gaussian(),
+                symbol.im + axis_std * gaussian(),
+            );
+            llrs.extend(mapper.demap_soft(noisy, noise_variance));
+        }
+        llrs.truncate(E);
+        let mut dematched = rate_dematch(&llrs, k_used, E, 0, NrLdpc::MOTHER_LEN);
+        pin_known_pad(&mut dematched, payload_bits, k_used, 64.0);
+
+        let mut full = vec![0.0f32; nr_bg2::PUNCTURED_INFO_COLS * nr_bg2::ZC];
+        full.extend_from_slice(&dematched);
+        full
+    }
+
+    /// COP-291 Scenario 2: realistic frames of every level, at SNRs that
+    /// straddle each level's waterfall, decode bit for bit the same as both
+    /// the scalar reference and the frozen pre-COP-291 decoder. The coverage
+    /// asserts keep the vectors from decaying into trivial ones; if a later
+    /// rustc or mapper change moves them, retune the base SNRs, never the
+    /// bounds.
+    #[test]
+    fn nr_bg2_realistic_frames_match_reference() {
+        const LEVEL_BASE_SNR_DB: [(u8, f32); 9] = [
+            (1, -6.0),
+            (2, -1.0),
+            (3, 1.5),
+            (4, 3.75),
+            (5, 7.0),
+            (6, 7.75),
+            (7, 10.75),
+            (8, 13.75),
+            (9, 16.75),
+        ];
+        const OFFSETS_DB: [f32; 6] = [-1.5, -1.0, -0.5, 0.0, 0.5, 1.5];
+        let decoder = NrBg2Decoder::new();
+        let mut not_converged = 0usize;
+        let mut converged_iterations = std::collections::BTreeSet::new();
+        for (level, base) in LEVEL_BASE_SNR_DB {
+            for (offset_index, offset) in OFFSETS_DB.iter().enumerate() {
+                let snr_db = base + offset;
+                let llrs = level_frame_full_llrs(
+                    level,
+                    snr_db,
+                    u64::from(level) * 1000 + offset_index as u64,
+                );
+                let actual = decoder.decode(&llrs);
+                let what = format!("level {level} at {snr_db} dB");
+                assert_same_decode(
+                    &actual,
+                    &decode_reference(&llrs, NR_DEFAULT_SCALE, NR_DEFAULT_MAX_ITERATIONS),
+                    &format!("{what} vs decode_reference"),
+                );
+                assert_same_decode(
+                    &actual,
+                    &decode_pre_cop291(&decoder, &llrs),
+                    &format!("{what} vs decode_pre_cop291"),
+                );
+                println!(
+                    "level {level} at {snr_db} dB: {}",
+                    if actual.2 {
+                        format!("converged after {} iterations", actual.1)
+                    } else {
+                        "not converged".to_string()
+                    }
+                );
+                if actual.2 {
+                    converged_iterations.insert(actual.1);
+                } else {
+                    not_converged += 1;
+                }
+            }
+        }
+        assert!(
+            not_converged >= 15,
+            "only {not_converged} of 54 frames failed to converge"
+        );
+        let mid_range: Vec<_> = converged_iterations
+            .iter()
+            .copied()
+            .filter(|iterations| (4..=29).contains(iterations))
+            .collect();
+        assert!(
+            mid_range.len() >= 8,
+            "converged iteration counts {converged_iterations:?} cover too few of 4..=29"
+        );
+        assert!(
+            mid_range.iter().any(|&iterations| iterations >= 20),
+            "no converged frame needed 20 or more iterations: {converged_iterations:?}"
+        );
+    }
+
+    /// COP-291 Scenario 2, out-of-contract inputs: NaN, infinities, huge,
+    /// subnormal and signed-zero LLRs injected into realistic level 4 frames
+    /// give the same output under the production decoder, the frozen
+    /// pre-COP-291 decoder and the scalar reference.
+    #[test]
+    fn nr_bg2_non_finite_inputs_match_pre_cop291() {
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            -f32::MAX,
+            f32::MIN_POSITIVE / 4.0,
+            -f32::MIN_POSITIVE / 4.0,
+            0.0,
+            -0.0,
+        ];
+        let decoder = NrBg2Decoder::new();
+        for v in 0..12usize {
+            let mut llrs = level_frame_full_llrs(4, 4.0 + v as f32 * 0.25, 77 + v as u64);
+            for (i, llr) in llrs.iter_mut().enumerate() {
+                if (i * 7 + v) % (13 + v) == 0 {
+                    *llr = specials[(i + v) % specials.len()];
+                }
+            }
+            let frozen = decode_pre_cop291(&decoder, &llrs);
+            assert_same_decode(
+                &decoder.decode(&llrs),
+                &frozen,
+                &format!("vector {v}: decode vs decode_pre_cop291"),
+            );
+            assert_same_decode(
+                &decode_reference(&llrs, NR_DEFAULT_SCALE, NR_DEFAULT_MAX_ITERATIONS),
+                &frozen,
+                &format!("vector {v}: decode_reference vs decode_pre_cop291"),
+            );
+        }
+    }
+
+    /// COP-291 Scenario 1: "a level 4 frame 1 dB below its waterfall"
+    /// decodes in at most half the time the pre-COP-291 decoder takes. In
+    /// `level_frame_full_llrs`'s convention level 4's 50%-convergence point
+    /// is 4.0 dB (17/32 frames converge there, 0/32 at 3.0 dB), so these
+    /// frames sit 1 dB below it and every one runs all 30 iterations. The
+    /// comparison is a ratio of two decoders timed interleaved inside one
+    /// process, so it holds on a loaded host and runs unchanged on a
+    /// Raspberry Pi.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release-only timing: cargo test --release -p coppa-protocol --lib nr_bg2_failing_level4_decode_takes_at_most_half_the_pre_cop291_time -- --nocapture"
+    )]
+    fn nr_bg2_failing_level4_decode_takes_at_most_half_the_pre_cop291_time() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        const FRAMES: u64 = 16;
+        const ROUNDS: usize = 7;
+        let decoder = NrBg2Decoder::new();
+        let frames: Vec<Vec<f32>> = (0..FRAMES)
+            .map(|s| level_frame_full_llrs(4, 3.0, 0xC0B2_9100 + s))
+            .collect();
+        for (index, llrs) in frames.iter().enumerate() {
+            let actual = decoder.decode(llrs);
+            assert!(
+                !actual.2 && actual.1 == NR_DEFAULT_MAX_ITERATIONS,
+                "frame {index} must fail at the iteration cap, got iterations={} converged={}",
+                actual.1,
+                actual.2
+            );
+            assert_same_decode(
+                &actual,
+                &decode_pre_cop291(&decoder, llrs),
+                &format!("frame {index}"),
+            );
+        }
+
+        let mut new_min = Duration::MAX;
+        let mut old_min = Duration::MAX;
+        for _ in 0..ROUNDS {
+            for llrs in &frames {
+                let start = Instant::now();
+                black_box(decoder.decode(black_box(llrs)));
+                new_min = new_min.min(start.elapsed());
+            }
+            for llrs in &frames {
+                let start = Instant::now();
+                black_box(decode_pre_cop291(&decoder, black_box(llrs)));
+                old_min = old_min.min(start.elapsed());
+            }
+        }
+        let ratio = new_min.as_secs_f64() / old_min.as_secs_f64();
+        println!(
+            "failing level 4 decode: new {:.1} us, pre-COP-291 {:.1} us, ratio {ratio:.3}",
+            new_min.as_secs_f64() * 1e6,
+            old_min.as_secs_f64() * 1e6
+        );
+        assert!(
+            ratio <= 0.5,
+            "failing level 4 decode took {:.1} us against the pre-COP-291 {:.1} us \
+             (ratio {ratio:.3}); COP-291 requires at most 0.5",
+            new_min.as_secs_f64() * 1e6,
+            old_min.as_secs_f64() * 1e6
+        );
+    }
+
     #[test]
     fn nr_bg2_check_syndrome_matches_reference_on_random_hard_vectors() {
         let decoder = NrBg2Decoder::new();
@@ -947,10 +1388,18 @@ mod nr_bg2_decoder_tests {
         assert!(saw_valid && saw_invalid);
     }
 
-    /// Slow, release-only equivalence tier. Manual mutation checks must make
-    /// this test or `nr_bg2_bitexact_matches_reference_fast` fail: replacing
-    /// `.abs()` with sign-select, changing strict `<` to `<=`, changing the
-    /// scale, or dropping either clamp.
+    /// Slow, release-only equivalence tier. Manual mutation checks of
+    /// `NrBg2Decoder::decode` must make this test,
+    /// `nr_bg2_bitexact_matches_reference_fast`,
+    /// `nr_bg2_realistic_frames_match_reference` or
+    /// `nr_bg2_non_finite_inputs_match_pre_cop291` fail: replacing `.abs()`
+    /// with a sign-select in step 2, dropping the scatter clamp, dropping the
+    /// `new_msg` clamp, changing the scale, or comparing `e.abs()` against
+    /// `min2` instead of `min1` in step 3. Since COP-291, changing strict `<`
+    /// to `<=` in step 2's minimum tracker is an equivalent mutant: on a tie
+    /// both minima take the tied value, so no test can catch it. The
+    /// outcomes are recorded in
+    /// `docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md`.
     #[test]
     #[ignore = "512 full BG2 reference/production decodes; run in release mode"]
     fn nr_bg2_decode_is_bit_identical_to_reference_exhaustive() {

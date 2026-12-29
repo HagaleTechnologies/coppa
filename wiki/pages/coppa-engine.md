@@ -8,17 +8,16 @@ sources:
   - crates/coppa-engine/**
   - crates/coppa-protocol/src/**
 verified:
-  commit: d04f6f3
-  date: 2026-11-11
+  commit: 2bac012
+  date: 2026-12-28
 links:
   - overview
   - coppa-protocol
   - phase4-field-readiness
 ---
-`coppa-engine` is a thin ~210-line wrapper (`CoppaCore`) around `CoppaTransceiver`,
-which lives in `coppa-protocol`. The engine's job is profile selection, configuration
-management, and exposing the encode/decode API to the application layer (CLI, daemon,
-FFI). The main encode/decode logic is in `coppa-protocol`, not here.
+`CoppaCore` configures `CoppaTransceiver` and exposes batch encode/decode and
+streaming receive APIs. The crate also exposes `Link` for connected sessions.
+The main encode/decode pipeline lives in `coppa-protocol`.
 
 ## How it works
 
@@ -69,9 +68,7 @@ FFI). The main encode/decode logic is in `coppa-protocol`, not here.
 
 ## Why it is shaped this way
 
-The thin-wrapper pattern keeps the engine crate fast to compile and avoids
-coupling the test infrastructure to the full engine stack. Applications that
-need only encode/decode (FFI, CLI loopback) get a minimal API surface. The
+Applications that need encode/decode (FFI, CLI loopback) use the engine API. The
 daemon and FFI both route streaming decode through `CoppaCore::push_samples`
 rather than duplicating squelch/decompression/payload contracts.
 

@@ -65,15 +65,26 @@ private fun check(call: String, code: Int) {
     if (code != COPPA_OK) fail(call, code)
 }
 
+/**
+ * [speedLevel] as the C struct's `uint8_t speed_level`. A value outside
+ * 0..255 is refused here instead of wrapping to another level; the library
+ * decides which of 0..255 are levels (0 is the profile default).
+ */
+internal fun speedLevelByte(speedLevel: Int): Byte {
+    require(speedLevel in 0..255) { "speedLevel $speedLevel outside 0..255" }
+    return speedLevel.toByte()
+}
+
 /** Encode and decode on one engine handle. Not for the audio thread. */
 class CoppaEngine(speedLevel: Int = 0) : AutoCloseable {
     private var handle: Pointer?
 
     init {
+        val level = speedLevelByte(speedLevel)
         checkAbi()
         val cfg = CoppaConfig()
         cfg.sample_rate = 48_000
-        cfg.speed_level = speedLevel.toByte()
+        cfg.speed_level = level
         handle = CoppaNative.coppa_engine_new_with(cfg)
             ?: throw CoppaException("coppa_engine_new_with failed: ${CoppaNative.coppa_last_error()}")
     }
@@ -196,10 +207,11 @@ class CoppaLink(
     private val event = CoppaLinkEvent()
 
     init {
+        val level = speedLevelByte(speedLevel)
         checkAbi()
         val cfg = CoppaLinkConfig()
         cfg.callsign = callsign
-        cfg.speed_level = speedLevel.toByte()
+        cfg.speed_level = level
         handle = CoppaNative.coppa_link_new(cfg)
             ?: throw CoppaException("coppa_link_new($callsign) failed: ${CoppaNative.coppa_last_error()}")
     }

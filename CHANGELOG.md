@@ -14,6 +14,58 @@ numbers separately, because they move independently:
 Older releases have no entry here. Their on-air breaks are listed in
 `docs/SPEC.md` §0.1.
 
+## Unreleased: 0.22.0
+
+This release also includes TCI audio, PTT and frequency control (COP-282).
+See the [0.21.0 notes](#unreleased-0210) for its configuration.
+
+- COP-280: a WebSocket client can send one file of up to 65,536 bytes to
+  the session peer, and the peer's client accepts or declines it. New
+  requests `file_offer` (name and base64 `data`), `file_accept`,
+  `file_decline` and `file_cancel`; new reliable pushes `file_offer`,
+  `file_state`, `file_progress` and `file_complete`, the last carrying the
+  whole file as base64 once the receiver's SHA-256 check passes. `status`
+  gains an optional `files` array listing live transfers. Both stations need
+  coppad 0.22.0 with `[host] websocket_enabled = true` (`status.chat` is
+  `true`). One transfer each way at a time; an offer nobody answers ends as
+  `unanswered` after 120 s, which is also the only sign of a 0.11.0 to
+  0.21.0 peer. coppad sanitises file names, writes nothing to disk and keeps
+  no copy. File data alternates one segment each with host data, chat still
+  goes next, and file bytes are not counted in `BUFFER`. The five
+  `FileTransfer` records and vectors A05 to A11 are in SPEC §23.9; the
+  choices are in ADR-016 and the gaps in `docs/LIMITATIONS.md`.
+- **Rust API, breaking for exhaustive matches and struct literals:** new
+  `HostEvent::FileOffer`, `FileAccept`, `FileDecline` and `FileCancel`
+  variants, new `WsClientMessage` and `WsServerMessage` file variants, a new
+  `files` field on `WsServerMessage::Status`, and the new
+  `coppa_host::websocket::FileBoard`, `FileSummary`, `FileOfferEntry`,
+  `FileDirection` and `FileTransferState` types. `coppa-protocol` adds the
+  `app_file` module and four `ProtocolError` variants, and
+  `app_stream::DeliveryTracker` becomes generic, `DeliveryTracker<T = u64>`,
+  so existing `DeliveryTracker` uses still compile.
+- **New dependency:** `sha2` 0.10.9 (`MIT OR Apache-2.0`, no default
+  features) in `coppa-protocol`. 0.11 needs Rust 1.88, above the 1.85.0 MSRV.
+- COP-342: fixes in the Kotlin sample (`bindings/kotlin-sample`), for app
+  authors who copied its files. `CoppaEngine` and `CoppaLink` refuse a
+  `speedLevel` outside 0..255 instead of wrapping it to another level.
+  `ModemPump.stop()` waits for the worker even if the calling thread is
+  interrupted, and leaves the interrupt set. `DeadlineBench` stops both
+  pumps during shutdown and reports `clockSetup` exceptions even if polling
+  has ended.
+  `LinkExercise` no longer calls `ByteArrayOutputStream.toString(Charset)`,
+  which Android has only from API 33. The README example waits for
+  `LinkEvent.Connected` before `send`. `tools/ffi/install-gradle.sh` and
+  `tools/ffi/install-android-ndk.sh` now replace an earlier install in the
+  same directory instead of failing.
+- **Crate version:** 0.22.0. Minor bump over 0.21.0 for the `coppa-host`
+  enum and struct changes above.
+- **Air-protocol version:** 1, unchanged. The new records use the existing
+  `AppProtocol::FileTransfer` id on stream 1, which older receivers skip by
+  length (SPEC §23.5 rule 3). No capability bit is added.
+- **Host-API version:** 1, unchanged. The file requests, pushes and the
+  `status.files` field are additive.
+- **C ABI version:** unchanged.
+
 ## Unreleased: 0.21.0
 
 - COP-282: `coppad` gains `[audio] backend = "tci"`, `[radio] tci_address` and TCI PTT behind the `tci` feature, which release binaries include. Receive and transmit audio, PTT and fresh `FREQ` reads share one WebSocket. `coppa_radio::tci_protocol` and feature-gated `coppa_radio::tci` are new, and `PttControl::query_frequency` is a provided method. Host-API, air-protocol and C ABI versions are unchanged.

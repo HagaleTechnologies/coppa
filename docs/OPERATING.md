@@ -1131,7 +1131,8 @@ decoded coppa frames is the opt-in `monitor` stream (from 0.19.0, below).
 changes, the same moment the VARA `BUFFER` line goes out.
 
 Data, session, PTT, busy, SNR, level, heard, buffer, speed-level, `chat`,
-`chat_receipt` and `listening` events use a reliable queue for each client. A client either receives them in order or
+`chat_receipt`, `listening` and file (`file_offer`, `file_state`, `file_progress`,
+`file_complete`) events use a reliable queue for each client. A client either receives them in order or
 its connection closes. If 256 pending messages fill that queue, the server
 disconnects that client; it never silently skips a state or data event.
 Replies go directly to the requesting socket. Reconnect and query `status`
@@ -1169,7 +1170,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `waiting_for_clear_channel` | True while a transmission is held by `[station_id] busy_hold_ms` for a clear channel |
 | `buffer` | Host bytes not yet sent or acknowledged (the VARA `BUFFER` count) |
 | `speed_level` | Speed level our next frame is encoded at |
-| `speed_level_mode` | `auto` (the rate loop chooses) or `manual` (pinned by `set_speed_level`) |
+| `speed_level_mode` | `auto` (no manual speed-level pin) or `manual` (pinned by `set_speed_level`) |
 | `speed_levels` | Levels `set_speed_level` accepts on this engine (HF 1-8, VHF 1-9) |
 | `phy_mode` | `{"tx":..,"rx":..}`: the waveform of the last session frame keyed (`tx`) and of the last session frame a session handler accepted (`rx`), each `null`, `"floor"` or `"ofdm:<level>"`. Both are `null` before session activity and after the session ends. Frames for other stations, stale ACKs and replayed handshakes do not change `rx` (0.17.0) |
 | `mycall` | Callsign in force; absent when none |
@@ -1179,6 +1180,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `heard` | The same snapshot the `heard` push carries |
 | `link` | Session ARQ link: `in_flight`, `retries` (transmissions of the in-flight segment minus one), `max_retries`, `rto_ms`, `fade_hold`. Absent without a session link |
 | `chat` | `true` while a session that negotiated chat is up, `false` while a session without it is up; absent with no session. See [Chat](#chat) |
+| `files` | From 0.22.0, the live file transfers (at most one each way), each with its state and byte count; absent when there are none. See [Files](#files) |
 
 Every reliable state push (`session`, `ptt`, `busy`, `snr`, `level`, `heard`,
 `buffer`, `speed_level`, `phy_mode`) has a matching `status` field, and the daemon updates
@@ -1186,6 +1188,8 @@ the field before it pushes. A client that sends `status` after connecting
 therefore never ends on an older value than the pushes it then receives.
 `chat` and `chat_receipt` pushes match the `chat_history` reply instead: the
 daemon updates the history before it pushes.
+File pushes match `status.files` the same way: the daemon updates the list
+before it pushes.
 
 #### TUNE and speed level requests
 
@@ -1225,8 +1229,12 @@ without `level` is an error, so a typo cannot silently mean `auto`:
 ```
 
 `set_speed_level` pins the level every new frame uses, sessionless or in a
-session, until `{"level":"auto"}` or a restart. While pinned, the rate loop
-keeps measuring but does not change the level and does not probe. COP-68
+session, until `{"level":"auto"}` or a restart. Setting `level` to `auto`
+clears the pin and applies the current rate-loop level. Sessionless ARQ
+acknowledgments can feed rate recommendations to the loop.
+[Connected-session acknowledgments do not feed the rate loop](adr/010-cop38-session-arq.md#limits).
+While pinned, sessionless feedback can still update the rate loop. The pin
+blocks rate-loop level changes and new probes. COP-68
 fade-hold retransmissions still use the fade-hold level. `level` (push and
 `status`) is the peer's level as decoded; `speed_level` is ours. The
 `speed_level` push is sent whenever the level our next frame uses or the mode
@@ -1348,6 +1356,103 @@ Chat travels on its own stream inside the session, so the order between
 WebSocket clients send and see chat; VARA data-port clients keep receiving
 host bytes only. History is in memory and is lost when coppad restarts, and
 ids start again at 1.
+
+#### Files
+
+COP-280 lets a station send one file of up to 65,536 bytes to its session
+peer. Both stations must run coppad 0.22.0 or later, built with the
+`websocket` feature and with `[host] websocket_enabled = true`, the same
+condition as chat: `status.chat` is `true`. The wire rules are SPEC §23.9
+and the choices ADR-016. [HOST-API.md](HOST-API.md#files) has a full
+accepted transfer.
+
+A client sends `file_offer` with a `name` and base64 `data`. coppad computes
+the size and SHA-256 itself and sanitises the name. The peer's clients get a
+`file_offer` push with `"direction":"in"` and answer with `file_accept` or
+`file_decline`. Either side may send `file_cancel`. Transfer ids are per
+station, like chat's `message_id`.
+
+```text
+A -> {"type":"file_offer","name":"report.txt","data":"NzMgZGUgVkszQUJDCg==","id":20}
+A <- {"type":"ack","id":20}
+B <- {"type":"file_offer","transfer_id":4,"direction":"in","name":"report.txt","size":13,"sha256":"09bf3a908a370958fb896f05b3232fd07ebed5d1ce695935989a6ee4056684c7","remote_call":"VK3ABC","timestamp_ms":1766455202400,"state":"offered"}
+B -> {"type":"file_decline","transfer_id":4,"id":6}
+B <- {"type":"ack","id":6}
+B <- {"type":"file_state","transfer_id":4,"direction":"in","state":"declined","reason":"Declined on this station","timestamp_ms":1766455210000}
+A <- {"type":"file_state","transfer_id":1,"direction":"out","state":"declined","reason":"The peer declined the file","timestamp_ms":1766455213100}
+```
+
+A transfer starts `offered` and becomes `accepted` when the receiver
+accepts. It then ends in exactly one final state, pushed as `file_state`:
+
+- `delivered` (sender): the peer's coppad acknowledged every byte. It does
+  not wait for the receiver's SHA-256 check.
+- `complete` (receiver): every byte arrived and the SHA-256 matches. The
+  `file_complete` push just before it carries the whole file as base64.
+- `declined`, `unanswered`, `cancelled` or `failed`, each with a `reason`.
+
+`file_progress` reports the bytes so far: on the sender, bytes the peer
+acknowledged; on the receiver, bytes received. There is at most one per
+segment, and the sender's last one has `bytes` equal to `size`.
+
+The final-state reasons are, verbatim:
+
+| Station | State | `reason` |
+|---|---|---|
+| sender | `declined` | `The peer declined the file`, `The peer is already receiving a file`, or `The peer refused the offer: it is outside the peer's limits` |
+| sender | `unanswered` | `The peer did not answer within 120 seconds; its coppad may not accept files` |
+| sender | `cancelled` | `Cancelled on this station` or `The peer cancelled the transfer` |
+| sender | `failed` | `The peer refused the file data`, `The peer's copy does not match the SHA-256`, or `The session ended before the transfer finished` |
+| receiver | `declined` | `Declined on this station` |
+| receiver | `unanswered` | `Nobody answered the offer within 120 seconds` |
+| receiver | `cancelled` | `Cancelled on this station`, `The peer cancelled the transfer`, or `The peer withdrew the offer: no answer within 120 seconds` |
+| receiver | `failed` | `The peer sent file data that was not accepted, out of order or beyond the offered size`, `The received file does not match its SHA-256`, or `The session ended before the transfer finished` |
+| sender, refused request | `failed` (on the `file_offer` push) | any `file_offer` error below, or `The session is closing` |
+
+Refusals the WebSocket task can see get an `error` with the request's `id`,
+and nothing is queued:
+
+| Request | `error.message` |
+|---|---|
+| `file_offer` with 65,537 bytes | `The file is 65537 bytes; the limit is 65536` |
+| `file_offer` with more than 87,384 base64 characters | `The file is over the 65536-byte limit` |
+| `file_offer` with empty `data` | `The file is empty` |
+| `file_offer` with bad base64 | `Invalid base64: <decoder message>` |
+| `file_offer` with no session | `No session: call a station first` |
+| `file_offer` when `status.chat` is `false` | `The peer's coppad does not accept files: it needs coppad 0.22.0 or later with its WebSocket API enabled` |
+| `file_offer` while an outgoing transfer is live | `A file transfer to the peer is already in progress` |
+| `file_accept` or `file_decline` for an id that is not a waiting incoming offer | `No file offer with transfer_id 4 is waiting` |
+| `file_cancel` for an id that is not live | `No file transfer with transfer_id 9 is in progress` |
+
+The daemon checks every request again. A `file_offer` it refuses after the
+`ack` comes back as a `file_offer` push with `"state":"failed"` and a
+`reason`. When several clients answer the same offer, the first answer
+coppad processes wins.
+
+The 120 s rule: an offer nobody answers ends as `unanswered` on both
+stations. The receiver's timer starts when the offer arrives and the
+sender's when the peer's coppad acknowledges it, so the receiver's ends
+first. The sender then withdraws the offer. A coppad from 0.11.0 to 0.21.0
+negotiates chat but skips file records without telling anyone, so this
+timeout is the only sign of such a peer. There is no timer once the data
+flows: a session that ends mid-transfer fails it on both stations with
+`The session ended before the transfer finished`.
+
+`status` lists live transfers in `files`, so a client that connects after
+an offer arrived can still answer it:
+
+```text
+{"type":"status","id":9,"connected":true,"remote_call":"VK3ABC", ... ,"chat":true,"files":[{"transfer_id":4,"direction":"in","name":"report.txt","size":3000,"sha256":"<64 hex digits>","remote_call":"VK3ABC","state":"offered","bytes":0}]}
+```
+
+The receiver shows the offered name after a fixed rule: the text after the
+last `/` or `\`, no control or invisible format characters, no leading dots,
+at most 64 bytes, and `file` if nothing is left. So `../../etc/passwd`
+shows as `passwd`. coppad writes nothing to disk and keeps no copy of a
+finished file: `file_complete` goes once, to the clients connected at that
+moment. Chat still goes in the next segment during a transfer, and file data
+takes turns with `send` data one segment at a time. File bytes are not
+counted in `BUFFER` or `buffer`. The dashboard Files tab uses the same WebSocket API.
 
 ### Setting the token
 

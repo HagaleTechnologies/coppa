@@ -2,7 +2,7 @@
 
 - [Coppa — what is this and where do things live?](pages/overview.md) — Coppa is an open-source OFDM digital modem for amateur radio written in Rust,
 - [How does coppa-dsp work and what does it expose?](pages/coppa-dsp.md) — `coppa-dsp` is the pure-DSP foundation of the workspace — no audio I/O, no async,
-- [How does coppa-engine orchestrate the modem pipeline?](pages/coppa-engine.md) — `coppa-engine` is a thin ~210-line wrapper (`CoppaCore`) around `CoppaTransceiver`,
+- [How does coppa-engine orchestrate the modem pipeline?](pages/coppa-engine.md) — `CoppaCore` configures `CoppaTransceiver` and exposes batch encode/decode and streaming receive APIs.
 - [How does coppa-protocol handle framing, FEC, and ARQ?](pages/coppa-protocol.md) — `coppa-protocol` contains the full protocol stack above the physical layer:
 - [Why is coppa a 12-crate Cargo workspace?](pages/adr-001-workspace-layout.md) — The codebase was restructured from a single crate into 12 crates under `crates/`
 - [Why does coppa use both convolutional and LDPC codes?](pages/adr-002-fec-strategy.md) — Two FEC families cover the range of channel conditions: rate-1/2 K=7
@@ -19,6 +19,7 @@
 - [What will bite you about the CP-switch negotiation handshake?](pages/cp-negotiation-gotchas.md) — Four things about `coppa_protocol::cp_negotiator` have each already cost real
 - [What will bite you about the cpal-backend feature flag?](pages/cpal-feature-gate.md) — The daemon (`coppad`) compiles and runs without the `cpal-backend` feature flag,
 - [What will bite you about LDPC at speed levels 9 and 10?](pages/ldpc-non-convergence.md) — The original gotcha this page described — levels 9/10 (64-QAM) failing to
+- [What will bite you changing the LDPC decoder's inner loops?](pages/ldpc-decoder-vectorization.md) — Selects stored to memory scalarise, fat LTO hides NEON in `--emit asm`, `.abs()` vs `-0.0`, the no-repeated-column invariant, and the equivalent `<=` mutant.
 - [What will bite you in the daemon's real-radio TX/RX path?](pages/phase4-field-readiness.md) — Phase 4 made the daemon field-ready: real serial (DTR/RTS) and Linux GPIO PTT,
 - [What will bite you about Watterson fading at speed level 4?](pages/watterson-level-4-gap.md) — Speed level 4 (QPSK 3/4 with sparse-pilot `hf_standard`/`hf_wide`/`hf_narrow`
 - [What will bite you about waveform compatibility with pre-Phase-1 code?](pages/waveform-wire-break.md) — The Phase 1 waveform is a hard wire-format break from all earlier coppa revisions.
@@ -39,7 +40,7 @@
 - [What will bite you about the 9600 baud G3RUH TNC?](pages/tnc-g3ruh-9600.md) — Discriminator wiring, duplicate window and fixed phases.
 - [What will bite you about the packet TNC's key-down cap?](pages/tnc-key-down-cap.md) — Completion beats the watchdog, the no-output arm caps itself, and the 1024-byte check covers host frames only.
 - [What will bite you about session fade protection?](pages/session-fade-protection.md) — HARQ keys, delayed ACKs and the burst-duration guard.
-- [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; chat bytes stay out of BUFFER.
+- [What will bite you about session chat streams?](pages/session-chat-streams.md) — Stream nibble needs app_messages; track every stream 1 byte; pull file DATA just in time.
 - [What will bite you adding a WebSocket request the daemon can refuse?](pages/websocket-request-replies.md) — The ack leaves first; refuse from the snapshot, push_to for the race.
 - [What will bite you when building or installing coppa release binaries?](pages/release-binaries.md) — glibc 2.39 trap, no libudev, binstall needs @version.
 - [What will bite you when LinBPQ drives coppa as a VARA-style TNC?](pages/linbpq-gateway.md) — Callsign lists, retries, scanner holds and the i386 runtime.

@@ -43,6 +43,11 @@ These are the traps in the code behind it.
   count it waits for (20 ms of audio for the capture reader), and producer
   drop always wakes it. Keep the bounded timeout while shutdown is an atomic
   flag rather than a ring event.
+- The input ring's async notifier gets `notify_one` on every write. With no
+  task waiting, tokio keeps it as one stored permit, so a write the event
+  loop has already read can still end its next wait. `run` drops that permit
+  before it checks the ring. Dropping it after the check would lose a write
+  that lands between the two (COP-344).
 - The end-to-end tests run the real workers with `spawn_blocking` under a
   plain `#[tokio::test]`, not `start_paused`: the workers sleep on real
   threads, so a paused clock would not move them.

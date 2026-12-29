@@ -16,6 +16,7 @@ use coppa_host::{HostEvent, HostResponse};
 use coppa_ml::CpRecommendation;
 use coppa_ml::{BusyGate, CpGate, RateLoop};
 use coppa_protocol::app::AppProtocol;
+use coppa_protocol::app_file::file_reason;
 use coppa_protocol::app_stream::{
     self, chat_reason, DeliveryTracker, RecordReader, APP_STREAM, HOST_STREAM,
 };
@@ -46,6 +47,9 @@ use crate::config::{CwIdPolicy, DaemonConfig};
 use crate::level_meter::{self, LevelReading, LevelState, RxLevelMeter};
 use crate::monitor;
 use crate::recording::{RecordEvent, Recorder, RecordingControl, RecordingHeader, RollReason};
+use crate::session_files::{
+    next_segment_source, pull_file_data, AppItem, DataTurn, IncomingFileState, OutgoingFile, Source,
+};
 use crate::session_outer::{encode_burst, OuterTx};
 use crate::tx_chunker::{chunk_to_fit, next_chunk_len, next_growing_chunk_len};
 #[cfg(feature = "ardop")]
@@ -247,6 +251,19 @@ const SESSION_ACK_PROCESSING_ALLOWANCE: Duration = Duration::from_secs(1);
 /// production ring's 170 ms hold, so the loop can drain many times per job.
 const RX_DRAIN_TICK: Duration = Duration::from_millis(5);
 
+/// COP-344: drop the permit `notify_one` stored on `wake` while no task was
+/// waiting, so the next `notified()` waits for a later call. The audio input
+/// ring calls `notify_one` on every write, so a write the event loop read
+/// while it was busy (a decode job's drain, a busy wait) leaves a permit that
+/// would wake it once with nothing to read. Call this before checking the
+/// ring, never after: a write that lands after this call stores a fresh
+/// permit, and one that landed before it is visible to the check.
+fn discard_stored_wake(wake: &tokio::sync::Notify) {
+    let stored = wake.notified();
+    tokio::pin!(stored);
+    stored.as_mut().enable();
+}
+
 /// COP-68: how long a fade-held session link waits with ZERO peer evidence
 /// (no fully decoded MAC PDU from the peer, no header-only PHY decode)
 /// before tearing down. Derived like `SWITCH_PROBATION_SECS`'s margin: the
@@ -415,8 +432,23 @@ struct SessionLink {
     tx_stream: u8,
     /// COP-121: splits delivered stream 1 bytes back into records.
     app_rx: RecordReader,
-    /// COP-121: where each queued chat message ends in stream 1.
-    chat_tx: DeliveryTracker,
+    /// COP-121: where each queued chat message ends in stream 1. COP-280:
+    /// every byte appended to `app_backlog` (chat, file control and file
+    /// DATA) is registered here at the same moment, in the same order.
+    app_tx: DeliveryTracker<AppItem>,
+    /// COP-280: file DATA bytes at the front of `app_backlog`. DATA is only
+    /// pulled when `app_backlog` holds nothing else, so DATA is a prefix.
+    app_backlog_data: usize,
+    /// COP-280: the kind of the last data segment, for the host/file
+    /// alternation (ADR-016 D3). Starts at `File` so host bytes go first.
+    last_data: DataTurn,
+    /// COP-280: this station's one outgoing file transfer.
+    file_out: Option<OutgoingFile>,
+    /// COP-280: this station's one incoming file transfer.
+    file_in: Option<IncomingFileState>,
+    /// COP-280: the wire id of the last incoming transfer that ended, so
+    /// late DATA for it is dropped silently instead of answered.
+    file_in_closed: [bool; 256],
     /// COP-121: one warning per link for a reserved stream (2 to 15).
     warned_unknown_stream: bool,
     /// COP-121: one warning per link for an unreadable stream 1.
@@ -511,19 +543,58 @@ impl SessionLink {
         self.last_delivered_fragment = Identity::new(&bytes, seq).map(|id| (id, bytes));
     }
 
-    /// COP-121 (D7): the stream the next segment carries. Queued chat goes
-    /// ahead of queued host bytes; each segment carries one stream.
-    fn next_stream(&self) -> u8 {
-        if self.app_backlog.is_empty() {
-            HOST_STREAM
-        } else {
-            APP_STREAM
+    /// COP-121 (D7), COP-280 (ADR-016 D3): the stream the next segment
+    /// carries. Queued chat and file control records go ahead of everything;
+    /// host bytes and file DATA alternate one segment each while both wait.
+    /// On file data's turn, DATA records are pulled into `app_backlog` until
+    /// it holds `budget` bytes. Each segment carries one stream.
+    fn select_stream(&mut self, budget: usize) -> u8 {
+        let file_waiting = self.file_out.as_ref().is_some_and(OutgoingFile::wants_data);
+        match next_segment_source(
+            self.app_backlog.len(),
+            self.app_backlog_data,
+            self.backlog.len(),
+            file_waiting,
+            self.last_data,
+        ) {
+            Source::App => APP_STREAM,
+            Source::FileData => {
+                if let Some(file) = self.file_out.as_mut() {
+                    pull_file_data(
+                        file,
+                        budget,
+                        &mut self.app_backlog,
+                        &mut self.app_backlog_data,
+                        &mut self.app_tx,
+                    );
+                }
+                APP_STREAM
+            }
+            Source::Host | Source::Idle => HOST_STREAM,
         }
     }
 
-    /// Whether either stream has bytes not yet cut into a segment.
+    /// COP-280: bookkeeping after a segment of `take` bytes was cut from
+    /// `stream`: the DATA prefix shrinks by what the cut took of it, and the
+    /// alternation remembers which kind of data went.
+    fn note_cut(&mut self, stream: u8, take: usize) {
+        if stream == APP_STREAM {
+            let from_data = take.min(self.app_backlog_data);
+            self.app_backlog_data -= from_data;
+            if from_data > 0 {
+                self.last_data = DataTurn::File;
+            }
+        } else if take > 0 {
+            self.last_data = DataTurn::Host;
+        }
+    }
+
+    /// Whether either stream has bytes not yet cut into a segment, or an
+    /// accepted outgoing file has DATA not yet pulled (COP-280).
     fn has_backlog(&self) -> bool {
-        !self.backlog.is_empty() || !self.app_backlog.is_empty()
+        !self.backlog.is_empty()
+            || !self.app_backlog.is_empty()
+            || self.file_out.as_ref().is_some_and(OutgoingFile::wants_data)
     }
 
     fn stream_backlog(&self, stream: u8) -> &VecDeque<u8> {
@@ -1079,6 +1150,12 @@ pub struct EventLoop {
     /// the only thing left that can release PTT.
     #[cfg(test)]
     panic_in_completion_task: bool,
+    /// COP-344 test seam: audio wakes `run` took, and how many of them found
+    /// no parked audio and an empty input ring.
+    #[cfg(test)]
+    audio_wakes: u64,
+    #[cfg(test)]
+    empty_audio_wakes: u64,
     /// COP-222 test seam: advertise the floor (bit 6) without floor
     /// fragments (bit 7), as a floor-capable coppad older than 0.18.0 does.
     #[cfg(test)]
@@ -1206,6 +1283,19 @@ pub struct EventLoop {
     /// COP-121: the next chat `message_id`. Starts at 1, never reused in a
     /// run; ids are per station.
     next_chat_id: u64,
+    /// COP-280: the shared live-transfer board the WebSocket task reads for
+    /// `status.files` and the answer pre-checks (ADR-016 D8).
+    #[cfg(feature = "websocket")]
+    ws_file_board: Option<Arc<std::sync::Mutex<coppa_host::websocket::FileBoard>>>,
+    /// COP-280: the next WebSocket `transfer_id`, one counter for both
+    /// directions (ADR-015 D7).
+    next_file_id: u64,
+    /// COP-280: the next 8-bit wire id for an outgoing transfer, 1 to 255.
+    next_file_wire_id: u8,
+    /// COP-280 test switch: behave like a 0.11.0 to 0.21.0 coppad and skip
+    /// every file record (AC3).
+    #[cfg(test)]
+    legacy_app_records: bool,
     /// Optional map of connected VARA command-port clients' response senders, for
     /// broadcasting `VaraResponse` telemetry (SNR/PTT/BUFFER/BUSY — decision 8).
     /// Wired by `main.rs` from `VaraServer::response_senders()`.
@@ -1550,6 +1640,10 @@ impl EventLoop {
             #[cfg(test)]
             panic_in_completion_task: false,
             #[cfg(test)]
+            audio_wakes: 0,
+            #[cfg(test)]
+            empty_audio_wakes: 0,
+            #[cfg(test)]
             omit_floor_fragments: false,
             #[cfg(all(test, feature = "websocket"))]
             ws_pushed: std::sync::Mutex::new(Vec::new()),
@@ -1592,6 +1686,12 @@ impl EventLoop {
             #[cfg(feature = "websocket")]
             ws_chat_log: None,
             next_chat_id: 1,
+            #[cfg(feature = "websocket")]
+            ws_file_board: None,
+            next_file_id: 1,
+            next_file_wire_id: 1,
+            #[cfg(test)]
+            legacy_app_records: false,
             vara_responses: None,
             #[cfg(feature = "ardop")]
             ardop_responses: None,
@@ -2480,6 +2580,16 @@ impl EventLoop {
         self.ws_chat_log = Some(log);
     }
 
+    /// COP-280: share the WebSocket server's live-transfer board, which the
+    /// daemon updates before each file push (ADR-016 D8).
+    #[cfg(feature = "websocket")]
+    pub fn set_ws_file_board(
+        &mut self,
+        board: Arc<std::sync::Mutex<coppa_host::websocket::FileBoard>>,
+    ) {
+        self.ws_file_board = Some(board);
+    }
+
     /// Publish `cp_desync_episodes` to the WebSocket status snapshot, independent
     /// of the decode event loop.
     ///
@@ -2726,12 +2836,18 @@ impl EventLoop {
             self.chat_refuse(id, text, &remote, chat_reason::NO_SESSION);
             return;
         };
-        if link.chat_tx.pending() >= app_stream::CHAT_MAX_WAITING {
+        // COP-280: the limit counts chat messages only, not file records.
+        let waiting_chat = link
+            .app_tx
+            .pending_ids()
+            .filter(|item| matches!(item, AppItem::Chat(_)))
+            .count();
+        if waiting_chat >= app_stream::CHAT_MAX_WAITING {
             self.chat_refuse(id, text, &remote, chat_reason::TOO_MANY_WAITING);
             return;
         }
         link.app_backlog.extend(record.iter().copied());
-        link.chat_tx.queue(id, record.len());
+        link.app_tx.queue(AppItem::Chat(id), record.len());
         self.chat_publish(id, true, text, &remote, None);
         self.drain_session_link().await;
     }
@@ -2751,14 +2867,20 @@ impl EventLoop {
 
     /// COP-121 (D6): every message still unacknowledged when its link is
     /// dropped turns `failed`; nothing stays `sending` after the session.
-    fn fail_pending_chat(&mut self, link: &mut SessionLink) {
-        for id in link.chat_tx.fail_all() {
-            self.chat_receipt(
-                id,
-                ChatOutcome::Failed(chat_reason::SESSION_ENDED.to_string()),
-            );
+    /// COP-280 (ADR-016 D6): a live file transfer in either direction fails
+    /// with the session-ended reason too.
+    fn fail_pending_app(&mut self, link: &mut SessionLink) {
+        for item in link.app_tx.fail_all() {
+            if let AppItem::Chat(id) = item {
+                self.chat_receipt(
+                    id,
+                    ChatOutcome::Failed(chat_reason::SESSION_ENDED.to_string()),
+                );
+            }
         }
+        self.fail_link_files(link, file_reason::SESSION_ENDED);
         link.app_backlog.clear();
+        link.app_backlog_data = 0;
     }
 
     /// COP-121: record a chat message in the shared history, then push it as
@@ -3568,7 +3690,7 @@ impl EventLoop {
         let Some(link) = self.session_link.as_mut() else {
             return true;
         };
-        let stream = link.next_stream();
+        let stream = link.select_stream(capacity);
         let backlog = link.stream_backlog(stream);
         let take = capacity.min(backlog.len());
         let data: Vec<_> = backlog.iter().take(take).copied().collect();
@@ -3642,6 +3764,7 @@ impl EventLoop {
             .await;
         if let Some(link) = self.session_link.as_mut() {
             link.stream_backlog_mut(stream).drain(..take);
+            link.note_cut(stream, take);
             link.tx_stream = stream;
             if let Err(error) = link.tx.send(data, clock_now()) {
                 tracing::error!(%error, "Session outer ARQ window full");
@@ -3892,7 +4015,15 @@ impl EventLoop {
             let Some(link) = self.session_link.as_mut() else {
                 return;
             };
-            let stream = link.next_stream();
+            // COP-280 (ADR-016 D3): file DATA is pulled to the optimistic
+            // raw target the cut itself starts from.
+            let pull_header = MacPdu::HEADER_SIZE + TRANSPORT_HEADER_SIZE;
+            let raw_budget = if floor_segment {
+                (floor_limit + pull_header + 1).min(floor_budget)
+            } else {
+                cap_budget
+            };
+            let stream = link.select_stream(raw_budget.saturating_sub(pull_header + 1));
             link.stream_backlog_mut(stream).make_contiguous();
             let link = &*link;
             let seq = link.tx.next_seq();
@@ -3985,6 +4116,7 @@ impl EventLoop {
         }
         if let Some(link) = self.session_link.as_mut() {
             let chunk: Vec<u8> = link.stream_backlog_mut(stream).drain(..take).collect();
+            link.note_cut(stream, take);
             link.tx_stream = stream;
             // COP-69: remember the count the segment went out with, so a
             // retransmission re-encodes byte-identically at the same count.
@@ -4119,7 +4251,7 @@ impl EventLoop {
         let Some(mut link) = self.session_link.take_if(|l| l.session_id == session_id) else {
             return;
         };
-        self.fail_pending_chat(&mut link);
+        self.fail_pending_app(&mut link);
         link.rx_block.reset();
         for key in 0x10..=u8::MAX {
             self.engine.harq_evict(key);
@@ -4154,7 +4286,7 @@ impl EventLoop {
         // COP-121 (D6): a link replaced here belonged to another session;
         // its unacknowledged chat fails rather than stay `sending`.
         if let Some(mut stale) = self.session_link.take() {
-            self.fail_pending_chat(&mut stale);
+            self.fail_pending_app(&mut stale);
         }
         let Some(session) = self.session_mgr.get(session_id) else {
             return;
@@ -4190,7 +4322,12 @@ impl EventLoop {
             app_backlog: VecDeque::new(),
             tx_stream: HOST_STREAM,
             app_rx: RecordReader::default(),
-            chat_tx: DeliveryTracker::default(),
+            app_tx: DeliveryTracker::default(),
+            app_backlog_data: 0,
+            last_data: DataTurn::File,
+            file_out: None,
+            file_in: None,
+            file_in_closed: [false; 256],
             warned_unknown_stream: false,
             warned_broken_app_stream: false,
             fallback: None,
@@ -4215,7 +4352,7 @@ impl EventLoop {
     /// ends, whatever link an earlier session left behind.
     fn reset_session_link(&mut self, session_id: u8) {
         if let Some(mut link) = self.session_link.take() {
-            self.fail_pending_chat(&mut link);
+            self.fail_pending_app(&mut link);
         }
         self.ensure_session_link(session_id);
     }
@@ -5961,11 +6098,12 @@ impl EventLoop {
                 self.dispatch_event(Some(event)).await;
                 continue;
             }
-            let audio_ready = !self.pending_busy_wait_audio.is_empty()
-                || self
-                    .audio_in
-                    .as_ref()
-                    .is_some_and(|ring| ring.available() > 0);
+            // COP-344: a write already read while this loop was busy must not
+            // wake it again; drop its permit before looking at the ring.
+            if let Some(wake) = &audio_wake {
+                discard_stored_wake(wake);
+            }
+            let audio_ready = self.audio_input_waiting();
             // COP-316: the retry wake wins when it and a normal source are
             // ready together; the normal sources keep their fair (unbiased)
             // order among themselves. Both selects only pick the wake source
@@ -6004,6 +6142,13 @@ impl EventLoop {
                     self.dispatch_event(event).await;
                 }
                 Wake::AudioPoll => {
+                    #[cfg(test)]
+                    {
+                        self.audio_wakes += 1;
+                        if !self.audio_input_waiting() {
+                            self.empty_audio_wakes += 1;
+                        }
+                    }
                     self.poll_audio_input().await;
                 }
                 Wake::Retransmit => {
@@ -6018,6 +6163,8 @@ impl EventLoop {
                     // whatever `arq_enabled` says.
                     self.repeat_pending_dial().await;
                     self.check_session_retransmits().await;
+                    // COP-280 (ADR-016 D5): the 120 s offer timers.
+                    self.check_file_timeouts().await;
                     self.retry_held_tx_drain().await;
                     // COP-43: covers a PTT release that ran no drain (e.g.
                     // `force_release_ptt`).
@@ -6040,6 +6187,16 @@ impl EventLoop {
             keepalive.abort();
         }
         self.fatal.take().map_or(Ok(()), Err)
+    }
+
+    /// Whether `poll_audio_input` has work: audio parked by a busy wait, or
+    /// samples on the input ring.
+    fn audio_input_waiting(&self) -> bool {
+        !self.pending_busy_wait_audio.is_empty()
+            || self
+                .audio_in
+                .as_ref()
+                .is_some_and(|ring| ring.available() > 0)
     }
 
     /// Drain whatever samples are currently available on the audio input
@@ -6156,6 +6313,33 @@ impl EventLoop {
         match event {
             HostEvent::ChatSend { client_id, text } => {
                 self.handle_chat_send(client_id, text).await;
+            }
+            HostEvent::FileOffer {
+                client_id,
+                request_id,
+                name,
+                data,
+            } => {
+                self.handle_file_offer(client_id, request_id, name, data)
+                    .await;
+            }
+            HostEvent::FileAccept {
+                client_id,
+                transfer_id,
+            } => {
+                self.handle_file_accept(client_id, transfer_id).await;
+            }
+            HostEvent::FileDecline {
+                client_id,
+                transfer_id,
+            } => {
+                self.handle_file_decline(client_id, transfer_id).await;
+            }
+            HostEvent::FileCancel {
+                client_id,
+                transfer_id,
+            } => {
+                self.handle_file_cancel(client_id, transfer_id).await;
             }
             HostEvent::Connected { client_id } => {
                 tracing::info!(client_id, "Client connected");
@@ -6717,6 +6901,10 @@ impl EventLoop {
                             if let Some(earlier) = self.pending_disconnect.take() {
                                 self.end_local_disconnect(earlier).await;
                             }
+                            // COP-280 (ADR-016 D6): a live transfer fails now,
+                            // with the reason the peer reports when the
+                            // DISCONNECT reaches it; no CANCEL is sent.
+                            self.fail_live_files(file_reason::SESSION_ENDED);
                             self.pending_disconnect = Some(PendingDisconnect {
                                 session_id: id,
                                 client_id,
@@ -10335,8 +10523,21 @@ impl EventLoop {
         let remote = link.remote.to_string();
         let records = link.app_rx.push(bytes);
         let mut texts = Vec::new();
+        let mut files = Vec::new();
+        #[cfg(test)]
+        let legacy = self.legacy_app_records;
+        #[cfg(not(test))]
+        let legacy = false;
+        let closing = self.pending_disconnect.is_some();
         for record in records {
             match record {
+                Ok(pdu) if pdu.protocol == AppProtocol::FileTransfer && !legacy => {
+                    if closing {
+                        tracing::debug!("Dropping a file record during a DISCONNECT drain");
+                    } else {
+                        files.push(pdu.payload);
+                    }
+                }
                 Ok(pdu) if pdu.protocol == AppProtocol::Text => {
                     // SPEC §23: a chat is 1 to 512 bytes with a non-space
                     // character; a peer's record outside that is skipped.
@@ -10371,6 +10572,7 @@ impl EventLoop {
             let id = self.take_chat_id();
             self.chat_publish(id, false, text, &remote, None);
         }
+        self.deliver_file_records(files, &remote);
     }
 
     /// COP-38 (D7): the peer's ACK for session data. Frees the stop-and-wait
@@ -10459,8 +10661,8 @@ impl EventLoop {
                 self.floor.acknowledged(base, mode);
             }
         }
-        let delivered_chat = if base_stream == APP_STREAM && acked.contains(&base) {
-            link.chat_tx.ack(base_len)
+        let delivered_app = if base_stream == APP_STREAM && acked.contains(&base) {
+            link.app_tx.ack(base_len)
         } else {
             Vec::new()
         };
@@ -10492,9 +10694,7 @@ impl EventLoop {
                 );
             }
         }
-        for id in delivered_chat {
-            self.chat_receipt(id, ChatOutcome::Delivered);
-        }
+        self.release_app_items(delivered_app);
         if !acked.is_empty() {
             self.report_buffer().await;
             Box::pin(self.drain_session_link()).await;
@@ -10816,6 +11016,9 @@ pub(crate) fn open_gpio_ptt(
         }
     }
 }
+
+// COP-280: one-file transfers to the session peer (SPEC §23.9).
+mod files;
 
 #[cfg(test)]
 // COP-142: tests may seed std instants outside a paused runtime.
@@ -18420,6 +18623,99 @@ mod tests {
         event_loop.run().await.unwrap();
     }
 
+    /// COP-344: wait (real time, at most 5 s) until `ready` holds.
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("condition not reached within 5 s");
+    }
+
+    /// COP-344: a write the loop reads inside a decode job's drain leaves
+    /// no wake behind. The loop takes one wake per chunk and none that finds
+    /// nothing. Real time: the decode stall sleeps on a blocking-pool thread.
+    #[tokio::test]
+    async fn run_does_not_wake_for_audio_a_decode_job_already_read() {
+        const CHUNK: usize = 960;
+        const RING: usize = 8192;
+        let mut station = EventLoop::new(DaemonConfig::default()).unwrap();
+        station.rx_decode_stall = Some(Duration::from_millis(200));
+        let (mut producer, consumer) = coppa_audio::audio_ring(RING);
+        station.set_audio_in(consumer);
+        let tx = station.event_sender();
+        let driver = async move {
+            producer.write(&[0.0; CHUNK]);
+            // The loop has read chunk A and holds its decode for 200 ms.
+            wait_until(|| producer.available() == RING).await;
+            // Chunk B lands mid-decode; the job's drain reads and parks it.
+            producer.write(&[0.0; CHUNK]);
+            wait_until(|| producer.available() == RING).await;
+            // Both decodes end and the loop goes back to sleep.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.send(DaemonEvent::Shutdown).await.unwrap();
+            // Returned, not dropped: a dropped producer wakes the loop.
+            producer
+        };
+        let (result, _producer) = tokio::join!(station.run(), driver);
+        result.unwrap();
+        assert_eq!(station.audio_wakes, 2, "one wake for A, one for parked B");
+        assert_eq!(
+            station.empty_audio_wakes, 0,
+            "the loop woke for audio it had already read"
+        );
+    }
+
+    /// COP-344: discarding a stored wake never loses one. A write that lands
+    /// while the loop sleeps is read, every time.
+    #[tokio::test]
+    async fn run_reads_a_write_that_lands_while_it_sleeps() {
+        const CHUNK: usize = 960;
+        const RING: usize = 8192;
+        let mut station = EventLoop::new(DaemonConfig::default()).unwrap();
+        let (mut producer, consumer) = coppa_audio::audio_ring(RING);
+        station.set_audio_in(consumer);
+        let tx = station.event_sender();
+        let driver = async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                producer.write(&[0.0; CHUNK]);
+                wait_until(|| producer.available() == RING).await;
+            }
+            tx.send(DaemonEvent::Shutdown).await.unwrap();
+            producer
+        };
+        let (result, _producer) = tokio::join!(station.run(), driver);
+        result.unwrap();
+        assert_eq!(station.audio_wakes, 3);
+        assert_eq!(station.empty_audio_wakes, 0);
+    }
+
+    /// COP-344: `discard_stored_wake` drops a notification stored before it
+    /// runs and leaves one that comes after it.
+    #[tokio::test(start_paused = true)]
+    async fn discard_stored_wake_drops_only_an_earlier_notification() {
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        discard_stored_wake(&wake);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wake.notified())
+                .await
+                .is_err(),
+            "the stored permit must be gone"
+        );
+        discard_stored_wake(&wake);
+        wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wake.notified())
+                .await
+                .is_ok(),
+            "a notification after the discard must still wake"
+        );
+    }
+
     #[tokio::test]
     async fn test_host_event_data_received() {
         let config = DaemonConfig::default();
@@ -22498,7 +22794,12 @@ mod tests {
                 app_backlog: VecDeque::new(),
                 tx_stream: HOST_STREAM,
                 app_rx: RecordReader::default(),
-                chat_tx: DeliveryTracker::default(),
+                app_tx: DeliveryTracker::default(),
+                app_backlog_data: 0,
+                last_data: DataTurn::File,
+                file_out: None,
+                file_in: None,
+                file_in_closed: [false; 256],
                 warned_unknown_stream: false,
                 warned_broken_app_stream: false,
                 fallback: None,

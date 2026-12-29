@@ -95,11 +95,15 @@ class ModemPump(
         t.start()
     }
 
-    /** Stop the worker and wait for it. */
+    /**
+     * Stop the worker and wait for it to end. It waits even if the calling
+     * thread is interrupted, because until the worker ends it may be inside
+     * `coppa_link_process`; the interrupt stays set for the caller.
+     */
     fun stop() {
         running = false
         wake.release()
-        worker?.join()
+        worker?.let(::joinUninterruptibly)
         worker = null
     }
 
@@ -174,4 +178,21 @@ class ModemPump(
             failure = e
         }
     }
+}
+
+/**
+ * Wait for [thread] to end, even if the calling thread is interrupted
+ * meanwhile. The interrupt stays set for the caller.
+ */
+internal fun joinUninterruptibly(thread: Thread) {
+    var interrupted = false
+    while (true) {
+        try {
+            thread.join()
+            break
+        } catch (e: InterruptedException) {
+            interrupted = true
+        }
+    }
+    if (interrupted) Thread.currentThread().interrupt()
 }

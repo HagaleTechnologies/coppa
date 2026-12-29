@@ -175,9 +175,8 @@ payload bytes
 ```
 f32 audio samples
   → squelch gate (off unless squelch_threshold_db is set)           CoppaCore::push_samples
-  → streaming preamble detection with two-stage CFO estimate
-    (coarse half-symbol lag resolves the wrap of a fine
-    full-symbol Moose lag; ±50 Hz)                                  SyncDetector, SPEC §3.1
+  → streaming preamble detection and carrier-offset hypothesis
+    search                                                        SyncDetector, SPEC §3.1
   → header peek: CFO removal → header LLRs → soft Golay(24,12)
     decode with CRC-16-assisted list search                         SPEC §4.3
   → full frame: RX bandpass (HF only) → OFDM demodulation with
@@ -192,6 +191,8 @@ f32 audio samples
   → decompress → StreamFrame (with speed-level recommendation and
     delay spread) to the daemon, FFI or CLI
 ```
+
+See [receiver limits](docs/LIMITATIONS.md) for search ranges by profile and [ADR-012](docs/adr/012-cop128-cfo-hypothesis-search.md#measurements-and-verification) for measured decoding results.
 
 `CoppaCore::decode_bytes` is the batch variant for a buffer that holds one frame. It calls `CoppaTransceiver::receive` and runs the same demodulation and decode stages.
 
@@ -225,10 +226,10 @@ These components still compile and have tests, but no production TX or RX path c
 
 ## Current Status
 
-- 12 product crates (~58,000 lines of Rust) plus the coppa-bench measurement harness (~12,600); ~74,000 lines across the Cargo workspace; 1,400+ tests (1,450 listed with CI's features). Counts: `find crates src tests benches examples tools -name '*.rs' | xargs cat | wc -l` and `cargo test --workspace --features cpal-backend,websocket -- --list | grep -c ': test$'`. The per-crate split comes from the same `find` run on each `crates/<name>` directory.
+- The workspace includes product crates and the `coppa-bench` measurement harness.
 - The OFDM transceiver runs end to end through `CoppaCore`, `coppad`, the C FFI and the CLI, at nine speed levels (1–8 on HF, 1–9 on VHF), with runtime speed-level changes through `set_speed_level`
 - Payload FEC is one shared NR BG2 LDPC mother code, rate-matched per speed level; the frame header is soft-decoded Golay(24,12) + CRC-16
-- The streaming receiver corrects carrier-frequency offset up to ±50 Hz, tracks sample-clock offset within each frame, and runs one turbo re-estimation round when LDPC does not converge
+- The streaming receiver tracks sample-clock offset within each frame and runs one turbo re-estimation round when LDPC does not converge
 - Selective-repeat ARQ for connected-session data (always, stop-and-wait; COP-38) and for no-session data (`arq_enabled`), closed-loop rate control from ACK-carried recommendations, and a CP negotiation handshake (off by default)
 - Huffman + LZ4 compression; binary payloads through `encode_bytes`/`decode_bytes`
 - Host interfaces: VARA-style TCP, a WebSocket JSON server, and KISS over TCP for OFDM datagrams and the AFSK 1200 TNC mode
@@ -238,7 +239,7 @@ These components still compile and have tests, but no production TX or RX path c
 
 ## Not implemented and known gaps
 
-- Carrier-frequency-offset pull-in is ±50 Hz; sample-clock offset is tracked within each frame only.
+- Sample-clock offset is tracked within each frame only.
 - IR-HARQ is an unwired codec primitive: `CoppaTransceiver` supports redundancy versions and LLR combining, but `CoppaCore` always sends rv 0 and seq 0, and no engine or daemon path calls `rv_for_attempt`. The receive side still combines: a single-codeword frame's LLRs are added into the accumulator for its header `seq_num`, and only a CRC-verified decode, LRU overflow or a transceiver rebuild clears it. Because every `CoppaCore` frame carries seq 0, the LLRs of a frame whose LDPC decode or CRC check fails are added into the next frame's decode.
 - Connected-session data runs stop-and-wait (one frame in flight, one ACK per frame) because the turnaround hold is receive-side only; a burst/block-ACK design is not implemented.
 - No peer speed negotiation: the receiver's recommended level rides on each ACK, and the sender's `RateLoop` applies it on its own; `RateLoop` misses its own benchmark bar ([BENCHMARKS.md](BENCHMARKS.md)). Session connect exchanges `LinkCapabilities`, which include an `mcs_index`, but nothing applies the negotiated result.

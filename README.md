@@ -17,7 +17,7 @@ follows the
 
 | Component | Status | Notes |
 |-----------|--------|-------|
-| OFDM modem | Implemented | Engine encode/decode and streaming receive use the OFDM transceiver; carrier-frequency-offset tolerance is ±50 Hz |
+| OFDM modem | Implemented | Engine encode/decode and streaming receive use the OFDM transceiver. See [receiver limits](docs/LIMITATIONS.md) for profile-specific carrier-offset search ranges and [ADR-012](docs/adr/012-cop128-cfo-hypothesis-search.md#measurements-and-verification) for measured decoding results. |
 | Modulation and speed levels | Implemented | Nine levels, 1–9, using BPSK, QPSK, 8PSK, 16-QAM and 64-QAM on OFDM carriers; HF supports 1–8, and level 9 is VHF-only |
 | Payload FEC | Implemented | One NR BG2 LDPC mother code with per-level shortening and rate matching |
 | Frame protection | Implemented | Golay-protected header with CRC-16; CRC-32 for each payload codeword |

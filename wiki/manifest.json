@@ -243,7 +243,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:a9381badbc39f0cd2e600bfd3041ac4e74a2337e6ed7c94bee0dac203b251823",
+      "hash": "sha256:d044d9f79c9e00275f78f377bddee451da5d88cad1b43af6a27bf345f9b957b8",
       "id": "audio-device-loss",
       "kind": "gotcha",
       "links": [
@@ -424,7 +424,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:4c31453d42593b0ec08787c286d2e3866711275e4c10a7d45912f7932f524bb9",
+      "hash": "sha256:30fdb616b5f1cb8d4d142d3eb4ca122dd631c419d44900f6b3aaa804592163b6",
       "id": "coppa-engine",
       "kind": "subsystem",
       "links": [
@@ -441,8 +441,8 @@
       ],
       "status": "current",
       "title": "How does coppa-engine orchestrate the modem pipeline?",
-      "verified_commit": "d04f6f3",
-      "verified_date": "2026-11-11",
+      "verified_commit": "2bac012",
+      "verified_date": "2026-12-28",
       "visibility": "public"
     },
     {
@@ -626,6 +626,27 @@
       "title": "What will bite you about the DigiPi and X6100 image packages?",
       "verified_commit": "b87bce5f726f6bfba5af7c822ecf0264e5fc7811",
       "verified_date": "2026-12-27",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:8eb28f173075c596d49e01b991e092066927ccbbc759deea52ae7b88c7051833",
+      "id": "ldpc-decoder-vectorization",
+      "kind": "gotcha",
+      "links": [
+        "adr-005-nr-bg2-ldpc",
+        "coppa-protocol"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/ldpc-decoder-vectorization.md",
+      "sources": [
+        "crates/coppa-protocol/src/fec/ldpc/decoder.rs",
+        "docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md"
+      ],
+      "status": "current",
+      "title": "What will bite you changing the LDPC decoder's inner loops?",
+      "verified_commit": "2a24419",
+      "verified_date": "2026-12-28",
       "visibility": "public"
     },
     {
@@ -891,7 +912,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:de8a8ca94196a3c6ac30c5a732d7a6b618e3ebde99a544d23aff67ec239c511e",
+      "hash": "sha256:1803a263f7232ed31e5fae4711c9572fc7e8c145631597b8638b47ae7d513105",
       "id": "session-chat-streams",
       "kind": "gotcha",
       "links": [
@@ -905,14 +926,16 @@
       "sources": [
         "docs/SPEC.md",
         "docs/adr/013-cop121-session-app-messages.md",
+        "docs/adr/016-cop280-session-file-transfer.md",
         "crates/coppa-protocol/src/app_stream.rs",
         "crates/coppa-daemon/src/event_loop.rs",
+        "crates/coppa-daemon/src/session_files.rs",
         "crates/coppa-daemon/src/web/index.html",
         "crates/coppa-daemon/tests/dashboard_touch.rs"
       ],
       "status": "current",
       "title": "What will bite you about session chat streams?",
-      "verified_commit": "4b84e10",
+      "verified_commit": "a79ebac",
       "verified_date": "2026-12-28",
       "visibility": "public"
     },
