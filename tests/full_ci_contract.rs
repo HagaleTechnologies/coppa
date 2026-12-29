@@ -1218,6 +1218,31 @@ fn every_fuzz_target_is_budgeted_seeded_and_documented() {
     }
 }
 #[test]
+fn websocket_fuzz_corpus_keeps_its_regression_seeds() {
+    // COP-335: the gated smoke catches a short-read or 8 KiB-cap regression in
+    // the pre-auth head reader on its seed pass only while these seeds exist
+    // in the shape `fuzz/fuzz_targets/fuzz_websocket.rs` reads.
+    let dir = Path::new("fuzz/seeds/fuzz_websocket");
+    let short = fs::read(dir.join("short-head.bin")).unwrap();
+    assert!(short.len() == 3 && short[0] & 3 == 0, "{short:?}");
+    for (name, delta) in [
+        ("head-under.bin", 15),
+        ("head-at.bin", 16),
+        ("head-over.bin", 17),
+    ] {
+        let seed = fs::read(dir.join(name)).unwrap();
+        assert_eq!((seed[0], seed[1] >> 3), (0x10, delta), "{name}");
+    }
+    for name in [
+        "wrong-token.bin",
+        "bad-origin.bin",
+        "request-lines.bin",
+        "frames.bin",
+    ] {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+}
+#[test]
 fn legacy_fuzz_targets_are_gone() {
     for name in ["fuzz_frame_parse", "fuzz_viterbi"] {
         assert!(!fs::read_to_string("fuzz/Cargo.toml")

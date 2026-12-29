@@ -1249,7 +1249,7 @@ every coppa MAC frame the station decodes or keys. The message is described in
 - **A TX frame is reported when it is keyed.** If the transmission is cut short
   by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.
 
-- **COP-310 fuzz scope.** The gated fuzz smoke job covers production byte parsers, but not the WebSocket/dashboard port (COP-335), in-demodulator AFSK/G3RUH FX.25 tag and flag search, or OFDM/floor/LDPC sample paths. Only pure-code targets repeat exactly: the OFDM Golay HashMap uses random hashing, and the loopback TCP targets vary with scheduling. A failing input still represents a real crash.
+- **COP-310 and COP-335 fuzz scope.** The gated fuzz smoke job covers production byte parsers, including the WebSocket and dashboard port's request head, handshake gate and text requests (COP-335). It does not cover in-demodulator AFSK/G3RUH FX.25 tag and flag search or OFDM/floor/LDPC sample paths. `fuzz_websocket` does not reach the daemon's handling of the events the port emits, server pushes (broadcast and reliable queue), the 5-second head deadline or the 500 ms linger, messages larger than the runner's 4 KiB input cap (so not the 1 MiB message cap), a server without auth, an IPv6 listener, or the `degraded` health answer. Only pure-code targets repeat exactly: the OFDM Golay HashMap uses random hashing, and the loopback TCP targets vary with scheduling. A failing input still represents a real crash.
 
 - **COP-279 HF_NARROW.** The 450 Hz session profile is intended for normal
   signal levels. At +15 dB in 3 kHz, the post-filter batch FER on
