@@ -1095,6 +1095,11 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
     app, the Swift sample (`bindings/swift-sample`) and the CI jobs that would
     run them on an Android emulator and an iOS simulator are not in the
     repository yet.
+  - No Android lint checks the Kotlin sample's calls against `minSdk = 24`,
+    because the Android app is not in the repository. `AndroidApiTest`
+    refuses only the one newer JDK method a review found
+    (`ByteArrayOutputStream.toString(Charset)`, API 33, COP-342). Another
+    call newer than API 24 would still pass the JVM tests.
   - The Kotlin sample's Gradle build pins its plugin and JNA by version, not
     by checksum, and there is no Gradle wrapper (clean-room policy decision
     5). `tools/ffi/install-gradle.sh` pins Gradle itself by sha256.

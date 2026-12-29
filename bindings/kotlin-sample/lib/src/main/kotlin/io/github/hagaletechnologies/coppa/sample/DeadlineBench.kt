@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 
 /** The bench's one printed line, and whether it says `verdict=PASS`. */
@@ -70,6 +71,7 @@ object DeadlineBench {
                 var cbCount = 0
                 var clockLateWorstNs = 0L
                 val stopClock = AtomicBoolean(false)
+                val clockFailure = AtomicReference<Throwable?>(null)
 
                 // The cable: each pump hears the other's previous output.
                 val aOut = FloatArray(FRAMES)
@@ -77,36 +79,41 @@ object DeadlineBench {
                 val aNext = FloatArray(FRAMES)
                 val bNext = FloatArray(FRAMES)
                 val clock = Thread({
-                    clockSetup()
-                    var deadline = System.nanoTime()
-                    var ticks = 0
-                    while (!stopClock.get() && ticks < maxTicks) {
-                        val t0 = System.nanoTime()
-                        pa.audioCallback(bOut, aNext, FRAMES)
-                        val t1 = System.nanoTime()
-                        pb.audioCallback(aOut, bNext, FRAMES)
-                        val t2 = System.nanoTime()
-                        cbNanos[cbCount++] = t1 - t0
-                        cbNanos[cbCount++] = t2 - t1
-                        aNext.copyInto(aOut)
-                        bNext.copyInto(bOut)
-                        ticks++
-                        deadline += PERIOD_NS
-                        var now = System.nanoTime()
-                        while (now < deadline) {
-                            LockSupport.parkNanos(deadline - now)
-                            now = System.nanoTime()
+                    try {
+                        clockSetup()
+                        var deadline = System.nanoTime()
+                        var ticks = 0
+                        while (!stopClock.get() && ticks < maxTicks) {
+                            val t0 = System.nanoTime()
+                            pa.audioCallback(bOut, aNext, FRAMES)
+                            val t1 = System.nanoTime()
+                            pb.audioCallback(aOut, bNext, FRAMES)
+                            val t2 = System.nanoTime()
+                            cbNanos[cbCount++] = t1 - t0
+                            cbNanos[cbCount++] = t2 - t1
+                            aNext.copyInto(aOut)
+                            bNext.copyInto(bOut)
+                            ticks++
+                            deadline += PERIOD_NS
+                            var now = System.nanoTime()
+                            while (now < deadline) {
+                                LockSupport.parkNanos(deadline - now)
+                                now = System.nanoTime()
+                            }
+                            val late = now - deadline
+                            if (late > clockLateWorstNs) clockLateWorstNs = late
                         }
-                        val late = now - deadline
-                        if (late > clockLateWorstNs) clockLateWorstNs = late
+                    } catch (e: Throwable) {
+                        clockFailure.set(e)
                     }
                 }, "coppa-bench-clock")
                 clock.priority = Thread.MAX_PRIORITY
 
-                pa.start()
-                pb.start()
-                clock.start()
-                pa.connect("N0BBB")
+                fun checkThreadFailures() {
+                    clockFailure.get()?.let { throw CoppaException("clock thread failed: $it") }
+                    pa.failure?.let { throw CoppaException("N0AAA worker failed: $it") }
+                    pb.failure?.let { throw CoppaException("N0BBB worker failed: $it") }
+                }
 
                 var aConn = false
                 var bConn = false
@@ -116,9 +123,12 @@ object DeadlineBench {
                 var closing = false
                 val start = System.nanoTime()
                 try {
+                    pa.start()
+                    pb.start()
+                    clock.start()
+                    pa.connect("N0BBB")
                     while (!(aDisc && bDisc) && (System.nanoTime() - start) / 1_000_000 < timeoutMs) {
-                        pa.failure?.let { throw CoppaException("N0AAA worker failed: $it") }
-                        pb.failure?.let { throw CoppaException("N0BBB worker failed: $it") }
+                        checkThreadFailures()
                         while (true) {
                             val ev = a.nextEvent() ?: break
                             if (ev is LinkEvent.Connected) aConn = true else aDisc = true
@@ -144,10 +154,13 @@ object DeadlineBench {
                     }
                 } finally {
                     stopClock.set(true)
-                    clock.join()
+                    joinUninterruptibly(clock)
                     pa.stop()
                     pb.stop()
                 }
+
+                // A thread can fail after the last poll and before its join finishes.
+                checkThreadFailures()
 
                 val cb = cbNanos.copyOf(cbCount)
                 val cbWorst = cb.maxOrNull() ?: 0L

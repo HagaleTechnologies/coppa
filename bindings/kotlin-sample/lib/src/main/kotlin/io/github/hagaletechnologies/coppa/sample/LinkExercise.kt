@@ -109,7 +109,7 @@ object LinkExercise {
                     if (chunk.isNotEmpty()) {
                         got.write(chunk)
                         if (got.size() == msg.size) {
-                            out("N0BBB received ${got.size()} bytes: ${got.toString(Charsets.UTF_8)}")
+                            out("N0BBB received ${got.size()} bytes: ${got.toByteArray().toString(Charsets.UTF_8)}")
                         }
                     }
                     if (sent && !closing && got.size() == msg.size && a.pending() == 0L) {

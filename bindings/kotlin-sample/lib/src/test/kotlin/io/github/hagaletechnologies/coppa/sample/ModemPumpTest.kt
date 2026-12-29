@@ -28,7 +28,7 @@ private class RecordingDriver : LinkDriver {
     }
 }
 
-private fun waitUntil(what: String, timeoutMs: Long = 10_000, cond: () -> Boolean) {
+internal fun waitUntil(what: String, timeoutMs: Long = 10_000, cond: () -> Boolean) {
     val end = System.nanoTime() + timeoutMs * 1_000_000
     while (!cond()) {
         if (System.nanoTime() > end) fail("timed out waiting for $what")
@@ -59,7 +59,30 @@ private fun feedBlocks(pump: ModemPump, count: Int, input: FloatArray, output: F
     }
 }
 
+/** The live `coppa-modem-worker` threads. */
+internal fun liveWorkers(): Set<Thread> =
+    Thread.getAllStackTraces().keys.filter { it.name == "coppa-modem-worker" && it.isAlive }.toSet()
+
 class ModemPumpTest {
+    /** COP-342 finding 3: stop() waits for the worker even when its caller is interrupted. */
+    @Test
+    fun stopWaitsForTheWorkerWhenTheCallerIsInterrupted() {
+        val before = liveWorkers()
+        val pump = ModemPump(RecordingDriver())
+        pump.start()
+        val started = liveWorkers() - before
+        assertEquals(1, started.size)
+        Thread.currentThread().interrupt()
+        val kept: Boolean
+        try {
+            pump.stop()
+        } finally {
+            kept = Thread.interrupted()
+        }
+        assertTrue(kept, "stop() must leave the caller's interrupt set")
+        assertTrue(started.none { it.isAlive }, "the worker outlived stop()")
+    }
+
     @Test
     fun audioCallbackNeverCallsTheLink() {
         val driver = RecordingDriver()

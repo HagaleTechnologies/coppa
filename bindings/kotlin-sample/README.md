@@ -90,9 +90,14 @@ val caller = CoppaLink(callsign = "N0AAA", speedLevel = 4)
 val pump = ModemPump(caller)                     // prefillBlocks = 6, capacityBlocks = 16
 pump.start()
 val keyTransmitter = pump.audioCallback(input, output, frames)   // audio thread
-pump.connect("N0BBB")                            // any other thread
+pump.connect("N0BBB")                            // any other thread; the worker dials on its clock
+var event = caller.nextEvent()
+while (event == null) {                          // send needs a connected link: wait for the event
+    Thread.sleep(20)
+    event = caller.nextEvent()
+}
+check(event is LinkEvent.Connected) { "no link: $event" }
 caller.send("hello".toByteArray())
-generateSequence { caller.nextEvent() }.forEach(::println)
 pump.disconnect()
 // ...once the disconnected event has arrived:
 pump.stop()                                      // the worker may be inside coppa until this returns
@@ -112,8 +117,13 @@ The rules `ModemPump` follows:
 - `send`, `recv`, `nextEvent`, `state` and `pending` take no clock. Call them on the
   `CoppaLink` from any thread but the audio thread. They wait only on the link's lock, which
   the worker holds for one block at a time.
+- `send` needs a connected link. `pump.connect` only queues the call for the worker, so wait
+  for `LinkEvent.Connected` from `nextEvent()` first. Until then `send` throws
+  `CoppaException` (`link is not connected`).
 - Stop the pump (`pump.stop()`) before closing the link: until then the worker may be inside
   `coppa_link_process`, and closing a link while a call on it runs is a use-after-free.
+  `stop()` waits for the worker even if the calling thread is interrupted, and leaves the
+  interrupt set.
 - The TX ring starts with 6 silent blocks (120 ms), so the worker may stall for up to 120 ms
   before a callback finds no audio. Each block adds 20 ms of delay each way.
 
