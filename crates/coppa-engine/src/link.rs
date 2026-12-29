@@ -308,6 +308,9 @@ pub struct LinkStats {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LinkError {
+    /// The library Link does not implement narrow session timing.
+    #[error("HF_NARROW sessions are not supported by the library Link; run them through coppad (COP-279)")]
+    NarrowProfileUnsupported,
     /// A callsign failed validation.
     #[error("invalid callsign \"{callsign}\": {source}")]
     InvalidCallsign {
@@ -466,6 +469,9 @@ impl Link {
     /// [`LinkError::Engine`] for an engine config whose speed level is not
     /// available on its band.
     pub fn new(config: LinkConfig) -> Result<Link, LinkError> {
+        if config.engine.ofdm_band == crate::OfdmBand::HfNarrow {
+            return Err(LinkError::NarrowProfileUnsupported);
+        }
         let local = parse_callsign(&config.callsign)?;
         let core = CoppaCore::with_config(config.engine.clone());
         // Validate the level against the band the same way `set_speed_level` does.
@@ -2050,4 +2056,19 @@ fn session_ack_frame(session: &Session, rx: &ArqRx) -> Vec<u8> {
         ack.to_bytes(),
     )
     .to_bytes()
+}
+
+#[cfg(test)]
+mod cop279_narrow_tests {
+    use super::*;
+    use crate::profiles::HF_NARROW;
+    #[test]
+    fn link_refuses_the_narrow_profile() {
+        let mut config = LinkConfig::new("W1AW");
+        config.engine = crate::EngineConfig::from_profile(&HF_NARROW);
+        assert!(matches!(
+            Link::new(config),
+            Err(LinkError::NarrowProfileUnsupported)
+        ));
+    }
 }

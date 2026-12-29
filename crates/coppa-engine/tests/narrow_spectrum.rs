@@ -1,0 +1,64 @@
+use coppa_channel::spectrum::band_power_fraction;
+use coppa_engine::{morse, CoppaCore, HF_NARROW};
+
+#[test]
+fn every_narrow_frame_type_stays_inside_500_hz() {
+    let core = CoppaCore::from_profile(&HF_NARROW);
+    use coppa_protocol::mac::{Callsign, MacFrameType, MacPdu, StationIdPayload};
+    let source = Callsign::new("N1CALL").unwrap();
+    let target = Callsign::new("N0CALL").unwrap();
+    // The payloads coppad sends: capabilities in the handshake, a transport
+    // ACK, a station ID and an empty DISCONNECT (v1 has no DISCONNECT_ACK).
+    let caps = coppa_protocol::session::LinkCapabilities::default().to_bytes();
+    let ack = coppa_protocol::transport::TransportPdu::new_ack(0, 3, 0b111).to_bytes();
+    let id = StationIdPayload {
+        callsign: "N1CALL".into(),
+        grid: Some("QF22".into()),
+        level: 1,
+    }
+    .to_bytes()
+    .unwrap();
+    for (kind, payload) in [
+        (MacFrameType::ConnectReq, caps.clone()),
+        (MacFrameType::ConnectAck, caps.clone()),
+        (MacFrameType::ConnectCfm, caps),
+        (MacFrameType::Ack, ack),
+        (MacFrameType::Beacon, id),
+        (MacFrameType::Disconnect, Vec::new()),
+    ] {
+        let pdu = MacPdu::new(kind, target.clone(), source.clone(), 0, payload);
+        for level in 1..=4 {
+            let samples = core.encode_bytes_at_level(&pdu.to_bytes(), level).unwrap();
+            let fraction = band_power_fraction(&samples, 48_000, 325.0, 825.0);
+            assert!(fraction >= 0.99, "{kind:?} level {level}: {fraction}");
+        }
+    }
+    for level in 1..=4 {
+        for codewords in 1..=if level <= 2 { 1 } else { 2 } {
+            let samples = core
+                .encode_bytes_with_level_and_codewords(&[0x55; 32], level, codewords)
+                .unwrap();
+            let fraction = band_power_fraction(&samples, 48_000, 325.0, 825.0);
+            assert!(
+                fraction >= 0.99,
+                "level {level}, codewords {codewords}: {fraction}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_cw_id_stays_inside_500_hz() {
+    let core = CoppaCore::from_profile(&HF_NARROW);
+    for wpm in [15, 20, 60] {
+        let samples = morse::keyed_tone(
+            &morse::cw_id_text("VK3ABC/P"),
+            wpm,
+            core.cw_id_tone_hz(),
+            48_000,
+        )
+        .unwrap();
+        let fraction = band_power_fraction(&samples, 48_000, 325.0, 825.0);
+        assert!(fraction >= 0.99, "{wpm} wpm: {fraction}");
+    }
+}

@@ -595,3 +595,33 @@ mod tests {
         bracket(9, 14.0, 24.0, 3600.0);
     }
 }
+
+#[cfg(test)]
+mod cop279_narrow_tests {
+    use super::*;
+    use crate::metrics::wilson_ci95;
+    use crate::scenario::Scenario;
+    #[test]
+    fn narrow_offered_levels_pass_15_db_awgn() {
+        for level in 1..=4 {
+            let point = &run_scenario(&Scenario {
+                level,
+                channel: ChannelSpec::Awgn,
+                snr_db_points: vec![15.0],
+                trials: 60,
+                seed: 0x2790 + 10_000 * u64::from(level),
+                profile_override: Some(coppa_codec::ofdm::CoppaProfile::hf_narrow()),
+                cfo_hz: 0.0,
+                sco_ppm: 0.0,
+                ssb: false,
+            })[0];
+            let (_, high) = wilson_ci95(point.frame_errors, point.trials);
+            assert!(
+                high <= 0.10,
+                "level {level}: {}/{} errors, Wilson upper {high}",
+                point.frame_errors,
+                point.trials
+            );
+        }
+    }
+}

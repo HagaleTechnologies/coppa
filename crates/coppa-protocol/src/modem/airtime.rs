@@ -84,9 +84,27 @@ pub fn multi_frame_airtime_s(level: u8, codewords: u8, profile: &CoppaProfile) -
     Some((total_syms * symbol_len) as f64 / profile.sample_rate as f64)
 }
 
+/// Largest codeword count whose full frame fits the airtime limit (minimum 1).
+pub fn max_codewords_within(level: u8, profile: &CoppaProfile, limit_s: f64) -> u8 {
+    (1..=8)
+        .take_while(|&n| multi_frame_airtime_s(level, n, profile).is_some_and(|s| s <= limit_s))
+        .last()
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_codewords_within_the_level_1_frame() {
+        let narrow = CoppaProfile::hf_narrow();
+        let limit = frame_airtime_s(1, &narrow).unwrap();
+        for (level, expected) in [(1, 1), (2, 1), (3, 2), (4, 2)] {
+            assert_eq!(max_codewords_within(level, &narrow, limit), expected);
+        }
+        assert_eq!(max_codewords_within(1, &narrow, 0.0), 1);
+    }
 
     #[test]
     fn frame_airtime_level2_hf_standard_matches_hand_calc() {

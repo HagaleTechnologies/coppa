@@ -212,7 +212,7 @@ mdns_enabled = false
 listen_on_start = false
 
 [engine]
-# Profile: HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY (case-insensitive).
+# Profile: HF_ROBUST, HF_STANDARD, VHF_FAST, EMERGENCY, HF_NARROW (case-insensitive).
 # Any other name stops coppad at startup.
 profile = "HF_STANDARD"
 # Station callsign (required for connected sessions, and for the station-ID

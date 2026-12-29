@@ -14,7 +14,7 @@ use coppa_protocol::modem::transceiver::{CoppaTransceiver, HarqPolicy, MAX_CODEW
 
 use std::sync::Arc;
 
-use crate::config::{EngineConfig, OfdmBand, HF_MAX_SPEED_LEVEL};
+use crate::config::{EngineConfig, OfdmBand, HF_MAX_SPEED_LEVEL, HF_NARROW_MAX_SPEED_LEVEL};
 use crate::profiles::Profile;
 
 /// Marker byte prepended to frames to indicate compression.
@@ -170,6 +170,7 @@ pub struct TransmitHalf {
     speed_level: u8,
     compression_enabled: bool,
     on_vhf: bool,
+    on_narrow: bool,
     floor: Arc<FloorFrame>,
     generation: u64,
 }
@@ -327,7 +328,7 @@ impl TransmitHalf {
     /// See [`CoppaCore::check_level`]: level validation against the profile
     /// this half was built with (the half never rebuilds its profile).
     fn check_level(&self, level: u8) -> Result<(), EngineError> {
-        CoppaCore::check_level_for(level, self.on_vhf)
+        CoppaCore::check_level_for(level, self.on_vhf, self.on_narrow)
     }
 }
 
@@ -525,6 +526,7 @@ impl CoppaCore {
             speed_level: config.speed_level,
             compression_enabled: config.compression_enabled,
             on_vhf: Self::resolves_to_vhf(config.speed_level, config.ofdm_band),
+            on_narrow: config.ofdm_band == OfdmBand::HfNarrow,
             floor: Arc::clone(floor),
             generation: 0,
         };
@@ -557,13 +559,16 @@ impl CoppaCore {
     pub(crate) fn resolves_to_vhf(speed_level: u8, band: OfdmBand) -> bool {
         match band {
             OfdmBand::Vhf => true,
-            OfdmBand::Hf => false,
+            OfdmBand::Hf | OfdmBand::HfNarrow => false,
             OfdmBand::LevelDerived => speed_level >= 5,
         }
     }
 
     pub(crate) fn level_allowed_on_band(level: u8, band: OfdmBand) -> bool {
-        Self::resolves_to_vhf(level, band) || level <= HF_MAX_SPEED_LEVEL
+        match band {
+            OfdmBand::HfNarrow => level <= HF_NARROW_MAX_SPEED_LEVEL,
+            _ => Self::resolves_to_vhf(level, band) || level <= HF_MAX_SPEED_LEVEL,
+        }
     }
 
     /// Select the OFDM profile for a speed level, negotiated CP mode, and band.
@@ -579,7 +584,9 @@ impl CoppaCore {
         cp_mode: CpMode,
         ofdm_band: OfdmBand,
     ) -> CoppaProfile {
-        if Self::resolves_to_vhf(speed_level, ofdm_band) {
+        if ofdm_band == OfdmBand::HfNarrow {
+            CoppaProfile::hf_narrow()
+        } else if Self::resolves_to_vhf(speed_level, ofdm_band) {
             CoppaProfile::vhf_wide()
         } else {
             match cp_mode {
@@ -597,6 +604,34 @@ impl CoppaCore {
     /// `OfdmBand::LevelDerived` engine (no band preference) crosses at level 5.
     pub fn on_vhf_profile(&self) -> bool {
         Self::resolves_to_vhf(self.config.speed_level, self.config.ofdm_band)
+    }
+
+    /// The OFDM profile selected for the current band and level.
+    pub fn ofdm_profile(&self) -> &CoppaProfile {
+        &self.ofdm_profile
+    }
+
+    /// Whether the current engine is bound to the narrow HF waveform.
+    pub fn on_narrow_profile(&self) -> bool {
+        self.config.ofdm_band == OfdmBand::HfNarrow
+    }
+
+    /// Bandwidth reported to a VARA-style host in the CONNECTED line.
+    pub fn reported_bandwidth_hz(&self) -> u32 {
+        if self.on_narrow_profile() {
+            450
+        } else {
+            self.occupied_bandwidth_hz()
+        }
+    }
+
+    /// Frequency used for the closing CW station identifier.
+    pub fn cw_id_tone_hz(&self) -> f32 {
+        if self.on_narrow_profile() {
+            575.0
+        } else {
+            crate::morse::CW_ID_TONE_HZ
+        }
     }
 
     /// Occupied bandwidth of the OFDM profile in use, in Hz: active carriers
@@ -1234,9 +1269,10 @@ impl CoppaCore {
     /// current speed level is not available on `band` (level 9 on HF): lower the
     /// level first.
     pub fn set_ofdm_band(&mut self, band: OfdmBand) -> Result<(), EngineError> {
-        self.check_level(
+        Self::check_level_for(
             self.config.speed_level,
             Self::resolves_to_vhf(self.config.speed_level, band),
+            band == OfdmBand::HfNarrow,
         )?;
         let mut config = self.config.clone();
         config.ofdm_band = band;
@@ -1247,14 +1283,21 @@ impl CoppaCore {
     /// Validate `level` for a frame sent on the VHF profile (`on_vhf_profile`)
     /// or on an HF profile, which carries levels 1-8 only.
     pub(crate) fn check_level(&self, level: u8, on_vhf_profile: bool) -> Result<(), EngineError> {
-        Self::check_level_for(level, on_vhf_profile)
+        Self::check_level_for(level, on_vhf_profile, self.on_narrow_profile())
     }
 
     /// The profile-half of [`Self::check_level`], shared with
     /// [`TransmitHalf::check_level`] (COP-258).
-    fn check_level_for(level: u8, on_vhf_profile: bool) -> Result<(), EngineError> {
+    fn check_level_for(
+        level: u8,
+        on_vhf_profile: bool,
+        on_narrow: bool,
+    ) -> Result<(), EngineError> {
         coppa_protocol::modem::speed_level_components(level)
             .map_err(|_| EngineError::InvalidSpeedLevel { level })?;
+        if on_narrow && level > HF_NARROW_MAX_SPEED_LEVEL {
+            return Err(EngineError::SpeedLevelUnavailableOnNarrow { level });
+        }
         if !on_vhf_profile && level > HF_MAX_SPEED_LEVEL {
             return Err(EngineError::SpeedLevelUnavailableOnHf { level });
         }
@@ -3610,5 +3653,63 @@ mod tests {
             );
             assert!(core.encode_bytes_with_codewords(&over, codewords).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod cop279_narrow_tests {
+    use super::*;
+    use crate::profiles::{HF_NARROW, HF_STANDARD, VHF_FAST};
+
+    #[test]
+    fn narrow_profile_selects_hf_narrow_at_every_level_and_cp_mode() {
+        let mut core = CoppaCore::from_profile(&HF_NARROW);
+        assert_eq!(core.config().ofdm_band, OfdmBand::HfNarrow);
+        for level in 1..=4 {
+            core.set_speed_level(level).unwrap();
+            for mode in [CpMode::LongCp, CpMode::ShortCp] {
+                core.set_cp_profile(mode);
+                assert_eq!(core.ofdm_profile(), &CoppaProfile::hf_narrow());
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_engine_offers_levels_1_to_4() {
+        let mut core = CoppaCore::from_profile(&HF_NARROW);
+        assert_eq!(core.available_speed_levels(), vec![1, 2, 3, 4]);
+        for level in 5..=9 {
+            assert!(matches!(
+                core.set_speed_level(level),
+                Err(EngineError::SpeedLevelUnavailableOnNarrow { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn reported_bandwidth_is_450_on_narrow_and_occupied_elsewhere() {
+        let narrow = CoppaCore::from_profile(&HF_NARROW);
+        assert_eq!(
+            (
+                narrow.reported_bandwidth_hz(),
+                narrow.occupied_bandwidth_hz()
+            ),
+            (450, 500)
+        );
+        assert_eq!(narrow.occupied_band_edges_hz(), (350.0, 850.0));
+        for (profile, expected) in [(&HF_STANDARD, 2400), (&VHF_FAST, 5600)] {
+            let core = CoppaCore::from_profile(profile);
+            assert_eq!(core.reported_bandwidth_hz(), expected);
+            assert_eq!(core.occupied_bandwidth_hz(), expected);
+        }
+    }
+
+    #[test]
+    fn cw_id_tone_is_575_hz_on_narrow() {
+        assert_eq!(CoppaCore::from_profile(&HF_NARROW).cw_id_tone_hz(), 575.0);
+        assert_eq!(
+            CoppaCore::from_profile(&HF_STANDARD).cw_id_tone_hz(),
+            1000.0
+        );
     }
 }

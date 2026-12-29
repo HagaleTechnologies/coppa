@@ -1250,3 +1250,14 @@ every coppa MAC frame the station decodes or keys. The message is described in
   by `max_tx_duration_s` or by ABORT, its frames were still reported as `tx`.
 
 - **COP-310 fuzz scope.** The gated fuzz smoke job covers production byte parsers, but not the WebSocket/dashboard port (COP-335), in-demodulator AFSK/G3RUH FX.25 tag and flag search, or OFDM/floor/LDPC sample paths. Only pure-code targets repeat exactly: the OFDM Golay HashMap uses random hashing, and the loopback TCP targets vary with scheduling. A failing input still represents a real crash.
+
+- **COP-279 HF_NARROW.** The 450 Hz session profile is intended for normal
+  signal levels. At +15 dB in 3 kHz, the post-filter batch FER on
+  Watterson Moderate is 16.7% at level 3 and 53.5% at level 4; all four
+  levels exceed 10% on Watterson Poor (BENCHMARKS.md, "COP-279 HF_NARROW").
+  A 100-frame streaming-receiver spot check on Watterson Moderate lost 11
+  frames at level 3 and 22 at level 4.
+  The streaming receiver's sync prefilter still passes 250–2850 Hz, so narrow reception collects extra noise. The profile disables the
+  low-rate floor, short CP and RS fade protection; the library `Link` refuses
+  it because its timers assume wide HF. Operator TUNE tones are still wide
+  (COP-357); they must not be used as narrow-segment session signals.

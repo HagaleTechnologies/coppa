@@ -836,3 +836,96 @@ construction (about 5-6 ms here) projects to 23.6-27.1 ms on a Pi 4 using
 `9.6 + (x86_ms - 1.0) * 3.5`, with one LDPC build at the Pi 4 rate and
 the rest at 3.5x. The in-band level change measured about 80 ns on the
 x86_64 runner. Both Pi 4 timing targets still need hardware measurements.
+
+## COP-279 HF_NARROW: 500 Hz session baseline
+
+The named `HF_NARROW` engine uses the frozen version 1 `hf_narrow` waveform,
+with 350–800 Hz carriers and a 601-tap 300–850 Hz transmit filter. Its offered
+levels are 1–4. The two-station VARA integration test sends 1,024 bytes at
++15 dB AWGN and checks that clean key-ups put at least 99% of their power in
+325–825 Hz. Run `cargo test -p coppa-daemon --test narrow_vara_session` and
+`cargo run --release -p coppa-bench --example narrow_segment` to repeat those checks.
+The power fraction is taken over every sample of the frame, tail included
+(one zero-padded FFT). The diagnostic reported 325–825 Hz power fractions
+0.993634, 0.994304, 0.993833 and 0.993893 at levels 1–4, respectively, with a
+32-byte payload on each level.
+
+### Post-filter +15 dB frame errors
+
+The following runs used the new 300–850 Hz transmit filter and the default
+`--seed` value (`0xC0FFEE`). Each cell is frame errors per 1,000 trials and
+its Wilson 95% FER interval. Reproduce a cell with
+`cargo run --release -p coppa-bench -- --profile narrow --channel <awgn|good|moderate|poor> --level <1-4> --snr-min 15 --snr-max 15 --trials 1000`.
+
+| Channel | Level 1 | Level 2 | Level 3 | Level 4 |
+|---|---:|---:|---:|---:|
+| AWGN | 0 (0.0–0.4%) | 0 (0.0–0.4%) | 0 (0.0–0.4%) | 0 (0.0–0.4%) |
+| Watterson Good | 38 (2.8–5.2%) | 40 (3.0–5.4%) | 48 (3.6–6.3%) | 68 (5.4–8.5%) |
+| Watterson Moderate | 45 (3.4–6.0%) | 69 (5.5–8.6%) | 167 (14.5–19.1%) | 535 (50.4–56.6%) |
+| Watterson Poor | 166 (14.4–19.0%) | 381 (35.1–41.1%) | 531 (50.0–56.2%) | 706 (67.7–73.3%) |
+
+AWGN levels 1–4 pass the 10% FER offer rule. Watterson Moderate levels 3–4
+and Watterson Poor levels 1–4 miss 10%. Good is below 10% at all offered
+levels in this batch measurement.
+
+### Post-filter AWGN waterfall
+
+`cargo run --release -p coppa-bench -- --profile narrow --channel awgn --level <1-4> --snr-min 0 --snr-max 30 --snr-step 3 --trials 200`
+with the default seed. Each cell is frame errors per 200 trials.
+
+| S/N in 3 kHz (dB) | Level 1 | Level 2 | Level 3 | Level 4 |
+|---:|---:|---:|---:|---:|
+| 0 | 200/200 | 200/200 | 200/200 | 200/200 |
+| 3 | 121/200 | 121/200 | 116/200 | 115/200 |
+| 6 | 4/200 | 4/200 | 2/200 | 2/200 |
+| 9 | 7/200 | 7/200 | 12/200 | 12/200 |
+| 12 | 0/200 | 0/200 | 0/200 | 0/200 |
+| 15 | 0/200 | 0/200 | 0/200 | 0/200 |
+| 18 | 0/200 | 0/200 | 0/200 | 0/200 |
+| 21 | 0/200 | 0/200 | 0/200 | 0/200 |
+| 24 | 0/200 | 0/200 | 0/200 | 0/200 |
+| 27 | 0/200 | 0/200 | 0/200 | 0/200 |
+| 30 | 0/200 | 0/200 | 0/200 | 0/200 |
+
+The following **pre-filter baseline** was measured at commit `0667b61`, with
+the earlier 250–2850 Hz HF transmit filter, using
+`cargo run --release -p coppa-bench -- --profile narrow --channel <channel> --level <level> --snr-min 15 --snr-max 15 --trials 1000`.
+Each cell is frame errors per 1,000 trials and its Wilson 95% FER interval.
+These figures describe the old filter, so they are not a post-change fading
+qualification.
+
+| Channel, +15 dB in 3 kHz | Level 1 | Level 2 | Level 3 | Level 4 |
+|---|---:|---:|---:|---:|
+| AWGN | 0 (0–0.4%) | 0 (0–0.4%) | 1 (0–0.6%) | 3 (0.1–0.9%) |
+| Watterson Good | 32 (2.3–4.5%) | 39 (2.9–5.3%) | 50 (3.8–6.5%) | 67 (5.3–8.4%) |
+| Watterson Moderate | 46 (3.5–6.1%) | 91 (7.5–11.0%) | 207 (18.3–23.3%) | 599 (56.8–62.9%) |
+| Watterson Poor | 187 (16.4–21.2%) | 401 (37.1–43.2%) | 551 (52.0–58.2%) | 709 (68.0–73.6%) |
+
+On that baseline, Moderate levels 3–4 and all Poor levels miss 10% FER.
+Levels 5–8 are withheld because the earlier Good and Moderate measurements
+show substantial fading loss despite passing +15 dB AWGN. Streaming-receiver
+losses on the new filter are below.
+
+The pre-filter streaming-receiver probe at `0667b61` used 100 frames with
+1-second gaps at +15 dB in 3 kHz. Losses were AWGN 0/0/0/0%, Watterson Good
+6/5/9/15% and Watterson Moderate 16/15/24/70% at levels 1–4, respectively.
+The repeat with the narrow transmit filter follows.
+
+### Post-filter streaming-receiver loss
+
+`cargo run --release -p coppa-bench --example narrow_segment` sends 100
+frames of 32 random bytes per level through one continuous channel at +15 dB
+in 3 kHz, with 1-second gaps, so fading carries across frames. Frames go
+through the 300–850 Hz transmit filter, and a fresh `StreamingReceiver` takes
+the capture in 100 ms chunks. Seeds are 279 plus the level. Each cell is
+frames not delivered out of 100.
+
+| Channel, +15 dB in 3 kHz | Level 1 | Level 2 | Level 3 | Level 4 |
+|---|---:|---:|---:|---:|
+| AWGN | 0 | 0 | 0 | 0 |
+| Watterson Good | 5 | 5 | 3 | 5 |
+| Watterson Moderate | 3 | 6 | 11 | 22 |
+
+Moderate levels 3 and 4 lose more than 10% of frames on the streaming path,
+as on the batch path. One 100-frame run per cell gives a wide interval, so
+treat these as a spot check, not a qualification.

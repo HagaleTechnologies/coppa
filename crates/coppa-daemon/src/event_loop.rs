@@ -1127,6 +1127,10 @@ pub struct EventLoop {
     /// Generation of the newest keyed transmission; only its completion may
     /// release PTT automatically.
     tx_generation: u64,
+    /// COP-279: set by a narrow split station ID just before it re-enters
+    /// `transmit_frames_keyed` for the waiting frame, so that pass runs every
+    /// gate but does not prepend another ID. Taken at that function's entry.
+    skip_id_prepend: bool,
     /// When automatic TX keyed the radio for the current continuous keyed
     /// interval. `max_tx_duration_s` is measured from here rather than from
     /// each job's start, so transmissions queued behind an active one cannot
@@ -1361,6 +1365,16 @@ pub struct EventLoop {
     extra_callsigns: Vec<Callsign>,
     vara_clients: HashMap<u32, VaraClientState>,
     pending_dial: Option<PendingDial>,
+    /// COP-279: the calling session and answer window
+    /// ([`Self::narrow_dial_interval`]) of the last CONNECT_REQ a narrow dial
+    /// keyed. While that session is `Connecting`, the reaper holds it for the
+    /// window plus a turnaround and 1 s after the key-up even when no repeat
+    /// is scheduled (`RETRIES 0`, a pinned level, or after the last repeat).
+    /// The flat 30 s handshake timeout is shorter than a level 1 request and
+    /// answer with station IDs and long PTT delays. A narrow responder's
+    /// `Accepting` session is held the same way, for the CONNECT_CFM that
+    /// answers the CONNECT_ACK it keyed.
+    narrow_answer_window: Option<(u8, Duration)>,
     /// COP-210: the inbound session that replaced our own dial to the same
     /// station (a crossed call, `floor_policy::answers_simultaneous_call`).
     /// Its host saw `CONNECTING`, not `PENDING`, so it completes as the
@@ -1619,6 +1633,7 @@ impl EventLoop {
             response_tx: None,
             output_feedback: None,
             tx_generation: 0,
+            skip_id_prepend: false,
             tx_keyed_since: None,
             ptt_release_retry_at: None,
             tx_stall_clock: None,
@@ -1697,6 +1712,7 @@ impl EventLoop {
             extra_callsigns: Vec::new(),
             vara_clients: HashMap::new(),
             pending_dial: None,
+            narrow_answer_window: None,
             crossed_dial: None,
             vara_keepalive_period: VARA_KEEPALIVE_PERIOD,
             listening: listen_on_start,
@@ -2193,6 +2209,72 @@ impl EventLoop {
         self.publish_speed_level().await;
     }
 
+    /// Airtime profile for session timers. Existing wide profiles retain their old timing.
+    fn timing_profile(&self) -> coppa_codec::ofdm::CoppaProfile {
+        if self.engine.on_narrow_profile() {
+            self.engine.ofdm_profile().clone()
+        } else {
+            coppa_codec::ofdm::CoppaProfile::hf_standard()
+        }
+    }
+
+    /// COP-279: the level a narrow retransmission of `frame` at `codewords`
+    /// codewords goes out at. It is the slowest offered level at or above
+    /// `wanted` whose `codewords`-codeword frame both holds `frame` and plays
+    /// within one level 1 single-codeword frame, the bound the first send's
+    /// cap used. Returns `wanted` when no offered level satisfies both.
+    fn narrow_retry_level(&self, frame: &[u8], wanted: u8, codewords: u8) -> u8 {
+        let profile = self.engine.ofdm_profile();
+        let Some(limit) = coppa_protocol::modem::frame_airtime_s(1, profile) else {
+            return wanted;
+        };
+        let codewords = codewords.max(1);
+        let encoded = self
+            .engine
+            .encoded_payload_len_with_codewords(frame, codewords);
+        self.engine
+            .available_speed_levels()
+            .into_iter()
+            .filter(|&l| l >= wanted)
+            .find(|&l| {
+                coppa_protocol::modem::airtime::max_codewords_within(l, profile, limit) >= codewords
+                    && max_multi_payload_for_level(l, codewords).is_some_and(|b| b >= encoded)
+            })
+            .unwrap_or(wanted)
+    }
+
+    /// COP-279: airtime of the longest single-codeword reply a narrow peer
+    /// may send. The peer answers at its own or its pinned level, which can
+    /// be slower than ours, so this is the slowest offered level's frame.
+    fn narrow_longest_reply_s(&self) -> f64 {
+        let profile = self.engine.ofdm_profile();
+        self.engine
+            .available_speed_levels()
+            .into_iter()
+            .filter_map(|l| coppa_protocol::modem::frame_airtime_s(l, profile))
+            .fold(0.0, f64::max)
+    }
+
+    /// Narrow retransmission floor: the data frame, the longest ACK the peer
+    /// may send ([`Self::narrow_longest_reply_s`]), a possible peer ID, and
+    /// three PTT cycles. The third covers a peer ID that goes out in its own
+    /// key-up because ID and ACK together exceed `max_tx_duration_s`.
+    fn narrow_rto_floor(&self, level: u8, codewords: u8) -> Duration {
+        let profile = self.engine.ofdm_profile();
+        let data = coppa_protocol::modem::airtime::multi_frame_airtime_s(level, codewords, profile)
+            .unwrap_or(0.0);
+        let ack = self.narrow_longest_reply_s();
+        let radio = &self.config.radio;
+        let turn = (radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms) as f64
+            / 1000.0;
+        let id = if self.local_callsign.is_some() {
+            coppa_protocol::modem::frame_airtime_s(1, profile).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        Duration::from_secs_f64(data + ack + 3.0 * turn + id + 1.0)
+    }
+
     /// COP-83: raise the session link's RTO floor for frames at `level`
     /// (computed as `ensure_session_link` sizes a new link's).
     fn raise_session_rto_for_level(&mut self, level: u8) {
@@ -2200,13 +2282,17 @@ impl EventLoop {
         let turnaround = Duration::from_millis(
             radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms,
         );
-        let floor = coppa_protocol::arq::rto_floor(
-            SESSION_ARQ_WINDOW,
-            level,
-            level,
-            turnaround,
-            &coppa_codec::ofdm::CoppaProfile::hf_standard(),
-        );
+        let floor = if self.engine.on_narrow_profile() {
+            self.narrow_rto_floor(level, 1)
+        } else {
+            coppa_protocol::arq::rto_floor(
+                SESSION_ARQ_WINDOW,
+                level,
+                level,
+                turnaround,
+                &self.timing_profile(),
+            )
+        };
         if let Some(link) = self.session_link.as_mut() {
             link.tx.raise_rto_floor(floor);
         }
@@ -2941,7 +3027,7 @@ impl EventLoop {
                     VaraResponse::Connected(
                         source.to_string(),
                         destination.to_string(),
-                        self.engine.occupied_bandwidth_hz(),
+                        self.engine.reported_bandwidth_hz(),
                     ),
                 )
             }
@@ -3131,13 +3217,17 @@ impl EventLoop {
         let now = clock_now();
         // COP-202: a calling session with a scheduled connect repeat lives
         // past the flat handshake timeout until that repeat and its
-        // turnaround hold (`calling_handshake_timeout`); every other session
-        // uses `Session::is_timed_out`, as `cleanup_timed_out` did.
+        // turnaround hold (`calling_handshake_timeout`). COP-279: with no
+        // repeat scheduled, a narrow dial's last request gets the same hold
+        // over its answer window, and so does the CONNECT_ACK of a narrow
+        // session still waiting for its CFM. Every other session uses
+        // `Session::is_timed_out`, as `cleanup_timed_out` did.
         let dialing = self
             .pending_dial
             .as_ref()
             .filter(|d| d.left > 0)
-            .map(|d| (d.session_id, d.interval + d.stagger));
+            .map(|d| (d.session_id, d.interval + d.stagger))
+            .or(self.narrow_answer_window);
         let turnaround = self.turnaround();
         let removed: Vec<u8> = self
             .session_mgr
@@ -3146,7 +3236,11 @@ impl EventLoop {
             .filter(|&id| {
                 self.session_mgr.get(id).is_some_and(|s| match dialing {
                     Some((dial_id, interval))
-                        if dial_id == id && s.state == SessionState::Connecting =>
+                        if dial_id == id
+                            && matches!(
+                                s.state,
+                                SessionState::Connecting | SessionState::Accepting
+                            ) =>
                     {
                         now.saturating_duration_since(s.last_activity)
                             >= floor_policy::calling_handshake_timeout(interval, turnaround)
@@ -3584,6 +3678,9 @@ impl EventLoop {
 
     /// Return false only when the duration guard selects the plain path.
     async fn try_send_outer_block(&mut self) -> bool {
+        if self.engine.on_narrow_profile() {
+            return false;
+        }
         let level = self.engine.speed_level();
         let Some(capacity) =
             max_segment_len(level).and_then(|n| n.checked_sub(TRANSPORT_HEADER_SIZE))
@@ -3644,10 +3741,12 @@ impl EventLoop {
             }
             return false;
         }
-        let generation = self.tx_generation;
         let frames = self.monitor_tx_burst(&addresses.0, &addresses.1, addresses.2, level);
         let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
-        if self.tx_generation == generation {
+        // COP-279: `keyed`, not `tx_generation`, says whether this burst went
+        // out; a narrow station ID split into its own key-up advances the
+        // generation without this burst.
+        if keyed == 0 {
             self.session_tx_held_by_frequency_gate = true;
             return true;
         }
@@ -3702,14 +3801,14 @@ impl EventLoop {
         match self.tx_encode_bytes(&ack).await {
             Ok(samples) => {
                 let doubled = [samples.as_slice(), samples.as_slice()].concat();
-                let generation = self.tx_generation;
                 // COP-275: two ACK copies on the air, two monitor records.
                 let mut frames = self.monitor_tx(&ack, LinkPhyMode::Ofdm { level });
                 frames.extend(self.monitor_tx(&ack, LinkPhyMode::Ofdm { level }));
-                if Box::pin(self.transmit_frames_keyed(&doubled, frames)).await > 0 {
+                // COP-279: `keyed`, not `tx_generation`, says whether the ACK
+                // went out; a split narrow station ID advances the generation alone.
+                let keyed = Box::pin(self.transmit_frames_keyed(&doubled, frames)).await;
+                if keyed > 0 {
                     self.phy_tx = Some(LinkPhyMode::Ofdm { level });
-                }
-                if self.tx_generation != generation {
                     if let Some(link) = self.session_link.as_mut() {
                         link.block_ack_at = None;
                         link.block_ack_ready = false;
@@ -3883,10 +3982,20 @@ impl EventLoop {
         let cap = if floor_segment {
             1
         } else if negotiated_multi {
-            self.config
+            let configured = self
+                .config
                 .session
                 .max_codewords_per_frame
-                .min(MAX_CODEWORDS)
+                .min(MAX_CODEWORDS);
+            if self.engine.on_narrow_profile() {
+                let profile = self.engine.ofdm_profile();
+                let limit = coppa_protocol::modem::frame_airtime_s(1, profile).unwrap();
+                configured.min(coppa_protocol::modem::airtime::max_codewords_within(
+                    level, profile, limit,
+                ))
+            } else {
+                configured
+            }
         } else {
             1
         };
@@ -3986,7 +4095,6 @@ impl EventLoop {
         // release) `drain_session_link` forms the same 3-way async call
         // cycle `try_drain_tx_queue` documents; one edge needs indirection
         // to give the compiler a finite-sized future.
-        let generation = self.tx_generation;
         let frames = self.monitor_tx(&frame, mode);
         let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
         if keyed > 0 {
@@ -3997,11 +4105,12 @@ impl EventLoop {
         }
         self.set_session_segment_floor(keyed, samples.len(), codewords, mode)
             .await;
-        if self.tx_generation == generation {
-            // The gate passed above but refused after the courtesy wait (the
-            // one `transmit_samples` path that keys nothing and leaves
-            // `tx_generation` alone). Nothing was consumed, so the retry
-            // poll resumes the stream without a hole.
+        if keyed == 0 {
+            // The gate passed above but refused after the courtesy wait, or
+            // (COP-279) a narrow station ID keyed on its own and this frame
+            // then did not. `keyed` counts only this frame's submission;
+            // `tx_generation` also advances for that separate ID. Nothing was
+            // consumed, so the retry poll resumes the stream without a hole.
             self.session_tx_held_by_frequency_gate = true;
             return;
         }
@@ -4085,7 +4194,7 @@ impl EventLoop {
             }
             return;
         }
-        if codewords <= 1 && keyed <= frame_len {
+        if !self.engine.on_narrow_profile() && codewords <= 1 && keyed <= frame_len {
             if let Some(link) = self.session_link.as_mut() {
                 link.tx.set_segment_floor(Duration::ZERO);
             }
@@ -4104,23 +4213,31 @@ impl EventLoop {
         } else {
             self.engine.speed_level()
         };
-        let ack_s = coppa_protocol::modem::frame_airtime_s(
-            ack_level,
-            &coppa_codec::ofdm::CoppaProfile::hf_standard(),
-        )
-        .expect("the engine's speed level is always a valid wire level");
+        let ack_s = coppa_protocol::modem::frame_airtime_s(ack_level, &self.timing_profile())
+            .expect("the engine's speed level is always a valid wire level");
         let radio = &self.config.radio;
         let turnaround_s = (radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms)
             as f64
             / 1000.0;
+        let narrow_floor = self.engine.on_narrow_profile().then(|| {
+            let sent_level = match mode {
+                LinkPhyMode::Ofdm { level } => level,
+                _ => self.engine.speed_level(),
+            };
+            self.narrow_rto_floor(sent_level, codewords)
+                + Duration::from_secs_f64(
+                    keyed.saturating_sub(frame_len) as f64
+                        / self.engine.config().sample_rate as f64,
+                )
+        });
         if let Some(link) = self.session_link.as_mut() {
-            link.tx.set_segment_floor(
+            link.tx.set_segment_floor(narrow_floor.unwrap_or_else(|| {
                 Duration::from_secs_f64(
                     data_s
                         + 2.0 * turnaround_s
                         + ack_s * if link.tx_outer.is_some() { 2.0 } else { 1.0 },
-                ) + SESSION_ACK_PROCESSING_ALLOWANCE,
-            );
+                ) + SESSION_ACK_PROCESSING_ALLOWANCE
+            }));
         }
     }
 
@@ -4186,6 +4303,12 @@ impl EventLoop {
             turnaround: Duration::from_millis(
                 radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms,
             ),
+            profile: self.timing_profile(),
+            initial_rto: if self.engine.on_narrow_profile() {
+                self.narrow_rto_floor(level, 1).max(Duration::from_secs(5))
+            } else {
+                ArqConfig::default().initial_rto
+            },
             ..ArqConfig::default()
         };
         self.session_link = Some(SessionLink {
@@ -4327,6 +4450,10 @@ impl EventLoop {
     fn advertised_link_caps(&self, robust_floor: bool) -> LinkCapabilities {
         #[allow(unused_mut)]
         let mut caps = local_link_caps(&self.config, robust_floor);
+        if self.engine.on_narrow_profile() {
+            caps.outer_code_rx = false;
+            caps.outer_code_req = false;
+        }
         #[cfg(test)]
         if self.omit_floor_fragments {
             caps.floor_fragments = false;
@@ -4335,7 +4462,7 @@ impl EventLoop {
     }
 
     fn floor_enabled(&self) -> bool {
-        self.manual_speed_level.is_none()
+        self.manual_speed_level.is_none() && !self.engine.on_narrow_profile()
     }
 
     /// COP-202: start a new session's waveform policy from OFDM. COP-210:
@@ -4523,6 +4650,53 @@ impl EventLoop {
         }
     }
 
+    /// Give a narrow disconnect enough time for both long control frames and an ID.
+    fn apply_narrow_session_timers(&mut self, session_id: u8) {
+        if !self.engine.on_narrow_profile() {
+            return;
+        }
+        let frame =
+            coppa_protocol::modem::frame_airtime_s(1, self.engine.ofdm_profile()).unwrap_or(0.0);
+        let radio = &self.config.radio;
+        let turn = (radio.turnaround_ms + radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms) as f64
+            / 1000.0;
+        // Our own ID in its own key-up, the DISCONNECT (with any closing CW
+        // ID, which `with_closing_cw_id` appends only within
+        // `max_tx_duration_s`), a peer ID in its own key-up, and the peer's ACK.
+        let disconnect_key_up = frame.max(radio.max_tx_duration_s as f64);
+        let timeout = Duration::from_secs_f64(3.0 * frame + disconnect_key_up + 4.0 * turn + 1.0)
+            .max(Duration::from_secs(10));
+        if let Some(session) = self.session_mgr.get_mut(session_id) {
+            session.disconnect_timeout = timeout;
+        }
+    }
+
+    /// COP-279: how long a narrow dial waits after keying a CONNECT_REQ of
+    /// `request_len` samples (`sent` includes any ID keyed with it) before
+    /// repeating it. It covers the request, two turnarounds, our ID and the
+    /// peer's, the longest answer the peer may send at its own level
+    /// ([`Self::narrow_longest_reply_s`]), PTT pre- and tail delays, one more
+    /// PTT cycle for a peer ID keyed on its own, and a 1 s allowance.
+    async fn narrow_dial_interval(&mut self, request_len: usize, sent: usize) -> Duration {
+        let sr = self.engine.config().sample_rate as f64;
+        let request = Duration::from_secs_f64(request_len as f64 / sr);
+        let own_id = Duration::from_secs_f64(sent.saturating_sub(request_len) as f64 / sr);
+        let radio = &self.config.radio;
+        let turnaround = Duration::from_millis(radio.turnaround_ms);
+        let pre_tail = Duration::from_millis(radio.ptt_pre_delay_ms + radio.ptt_tail_delay_ms);
+        let longest_answer = Duration::from_secs_f64(self.narrow_longest_reply_s());
+        let id = self.station_id_allowance().await;
+        coppa_protocol::session::connect_req_retry_interval(request, turnaround)
+            + own_id
+            + id
+            + id
+            + pre_tail
+            + longest_answer.saturating_sub(request)
+            + turnaround
+            + pre_tail
+            + Duration::from_secs(1)
+    }
+
     /// COP-202 Decision 8: airtime of the level-1 station-ID frame a peer
     /// may prepend to its reply, sized from our own ID frame. The peer's ID
     /// timer decides whether it prepends one, so this does not depend on our
@@ -4642,6 +4816,12 @@ impl EventLoop {
                     tracing::info!(attempt = dial.total-dial.left+2, of = dial.total+1,
                                    %destination, ?mode, "Connect request repeated");
                     dial.left -= 1;
+                    if self.engine.on_narrow_profile() {
+                        // COP-279: size each narrow window from the request
+                        // that just keyed, which can differ from the first.
+                        dial.interval = self.narrow_dial_interval(samples.len(), sent).await;
+                        self.narrow_answer_window = Some((dial.session_id, dial.interval));
+                    }
                     if mode == LinkPhyMode::Floor {
                         // The floor reply cannot arrive before the floor
                         // response window, plus the peer's station ID and
@@ -4921,6 +5101,17 @@ impl EventLoop {
                     .as_ref()
                     .and_then(|l| l.fallback.as_ref())
                     .map(|fallback| fallback.level);
+                // COP-279: a retry keeps the segment's codeword count, so on
+                // HF_NARROW a slower level could stretch it past one level 1
+                // frame and the key-up limit. Raise the retry to the slowest
+                // level that still fits both.
+                let fallback = if self.engine.on_narrow_profile() {
+                    let fitted =
+                        self.narrow_retry_level(&frame, fallback.unwrap_or(level), codewords);
+                    (fallback.is_some() || fitted != level).then_some(fitted)
+                } else {
+                    fallback
+                };
                 match fallback {
                     Some(fallback_level) => self
                         .tx_encode_bytes_with_level_and_codewords(&frame, fallback_level, codewords)
@@ -5388,7 +5579,12 @@ impl EventLoop {
         };
         let wpm = self.config.station_id.cwid_wpm;
         let rate = self.engine.config().sample_rate;
-        let cw_id = match coppa_engine::morse::cw_id_samples(callsign.as_str(), wpm, rate) {
+        let cw_id = match coppa_engine::morse::keyed_tone(
+            &coppa_engine::morse::cw_id_text(callsign.as_str()),
+            wpm,
+            self.engine.cw_id_tone_hz(),
+            rate,
+        ) {
             Ok(samples) => samples,
             // Unreachable for a parsed `Callsign` with its SSID dropped and a
             // checked `cwid_wpm`; never worth a panic on air.
@@ -5822,6 +6018,12 @@ impl EventLoop {
     pub async fn run(&mut self) -> Result<()> {
         self.running = true;
         tracing::info!(profile = %self.config.engine.profile, "Event loop started");
+        if self.engine.on_narrow_profile() {
+            tracing::info!("HF_NARROW: carriers at 350-800 Hz audio (occupies 325-825 Hz), levels 1-4, no low-rate floor, longest frame 6.93 s");
+            if self.config.engine.cp_gate_enabled || self.config.engine.cp_negotiation_enabled {
+                tracing::warn!("HF_NARROW has no short cyclic prefix; [engine] cp_gate_enabled and cp_negotiation_enabled have no effect");
+            }
+        }
         self.publish_ws_snapshot().await;
         if self.listening {
             tracing::info!("Listening for incoming connections ([host] listen_on_start)");
@@ -6474,6 +6676,7 @@ impl EventLoop {
                     self.ardop_clients.entry(client_id).or_default().refused = false;
                 }
                 self.pending_dial = None;
+                self.narrow_answer_window = None;
                 let floor = self.floor_enabled();
                 let caps = self.advertised_link_caps(floor);
                 let now = clock_now();
@@ -6513,11 +6716,13 @@ impl EventLoop {
                                                     .get(&client_id)
                                                     .and_then(|s| s.connect_retries)
                                             };
-                                            let retries = explicit.unwrap_or(if floor {
-                                                coppa_protocol::session::MAX_CONNECT_RETRIES
-                                            } else {
-                                                0
-                                            });
+                                            let retries = explicit.unwrap_or(
+                                                if self.manual_speed_level.is_none() {
+                                                    coppa_protocol::session::MAX_CONNECT_RETRIES
+                                                } else {
+                                                    0
+                                                },
+                                            );
                                             let frames = self.monitor_tx(
                                                 &pdu_bytes,
                                                 LinkPhyMode::Ofdm {
@@ -6547,6 +6752,21 @@ impl EventLoop {
                                                     session.touch(keyed);
                                                 }
                                             }
+                                            // COP-279: the reaper holds a narrow
+                                            // dial for this request's answer
+                                            // window with or without repeats.
+                                            let narrow_window = if self.engine.on_narrow_profile()
+                                                && sent > 0
+                                            {
+                                                Some(
+                                                    self.narrow_dial_interval(samples.len(), sent)
+                                                        .await,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            self.narrow_answer_window =
+                                                narrow_window.map(|window| (id, window));
                                             if retries > 0 && sent > 0 {
                                                 let sr = self.engine.config().sample_rate as f64;
                                                 let mut interval = coppa_protocol::session::connect_req_retry_interval(
@@ -6557,7 +6777,9 @@ impl EventLoop {
                                                 // peer's, so a clean-channel ACK lands
                                                 // before the first repeat. A pinned dial
                                                 // keeps COP-172's schedule.
-                                                if floor {
+                                                if let Some(window) = narrow_window {
+                                                    interval = window;
+                                                } else if floor {
                                                     interval += Duration::from_secs_f64(
                                                         sent.saturating_sub(samples.len()) as f64
                                                             / sr,
@@ -7511,7 +7733,7 @@ impl EventLoop {
                     // whether the `websocket` feature is compiled in -- only
                     // the telemetry *surface* below is feature-gated, not the
                     // gate's own hysteresis state.
-                    if self.config.engine.cp_gate_enabled {
+                    if self.config.engine.cp_gate_enabled && !self.engine.on_narrow_profile() {
                         let before = self.cp_gate.current();
                         let after = self.cp_gate.observe(delay_spread_ms);
                         if after != before {
@@ -8172,6 +8394,7 @@ impl EventLoop {
         samples: &[f32],
         frames: Vec<monitor::AirFrame>,
     ) -> usize {
+        let skip_id_prepend = std::mem::take(&mut self.skip_id_prepend);
         if self
             .session_link
             .as_ref()
@@ -8275,15 +8498,101 @@ impl EventLoop {
         // placement for free rather than needing separate bookkeeping.
         let combined;
         let mut id_frame = None;
-        let samples: &[f32] = if self.id_due() {
+        let samples: &[f32] = if !skip_id_prepend && self.id_due() {
             match self.encode_id_beacon_frame().await {
                 Some((id_samples, id_pdu)) => {
-                    self.last_id_time = Some(clock_now());
-                    id_frame = Some(id_pdu);
-                    let mut buf = id_samples;
-                    buf.extend_from_slice(samples);
-                    combined = buf;
-                    &combined
+                    let previous_id_time = self.last_id_time.replace(clock_now());
+                    let keyed_s = (id_samples.len() + samples.len()) as f64
+                        / self.engine.config().sample_rate as f64
+                        + (self.config.radio.ptt_pre_delay_ms + self.config.radio.ptt_tail_delay_ms)
+                            as f64
+                            / 1000.0;
+                    if self.engine.on_narrow_profile()
+                        && keyed_s > self.config.radio.max_tx_duration_s as f64
+                    {
+                        let id_frames =
+                            self.monitor_tx(&id_pdu.to_bytes(), LinkPhyMode::Ofdm { level: 1 });
+                        if Box::pin(self.transmit_frames_keyed(&id_samples, id_frames)).await == 0 {
+                            self.last_id_time = previous_id_time;
+                            return 0;
+                        }
+                        // The submit call returns before playout and the PTT tail. Keep
+                        // dispatching its completion before sending the next frame, or
+                        // the two jobs would share one key-up and trip the watchdog.
+                        let mut deferred = Vec::new();
+                        let mut id_complete = false;
+                        let id_wait_limit =
+                            Duration::from_secs(self.config.radio.max_tx_duration_s);
+                        let wait = async {
+                            while self.is_transmitting {
+                                match tokio::time::timeout(
+                                    Duration::from_millis(20),
+                                    self.event_rx.recv(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(DaemonEvent::TxComplete {
+                                        generation,
+                                        completed,
+                                    })) => {
+                                        if completed && generation == self.tx_generation {
+                                            id_complete = true;
+                                            self.set_ptt(false).await;
+                                        } else {
+                                            self.handle_tx_complete(generation, completed).await;
+                                        }
+                                    }
+                                    Ok(Some(other)) => {
+                                        deferred.push(other);
+                                        if self.deferred_events.len() + deferred.len()
+                                            >= EVENT_CHANNEL_CAPACITY
+                                        {
+                                            self.force_release_ptt().await;
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => self.observe_busy_gate_from_audio_input().await,
+                                }
+                            }
+                        };
+                        if tokio::time::timeout(id_wait_limit, wait).await.is_err() {
+                            self.force_release_ptt().await;
+                        }
+                        self.deferred_events.extend(deferred);
+                        // COP-279: `set_ptt(false)` clears the software TX state
+                        // even when the backend refused the release. A pending
+                        // release retry means the rig may still be keyed, so the
+                        // payload must not start a new key-up (and a new
+                        // watchdog deadline) on top of it.
+                        if !id_complete
+                            || self.is_transmitting
+                            || self.ptt_release_retry_at.is_some()
+                            || !self.running
+                            || self.abort_waiting().is_some()
+                        {
+                            self.force_release_ptt().await;
+                            if !id_complete {
+                                // The ID did not finish on air, so it stays owed.
+                                self.last_id_time = previous_id_time;
+                            }
+                            return 0;
+                        }
+                        tokio::time::sleep(Duration::from_millis(self.config.radio.turnaround_ms))
+                            .await;
+                        // COP-279: the waiting frame takes every gate again in
+                        // its own pass, but must not prepend another ID: with a
+                        // short `id_interval_secs` the ID is due again by now,
+                        // and every pass would send an ID instead of this frame.
+                        self.skip_id_prepend = true;
+                        return Box::pin(self.transmit_frames_keyed(samples, frames)).await;
+                    } else {
+                        id_frame = Some(id_pdu);
+                        let mut buf = id_samples;
+                        buf.extend_from_slice(samples);
+                        combined = buf;
+                        &combined
+                    }
                 }
                 None => samples,
             }
@@ -8990,6 +9299,9 @@ impl EventLoop {
     /// See `coppa_protocol::cp_negotiator`'s module doc for the three-leg
     /// diagram and the G1-G4 give-up table this pairs with.
     async fn handle_cp_control(&mut self, pdu: &TransportPdu) {
+        if self.engine.on_narrow_profile() {
+            return;
+        }
         if !self.config.engine.cp_negotiation_enabled {
             tracing::debug!("CpControl PDU received but cp_negotiation_enabled is false; ignoring");
             return;
@@ -9442,6 +9754,9 @@ impl EventLoop {
     /// without it. On the shipped default this runs zero times (see
     /// `DaemonConfig`'s `cp_negotiation_enabled` doc).
     fn check_cp_desync(&mut self) {
+        if self.engine.on_narrow_profile() {
+            return;
+        }
         let engine_cp_mode = self.engine.cp_mode();
         let negotiator_cp_mode = self.cp_negotiator.current();
         let speed_level = self.engine.speed_level();
@@ -9841,6 +10156,7 @@ impl EventLoop {
                 if let Some(mode) = rx_mode {
                     self.floor.received(mode);
                 }
+                self.narrow_answer_window = None;
                 if crossed {
                     self.crossed_dial = Some(id);
                 }
@@ -9865,8 +10181,25 @@ impl EventLoop {
                             match self.encode_session_frame(&ack_bytes, rx_mode).await {
                                 Ok((samples, mode)) => {
                                     let frames = self.monitor_tx(&ack_bytes, mode);
-                                    if self.transmit_frames_keyed(&samples, frames).await > 0 {
+                                    let sent = self.transmit_frames_keyed(&samples, frames).await;
+                                    if sent > 0 {
                                         self.phy_tx = Some(mode);
+                                    }
+                                    // COP-279: a narrow ACK and CFM with
+                                    // station IDs and long PTT delays outlast
+                                    // the flat handshake timeout, so hold the
+                                    // session from this key-up.
+                                    if sent > 0 && self.engine.on_narrow_profile() {
+                                        let keyed = self
+                                            .tx_keyed_since
+                                            .map(|t| t.into_std())
+                                            .unwrap_or_else(clock_now);
+                                        if let Some(session) = self.session_mgr.get_mut(id) {
+                                            session.touch(keyed);
+                                        }
+                                        let window =
+                                            self.narrow_dial_interval(samples.len(), sent).await;
+                                        self.narrow_answer_window = Some((id, window));
                                     }
                                 }
                                 Err(e) => {
@@ -9923,6 +10256,7 @@ impl EventLoop {
                         self.floor.received(mode);
                     }
                     self.apply_floor_session_timers(session_id);
+                    self.apply_narrow_session_timers(session_id);
                     let cfm_bytes = cfm_pdu.to_bytes();
                     match self.encode_session_frame(&cfm_bytes, rx_mode).await {
                         Ok((samples, mode)) => {
@@ -9963,6 +10297,7 @@ impl EventLoop {
                     self.note_validated_rx();
                     self.reset_session_link(session_id);
                     self.apply_floor_session_timers(session_id);
+                    self.apply_narrow_session_timers(session_id);
                     self.notify_session(0, notice).await;
                 }
                 Err(e) => {
@@ -10690,6 +11025,7 @@ mod files;
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    mod narrow;
 
     /// COP-121: dashboard chat over a session (fixtures and tests).
     #[cfg(feature = "websocket")]
@@ -33558,6 +33894,43 @@ mod tests {
             let with_local_id = allowance(540).await;
             assert!(with_local_id > Duration::ZERO);
             assert_eq!(allowance(0).await, with_local_id);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unanswered_narrow_dial_repeats_without_the_floor() {
+            let mut config = DaemonConfig::default();
+            config.engine.callsign = "VK3ABC".into();
+            config.engine.profile = "HF_NARROW".into();
+            config.radio.ptt_pre_delay_ms = 0;
+            config.radio.ptt_tail_delay_ms = 0;
+            config.session.fade_protection = crate::config::FadeProtection::Request;
+            let mut a = FloorStation::from_config(config, 279, 0, floor_reference_power(), None);
+            let (keys, _) = dial_key_ups(&mut a, 180).await;
+            assert!(keys.len() >= 4, "{keys:?}");
+            assert!(
+                keys.iter()
+                    .all(|(_, mode)| matches!(mode, LinkPhyMode::Ofdm { .. })),
+                "{keys:?}"
+            );
+            let one =
+                coppa_protocol::modem::frame_airtime_s(2, a.station.engine.ofdm_profile()).unwrap();
+            for gap in keys.windows(2) {
+                assert!(
+                    (gap[1].0 - gap[0].0).as_secs_f64() > 2.0 * one + 1.0,
+                    "{keys:?}"
+                );
+            }
+            assert_eq!(
+                a.station.engine.ofdm_profile(),
+                &coppa_codec::ofdm::CoppaProfile::hf_narrow()
+            );
+            let caps = a.station.advertised_link_caps(a.station.floor_enabled());
+            assert!(
+                !caps.robust_floor
+                    && !caps.floor_fragments
+                    && !caps.outer_code_rx
+                    && !caps.outer_code_req
+            );
         }
 
         /// COP-202 AC4/AC5: an Auto dial whose host never sent RETRIES keys

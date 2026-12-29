@@ -153,3 +153,18 @@ fn multi_codeword_validation_is_matchable_in_both_encode_paths() {
         }
     }
 }
+
+#[test]
+fn narrow_level_errors_are_typed() {
+    let mut core = CoppaCore::from_profile(&coppa_engine::HF_NARROW);
+    let err = core.set_speed_level(5).unwrap_err();
+    assert!(matches!(
+        err,
+        EngineError::SpeedLevelUnavailableOnNarrow { level: 5 }
+    ));
+    assert_eq!(
+        err.to_string(),
+        "speed level 5 is not offered on HF_NARROW (levels 1-4)"
+    );
+    assert_eq!(core.speed_level(), 2);
+}

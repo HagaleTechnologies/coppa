@@ -860,3 +860,7 @@ out after five seconds; a client whose writes stay stalled is disconnected. Broa
 records with a log; it never grows a queue. Partial requests survive interleaved RX.
 Winlink Express packet and Outpost BBS connected sessions are unsupported. Real
 UI-View interoperability and monitor formatting remain unverified with those clients.
+
+HF_NARROW sessions require `[engine] profile = "HF_NARROW"` on both stations.
+Host bandwidth commands are labels or no-ops and do not select the waveform.
+The VARA-style `CONNECTED` line reports `450` for HF_NARROW.

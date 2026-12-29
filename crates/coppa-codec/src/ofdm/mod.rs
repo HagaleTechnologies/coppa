@@ -177,6 +177,15 @@ pub struct CoppaProfile {
 }
 
 impl CoppaProfile {
+    /// Transmit audio filter passband for HF profiles, or none on VHF.
+    pub fn tx_filter_edges_hz(&self) -> Option<(f32, f32)> {
+        match (self.phy_mode, self.bandwidth_id) {
+            (0, 0) => Some((300.0, 850.0)),
+            (0, _) => Some((250.0, 2850.0)),
+            _ => None,
+        }
+    }
+
     /// HF standard profile: 50 Hz carrier spacing, 48 active carriers, 2.5 kHz class.
     pub fn hf_standard() -> Self {
         Self {
@@ -1009,5 +1018,26 @@ mod tests {
             "Output PAPR should be ≤ 8 dB after clipping at 7 dB, got {} dB",
             papr_db
         );
+    }
+}
+
+#[cfg(test)]
+mod cop279_filter_tests {
+    use super::CoppaProfile;
+    #[test]
+    fn tx_filter_edges_follow_the_profile() {
+        assert_eq!(
+            CoppaProfile::hf_narrow().tx_filter_edges_hz(),
+            Some((300.0, 850.0))
+        );
+        for profile in [
+            CoppaProfile::hf_standard(),
+            CoppaProfile::hf_standard_short_cp(),
+            CoppaProfile::hf_robust(),
+            CoppaProfile::hf_wide(),
+        ] {
+            assert_eq!(profile.tx_filter_edges_hz(), Some((250.0, 2850.0)));
+        }
+        assert_eq!(CoppaProfile::vhf_wide().tx_filter_edges_hz(), None);
     }
 }

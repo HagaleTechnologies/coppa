@@ -317,6 +317,10 @@ impl PatVara {
     /// Pat's `Flush`: wait until the modem reports `BUFFER 0` after the
     /// queued bytes were counted.
     pub(super) async fn flush(&mut self) {
+        self.flush_with_timeout(FLUSH_TIMEOUT).await;
+    }
+
+    pub(super) async fn flush_with_timeout(&mut self, limit: Duration) {
         let fut = async {
             // Only a nonzero count proves the write was counted; a stale
             // `BUFFER 0` from before it must not end the flush.
@@ -334,7 +338,7 @@ impl PatVara {
                 }
             }
         };
-        match tokio::time::timeout(FLUSH_TIMEOUT, fut).await {
+        match tokio::time::timeout(limit, fut).await {
             Ok(true) => {}
             Ok(false) => panic!(
                 "{}: command port closed in flush; lines: {:?}",
@@ -349,8 +353,12 @@ impl PatVara {
 
     /// Read exactly `len` bytes of session data from the data port.
     pub(super) async fn read_data(&mut self, len: usize) -> Vec<u8> {
+        self.read_data_with_timeout(len, FLUSH_TIMEOUT).await
+    }
+
+    pub(super) async fn read_data_with_timeout(&mut self, len: usize, limit: Duration) -> Vec<u8> {
         let mut buf = vec![0u8; len];
-        match tokio::time::timeout(FLUSH_TIMEOUT, self.data.read_exact(&mut buf)).await {
+        match tokio::time::timeout(limit, self.data.read_exact(&mut buf)).await {
             Ok(Ok(_)) => buf,
             Ok(Err(e)) => panic!("{}: data port read failed: {e}", self.call),
             Err(_) => panic!(
@@ -363,8 +371,83 @@ impl PatVara {
     /// Pat's `Close`: 2 s after the last write, `DISCONNECT`, then wait for
     /// `DISCONNECTED`.
     pub(super) async fn close(&mut self) {
+        self.close_with_timeout(DISCONNECT_TIMEOUT).await;
+    }
+
+    pub(super) async fn close_with_timeout(&mut self, limit: Duration) {
         tokio::time::sleep(Duration::from_secs(2)).await;
         self.send("DISCONNECT").await;
-        self.wait("DISCONNECTED", DISCONNECT_TIMEOUT).await;
+        self.wait("DISCONNECTED", limit).await;
     }
+}
+
+/// Clean audio captured before a noisy cable adds AWGN.
+pub(super) struct CableTaps {
+    pub(super) a_to_b: Arc<std::sync::Mutex<Vec<f32>>>,
+    pub(super) b_to_a: Arc<std::sync::Mutex<Vec<f32>>>,
+}
+
+/// Connect two stations through independent persistent 3 kHz-referenced AWGN paths.
+pub(super) fn spawn_noisy_cable(
+    a: &Station,
+    mut a_audio: StationAudio,
+    b: &Station,
+    mut b_audio: StationAudio,
+    snr_db: f32,
+    seed: u64,
+) -> CableTaps {
+    use coppa_channel::persistent::{PersistentChannel, SnrProfile};
+    let reference = coppa_engine::CoppaCore::from_profile(&coppa_engine::HF_NARROW)
+        .encode_bytes(&[0x55; 64])
+        .expect("reference frame");
+    let power = coppa_channel::mean_power(&reference);
+    let mut ab = PersistentChannel::new(
+        48_000.0,
+        None,
+        Some(SnrProfile::constant(snr_db)),
+        power,
+        seed,
+        0,
+    );
+    let mut ba = PersistentChannel::new(
+        48_000.0,
+        None,
+        Some(SnrProfile::constant(snr_db)),
+        power,
+        seed,
+        1,
+    );
+    let taps = CableTaps {
+        a_to_b: Arc::new(std::sync::Mutex::new(Vec::new())),
+        b_to_a: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let ab_tap = taps.a_to_b.clone();
+    let ba_tap = taps.b_to_a.clone();
+    let a_keyed = a.keyed.clone();
+    let b_keyed = b.keyed.clone();
+    tokio::task::spawn_local(async move {
+        let mut tick = tokio::time::interval(CABLE_TICK);
+        let mut from_a = vec![0.0f32; CABLE_SAMPLES];
+        let mut from_b = vec![0.0f32; CABLE_SAMPLES];
+        loop {
+            tick.tick().await;
+            from_a.fill(0.0);
+            from_b.fill(0.0);
+            a_audio.output.read(&mut from_a);
+            b_audio.output.read(&mut from_b);
+            ab_tap.lock().unwrap().extend_from_slice(&from_a);
+            ba_tap.lock().unwrap().extend_from_slice(&from_b);
+            let mut to_b = ab.process(&from_a);
+            let mut to_a = ba.process(&from_b);
+            if b_keyed.load(Ordering::SeqCst) {
+                to_b.fill(0.0);
+            }
+            if a_keyed.load(Ordering::SeqCst) {
+                to_a.fill(0.0);
+            }
+            b_audio.input.write(&to_b);
+            a_audio.input.write(&to_a);
+        }
+    });
+    taps
 }

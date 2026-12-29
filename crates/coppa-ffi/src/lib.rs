@@ -707,6 +707,9 @@ unsafe fn resolve_profile(profile: *const c_char) -> Result<coppa_engine::Engine
     match coppa_engine::profiles::get_profile(name) {
         Some(p) => Ok(coppa_engine::EngineConfig::from_profile(p)),
         None => {
+            // This text is part of the C ABI 1.x contract: the ABI check runs
+            // the 1.0 caller, which compares it exactly. HF_NARROW is accepted
+            // but not listed until the next ABI major.
             let names = [
                 coppa_engine::HF_ROBUST.name,
                 coppa_engine::HF_STANDARD.name,
@@ -3145,7 +3148,7 @@ mod tests {
     // --- COP-139: error strings, ABI, thread safety, links ---
 
     /// The calling thread's last error as an owned String, or None.
-    fn last_error() -> Option<String> {
+    pub(super) fn last_error() -> Option<String> {
         let p = coppa_last_error();
         if p.is_null() {
             None
@@ -3162,7 +3165,7 @@ mod tests {
             .expect("checked-in coppa.h must exist and be readable")
     }
 
-    fn cfg_with(profile: *const c_char, level: u8, rate: u32) -> CoppaConfig {
+    pub(super) fn cfg_with(profile: *const c_char, level: u8, rate: u32) -> CoppaConfig {
         CoppaConfig {
             sample_rate: rate,
             profile,
@@ -3761,7 +3764,7 @@ mod tests {
 
     // --- links ---
 
-    fn link_cfg(callsign: *const c_char) -> CoppaLinkConfig {
+    pub(super) fn link_cfg(callsign: *const c_char) -> CoppaLinkConfig {
         CoppaLinkConfig {
             struct_size: std::mem::size_of::<CoppaLinkConfig>() as u32,
             callsign,
@@ -4473,5 +4476,28 @@ mod tests {
         // reading the other fields.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert!(last_error().unwrap().contains("(32 bytes)"));
+    }
+}
+
+#[cfg(test)]
+mod cop279_ffi_tests {
+    use super::tests::{cfg_with, last_error, link_cfg};
+    use super::*;
+    #[test]
+    fn create_with_hf_narrow_profile() {
+        let cfg = cfg_with(c"HF_NARROW".as_ptr(), 0, 0);
+        // SAFETY: cfg and its NUL-terminated profile string remain live for this call.
+        let mut handle = unsafe { coppa_engine_new_with(&cfg) };
+        assert!(!handle.is_null());
+        // SAFETY: handle is the live engine pointer returned above and is freed once.
+        unsafe { coppa_engine_destroy(&mut handle) };
+    }
+    #[test]
+    fn link_new_refuses_hf_narrow() {
+        let mut cfg = link_cfg(c"N1CALL".as_ptr());
+        cfg.profile = c"HF_NARROW".as_ptr();
+        // SAFETY: cfg and both NUL-terminated strings remain live for this call.
+        assert!(unsafe { coppa_link_new(&cfg) }.is_null());
+        assert_eq!(last_error().as_deref(), Some("coppa_link_new: HF_NARROW sessions are not supported by the library Link; run them through coppad (COP-279)"));
     }
 }

@@ -1376,6 +1376,7 @@ impl DaemonConfig {
         self.check_station_id()?;
         self.check_recording()?;
         self.check_radio_timing()?;
+        self.check_profile_airtime()?;
         self.check_websocket_auth()?;
         self.check_websocket_built(cfg!(feature = "websocket"))?;
         self.check_ardop_built(cfg!(feature = "ardop"))?;
@@ -1566,6 +1567,26 @@ impl DaemonConfig {
             return Err(format!(
                 "[radio] ptt_pre_delay_ms ({pre}) + ptt_tail_delay_ms ({tail}) = {delays} ms \
                  must be less than [radio] max_tx_duration_s ({max} s = {limit_ms} ms)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a profile whose shortest station-ID frame outlasts the TX watchdog.
+    pub fn check_profile_airtime(&self) -> Result<(), String> {
+        let profile = coppa_engine::profiles::get_profile(&self.engine.profile)
+            .ok_or_else(|| "unknown engine profile".to_string())?;
+        let frame_s = coppa_engine::ladder::profile_level(profile, 1)
+            .expect("every named profile carries level 1")
+            .airtime_s;
+        let radio = &self.radio;
+        let pre = radio.ptt_pre_delay_ms as f64 / 1000.0;
+        let tail = radio.ptt_tail_delay_ms as f64 / 1000.0;
+        let keyed = pre + frame_s + tail;
+        if keyed > radio.max_tx_duration_s as f64 {
+            return Err(format!(
+                "[engine] profile = \"{}\": its shortest speed level 1 frame keys the transmitter for {:.2} s ({:.2} s PTT pre-delay, {:.2} s frame, {:.2} s PTT tail), more than [radio] max_tx_duration_s = {}. Station ID goes at level 1, so raise max_tx_duration_s to at least {} or shorten the PTT delays",
+                profile.name, keyed, pre, frame_s, tail, radio.max_tx_duration_s, keyed.ceil() as u32
             ));
         }
         Ok(())
@@ -3844,7 +3865,13 @@ beacon_interval_secs = 600
             err.starts_with("[engine] profile = \"HF_STANDRD\" is not a known profile"),
             "{err}"
         );
-        for name in ["HF_ROBUST", "HF_STANDARD", "VHF_FAST", "EMERGENCY"] {
+        for name in [
+            "HF_ROBUST",
+            "HF_STANDARD",
+            "VHF_FAST",
+            "EMERGENCY",
+            "HF_NARROW",
+        ] {
             assert!(err.contains(name), "{name} missing: {err}");
         }
     }
@@ -4330,6 +4357,38 @@ mod fade_protection_tests {
             .to_string();
         assert!(error.contains("fade_protection"), "{error}");
         toml::from_str::<DaemonConfig>(include_str!("../../../coppad.toml.example")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cop279_narrow_tests {
+    use super::*;
+    #[test]
+    fn check_profile_accepts_hf_narrow() {
+        let mut c = DaemonConfig::default();
+        c.engine.profile = "hf_narrow".into();
+        assert_eq!(c.check_profile(), Ok(()));
+    }
+
+    #[test]
+    fn cop279_profile_airtime_gate_refuses_an_overlong_level_1_key_up() {
+        let mut c = DaemonConfig::default();
+        c.engine.profile = "HF_NARROW".into();
+        c.radio.ptt_pre_delay_ms = 3000;
+        c.radio.max_tx_duration_s = 10;
+        assert_eq!(c.check_profile_airtime().unwrap_err(), "[engine] profile = \"HF_NARROW\": its shortest speed level 1 frame keys the transmitter for 10.13 s (3.00 s PTT pre-delay, 6.93 s frame, 0.20 s PTT tail), more than [radio] max_tx_duration_s = 10. Station ID goes at level 1, so raise max_tx_duration_s to at least 11 or shorten the PTT delays");
+    }
+    #[test]
+    fn cop279_profile_airtime_gate_passes_every_profile_at_defaults() {
+        for name in coppa_engine::profiles::list_profiles() {
+            let mut c = DaemonConfig::default();
+            c.engine.profile = (*name).into();
+            assert!(c.check_profile_airtime().is_ok(), "{name}");
+            if *name == "HF_NARROW" {
+                c.radio.max_tx_duration_s = 10;
+                assert!(c.check_profile_airtime().is_ok());
+            }
+        }
     }
 }
 

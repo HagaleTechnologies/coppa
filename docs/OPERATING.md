@@ -228,6 +228,42 @@ same segments as wide-class VARA signals, not the narrow-digimode
 convention frequencies. Always check the current IARU R1 band plan for
 segment edges before settling on a frequency.
 
+### Narrow segments (HF_NARROW)
+
+Set `[engine] profile = "HF_NARROW"` on both stations. The carriers sit at
+350–800 Hz audio and the transmit filter keeps at least 99% of the power
+inside 325–825 Hz. On USB, place dial + 325 Hz to dial + 825 Hz inside the
+500 Hz segment (including 30 m's 10140–10150 kHz digital allocation).
+
+HF_NARROW offers speed levels 1–4. It does not use the low-rate floor, short
+cyclic prefix, or outer-code fade protection. It is intended for normal signal
+levels. The batch AWGN waterfall is around +6 dB S/N in 3 kHz; on moving
+Watterson Moderate paths, levels 3–4 lose many frames even at +15 dB
+(see `BENCHMARKS.md`, "COP-279 HF_NARROW"). Host `BW500`, `BW2300`, and `BW2750` commands still answer `OK` without
+changing the waveform. The VARA `CONNECTED` line reports `450`.
+
+A frame always carries a full codeword, even when the payload is short. The
+daemon caps narrow frames at the airtime of a level 1 frame:
+
+| Level | One codeword | Two codewords | Maximum per frame | Default PTT key-up at maximum |
+|---|---:|---:|---:|---:|
+| 1 | 6.93 s | 13.31 s | 1 | 7.18 s |
+| 2 | 6.93 s | 13.31 s | 1 | 7.18 s |
+| 3 | 3.75 s | 6.93 s | 2 | 7.18 s |
+| 4 | 3.75 s | 6.93 s | 2 | 7.18 s |
+
+The key-up column includes the default 50 ms PTT pre-delay and 200 ms tail.
+Startup refuses a profile if its level 1 station-ID frame plus these delays
+would exceed `[radio] max_tx_duration_s`; set that limit to at least 8 seconds
+on HF_NARROW with default delays. A due station ID is sent in its own key-up
+when combining it with another narrow frame would exceed the limit.
+
+A retransmission keeps its codeword count. If the speed level has dropped
+since the first send, the retry goes out at the slowest offered level that
+still fits the frame inside the level 1 frame airtime above. Retry, dial and
+disconnect timers allow for the peer answering at level 1 and for its station
+ID going out in a separate key-up.
+
 ## Active-low PTT lines (`ptt_invert`)
 
 Some interfaces key the rig when the PTT line is low. Set this for them:
