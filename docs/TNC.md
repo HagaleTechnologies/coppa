@@ -25,11 +25,11 @@ What it does:
 - Sends ordinary AX.25 by default and automatically receives AX.25 and Direwolf 1.7 IL2P.
   The KISS client builds complete AX.25 frames without FCS; digipeating
   inspects only their address fields.
-- `--il2p` selects maximum-FEC IL2P transmission with up to 1023 information bytes
-  for losslessly representable two-address UI frames (the codec's own limit: the
-  1024-byte host frame cap in [Channel access](#channel-access) holds KISS and AGWPE
-  submission to 1008 information bytes on that frame shape). Other frames use transparent
-  encapsulation with a 1023-byte limit on the entire AX.25 frame.
+- `--il2p` selects maximum-FEC IL2P transmission. The IL2P codec supports up to 1023
+  information bytes for losslessly representable two-address type-1 UI frames. For that
+  frame shape, the host limits are 1008 information bytes over KISS and 1007 with raw
+  AGWPE `K` (see [Channel access](#channel-access)). Other frames use transparent type 0,
+  which allows up to 1023 bytes for the entire AX.25 frame.
   `--il2p` and `--fx25` are mutually exclusive.
 - Modulates and demodulates Bell 202 (1200 Hz mark, 2200 Hz space) or G3RUH 9600 at 48 kHz.
   IL2P transmit and receive are 1200-baud only; `--il2p` is refused at 9600.
@@ -43,8 +43,9 @@ What it does not do:
   a future link layer; UI-View interoperability has not been verified.
 - Only KISS port 0 carries data. A data frame addressed to any other KISS port is dropped.
 - No beaconing and no configuration file.
-- A host frame longer than 1024 bytes is never transmitted. It is dropped before PTT with one
-  warning that names its length and the limit (COP-317); see [Channel access](#channel-access).
+- A KISS data frame longer than 1024 bytes is never transmitted. It is dropped before PTT with
+  one warning that names its length and the limit (COP-317). AGWPE has its own request limits;
+  see [Channel access](#channel-access) for both.
 - PTT stays keyed for at most 30 s per frame. A frame still playing at 30 s is cut mid-frame
   and PTT release is attempted at once (COP-317); see [Channel access](#channel-access).
 - A refused PTT release is logged and retried every 5 ms until the rig accepts it, and a frame
@@ -111,11 +112,19 @@ The rules:
 - **One frame at a time.** Each frame runs the procedure and keys PTT on its own.
 - **60 s limit.** A frame that has not keyed 60 s after the TNC took it is dropped with one
   warning, PTT is never keyed for it, and the next queued frame starts its own 60 s.
-- **1024-byte limit.** A host frame longer than 1024 bytes is dropped with one warning that
-  names its length, and PTT is never keyed for it. The 1024 counts the whole AX.25 frame
-  without FCS, matching the AGWPE body limit, so a two-address type-1 UI frame carries at
-  most 1008 information bytes through a host port; IL2P's 1023 figures are the codec's own
-  limits, not this one.
+- **KISS 1024-byte frame limit.** If the KISS decoder passes a data frame to the TNC, the
+  TNC drops it before PTT when it exceeds 1024 AX.25 bytes without FCS. This drop logs a
+  warning that names its length and leaves the KISS connection open. A two-address type-1
+  UI frame uses 16 bytes for addresses, control and PID, leaving up to 1008 information
+  bytes.
+- **AGWPE request limits.** AGWPE caps `DataLen` at 1024 bytes and closes the connection if
+  it is larger, without a reply or a forwarded frame. Raw transmit command `K` uses one
+  body byte for the port prefix, leaving up to 1023 AX.25 frame bytes without FCS. A
+  two-address type-1 UI frame can therefore carry up to 1007 information bytes. Commands
+  `M` and `V` allow up to 256 information bytes. See
+  [the AGW wire contract](HOST-API.md#agwpe-connectionless-afsk-tnc).
+- **IL2P limits are separate.** IL2P's 1023-byte figures are the codec's own limits, not
+  these host limits; see the `--il2p` entry above.
 - **30 s key-down limit.** PTT stays keyed for at most 30 s per frame, counting playback,
   the PTT tail and digipeater repeats. A frame still keyed at 30 s is cut, the rest
   dropped and PTT release attempted at the deadline; one that finishes playing exactly at
