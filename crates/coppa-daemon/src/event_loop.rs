@@ -1281,7 +1281,9 @@ pub struct EventLoop {
     /// window plus a turnaround and 1 s after the key-up even when no repeat
     /// is scheduled (`RETRIES 0`, a pinned level, or after the last repeat).
     /// The flat 30 s handshake timeout is shorter than a level 1 request and
-    /// answer with station IDs and long PTT delays.
+    /// answer with station IDs and long PTT delays. A narrow responder's
+    /// `Accepting` session is held the same way, for the CONNECT_CFM that
+    /// answers the CONNECT_ACK it keyed.
     narrow_answer_window: Option<(u8, Duration)>,
     /// COP-210: the inbound session that replaced our own dial to the same
     /// station (a crossed call, `floor_policy::answers_simultaneous_call`).
@@ -3095,7 +3097,8 @@ impl EventLoop {
         // past the flat handshake timeout until that repeat and its
         // turnaround hold (`calling_handshake_timeout`). COP-279: with no
         // repeat scheduled, a narrow dial's last request gets the same hold
-        // over its answer window. Every other session uses
+        // over its answer window, and so does the CONNECT_ACK of a narrow
+        // session still waiting for its CFM. Every other session uses
         // `Session::is_timed_out`, as `cleanup_timed_out` did.
         let dialing = self
             .pending_dial
@@ -3111,7 +3114,11 @@ impl EventLoop {
             .filter(|&id| {
                 self.session_mgr.get(id).is_some_and(|s| match dialing {
                     Some((dial_id, interval))
-                        if dial_id == id && s.state == SessionState::Connecting =>
+                        if dial_id == id
+                            && matches!(
+                                s.state,
+                                SessionState::Connecting | SessionState::Accepting
+                            ) =>
                     {
                         now.saturating_duration_since(s.last_activity)
                             >= floor_policy::calling_handshake_timeout(interval, turnaround)
@@ -9961,6 +9968,7 @@ impl EventLoop {
                 if let Some(mode) = rx_mode {
                     self.floor.received(mode);
                 }
+                self.narrow_answer_window = None;
                 if crossed {
                     self.crossed_dial = Some(id);
                 }
@@ -9985,8 +9993,25 @@ impl EventLoop {
                             match self.encode_session_frame(&ack_bytes, rx_mode).await {
                                 Ok((samples, mode)) => {
                                     let frames = self.monitor_tx(&ack_bytes, mode);
-                                    if self.transmit_frames_keyed(&samples, frames).await > 0 {
+                                    let sent = self.transmit_frames_keyed(&samples, frames).await;
+                                    if sent > 0 {
                                         self.phy_tx = Some(mode);
+                                    }
+                                    // COP-279: a narrow ACK and CFM with
+                                    // station IDs and long PTT delays outlast
+                                    // the flat handshake timeout, so hold the
+                                    // session from this key-up.
+                                    if sent > 0 && self.engine.on_narrow_profile() {
+                                        let keyed = self
+                                            .tx_keyed_since
+                                            .map(|t| t.into_std())
+                                            .unwrap_or_else(clock_now);
+                                        if let Some(session) = self.session_mgr.get_mut(id) {
+                                            session.touch(keyed);
+                                        }
+                                        let window =
+                                            self.narrow_dial_interval(samples.len(), sent).await;
+                                        self.narrow_answer_window = Some((id, window));
                                     }
                                 }
                                 Err(e) => {

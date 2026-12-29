@@ -328,6 +328,54 @@ async fn narrow_dial_with_no_repeat_scheduled_waits_out_the_answer_window() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn narrow_responder_waits_out_the_ack_and_cfm() {
+    // Codex review (PR #382): the answering side kept the flat 30 s handshake
+    // timeout too. A level 1 CONNECT_ACK and CONNECT_CFM with a station ID and
+    // 8 s PTT pre-delays take over 37 s.
+    let mut event = station();
+    event.config.radio.ptt_pre_delay_ms = 8_000;
+    event.listening = true;
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    event.handle_set_speed_level(Some(1)).await;
+    let mut caller = coppa_protocol::session::Session::new(
+        1,
+        Callsign::new("N0CALL").unwrap(),
+        Callsign::new("N1CALL").unwrap(),
+        0,
+        LinkCapabilities::default(),
+        clock_now(),
+    );
+    let request = caller.initiate(clock_now()).unwrap();
+    event.handle_mac_pdu(request).await;
+    let ids = event.session_mgr.active_sessions();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(
+        event.session_mgr.get(ids[0]).map(|s| s.state),
+        Some(SessionState::Accepting)
+    );
+    let keyed = event.tx_keyed_since.expect("the CONNECT_ACK keyed");
+    let cfm_can_still_arrive = keyed + Duration::from_secs(40);
+    tokio::time::advance(
+        cfm_can_still_arrive.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+    event.reap_timed_out_sessions().await;
+    assert_eq!(
+        event.session_mgr.active_sessions(),
+        ids,
+        "reaped before the CONNECT_CFM could arrive"
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    event.reap_timed_out_sessions().await;
+    assert!(
+        event.session_mgr.active_sessions().is_empty(),
+        "still held 100 s after the key-up"
+    );
+    event.force_release_ptt().await;
+}
+
 #[test]
 fn narrow_disconnect_timeout_covers_split_ids_on_both_sides() {
     let mut event = station();
