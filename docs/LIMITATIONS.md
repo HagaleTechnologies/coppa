@@ -1237,10 +1237,11 @@ receiver's recommendation carried on each session ACK (SPEC §18.3,
   BENCHMARKS.md section planned for COP-305 are deferred to a follow-up, and
   the default stays `false` until that measurement shows adaptation at least
   matches a fixed level.
-- **A retransmission steps down only within its codeword count.** It goes
-  one level lower per unanswered window only to a level at or above the
-  controller's level whose budget holds the segment at the codeword count of
-  its first send; the count never grows. With per-codeword budgets of 56, 117,
+- **A retransmission steps down only within its codeword count.** Each
+  unanswered window lowers the controller one level, and the retry goes at
+  the most robust level from the controller's level up to its first-send
+  level whose budget holds the segment at the codeword count of its first
+  send; the count never grows, and a level too small is skipped. With per-codeword budgets of 56, 117,
   117, 178, 158, 117, 178 and 158 bytes for levels 1 to 8, a full segment cut
   at level 6 can drop to levels 2 to 5, one cut at level 7 only to level 4,
   and one cut at level 8 only to levels 4, 5 or 7. Otherwise it repeats at its

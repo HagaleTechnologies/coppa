@@ -348,6 +348,26 @@ fn fittest_level_with_codewords(encoded_len: usize, current: u8, codewords: u8) 
         .unwrap_or(current)
 }
 
+/// COP-68, COP-305: fade hold's level for a segment of `encoded_len` bytes at
+/// `codewords` codewords while the engine is at `engine_level`. Callers pass
+/// the segment's first-send level as `sent_level` only while the COP-305
+/// session controller owns the level: then an unpin (D12) can hand the
+/// engine a level below the in-flight segment's, and a hold sized only up to
+/// it could pick a level whose budget cannot hold the segment, so the search
+/// reaches up to the higher of the two. With `None` it is
+/// `fittest_level_with_codewords` at the engine level, as before COP-305
+/// (COP-38 D7: any other mid-flight drop still fails the link after the
+/// budget). Equal to that whenever a level at or below the engine's fits.
+fn session_fade_level(
+    encoded_len: usize,
+    sent_level: Option<u8>,
+    engine_level: u8,
+    codewords: u8,
+) -> u8 {
+    let bound = sent_level.map_or(engine_level, |sent| sent.max(engine_level));
+    fittest_level_with_codewords(encoded_len, bound, codewords)
+}
+
 /// COP-210: the host API's name for a session waveform. `None` for a
 /// waveform the host API cannot name: a level outside the wire range 1-9, or
 /// a future `LinkPhyMode` variant (the enum is non-exhaustive).
@@ -2281,8 +2301,18 @@ impl EventLoop {
     /// COP-305 (D6): the level a plain OFDM retransmission of `frame` at
     /// `codewords` codewords goes out at, never above the segment's
     /// first-send level, or `None` when that is the engine level.
+    ///
+    /// `None` too before the controller engages (D3: a peer that sends no
+    /// recommendation keeps today's engine-level retry, also after an
+    /// unpin moved the engine mid-flight) and while the floor owns the
+    /// session (D7: an oversized slot the floor cannot carry retries at the
+    /// engine level, as before).
     fn session_retry_level(&self, frame: &[u8], codewords: u8) -> Option<u8> {
+        if self.floor.floor_active() {
+            return None;
+        }
         let link = self.session_link.as_ref()?;
+        link.rate.level()?;
         let encoded_len = self.engine.encoded_payload_len(frame);
         let sent = link.tx_level;
         let level = link.rate.retry_level(sent, |l| {
@@ -3914,6 +3944,9 @@ impl EventLoop {
                 packets_len: packet_len,
             });
             link.tx_codewords = 1;
+            // COP-305: the block's level is this segment's first-send level,
+            // which fade hold's fragment-slot search reads.
+            link.tx_level = level;
         }
         self.set_session_segment_floor(keyed, packet_len, 1, LinkPhyMode::Ofdm { level })
             .await;
@@ -4362,7 +4395,14 @@ impl EventLoop {
             }
             return;
         }
-        if !self.engine.on_narrow_profile() && codewords <= 1 && keyed <= frame_len {
+        // COP-305 (D11): an engaged controller's peer picks its own ACK
+        // level, so even a single-codeword frame with no ID budgets a
+        // level-1 ACK below instead of keeping the estimator's timing.
+        let engaged = self
+            .session_link
+            .as_ref()
+            .is_some_and(|link| link.rate.is_engaged());
+        if !self.engine.on_narrow_profile() && codewords <= 1 && keyed <= frame_len && !engaged {
             if let Some(link) = self.session_link.as_mut() {
                 link.tx.set_segment_floor(Duration::ZERO);
             }
@@ -4374,10 +4414,11 @@ impl EventLoop {
         // after the local engine moved away from the block's pinned level.
         // COP-305 (D11): an engaged session controller means the peer picks
         // its own ACK level too, so budget its ACK at level 1.
-        let ack_level = if self
-            .session_link
-            .as_ref()
-            .is_some_and(|link| link.tx_outer.is_some() || link.rate.is_engaged())
+        let ack_level = if engaged
+            || self
+                .session_link
+                .as_ref()
+                .is_some_and(|link| link.tx_outer.is_some())
         {
             1
         } else {
@@ -5346,6 +5387,7 @@ impl EventLoop {
             // Counted even when the encode or the post-wait gate refused
             // (COP-1 (d)): a budget only successful sends advance can never
             // run out.
+            let controller_owns_level = self.session_rate_level().is_some();
             if let Some(link) = self.session_link.as_mut() {
                 let _ = link.tx.mark_retransmitted(seq, clock_now());
                 if link.tx.is_failed(seq) && link.fallback.is_none() {
@@ -5359,8 +5401,9 @@ impl EventLoop {
                     // fallback level unless nothing lower fits (then the
                     // twin returned the current level, logged here rather
                     // than silently).
-                    let level = fittest_level_with_codewords(
+                    let level = session_fade_level(
                         self.engine.encoded_payload_len(&frame),
+                        controller_owns_level.then_some(link.tx_level),
                         self.engine.speed_level(),
                         codewords,
                     );
@@ -5448,13 +5491,15 @@ impl EventLoop {
         // COP-68: a later OFDM retry of this slot encodes the real plain
         // frame at the fallback level, so size it from that frame and the
         // segment's codeword count, as the OFDM retry path does.
+        let controller_owns_level = self.session_rate_level().is_some();
         let fallback_level = self.session_link.as_ref().and_then(|l| {
             let tx = l.fragment_tx.as_ref()?;
             let frame =
                 MacPdu::new_data(l.remote.clone(), l.local.clone(), l.ssid, tx.data.clone())
                     .to_bytes();
-            Some(fittest_level_with_codewords(
+            Some(session_fade_level(
                 self.engine.encoded_payload_len(&frame),
+                controller_owns_level.then_some(l.tx_level),
                 self.engine.speed_level(),
                 l.tx_codewords.max(1),
             ))

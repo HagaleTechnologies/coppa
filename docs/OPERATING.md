@@ -1169,7 +1169,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `busy` | Last `busy` push value (RX-band occupancy) |
 | `waiting_for_clear_channel` | True while a transmission is held by `[station_id] busy_hold_ms` for a clear channel |
 | `buffer` | Host bytes not yet sent or acknowledged (the VARA `BUFFER` count) |
-| `speed_level` | Speed level our next frame is encoded at. With `[session] adaptive_speed_level = true` it moves during a session (see [Session speed level](#session-speed-level)) |
+| `speed_level` | The engine's speed level, which our next new frame is encoded at. A retransmission can go out at another level (the low-rate floor, COP-68 fade hold, or an adaptive session's step-down retry); `phy_mode.tx` reports the level each frame was keyed at. With `[session] adaptive_speed_level = true` it moves during a session (see [Session speed level](#session-speed-level)) |
 | `speed_level_mode` | `auto` (no manual speed-level pin) or `manual` (pinned by `set_speed_level`) |
 | `speed_levels` | Levels `set_speed_level` accepts on this engine (HF 1-8, VHF 1-9) |
 | `phy_mode` | `{"tx":..,"rx":..}`: the waveform of the last session frame keyed (`tx`) and of the last session frame a session handler accepted (`rx`), each `null`, `"floor"` or `"ofdm:<level>"`. Both are `null` before session activity and after the session ends. Frames for other stations, stale ACKs and replayed handshakes do not change `rx` (0.17.0) |
@@ -2211,12 +2211,15 @@ session ACK that answers an OFDM frame (SPEC §18.3), whatever the
 receiver's own setting. The sender's controller engages on the first ACK
 that newly acknowledges its segment and carries a recommendation. It then
 climbs one level per ACK that recommends more, drops at once to a lower
-recommendation, and drops one level per unanswered window. It changes the
-level between segments, never for a segment already in flight. Before the
-retry budget is spent, a retransmission may go one level lower per
-unanswered window, but only to a level at or above the controller's that
-still holds the segment at the codeword count it was first sent with;
-otherwise it repeats at its first-send level. A peer that sends no
+recommendation, and drops one level per unanswered window. The controller
+changes the engine level between segments. A `set_speed_level` call (a pin,
+or an unpin that hands control back to an engaged controller) can change it
+while a segment is in flight. Before the retry budget is spent, a retransmission
+goes at the most robust level from the controller's level up to, but not
+including, the segment's first-send level whose budget still holds the
+segment at the codeword count it was first sent with. When no such level
+exists it repeats at its first-send level. A level whose budget is too small
+is skipped, so one retry can move down more than one level. A peer that sends no
 recommendation (the library `Link`, coppad before 0.22.0) never engages the
 controller, so the session keeps its starting level.
 

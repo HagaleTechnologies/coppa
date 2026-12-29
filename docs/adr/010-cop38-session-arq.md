@@ -129,5 +129,8 @@ The MAC header `version` stays 1.
   already ACKed (COP-39).
 - A speed-level change mid-flight can leave a retransmission that no longer
   encodes; it then fails the link after the budget. The COP-305 session
-  controller never changes the engine level while a segment is in flight;
-  it applies its level between segments.
+  controller applies its level between segments. The exception is an unpin
+  mid-flight (D12), which applies an engaged controller's level at once.
+  A controller-chosen retry of the in-flight segment then stays at or below
+  the segment's first-send level, and fade hold searches up to that level,
+  so both still hold the segment.
