@@ -11,6 +11,7 @@ one also needs ANDROID_NDK_ROOT).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import plistlib
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -50,6 +52,35 @@ def tmpdir(test: unittest.TestCase) -> Path:
     path = Path(tempfile.mkdtemp(prefix="coppa-mobile-"))
     test.addCleanup(shutil.rmtree, path)
     return path
+
+
+def fake_zip(path: Path, executable: str) -> str:
+    """Write a zip holding `executable` (mode 0755) and a LICENSE beside its
+    top directory; return the zip's sha256."""
+    with zipfile.ZipFile(path, "w") as z:
+        info = zipfile.ZipInfo(executable)
+        info.external_attr = 0o100755 << 16
+        z.writestr(info, "#!/bin/sh\n")
+        z.writestr(executable.split("/", 1)[0] + "/LICENSE", "fake\n")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def repinned(script: Path, variable: str, sha256: str, tmp: Path) -> Path:
+    """A copy of `script` in `tmp` whose `variable=` sha256 pin is `sha256`."""
+    lines = script.read_text(encoding="utf-8").splitlines(keepends=True)
+    pins = [i for i, line in enumerate(lines) if line.startswith(f"{variable}=")]
+    assert len(pins) == 1, f"{script}: {len(pins)} lines start with {variable}="
+    lines[pins[0]] = f"{variable}={sha256}\n"
+    copy = tmp / script.name
+    copy.write_text("".join(lines), encoding="utf-8")
+    return copy
+
+
+def install(script: Path, dest: Path, archive: Path) -> subprocess.CompletedProcess[str]:
+    """Run an installer on a local archive with no terminal on stdin."""
+    return subprocess.run(["bash", str(script), str(dest)], capture_output=True, text=True,
+                          check=False, stdin=subprocess.DEVNULL,
+                          env={**os.environ, "COPPA_INSTALL_ARCHIVE": str(archive)})
 
 
 # ---------------------------------------------------------------- synthetic Mach-O
@@ -383,6 +414,26 @@ class Installers(unittest.TestCase):
         self.assertEqual(r.stdout, "")
         self.assertFalse(dest.exists() and any(dest.iterdir()))
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64",
+                         "the NDK installer runs on x86-64 Linux only")
+    def test_a_second_run_replaces_the_first(self) -> None:
+        tmp = tmpdir(self)
+        archive = tmp / "ndk.zip"
+        clang = ("android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin/"
+                 "aarch64-linux-android24-clang")
+        script = repinned(NDK_INSTALLER, "NDK_SHA256", fake_zip(archive, clang), tmp)
+        dest = tmp / "dest"
+        first = install(script, dest, archive)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stdout, f"{dest}/android-ndk-r30\n")
+        stale = dest / "android-ndk-r30" / "left-by-an-earlier-run"
+        stale.write_text("old\n")
+        second = install(script, dest, archive)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(second.stdout, first.stdout)
+        self.assertEqual(second.stderr, "")
+        self.assertFalse(stale.exists(), "the second run kept a file the archive does not hold")
+
 
 class GradleInstaller(unittest.TestCase):
     """tools/ffi/install-gradle.sh pins Gradle 9.7.1 by sha256 (AC12)."""
@@ -411,6 +462,23 @@ class GradleInstaller(unittest.TestCase):
             r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertFalse(dest.exists() and any(dest.iterdir()))
+
+    def test_a_second_run_replaces_the_first(self) -> None:
+        tmp = tmpdir(self)
+        archive = tmp / "gradle.zip"
+        script = repinned(GRADLE_INSTALLER, "GRADLE_SHA256",
+                          fake_zip(archive, "gradle-9.7.1/bin/gradle"), tmp)
+        dest = tmp / "dest"
+        first = install(script, dest, archive)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stdout, f"{dest}/gradle-9.7.1/bin\n")
+        stale = dest / "gradle-9.7.1" / "left-by-an-earlier-run"
+        stale.write_text("old\n")
+        second = install(script, dest, archive)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(second.stdout, first.stdout)
+        self.assertEqual(second.stderr, "")
+        self.assertFalse(stale.exists(), "the second run kept a file the archive does not hold")
 
 
 class PackagingScripts(unittest.TestCase):
@@ -504,6 +572,13 @@ def parse_bench_line(line: str) -> list[tuple[str, str]]:
     return [tuple(field.split("=", 1)) for field in line[len(BENCH_PREFIX):].split(" ")]
 
 
+def kotlin_code_lines(source: str) -> list[str]:
+    """The non-blank lines of Kotlin `source`, each without its `//` comment
+    and indentation."""
+    lines = (line.split("//", 1)[0].strip() for line in source.splitlines())
+    return [line for line in lines if line]
+
+
 class KotlinSampleDocs(unittest.TestCase):
     """The Kotlin sample's README records a passing paced run (COP-171, AC9 and AC10)."""
 
@@ -546,6 +621,37 @@ class KotlinSampleDocs(unittest.TestCase):
         self.assertIn(
             "gradle -p bindings/kotlin-sample/lib test -Pcoppa.bench=true -Pcoppa.requireDeadline=true",
             self.readme())
+
+    def test_readme_example_sends_only_after_the_connected_event(self) -> None:
+        section = self.readme().split("\n## Keeping coppa off the audio thread\n", 1)[1]
+        block = section.split("```kotlin\n", 1)[1].split("\n```", 1)[0]
+        lines = kotlin_code_lines(block)
+        start = next(i for i, line in enumerate(lines) if line.startswith("pump.connect("))
+        end = next(i for i, line in enumerate(lines) if line.startswith("caller.send("))
+        excerpt = lines[start:end + 1]
+        self.assertTrue(any("LinkEvent.Connected" in line for line in excerpt),
+                        "the README sends before it waits for LinkEvent.Connected")
+        test = (KOTLIN_SAMPLE / "lib/src/test/kotlin/io/github/hagaletechnologies/coppa/sample"
+                / "ReadmeExampleTest.kt").read_text(encoding="utf-8")
+        test_lines = kotlin_code_lines(test)
+        self.assertTrue(
+            any(test_lines[i:i + len(excerpt)] == excerpt for i in range(len(test_lines))),
+            "ReadmeExampleTest.theReadmeOrderDelivers does not run the README's lines:\n"
+            + "\n".join(excerpt))
+
+    def test_readme_states_the_send_and_stop_rules(self) -> None:
+        readme = " ".join(self.readme().split())
+        self.assertIn("`send` needs a connected link.", readme)
+        self.assertIn("`stop()` waits for the worker even if the calling thread is interrupted, "
+                      "and leaves the interrupt set.", readme)
+
+    def test_docs_record_the_cop342_fixes(self) -> None:
+        limitations = (REPO_ROOT / "docs/LIMITATIONS.md").read_text(encoding="utf-8")
+        section = limitations.split("\n## COP-171 mobile libraries\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("`AndroidApiTest`", section)
+        changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        newest = changelog.split("\n## Unreleased: ", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("- COP-342:", newest)
 
 
 # ---------------------------------------------------------------- end to end

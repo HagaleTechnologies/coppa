@@ -45,6 +45,17 @@ See the [0.21.0 notes](#unreleased-0210) for its configuration.
   so existing `DeliveryTracker` uses still compile.
 - **New dependency:** `sha2` 0.10.9 (`MIT OR Apache-2.0`, no default
   features) in `coppa-protocol`. 0.11 needs Rust 1.88, above the 1.85.0 MSRV.
+- COP-342: fixes in the Kotlin sample (`bindings/kotlin-sample`), for app
+  authors who copied its files. `CoppaEngine` and `CoppaLink` refuse a
+  `speedLevel` outside 0..255 instead of wrapping it to another level.
+  `ModemPump.stop()` waits for the worker even if the calling thread is
+  interrupted, and leaves the interrupt set. `DeadlineBench` stops both
+  pumps on every exit path and fails at once when `clockSetup` throws.
+  `LinkExercise` no longer calls `ByteArrayOutputStream.toString(Charset)`,
+  which Android has only from API 33. The README example waits for
+  `LinkEvent.Connected` before `send`. `tools/ffi/install-gradle.sh` and
+  `tools/ffi/install-android-ndk.sh` now replace an earlier install in the
+  same directory instead of failing.
 - **Crate version:** 0.22.0. Minor bump over 0.21.0 for the `coppa-host`
   enum and struct changes above.
 - **Air-protocol version:** 1, unchanged. The new records use the existing

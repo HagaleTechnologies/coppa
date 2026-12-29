@@ -37,6 +37,8 @@ fi
 
 mkdir -p "$dest"
 dest=$(cd "$dest" && pwd)
+# Replace an earlier install: unzip would stop to ask about each file it holds.
+rm -rf "${dest:?}/gradle-${GRADLE_VERSION}"
 unzip -q "$archive" -d "$dest"
 bin="$dest/gradle-${GRADLE_VERSION}/bin"
 if [ ! -x "$bin/gradle" ]; then

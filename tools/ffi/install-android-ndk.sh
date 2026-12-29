@@ -40,6 +40,8 @@ fi
 
 mkdir -p "$dest"
 dest=$(cd "$dest" && pwd)
+# Replace an earlier install: unzip would stop to ask about each file it holds.
+rm -rf "${dest:?}/android-ndk-${NDK_VERSION}"
 unzip -q "$archive" -d "$dest"
 root="$dest/android-ndk-${NDK_VERSION}"
 clang="$root/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
