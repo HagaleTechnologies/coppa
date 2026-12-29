@@ -707,7 +707,11 @@ stall scenario does (`docs/testing/bpq-session.md`).
   unmet because the two ALSA callback threads take 100/s of the 150 on this
   cable, and each 20 ms chunk still wakes the input pump thread, a
   blocking-pool decode thread, and the event loop and runtime driver threads
-  about twice each (100/s on each). The output worker also
+  about twice each (100/s on each). COP-344 removed one more event-loop wake.
+  A write that the loop read during a decode left a stored tokio wake behind,
+  and the loop then woke once with nothing to read. At a 20 ms write cadence
+  that happened 0 to 2 times per 100 writes in an in-process test, so the
+  counts above stand. The output worker also
   wakes every 100 ms while idle, which is how it notices a lost output device
   without a transmission. Meeting 150/s needs one receive thread that reads
   the capture source and decodes, waking the event loop only when there is
