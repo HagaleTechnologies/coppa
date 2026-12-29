@@ -166,9 +166,7 @@ output stopped`, then the same `Audio device lost; ...` line with
   [Health check](#health-check).
 - `coppa rx` and `coppa listen` on a live device now end with
   `Error: input stream failed: ...` and status 1 instead of reading silence.
-- The KISS TNC (`coppad --tnc`, `coppa tnc`) only logs
-  `Audio input lost; the TNC no longer receives` and keeps running; making it
-  exit is COP-330.
+- The KISS TNC (`coppad --tnc`, `coppa tnc`) exits the same way since COP-330. It logs `Audio device lost; stopping the TNC so its supervisor can restart it`, releases PTT if a frame is keyed or queued, and exits with status 1. No packaged unit runs the TNC; see [When the sound card disappears](TNC.md#when-the-sound-card-disappears) in the TNC guide.
 
 ## TX level calibration (TUNE)
 
@@ -325,7 +323,7 @@ a PTT lead or tail above 5000 ms, from a flag, a `COPPA_*` variable or this
 file, before they contact rigctld or key (COP-334).
 
 The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
-Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops.
+Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops, and when its sound card is lost (COP-330), before it exits with status 1.
 
 ### The PTT guardian
 

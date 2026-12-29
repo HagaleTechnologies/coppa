@@ -1,6 +1,6 @@
 //! COP-304 (AC12): the operating guide, the limitations list, the Raspberry
 //! Pi guide and the changelog state that coppad exits with status 1 when its
-//! sound card disappears.
+//! sound card disappears, and since COP-330 the KISS TNC does too.
 use std::path::PathBuf;
 
 fn read(path: &str) -> String {
@@ -38,6 +38,7 @@ fn section<'a>(page: &'a str, heading: &str) -> &'a str {
     rest
 }
 
+const TNC: &str = "docs/TNC.md";
 const OPERATING: &str = "docs/OPERATING.md";
 const LIMITATIONS: &str = "docs/LIMITATIONS.md";
 const PI: &str = "docs/tutorials/raspberry-pi-install.md";
@@ -102,5 +103,52 @@ fn changelog_has_a_cop_304_entry() {
     let text = section(&page, "## Unreleased: 0.20.0");
     for needle in ["COP-304", "status 1", "LiveSource::read"] {
         assert!(text.contains(needle), "the 0.20.0 notes lack {needle:?}");
+    }
+}
+
+#[test]
+fn tnc_guide_states_the_exit_outcome() {
+    let page = read(TNC);
+    let text = section(&page, "## When the sound card disappears");
+    for needle in [
+        "status 1",
+        "Audio device lost; stopping the TNC so its supervisor can restart it",
+        "audio input device lost",
+        "xrun",
+        "ExecReload",
+        "COP-330",
+    ] {
+        assert!(text.contains(needle), "TNC guide lacks {needle:?}");
+    }
+    assert!(section(&page, "## PTT failures").contains("lost sound card"));
+}
+
+#[test]
+fn operating_guide_says_the_tnc_exits_too() {
+    let page = read(OPERATING);
+    let text = section(&page, "## When the sound card disappears");
+    assert!(!text.contains("the TNC no longer receives"));
+    assert!(!text.contains("keeps running; making it"));
+    assert!(text.contains("Audio device lost; stopping the TNC so its supervisor can restart it"));
+    assert!(section(&page, "## PTT safety when coppad stops").contains("COP-330"));
+}
+
+#[test]
+fn limitations_no_longer_say_the_tnc_keeps_running_deaf() {
+    let page = read(LIMITATIONS);
+    assert!(!page.contains("keeps running deaf after an input loss"));
+    assert!(page.lines().any(
+        |line| line.starts_with("- **A lost sound card ends the KISS TNC")
+            && line.contains("COP-330")
+            && line.contains("unplug")
+    ));
+}
+
+#[test]
+fn changelog_has_a_cop_330_entry() {
+    let page = read("CHANGELOG.md");
+    let text = section(&page, "## Unreleased: 0.22.0");
+    for needle in ["COP-330", "status 1", "coppa tnc"] {
+        assert!(text.contains(needle), "changelog lacks {needle:?}");
     }
 }

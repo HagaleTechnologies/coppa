@@ -51,5 +51,4 @@ These are the traps in the code behind it.
 - The end-to-end tests run the real workers with `spawn_blocking` under a
   plain `#[tokio::test]`, not `start_paused`: the workers sleep on real
   threads, so a paused clock would not move them.
-- The KISS TNC shares `audio_input::pump_input` but only logs a loss; its
-  exit is COP-330.
+- The KISS TNC shares `audio_input::pump_input` but reports a loss through its own `AudioLoss` channel, not `DaemonEvent` (COP-330). Its loop arm calls `shut_down_tnc` and returns the error. The exit bound lives in the binaries (`coppad`'s `run_tnc` arms `arm_exit_backstop`; `coppa tnc` calls `Runtime::shutdown_timeout`), never in `run_tnc_mode`: tests call `run_tnc` and expect an `Err` back, and a `process::exit` there would end the test binary.
