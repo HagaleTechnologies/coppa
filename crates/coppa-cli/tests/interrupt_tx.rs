@@ -102,19 +102,25 @@ fn check(args: &[&str]) {
         "rigctld",
         "--rigctld",
         &rig.address,
-        // Longer than the exit deadline below, so only the signal can end
-        // the transmission in time: a run that completes on its own fails.
+        // COP-334's ceiling for each delay: left alone, the rig stays keyed
+        // for at least lead plus tail (10 s) after `T 1`.
         "--ptt-lead-ms",
-        "60000",
+        "5000",
+        "--ptt-tail-ms",
+        "5000",
     ]);
     let mut child = Process(command.spawn().unwrap());
     rig.wait_for("T 1");
+    let keyed = Instant::now();
     let status = std::process::Command::new("kill")
         .args(["-HUP", &child.0.id().to_string()])
         .status()
         .unwrap();
     assert!(status.success());
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Shorter than the 5 s lead, so the signal must cut the lead itself
+    // short: a run that completes on its own (10 s keyed), or that honours
+    // the signal only once the lead has run out, fails.
+    let deadline = keyed + Duration::from_secs(4);
     let exit = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
             break status;
