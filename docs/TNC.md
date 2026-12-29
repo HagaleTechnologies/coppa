@@ -184,7 +184,7 @@ rigctld is the only PTT the TNC drives. Its `set_ptt` fails when rigctld refuses
   frame waits for it, and host frames waiting for the channel and digipeater repeats wait
   within their existing 60 s and 5 s limits. The AGWPE `y` count does not include the pending
   release.
-- **Release at shutdown.** On Ctrl-C or SIGTERM with a frame keyed or queued, or a release
+- **Release at shutdown.** On Ctrl-C, SIGTERM, SIGHUP or a lost sound card (COP-330) with a frame keyed or queued, or a release
   pending, the TNC sends one release. If rigctld refuses it, the TNC logs an ERROR with
   `phase="shutdown"` before it exits, even if the running TNC already logged one. The rigctld
   client then makes its own release attempt as it closes, and logs its own ERROR if that
@@ -204,6 +204,21 @@ ERROR coppa_daemon::tnc: PTT key-down failed. Frame dropped without playback err
 ```
 
 See [LIMITATIONS.md](LIMITATIONS.md) for what the retry cannot cover.
+
+## When the sound card disappears
+
+Since COP-330, after `TNC ready.`, a terminal input or output stream error stops the KISS TNC with status 1. For an input loss, `coppad --tnc` logs:
+
+```text
+ERROR coppa_daemon::tnc: Audio device lost; stopping the TNC so its supervisor can restart it direction=input error=input stream failed: The requested audio device is not available. It may have been disconnected.
+Error: audio input device lost
+```
+
+An output loss first logs `Audio output failed; TX output stopped`, then the same TNC ERROR line with `direction=output` and `Error: audio output device lost`. A keyed or queued frame gets one PTT release attempt before exit, as on Ctrl-C. An xrun logs a WARN and the TNC keeps running.
+
+If an audio worker hangs during teardown, `coppad --tnc` exits with status 1 after a 5 s backstop. `coppa tnc` stops waiting for its audio workers after 5 s and returns status 1.
+
+No packaged unit runs the TNC. To have it restarted after a loss, run it under a supervisor that restarts on a non-zero exit. With systemd, copy `contrib/coppad.service`, set `ExecStart=` to the TNC command (for example `/usr/local/bin/coppa tnc --rig localhost:4532`), and delete the `ExecReload=` line. The TNC treats SIGHUP as a stop (COP-320), so `systemctl reload` would stop it with status 0 and `Restart=on-failure` would not start it again. Select the card with `--input-device-id` and `--output-device-id`: a `--device` name that matches nothing falls back to the default device with a warning, so a restart while the USB card is missing could open another card.
 
 ## Digipeating
 

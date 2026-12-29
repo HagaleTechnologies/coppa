@@ -942,6 +942,7 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
     // 4. Shutdown flag
     // -------------------------------------------------------------------------
     let shutdown = Arc::new(AtomicBool::new(false));
+    let (audio_loss_tx, mut audio_loss_rx) = mpsc::channel::<AudioLoss>(AUDIO_LOSS_SLOTS);
 
     // -------------------------------------------------------------------------
     // 5. Demod thread
@@ -1039,6 +1040,7 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
         let input_id = config.input_device_id.clone();
         let input_channel = config.input_channel;
         let (input_open_tx, input_open_rx) = tokio::sync::oneshot::channel();
+        let input_loss_tx = audio_loss_tx.clone();
         let input_worker = tokio::task::spawn_blocking(move || {
             let device = coppa_audio::resolve_input_device(
                 input_name
@@ -1070,17 +1072,8 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                     return;
                 }
             };
-            // COP-304: a lost capture device ends the pump instead of
-            // retrying a dead stream forever. The TNC keeps running deaf
-            // (exiting it is COP-330); coppad exits instead.
-            if let crate::audio_input::WorkerStop::Failed(error) =
-                crate::audio_input::pump_input(&mut source, &mut mic_prod, &input_shutdown)
-            {
-                tracing::error!(
-                    error = %format!("{error:#}"),
-                    "Audio input lost; the TNC no longer receives"
-                );
-            }
+            // A lost capture device ends the pump and reports to the main loop.
+            run_tnc_input_worker(&mut source, &mut mic_prod, &input_shutdown, &input_loss_tx);
         });
         let (input_name, input_hardware_rate) = input_open_rx
             .await
@@ -1098,6 +1091,7 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
         let output_id = config.output_device_id.clone();
         let output_channel = config.output_channel;
         let (output_open_tx, output_open_rx) = tokio::sync::oneshot::channel();
+        let output_loss_tx = audio_loss_tx.clone();
         tokio::task::spawn_blocking(move || {
             let sink_result = coppa_audio::resolve_output_device(
                 output_name
@@ -1125,13 +1119,13 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 }
             };
             let _ = output_open_tx.send(Ok((sink.device_name().to_string(), sink.hardware_rate())));
-            // `run` already logs an output failure; the TNC keeps running.
+            // `run` logs an output failure; the reporter then tells the main loop.
             crate::audio_output::OutputWorker::new(1024, engine_rate, feedback).run(
                 audio_out_cons,
                 sink,
                 |sink| sink.playback_progress(),
                 output_shutdown,
-                |_| {},
+                output_loss_reporter(output_loss_tx),
             );
         });
         let output_opened = output_open_rx
@@ -1159,6 +1153,7 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
         );
         let _ = audio_in_prod;
         let _ = audio_out_cons;
+        let _ = &audio_loss_tx;
         drop(demod_worker);
     }
 
@@ -1206,6 +1201,9 @@ async fn run_tnc_mode(config: TncConfig, mode: TxMode) -> Result<()> {
                 shut_down_tnc(&shutdown, &tnc_tx, ptt.as_mut());
                 result.context("AGWPE listener task failed")??;
                 anyhow::bail!("AGWPE listener stopped unexpectedly");
+            }
+            Some(loss) = audio_loss_rx.recv() => {
+                return Err(stop_on_audio_loss(loss, &shutdown, &tnc_tx, ptt.as_mut()));
             }
             // RX path: demod thread produced a frame → forward to KISS clients
             Some(frame) = demod_rx.recv() => {
@@ -1345,7 +1343,7 @@ async fn stop_started_workers(shutdown: &AtomicBool, workers: Vec<tokio::task::J
 /// A refusal is logged at ERROR before the TNC exits, even when the running
 /// TNC already logged one; the rigctld backend's release on drop follows
 /// (COP-319). Shared by `run_tnc`'s Ctrl-C, SIGTERM and SIGHUP shutdown
-/// branches (COP-320) so they cannot drift.
+/// branches (COP-320) and the audio-loss arm (COP-330) so they cannot drift.
 fn shut_down_tnc(shutdown: &AtomicBool, tnc_tx: &TncTx, ptt: &mut dyn PttControl) {
     shutdown.store(true, Ordering::Release);
     if tnc_tx.is_busy() {
@@ -1357,6 +1355,62 @@ fn shut_down_tnc(shutdown: &AtomicBool, tnc_tx: &TncTx, ptt: &mut dyn PttControl
             );
         }
     }
+}
+
+/// A terminal audio failure reported by either worker after startup.
+#[derive(Debug)]
+struct AudioLoss {
+    direction: coppa_audio::Direction,
+    reason: String,
+}
+
+const AUDIO_LOSS_SLOTS: usize = 2;
+
+#[cfg_attr(not(any(feature = "cpal-backend", test)), allow(dead_code))]
+fn report_audio_loss(
+    loss_tx: &mpsc::Sender<AudioLoss>,
+    direction: coppa_audio::Direction,
+    error: &anyhow::Error,
+) {
+    let _ = loss_tx.try_send(AudioLoss {
+        direction,
+        reason: format!("{error:#}"),
+    });
+}
+
+#[cfg_attr(not(any(feature = "cpal-backend", test)), allow(dead_code))]
+fn run_tnc_input_worker<S: coppa_audio::AudioSource + ?Sized>(
+    source: &mut S,
+    producer: &mut AudioRingProducer,
+    shutdown: &AtomicBool,
+    loss_tx: &mpsc::Sender<AudioLoss>,
+) -> crate::audio_input::WorkerStop {
+    let stop = crate::audio_input::pump_input(source, producer, shutdown);
+    if let crate::audio_input::WorkerStop::Failed(error) = &stop {
+        report_audio_loss(loss_tx, coppa_audio::Direction::Input, error);
+    }
+    stop
+}
+
+#[cfg_attr(not(any(feature = "cpal-backend", test)), allow(dead_code))]
+fn output_loss_reporter(loss_tx: mpsc::Sender<AudioLoss>) -> impl FnOnce(&anyhow::Error) {
+    move |error| report_audio_loss(&loss_tx, coppa_audio::Direction::Output, error)
+}
+
+fn stop_on_audio_loss(
+    loss: AudioLoss,
+    shutdown: &AtomicBool,
+    tnc_tx: &TncTx,
+    ptt: &mut dyn PttControl,
+) -> anyhow::Error {
+    let direction = loss.direction.label();
+    tracing::error!(
+        direction = %direction,
+        error = %loss.reason,
+        "Audio device lost; stopping the TNC so its supervisor can restart it"
+    );
+    shut_down_tnc(shutdown, tnc_tx, ptt);
+    anyhow::anyhow!(loss.reason).context(format!("audio {direction} device lost"))
 }
 
 #[cfg(test)]
@@ -3060,6 +3114,244 @@ mod tests {
             assert_eq!(h.ptt.attempts(), vec![Tx, Rx, Rx, Tx, Rx]);
             assert_eq!(h.sink.captured, next, "only the next frame played");
         }
+    }
+
+    // COP-330: terminal audio errors end the TNC.
+    const LOSS_LINE: &str = "Audio device lost; stopping the TNC so its supervisor can restart it";
+
+    fn join_within<T>(handle: std::thread::JoinHandle<T>, limit: Duration) -> T {
+        let start = Instant::now();
+        while !handle.is_finished() {
+            assert!(
+                start.elapsed() < limit,
+                "worker did not finish within {limit:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap()
+    }
+
+    #[test]
+    fn tnc_input_worker_reports_a_read_error_once() {
+        let (mut producer, _consumer) = coppa_audio::audio_ring(1 << 16);
+        let (loss_tx, mut loss_rx) = mpsc::channel(AUDIO_LOSS_SLOTS);
+        let worker = std::thread::spawn(move || {
+            run_tnc_input_worker(
+                &mut crate::audio_input::test_support::FailingSource::new(3),
+                &mut producer,
+                &AtomicBool::new(false),
+                &loss_tx,
+            )
+        });
+        assert!(matches!(
+            join_within(worker, Duration::from_secs(1)),
+            crate::audio_input::WorkerStop::Failed(_)
+        ));
+        let loss = loss_rx.try_recv().unwrap();
+        assert_eq!(loss.direction, coppa_audio::Direction::Input);
+        assert!(loss.reason.contains("simulated input failure"));
+        assert!(loss_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tnc_output_reporter_reports_a_sink_failure_once() {
+        let (mut producer, consumer) = coppa_audio::audio_ring(16_384);
+        assert_eq!(producer.write(&vec![0.5; 10_000]), 10_000);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = SimSink::new(65_536);
+        sink.fail_after_writes = Some(2);
+        sink.stop_log = Some(log.clone());
+        let (loss_tx, mut loss_rx) = mpsc::channel(AUDIO_LOSS_SLOTS);
+        let worker = std::thread::spawn(move || {
+            OutputWorker::new(1024, 48_000, Arc::new(OutputFeedback::default())).run(
+                consumer,
+                sink,
+                sim_progress,
+                Arc::new(AtomicBool::new(false)),
+                output_loss_reporter(loss_tx),
+            );
+        });
+        join_within(worker, Duration::from_secs(1));
+        let loss = loss_rx.try_recv().unwrap();
+        assert_eq!(loss.direction, coppa_audio::Direction::Output);
+        assert_eq!(loss.reason, "simulated output failure");
+        assert!(loss_rx.try_recv().is_err());
+        assert_eq!(*log.lock().unwrap(), ["stop"]);
+        drop(producer);
+    }
+
+    #[test]
+    fn tnc_workers_report_nothing_when_stopped_without_a_loss() {
+        let (loss_tx, mut loss_rx) = mpsc::channel(AUDIO_LOSS_SLOTS);
+        let (mut producer, consumer) = coppa_audio::audio_ring(1024);
+        let stop = run_tnc_input_worker(
+            &mut crate::audio_input::test_support::QuietSource,
+            &mut producer,
+            &AtomicBool::new(true),
+            &loss_tx,
+        );
+        assert!(matches!(stop, crate::audio_input::WorkerStop::Shutdown));
+        drop(consumer);
+        let stop = run_tnc_input_worker(
+            &mut crate::audio_input::test_support::QuietSource,
+            &mut producer,
+            &AtomicBool::new(false),
+            &loss_tx,
+        );
+        assert!(matches!(stop, crate::audio_input::WorkerStop::Abandoned));
+        let (_producer, consumer) = coppa_audio::audio_ring(1024);
+        OutputWorker::new(1024, 48_000, Arc::new(OutputFeedback::default())).run(
+            consumer,
+            SimSink::new(1024),
+            sim_progress,
+            Arc::new(AtomicBool::new(true)),
+            output_loss_reporter(loss_tx),
+        );
+        assert!(loss_rx.try_recv().is_err());
+    }
+
+    fn keyed_tnc() -> (TncTx, AudioRingProducer, RecordingPtt) {
+        let mut tx = TncTx::new(None, 48_000);
+        let (mut producer, _consumer) = coppa_audio::audio_ring(65_536);
+        let mut ptt = RecordingPtt::default();
+        tx.submit(vec![0.5; 48_000]);
+        tx.poll(Instant::now(), &mut producer, &mut ptt);
+        (tx, producer, ptt)
+    }
+
+    #[test]
+    fn audio_loss_while_keyed_releases_ptt_and_returns_the_error() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let (tx, _producer, mut ptt) = keyed_tnc();
+        assert_eq!(ptt.attempts(), [PttState::Tx]);
+        let shutdown = AtomicBool::new(false);
+        let error = stop_on_audio_loss(
+            AudioLoss {
+                direction: coppa_audio::Direction::Input,
+                reason: "input stream failed: gone".into(),
+            },
+            &shutdown,
+            &tx,
+            &mut ptt,
+        );
+        assert_eq!(error.to_string(), "audio input device lost");
+        assert_eq!(
+            format!("{error:#}"),
+            "audio input device lost: input stream failed: gone"
+        );
+        assert!(shutdown.load(Ordering::Acquire));
+        assert_eq!(ptt.attempts(), [PttState::Tx, PttState::Rx]);
+        let lines = logged(&capture, "ERROR", LOSS_LINE);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("direction=input")
+                && lines[0].contains("error=input stream failed: gone")
+        );
+    }
+
+    #[test]
+    fn audio_loss_while_idle_touches_no_ptt() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let shutdown = AtomicBool::new(false);
+        let mut ptt = RecordingPtt::default();
+        let error = stop_on_audio_loss(
+            AudioLoss {
+                direction: coppa_audio::Direction::Output,
+                reason: "output stream failed".into(),
+            },
+            &shutdown,
+            &TncTx::new(None, 48_000),
+            &mut ptt,
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "audio output device lost: output stream failed"
+        );
+        assert!(shutdown.load(Ordering::Acquire));
+        assert!(ptt.attempts().is_empty());
+        let lines = logged(&capture, "ERROR", LOSS_LINE);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("direction=output"));
+    }
+
+    #[test]
+    fn audio_loss_with_a_refused_release_still_returns_the_error() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let (tx, _producer, mut ptt) = keyed_tnc();
+        ptt.refuse(0, usize::MAX);
+        let error = stop_on_audio_loss(
+            AudioLoss {
+                direction: coppa_audio::Direction::Input,
+                reason: "gone".into(),
+            },
+            &AtomicBool::new(false),
+            &tx,
+            &mut ptt,
+        );
+        assert_eq!(error.to_string(), "audio input device lost");
+        assert_eq!(ptt.attempts(), [PttState::Tx, PttState::Rx]);
+        let lines = logged(&capture, "ERROR", RELEASE_FAILED);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("phase=\"shutdown\""));
+    }
+
+    #[tokio::test]
+    async fn failing_fake_devices_end_the_tnc_within_10_s() {
+        let (mut producer, _consumer) = coppa_audio::audio_ring(1 << 16);
+        let (loss_tx, mut loss_rx) = mpsc::channel(AUDIO_LOSS_SLOTS);
+        let worker = tokio::task::spawn_blocking(move || {
+            run_tnc_input_worker(
+                &mut crate::audio_input::test_support::FailingSource::new(3),
+                &mut producer,
+                &AtomicBool::new(false),
+                &loss_tx,
+            )
+        });
+        let loss = tokio::time::timeout(Duration::from_secs(10), loss_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (tx, _producer, mut ptt) = keyed_tnc();
+        let error = stop_on_audio_loss(loss, &AtomicBool::new(false), &tx, &mut ptt);
+        assert!(
+            format!("{error:#}").starts_with("audio input device lost: simulated input failure")
+        );
+        assert_eq!(ptt.attempts(), [PttState::Tx, PttState::Rx]);
+        worker.await.unwrap();
+
+        let (mut producer, consumer) = coppa_audio::audio_ring(16_384);
+        assert_eq!(producer.write(&vec![0.5; 10_000]), 10_000);
+        let mut sink = SimSink::new(65_536);
+        sink.fail_after_writes = Some(2);
+        let (loss_tx, mut loss_rx) = mpsc::channel(AUDIO_LOSS_SLOTS);
+        let worker = tokio::task::spawn_blocking(move || {
+            OutputWorker::new(1024, 48_000, Arc::new(OutputFeedback::default())).run(
+                consumer,
+                sink,
+                sim_progress,
+                Arc::new(AtomicBool::new(false)),
+                output_loss_reporter(loss_tx),
+            );
+        });
+        let loss = tokio::time::timeout(Duration::from_secs(10), loss_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let error = stop_on_audio_loss(
+            loss,
+            &AtomicBool::new(false),
+            &TncTx::new(None, 48_000),
+            &mut ptt,
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "audio output device lost: simulated output failure"
+        );
+        worker.await.unwrap();
+        drop(producer);
     }
 
     /// Ticket scenario 2: shutdown with a keyed frame, or with only a

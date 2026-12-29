@@ -2783,8 +2783,7 @@ fn cmd_tnc(
     digipeat: Option<String>,
 ) -> Result<()> {
     let digipeat_alias = digipeat.as_deref().map(parse_digipeat_alias).transpose()?;
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
+    let tnc = async {
         let config = coppa_daemon::tnc::TncConfig {
             baud: baud.into(),
             digipeat_alias,
@@ -2807,12 +2806,41 @@ fn cmd_tnc(
         } else {
             coppa_daemon::tnc::run_tnc(config).await
         }
-    })
+    };
+    block_on_tnc(tnc, coppa_daemon::signals::ERROR_EXIT_GRACE)
+}
+
+#[cfg(feature = "kiss-tnc")]
+fn block_on_tnc(
+    tnc: impl std::future::Future<Output = Result<()>>,
+    grace: std::time::Duration,
+) -> Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    let result = rt.block_on(tnc);
+    rt.shutdown_timeout(grace);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kiss-tnc")]
+    #[test]
+    fn block_on_tnc_does_not_wait_past_its_grace_for_a_hung_worker() {
+        let started = std::time::Instant::now();
+        let result = block_on_tnc(
+            async {
+                tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(30))
+                });
+                anyhow::bail!("audio input device lost")
+            },
+            std::time::Duration::from_millis(200),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "audio input device lost");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[cfg(feature = "kiss-tnc")]
     #[test]

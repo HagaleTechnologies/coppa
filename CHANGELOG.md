@@ -16,6 +16,8 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.22.0
 
+- COP-330: the KISS TNC (`coppad --tnc`, `coppa tnc`) no longer keeps running deaf when its sound card disappears. When the audio input or output stream fails after `TNC ready.`, it logs `Audio device lost; stopping the TNC so its supervisor can restart it` at ERROR, releases PTT if a frame is keyed or queued, and exits with status 1 (`Error: audio input device lost` or `Error: audio output device lost`). The line `Audio input lost; the TNC no longer receives` is gone. An xrun is still not fatal. If teardown hangs on the vanished device, `coppad --tnc` exits 1 after 5 s and `coppa tnc` stops waiting for its audio threads after 5 s. No packaged unit runs the TNC; `docs/TNC.md` says how to run it under a supervisor that restarts it. No public Rust API is added or removed.
+
 This release also includes TCI audio, PTT and frequency control (COP-282).
 See the [0.21.0 notes](#unreleased-0210) for its configuration.
 

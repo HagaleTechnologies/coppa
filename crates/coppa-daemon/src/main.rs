@@ -223,7 +223,16 @@ fn log_banner() {
 async fn run_tnc(level: Option<LogLevel>) -> Result<()> {
     init_tracing(level, None);
     log_banner();
-    tnc::run_tnc(tnc::TncConfig::default()).await
+    let result = tnc::run_tnc(tnc::TncConfig::default()).await;
+    if result.is_err() {
+        signals::arm_exit_backstop(signals::ERROR_EXIT_GRACE, || {
+            tracing::error!(
+                "coppad --tnc did not exit within 5 s of stopping on an error; exiting now"
+            );
+            std::process::exit(1);
+        });
+    }
+    result
 }
 
 /// `--tnc` in a build without the TNC: fail before logging anything.
