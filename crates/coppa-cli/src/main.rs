@@ -540,7 +540,7 @@ struct RigArgs {
     /// rigctld address for CAT PTT [default: 127.0.0.1:4532].
     #[arg(long, value_name = "HOST:PORT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     rigctld: Option<String>,
-    /// Milliseconds to key PTT before audio starts playing [default: 50].
+    /// Milliseconds to key PTT before audio starts playing, 0-5000 [default: 50].
     #[arg(
         long,
         value_name = "MS",
@@ -548,7 +548,7 @@ struct RigArgs {
         value_parser = whole_number
     )]
     ptt_lead_ms: Option<u64>,
-    /// Milliseconds to hold PTT keyed after audio finishes playing [default: 200].
+    /// Milliseconds to hold PTT keyed after audio finishes playing, 0-5000 [default: 200].
     #[arg(
         long,
         value_name = "MS",
@@ -1562,8 +1562,8 @@ fn transmit_live(
     selection: AudioOutputSelection<'_>,
     ptt: &str,
     rigctld_addr: &str,
-    ptt_lead_ms: u64,
-    ptt_tail_ms: u64,
+    ptt_lead: std::time::Duration,
+    ptt_tail: std::time::Duration,
     gate: LiveTxGate<'_>,
     verbosity: Verbosity,
 ) -> Result<()> {
@@ -1621,8 +1621,8 @@ fn transmit_live(
         |sink| sink.finish_input(),
         &mut ptt_ctrl,
         samples,
-        std::time::Duration::from_millis(ptt_lead_ms),
-        std::time::Duration::from_millis(ptt_tail_ms),
+        ptt_lead,
+        ptt_tail,
         &mut SystemClock {
             interrupt: Some(&interrupt),
         },
@@ -1679,14 +1679,17 @@ fn cmd_tx(
             #[cfg(feature = "cpal-backend")]
             {
                 let ptt = rig.ptt_method()?;
+                // COP-334: refuse a minutes-long lead or tail before rigctld
+                // is contacted, the audio device opened or PTT keyed.
+                let (lead, tail) = rig.ptt_delays()?;
                 transmit_live(
                     &samples,
                     core.config().sample_rate,
                     AudioOutputSelection::from_rig(rig),
                     ptt,
                     &rig.rigctld.value,
-                    rig.lead.value,
-                    rig.tail.value,
+                    lead,
+                    tail,
                     gate,
                     verbosity,
                 )?;
@@ -1698,6 +1701,7 @@ fn cmd_tx(
                 // rejected exactly as the audio build rejects it, and a
                 // wideband request is still refused, not silently accepted.
                 rig.ptt_method()?;
+                rig.ptt_delays()?;
                 cli_gate_decision(gate.profile, gate.occupied_hz, None, gate.stated)?;
                 let _ = rig;
                 if verbosity != Verbosity::Quiet {
@@ -1770,14 +1774,17 @@ fn cmd_tune(
             #[cfg(feature = "cpal-backend")]
             {
                 let ptt = rig.ptt_method()?;
+                // COP-334: refuse a minutes-long lead or tail before rigctld
+                // is contacted, the audio device opened or PTT keyed.
+                let (lead, tail) = rig.ptt_delays()?;
                 transmit_live(
                     &samples,
                     core.config().sample_rate,
                     AudioOutputSelection::from_rig(rig),
                     ptt,
                     &rig.rigctld.value,
-                    rig.lead.value,
-                    rig.tail.value,
+                    lead,
+                    tail,
                     gate,
                     verbosity,
                 )?;
@@ -1789,6 +1796,7 @@ fn cmd_tune(
                 // rejected exactly as the audio build rejects it, and a
                 // wideband request is still refused, not silently accepted.
                 rig.ptt_method()?;
+                rig.ptt_delays()?;
                 cli_gate_decision(gate.profile, gate.occupied_hz, None, gate.stated)?;
                 let _ = rig;
                 if verbosity != Verbosity::Quiet {
@@ -4028,6 +4036,43 @@ mod tests {
         assert!(
             message.contains("rigctld connection failed") && message.contains(&addr),
             "{message}"
+        );
+    }
+
+    /// COP-334: a lead or tail above the ceiling is refused before rigctld
+    /// is contacted or audio opened, in both the default and cpal builds.
+    #[test]
+    fn tx_and_tune_refuse_out_of_range_ptt_delays_before_rigctld() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        for (lead, tail, needle) in [
+            (
+                45_000,
+                0,
+                "PTT lead of 45000 ms from --ptt-lead-ms is outside 0-5000 ms",
+            ),
+            (
+                0,
+                45_000,
+                "PTT tail of 45000 ms from --ptt-tail-ms is outside 0-5000 ms",
+            ),
+        ] {
+            let rig = RigSettings::test_values(None, "rigctld", &addr, lead, tail, None, None);
+            let tx = cmd_tx("HI", None, None, None, &rig, Verbosity::Quiet).unwrap_err();
+            let tune = cmd_tune(0.1, None, None, None, &rig, Verbosity::Quiet).unwrap_err();
+            for error in [tx, tune] {
+                let message = error.to_string();
+                assert!(message.contains(needle), "{message}");
+                // Not "audio": the refusal itself says "no audio".
+                for absent in ["rigctld connection failed", "ALSA", "audio device"] {
+                    assert!(!message.contains(absent), "{message}");
+                }
+            }
+        }
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "coppa connected to rigctld before refusing the PTT delay"
         );
     }
 

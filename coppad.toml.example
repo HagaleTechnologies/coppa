@@ -9,6 +9,8 @@
 # input_device/output_device, and [radio] ptt_method/rigctld_address/
 # ptt_pre_delay_ms/ptt_tail_delay_ms/frequency_hz/band. Each has a COPPA_*
 # environment override and a CLI flag; flags win over environment, then file.
+# coppa tx and coppa tune refuse a ptt_pre_delay_ms or ptt_tail_delay_ms above
+# 5000 before keying (COP-334), even where coppad's own rule below allows it.
 # The profile below changes what coppa tx sends and coppa rx expects: a peer
 # using the CLI's built-in no-file default may need the same profile.
 # Use coppa --config PATH or COPPA_CONFIG to select a specific file.
@@ -70,7 +72,8 @@ ptt_invert = false
 rigctld_address = "127.0.0.1:4532"
 # Delay in ms after keying PTT before sending audio. Together with
 # ptt_tail_delay_ms it must be less than max_tx_duration_s x 1000, or coppad
-# refuses the file at startup and on reload (COP-321).
+# refuses the file at startup and on reload (COP-321). coppa tx and coppa tune
+# accept 0-5000 for each delay (COP-334).
 ptt_pre_delay_ms = 50
 # Delay in ms after audio ends before unkeying PTT (see ptt_pre_delay_ms)
 ptt_tail_delay_ms = 200

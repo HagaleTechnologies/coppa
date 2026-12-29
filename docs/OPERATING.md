@@ -318,7 +318,9 @@ is outside 1-3600 or if `ptt_pre_delay_ms` plus `ptt_tail_delay_ms` is not
 less than `max_tx_duration_s` x 1000 (COP-321). A frame that joins a keyed
 transmission near its limit has its pre-delay cut at the limit: coppad logs
 `PTT pre-delay exceeds what is left of max TX; capping it` and cancels the
-frame there. `coppa tx` and `coppa tune` do not apply this rule.
+frame there. `coppa tx` and `coppa tune` do not apply this rule. They refuse
+a PTT lead or tail above 5000 ms, from a flag, a `COPPA_*` variable or this
+file, before they contact rigctld or key (COP-334).
 
 The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
 Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops, and when its sound card is lost (COP-330), before it exits with status 1.

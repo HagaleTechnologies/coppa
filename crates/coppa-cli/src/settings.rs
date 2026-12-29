@@ -13,6 +13,12 @@ const DEFAULT_PTT: &str = "none";
 const DEFAULT_RIGCTLD: &str = "127.0.0.1:4532";
 const DEFAULT_PTT_LEAD_MS: u64 = 50;
 const DEFAULT_PTT_TAIL_MS: u64 = 200;
+/// COP-334: the largest PTT lead or tail, in milliseconds, that `coppa tx`
+/// and `coppa tune` accept. They hold PTT with no audio for the whole lead
+/// and the whole tail, so a typo like 45000 would key a silent carrier for
+/// minutes. 5000 ms matches the CLI's 5 s playback stall timeout. coppad
+/// keeps its own rule against `max_tx_duration_s` (COP-321).
+pub const MAX_PTT_DELAY_MS: u64 = 5000;
 
 pub const ENV_VARS: [&str; 10] = [
     "COPPA_CONFIG",
@@ -36,8 +42,8 @@ then /etc/coppa/ (Windows: .\\coppad.toml, then %APPDATA%\\coppa\\).
   --device        COPPA_DEVICE        [audio] output_device (tx, tune) / input_device (rx)
   --ptt           COPPA_PTT           [radio] ptt_method (none, vox or rigctld)
   --rigctld       COPPA_RIGCTLD       [radio] rigctld_address
-  --ptt-lead-ms   COPPA_PTT_LEAD_MS   [radio] ptt_pre_delay_ms
-  --ptt-tail-ms   COPPA_PTT_TAIL_MS   [radio] ptt_tail_delay_ms
+  --ptt-lead-ms   COPPA_PTT_LEAD_MS   [radio] ptt_pre_delay_ms (0-5000)
+  --ptt-tail-ms   COPPA_PTT_TAIL_MS   [radio] ptt_tail_delay_ms (0-5000)
   --frequency-hz  COPPA_FREQUENCY_HZ  [radio] frequency_hz
   --band          COPPA_BAND          [radio] band
   --config        COPPA_CONFIG        (the file itself)
@@ -414,6 +420,25 @@ impl RigSettings {
             ),
         }
     }
+    /// COP-334: the layered PTT lead and tail as durations, refusing either
+    /// above [`MAX_PTT_DELAY_MS`] and naming the flag, variable or file key
+    /// it came from. Live path only: `cmd_tx` and `cmd_tune` call it before
+    /// PTT is built, so an out-of-range value never contacts rigctld or keys.
+    pub fn ptt_delays(&self) -> Result<(std::time::Duration, std::time::Duration)> {
+        for (name, delay) in [("lead", &self.lead), ("tail", &self.tail)] {
+            if delay.value > MAX_PTT_DELAY_MS {
+                anyhow::bail!(
+                    "PTT {name} of {} ms from {} is outside 0-{MAX_PTT_DELAY_MS} ms: coppa would hold PTT with no audio for the whole {name}",
+                    delay.value,
+                    delay.source
+                );
+            }
+        }
+        Ok((
+            std::time::Duration::from_millis(self.lead.value),
+            std::time::Duration::from_millis(self.tail.value),
+        ))
+    }
     pub fn frequency_evidence(&self) -> Result<Option<coppa_radio::band::FrequencyEvidence>> {
         let freq_key = self
             .frequency_hz
@@ -490,6 +515,7 @@ pub fn print_setting<T: fmt::Display>(name: &str, setting: &Option<Setting<T>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     #[test]
     fn defaults_and_help() {
         for name in ENV_VARS {
@@ -507,6 +533,14 @@ mod tests {
         assert!(rig.band.is_none());
         assert_eq!(rig.ptt.source, Source::Default);
         assert_eq!(rig.lead.source, Source::Default);
+        assert_eq!(
+            rig.ptt_delays().unwrap(),
+            (Duration::from_millis(50), Duration::from_millis(200))
+        );
+        for key in ["ptt_pre_delay_ms", "ptt_tail_delay_ms"] {
+            let row = format!("[radio] {key} (0-{MAX_PTT_DELAY_MS})");
+            assert!(SETTINGS_HELP.contains(&row), "{row}");
+        }
     }
     #[test]
     fn precedence_and_direction() {
@@ -878,5 +912,124 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("COPPA_DEVICE"));
+    }
+
+    fn delays(env: CliEnv, shared: SharedSettings, flags: RigArgs) -> Result<(Duration, Duration)> {
+        Layers::for_test(env, shared)
+            .rig(&flags)
+            .unwrap()
+            .ptt_delays()
+    }
+
+    /// The name an error prints for the lead (`lead`) or the tail set from
+    /// `source`: `"flag"`, `"env"` or `"file"`.
+    fn source_name(lead: bool, source: &str) -> &'static str {
+        match (lead, source) {
+            (true, "flag") => "--ptt-lead-ms",
+            (true, "env") => "COPPA_PTT_LEAD_MS",
+            (true, "file") => "[radio] ptt_pre_delay_ms in station.toml",
+            (false, "flag") => "--ptt-tail-ms",
+            (false, "env") => "COPPA_PTT_TAIL_MS",
+            (false, "file") => "[radio] ptt_tail_delay_ms in station.toml",
+            _ => unreachable!("{source}"),
+        }
+    }
+
+    /// The PTT delays with the lead (`lead`) or the tail set from every one
+    /// of `sources` at once, so the layering picks the winner.
+    fn layered_delays(lead: bool, sources: &[(&str, u64)]) -> Result<(Duration, Duration)> {
+        let mut pairs = Vec::new();
+        let mut shared = SharedSettings::default();
+        let mut flags = RigArgs::default();
+        for &(source, value) in sources {
+            match (lead, source) {
+                (true, "flag") => flags.ptt_lead_ms = Some(value),
+                (false, "flag") => flags.ptt_tail_ms = Some(value),
+                (true, "env") => pairs.push(("COPPA_PTT_LEAD_MS", value.to_string().into())),
+                (false, "env") => pairs.push(("COPPA_PTT_TAIL_MS", value.to_string().into())),
+                (true, "file") => shared.ptt_pre_delay_ms = Some(value),
+                (false, "file") => shared.ptt_tail_delay_ms = Some(value),
+                _ => unreachable!("{source}"),
+            }
+        }
+        delays(CliEnv::from_pairs(pairs), shared, flags)
+    }
+
+    fn refusal(lead: bool, value: u64, source: &str) -> String {
+        let which = if lead { "lead" } else { "tail" };
+        format!(
+            "PTT {which} of {value} ms from {source} is outside 0-5000 ms: coppa would hold PTT with no audio for the whole {which}"
+        )
+    }
+
+    /// COP-334: 0 through 5000 ms is accepted for either delay from every
+    /// source, and the other delay keeps its default.
+    #[test]
+    fn ptt_delays_accept_0_through_5000_from_every_source() {
+        for lead in [true, false] {
+            for source in ["flag", "env", "file"] {
+                for value in [0, 1, 4999, 5000] {
+                    let (got_lead, got_tail) = layered_delays(lead, &[(source, value)])
+                        .unwrap_or_else(|e| panic!("{source} {value}: {e}"));
+                    let (set, other, default) = if lead {
+                        (got_lead, got_tail, DEFAULT_PTT_TAIL_MS)
+                    } else {
+                        (got_tail, got_lead, DEFAULT_PTT_LEAD_MS)
+                    };
+                    assert_eq!(set, Duration::from_millis(value), "{source} {value}");
+                    assert_eq!(other, Duration::from_millis(default), "{source} {value}");
+                }
+            }
+        }
+    }
+
+    /// COP-334: above 5000 ms either delay is refused with one line naming
+    /// the flag, variable or file key it came from.
+    #[test]
+    fn ptt_delays_over_5000_are_refused_naming_their_source() {
+        for lead in [true, false] {
+            for source in ["flag", "env", "file"] {
+                for value in [5001, 45_000, u64::MAX] {
+                    let error = layered_delays(lead, &[(source, value)]).unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        refusal(lead, value, source_name(lead, source))
+                    );
+                }
+            }
+        }
+        let both = RigArgs {
+            ptt_lead_ms: Some(45_000),
+            ptt_tail_ms: Some(45_000),
+            ..Default::default()
+        };
+        let error = delays(CliEnv::default(), SharedSettings::default(), both).unwrap_err();
+        assert_eq!(error.to_string(), refusal(true, 45_000, "--ptt-lead-ms"));
+    }
+
+    /// COP-334: the range applies to the value that wins the layering, so an
+    /// in-range flag or variable still overrides an out-of-range file value.
+    #[test]
+    fn the_winning_ptt_delay_is_the_one_checked() {
+        for lead in [true, false] {
+            let accepted = |sources: &[(&str, u64)]| {
+                let (got_lead, got_tail) =
+                    layered_delays(lead, sources).unwrap_or_else(|e| panic!("{sources:?}: {e}"));
+                if lead {
+                    got_lead
+                } else {
+                    got_tail
+                }
+            };
+            let hundred = Duration::from_millis(100);
+            assert_eq!(accepted(&[("file", 45_000), ("flag", 100)]), hundred);
+            assert_eq!(accepted(&[("file", 45_000), ("env", 100)]), hundred);
+            assert_eq!(accepted(&[("env", 45_000), ("flag", 100)]), hundred);
+            let error = layered_delays(lead, &[("file", 100), ("flag", 45_000)]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                refusal(lead, 45_000, source_name(lead, "flag"))
+            );
+        }
     }
 }

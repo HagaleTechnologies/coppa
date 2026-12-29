@@ -234,4 +234,29 @@ fn help_layout() {
     let heading = tx.find("Global options:").expect("Global options heading");
     let quiet = tx.find("-q, --quiet").expect("--quiet row");
     assert!(quiet > heading, "{tx}");
+
+    // COP-334: both commands state the PTT delay range in the settings
+    // table and in each flag's description.
+    for (command, help) in [("tx", &tx), ("tune", &tune)] {
+        for row in [
+            "[radio] ptt_pre_delay_ms (0-5000)",
+            "[radio] ptt_tail_delay_ms (0-5000)",
+        ] {
+            assert!(
+                help.contains(row),
+                "{command} --help lacks {row:?}:\n{help}"
+            );
+        }
+        for flag in ["--ptt-lead-ms <MS>", "--ptt-tail-ms <MS>"] {
+            // clap wraps long help, so look for the range in the text after
+            // the flag and before the next one, not in one whole line.
+            let start = help.find(flag).expect(flag) + flag.len();
+            let rest = &help[start..];
+            let description = &rest[..rest.find("--").unwrap_or(rest.len())];
+            assert!(
+                description.contains("0-5000"),
+                "{command} --help: {flag} lacks 0-5000:\n{help}"
+            );
+        }
+    }
 }
