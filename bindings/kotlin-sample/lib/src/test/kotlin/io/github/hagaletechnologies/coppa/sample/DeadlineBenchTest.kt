@@ -52,6 +52,17 @@ class DeadlineBenchTest {
         assertEquals(0, leaked, "modem workers alive after run() ended")
     }
 
+    @Test
+    fun clockSetupFailureIsReportedAfterPollingTimesOut() {
+        val before = liveWorkers()
+        // A zero timeout bypasses polling while still starting and joining the clock.
+        val e = assertFailsWith<CoppaException> {
+            DeadlineBench.run(timeoutMs = 0, clockSetup = { throw IllegalStateException("boom") }, log = {})
+        }
+        assertEquals("clock thread failed: java.lang.IllegalStateException: boom", e.message)
+        assertEquals(0, (liveWorkers() - before).size)
+    }
+
     /** COP-342, next to finding 3: a clockSetup failure ends the run with its cause, not a silent timeout. */
     @Test
     fun clockSetupFailureEndsTheRunWithItsCause() {

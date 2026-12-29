@@ -109,6 +109,12 @@ object DeadlineBench {
                 }, "coppa-bench-clock")
                 clock.priority = Thread.MAX_PRIORITY
 
+                fun checkThreadFailures() {
+                    clockFailure.get()?.let { throw CoppaException("clock thread failed: $it") }
+                    pa.failure?.let { throw CoppaException("N0AAA worker failed: $it") }
+                    pb.failure?.let { throw CoppaException("N0BBB worker failed: $it") }
+                }
+
                 var aConn = false
                 var bConn = false
                 var aDisc = false
@@ -122,9 +128,7 @@ object DeadlineBench {
                     clock.start()
                     pa.connect("N0BBB")
                     while (!(aDisc && bDisc) && (System.nanoTime() - start) / 1_000_000 < timeoutMs) {
-                        clockFailure.get()?.let { throw CoppaException("clock thread failed: $it") }
-                        pa.failure?.let { throw CoppaException("N0AAA worker failed: $it") }
-                        pb.failure?.let { throw CoppaException("N0BBB worker failed: $it") }
+                        checkThreadFailures()
                         while (true) {
                             val ev = a.nextEvent() ?: break
                             if (ev is LinkEvent.Connected) aConn = true else aDisc = true
@@ -154,6 +158,9 @@ object DeadlineBench {
                     pa.stop()
                     pb.stop()
                 }
+
+                // A thread can fail after the last poll and before its join finishes.
+                checkThreadFailures()
 
                 val cb = cbNanos.copyOf(cbCount)
                 val cbWorst = cb.maxOrNull() ?: 0L

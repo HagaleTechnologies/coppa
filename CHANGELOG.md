@@ -50,7 +50,8 @@ See the [0.21.0 notes](#unreleased-0210) for its configuration.
   `speedLevel` outside 0..255 instead of wrapping it to another level.
   `ModemPump.stop()` waits for the worker even if the calling thread is
   interrupted, and leaves the interrupt set. `DeadlineBench` stops both
-  pumps on every exit path and fails at once when `clockSetup` throws.
+  pumps during shutdown and reports `clockSetup` exceptions even if polling
+  has ended.
   `LinkExercise` no longer calls `ByteArrayOutputStream.toString(Charset)`,
   which Android has only from API 33. The README example waits for
   `LinkEvent.Connected` before `send`. `tools/ffi/install-gradle.sh` and
