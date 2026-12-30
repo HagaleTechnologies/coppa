@@ -36,9 +36,10 @@ hound = { workspace = true }
 toml = { workspace = true }
 serde = { workspace = true }
 crc = { workspace = true }
-# COP-136: `compare hardware` resets each data connection it closes, so the
-# coppad station frees that data-port slot (std has no stable SO_LINGER;
-# socket2 is already locked through tokio).
+# COP-136: `compare hardware` resets each data connection it closes, so a
+# coppad station before 0.22.0 frees that data-port slot (COP-337 fixed the
+# leak; the reset stays for those stations). std has no stable SO_LINGER;
+# socket2 is already locked through tokio.
 socket2 = "0.6"
 
 # COP-221: the relay sizes each FIFO so a native-format cable holds the same

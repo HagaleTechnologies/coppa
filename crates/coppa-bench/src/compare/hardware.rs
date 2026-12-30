@@ -347,9 +347,10 @@ impl TrialRecord {
 
 /// Connect to one station's command and data ports. Dropping the host resets
 /// the data connection, so the station frees that data-port slot even though
-/// it never writes to it. Without the reset, a station that only sends keeps
-/// the slot of every cleanly closed data connection and drops new ones once
-/// its 16 slots are taken.
+/// it never writes to it. coppad before 0.22.0 kept the slot of every cleanly
+/// closed data connection on a station that only sends, and dropped new ones
+/// once its 16 slots were taken (fixed by COP-337). The reset stays so the
+/// harness also works against those stations.
 fn attach(command: &str, data: &str) -> Result<Host> {
     let host = Host::connect(command, data)?;
     host.reset_data_on_drop()?;

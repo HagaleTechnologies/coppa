@@ -1,10 +1,11 @@
 //! VARA TCP server orchestrating command and data ports.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::command::{response_channel, VaraCommandPort};
 use super::data::{data_channel, VaraDataPort};
@@ -13,6 +14,60 @@ use crate::HostEvent;
 
 /// Maximum number of concurrent client connections accepted per port.
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+/// How long a new data connection waits for a slot on a full data port
+/// before it is closed (COP-337). The wait covers a close the server has not
+/// read yet when the next connection arrives.
+const DATA_SLOT_WAIT: Duration = Duration::from_secs(1);
+
+/// Ids of the data-port clients whose host has closed its sending side
+/// (a full close or a half-close), oldest first: data client ids only grow.
+type FinishedSending = std::sync::Mutex<BTreeSet<u32>>;
+
+/// Take a data-port slot for a new connection, or `None` if none frees up
+/// within [`DATA_SLOT_WAIT`].
+///
+/// COP-337: on a full port this closes the oldest connection whose host has
+/// finished sending, by removing its data sender, and waits for its slot. A
+/// clean close and a half-close look the same to the server, so such a
+/// connection keeps its slot, and keeps receiving data, until a new
+/// connection needs it. One new connection closes at most one finished
+/// connection.
+async fn acquire_data_slot(
+    semaphore: &Arc<Semaphore>,
+    finished: &FinishedSending,
+    finished_notify: &Notify,
+    data_senders: &Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(permit) = semaphore.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    let deadline = tokio::time::Instant::now() + DATA_SLOT_WAIT;
+    let mut closing = false;
+    loop {
+        if !closing {
+            let oldest = finished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_first();
+            if let Some(client_id) = oldest {
+                tracing::info!(
+                    client_id,
+                    "Data port full; closing its oldest connection whose host has finished sending"
+                );
+                // Dropping the sender ends the writer once its queue is
+                // written, so the handler returns and frees the slot.
+                data_senders.lock().await.remove(&client_id);
+                closing = true;
+            }
+        }
+        tokio::select! {
+            permit = semaphore.clone().acquire_owned() => return permit.ok(),
+            () = finished_notify.notified(), if !closing => {}
+            () = tokio::time::sleep_until(deadline) => return None,
+        }
+    }
+}
 
 /// VARA-style TCP control server (not RF/waveform-compatible with VARA) with
 /// command (8300) and data (8301) ports.
@@ -185,20 +240,26 @@ impl VaraServer {
         let data_event_tx = event_tx.clone();
         let data_senders = self.data_senders.clone();
         let data_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let finished: Arc<FinishedSending> = Arc::default();
+        let finished_notify = Arc::new(Notify::new());
         let data_task = async {
             loop {
                 match data_listener.accept().await {
                     Ok((stream, _addr)) => {
-                        // Cap concurrent connections; drop the client if at capacity.
-                        let permit = match data_semaphore.clone().try_acquire_owned() {
-                            Ok(p) => p,
-                            Err(_) => {
-                                tracing::warn!(
-                                    "Data port connection limit reached, dropping client"
-                                );
-                                drop(stream);
-                                continue;
-                            }
+                        // Cap concurrent connections. A full port makes room
+                        // from a connection whose host has finished sending,
+                        // or drops the new client (COP-337).
+                        let Some(permit) = acquire_data_slot(
+                            &data_semaphore,
+                            &finished,
+                            &finished_notify,
+                            &data_senders,
+                        )
+                        .await
+                        else {
+                            tracing::warn!("Data port connection limit reached, dropping client");
+                            drop(stream);
+                            continue;
                         };
                         // E2: Use data-port namespace
                         let client_id = next_data_id.fetch_add(1, Ordering::Relaxed);
@@ -207,14 +268,36 @@ impl VaraServer {
                         let ds = data_senders.clone();
                         ds.lock().await.insert(client_id, data_tx);
                         let ds_cleanup = ds.clone();
+                        let finished_on_eof = finished.clone();
+                        let notify_on_eof = finished_notify.clone();
+                        let finished_sending = move || {
+                            finished_on_eof
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(client_id);
+                            // notify_one keeps the notice if the accept loop
+                            // is not waiting yet, so it is not lost.
+                            notify_on_eof.notify_one();
+                        };
+                        let finished_cleanup = finished.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) =
-                                VaraDataPort::handle_client(stream, client_id, ev_tx, data_rx).await
+                            if let Err(e) = VaraDataPort::serve(
+                                stream,
+                                client_id,
+                                ev_tx,
+                                data_rx,
+                                finished_sending,
+                            )
+                            .await
                             {
                                 tracing::warn!(client_id, error = %e, "Data client error");
                             }
                             ds_cleanup.lock().await.remove(&client_id);
+                            finished_cleanup
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&client_id);
                         });
                     }
                     Err(e) => {
@@ -296,5 +379,165 @@ mod tests {
         assert!(result.is_ok(), "Should connect to data port");
 
         server_task.abort();
+    }
+
+    // COP-337: a data connection whose host has finished sending gives its
+    // slot back when a new connection needs it.
+
+    use super::super::data::{queue_data, DataQueued};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// The first data-port client id (`VaraServer::with_bind_addr`).
+    const FIRST_DATA_ID: u32 = 0x8000_0001;
+
+    type DataSenders = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
+
+    /// A server on OS-assigned ports: its data address, its data senders and
+    /// the task running it.
+    async fn start_server() -> (SocketAddr, DataSenders, tokio::task::JoinHandle<()>) {
+        let cmd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        let server = VaraServer::new(0, 0);
+        let data_senders = server.data_senders();
+        let task = tokio::spawn(async move {
+            let _ = server.run_with_listeners(cmd_listener, data_listener).await;
+        });
+        (data_addr, data_senders, task)
+    }
+
+    /// Wait until the data port registers a client whose id is above `above`,
+    /// and return the highest registered id.
+    async fn registered_above(data_senders: &DataSenders, above: u32) -> u32 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let newest = data_senders.lock().await.keys().copied().max();
+            if let Some(id) = newest.filter(|&id| id > above) {
+                return id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the data port never registered the new connection"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Queue `data` for the client `client_id` without keeping its sender.
+    async fn send_to(data_senders: &DataSenders, client_id: u32, data: &[u8]) {
+        let tx = data_senders
+            .lock()
+            .await
+            .get(&client_id)
+            .cloned()
+            .expect("the client is registered");
+        assert_eq!(queue_data(&tx, data.to_vec()), DataQueued::Sent);
+    }
+
+    async fn read_payload(stream: &mut TcpStream, expected: &[u8]) {
+        let mut buf = vec![0u8; expected.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .expect("timed out waiting for the payload")
+            .expect("the connection should deliver the payload");
+        assert_eq!(buf, expected);
+    }
+
+    /// The connection is still open: a read finds nothing for 500 ms.
+    async fn assert_stays_open(stream: &mut TcpStream) {
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await;
+        assert!(read.is_err(), "the connection should stay open: {read:?}");
+    }
+
+    /// The server closes the connection within 5 s.
+    async fn assert_closes(stream: &mut TcpStream) {
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("the server should close the connection");
+        match read {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected the connection to close, read {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_closes_give_their_data_slots_back() {
+        let (data_addr, data_senders, server) = start_server().await;
+
+        for _ in 0..32 {
+            let mut stream = TcpStream::connect(data_addr).await.unwrap();
+            stream.shutdown().await.unwrap();
+            drop(stream);
+        }
+
+        let mut stream = TcpStream::connect(data_addr).await.unwrap();
+        let client_id = registered_above(&data_senders, 0x8000_0000 + 32).await;
+        send_to(&data_senders, client_id, b"hello").await;
+        read_payload(&mut stream, b"hello").await;
+        assert_stays_open(&mut stream).await;
+        assert!(data_senders.lock().await.len() <= MAX_CONCURRENT_CONNECTIONS);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_half_closed_data_client_still_receives_data() {
+        let (data_addr, data_senders, server) = start_server().await;
+
+        let mut stream = TcpStream::connect(data_addr).await.unwrap();
+        let client_id = registered_above(&data_senders, FIRST_DATA_ID - 1).await;
+        stream.shutdown().await.unwrap();
+        // Let the server read the end of stream first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        send_to(&data_senders, client_id, b"hello").await;
+        read_payload(&mut stream, b"hello").await;
+        assert_stays_open(&mut stream).await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_full_data_port_makes_room_only_from_a_finished_connection() {
+        let (data_addr, data_senders, server) = start_server().await;
+
+        let mut live = Vec::new();
+        let mut newest = FIRST_DATA_ID - 1;
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            live.push(TcpStream::connect(data_addr).await.unwrap());
+            newest = registered_above(&data_senders, newest).await;
+        }
+
+        // Every host is still sending, so a 17th connection is refused.
+        let mut refused = TcpStream::connect(data_addr).await.unwrap();
+        assert_closes(&mut refused).await;
+
+        // One host finishes sending; the next connection takes its slot.
+        let mut finished = live.remove(3);
+        finished.shutdown().await.unwrap();
+        let mut admitted = TcpStream::connect(data_addr).await.unwrap();
+        registered_above(&data_senders, newest).await;
+        assert_closes(&mut finished).await;
+
+        let senders: Vec<_> = data_senders.lock().await.values().cloned().collect();
+        assert_eq!(senders.len(), MAX_CONCURRENT_CONNECTIONS);
+        for tx in &senders {
+            assert_eq!(queue_data(tx, b"hello".to_vec()), DataQueued::Sent);
+        }
+        drop(senders);
+
+        read_payload(&mut admitted, b"hello").await;
+        for stream in &mut live {
+            read_payload(stream, b"hello").await;
+        }
+        assert_eq!(data_senders.lock().await.len(), MAX_CONCURRENT_CONNECTIONS);
+
+        server.abort();
     }
 }
