@@ -157,5 +157,6 @@ fn sighup_during_tx_releases_ptt() {
 }
 #[test]
 fn sighup_during_tune_releases_ptt() {
-    check(&["tune", "--duration", "30"]);
+    // COP-333: the 5 s lead, 10 s tone and 5 s tail fit the default 30 s limit.
+    check(&["tune", "--duration", "10"]);
 }
