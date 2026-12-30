@@ -1085,7 +1085,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:6955cde3768f732bff5ad04765411612c2a6f0d81d3151981b7709bd2d2fe700",
+      "hash": "sha256:d6e9671ac7bd24ee1f13f96dd50630c16479aaf6d798370a4166bfb4715c2e77",
       "id": "tnc-key-down-cap",
       "kind": "gotcha",
       "links": [
@@ -1102,8 +1102,8 @@
       ],
       "status": "current",
       "title": "What will bite you about the packet TNC's key-down cap?",
-      "verified_commit": "c2b9fc9",
-      "verified_date": "2026-12-26",
+      "verified_commit": "7458b8e",
+      "verified_date": "2026-12-30",
       "visibility": "public"
     },
     {

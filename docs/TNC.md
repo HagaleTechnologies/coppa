@@ -130,9 +130,9 @@ The rules:
   dropped and PTT release attempted at the deadline; one that finishes playing exactly at
   the deadline attempts the release then, with no tail. A refused release is retried as
   [PTT failures](#ptt-failures) describes. A legal 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
-  real-time playback a legal frame never reaches the limit. What it cuts is a frame the
-  1024-byte check never saw, and an accepted frame whose playback is still going at 30 s,
-  for example on an output making slower than real-time progress.
+  real-time playback a legal frame never reaches the limit. Host frames and digipeater
+  repeats both pass the 1024-byte check, so what it cuts is a frame whose playback is
+  still going at 30 s, for example on an output making slower than real-time progress.
 - **TXDELAY sets the lead-in.** The lead-in is `max(1, round(TXDELAY x 10 ms x baud / 8))`
   HDLC flags: 1.5 flags per unit at 1200 baud and 12 at 9600 baud. TXDELAY 30 gives 45 flags
   (300 ms) at 1200 baud and 360 flags (300 ms) at 9600 baud. IL2P uses the same count of
@@ -142,9 +142,11 @@ The rules:
   old timing back.
 - **AGWPE** has no timing commands. AGWPE frames use the same channel access and the current
   KISS values.
-- **Digipeater repeats are unchanged.** They keep the fixed 36-flag lead-in (240 ms at 1200
-  baud, 30 ms at 9600 baud) and their existing 5 s wait for a clear channel, with no
-  persistence draw. The 30 s key-down limit applies to repeats too.
+- **Digipeater repeats.** They keep the fixed 36-flag lead-in (240 ms at 1200 baud, 30 ms
+  at 9600 baud) and their existing 5 s wait for a clear channel, with no persistence draw.
+  A repeat longer than 1024 bytes without FCS, the host frame limit, is not repeated: the
+  TNC logs one warning that names its length and the limit when it hears the frame, and
+  PTT is not keyed (COP-331). The 30 s key-down limit applies to repeats too.
 - **Other commands.** Commands on other KISS ports (type byte `0x11`, `0x21`, ...) are ignored,
   as data on those ports is. Command 4 (TXtail, obsolete in the KISS specification) and `0xFF`
   are ignored. A command with no parameter byte sets the value 0.
@@ -155,6 +157,7 @@ The log lines a packet user will look for:
 INFO coppa_host::kiss: KISS TXDELAY changed peer=127.0.0.1:40122 value=30 ms=300
 WARN coppa_daemon::tnc::channel_access: TNC dropped a host frame after waiting 60 s for the channel busy=true
 WARN coppa_daemon::tnc: TNC host frame is longer than 1024 bytes; dropped before PTT bytes=60000 max_bytes=1024
+WARN coppa_daemon::tnc: TNC digipeater frame W1AW>APRS is longer than 1024 bytes; not repeated bytes=1025 max_bytes=1024
 ERROR coppa_daemon::tnc: TNC key-down reached the 30 s limit; rest of frame dropped limit_s=30 discarded=406528
 ```
 
@@ -234,6 +237,9 @@ Digipeating is off unless the flag is given. Only the first unused path entry ca
 match. The repeat marks that entry used and recomputes FCS without changing the
 rest of the frame. There is no WIDEn-N alias substitution or counter decrement.
 All decoded frames still reach KISS clients, whether repeated or not.
+A frame longer than 1024 bytes without FCS is not repeated; it logs
+`TNC digipeater frame SRC>DEST is longer than 1024 bytes; not repeated` at WARN with
+`bytes` and `max_bytes`.
 
 Duplicate UI frames are suppressed for 30 s, ignoring path used bits and FCS. The cache
 holds 64 frames. Connected-mode frames (SABM, I, S and other non-UI frames) are never
