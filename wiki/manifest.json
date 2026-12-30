@@ -361,7 +361,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:045343a5abfb6fb0757a5501fced6ade58e9b8360910685c2e7b3bb3909eda4b",
+      "hash": "sha256:c222b41ec3d7fc8bb6b1660044ced7303666034b413ad5ea47bee3f1c38b808d",
       "id": "cli-settings",
       "kind": "gotcha",
       "links": [],
@@ -379,8 +379,8 @@
       ],
       "status": "current",
       "title": "What will bite you when persisting coppa CLI settings?",
-      "verified_commit": "4f7c1ed20894b8c8ca92f832c1922887277b33b6",
-      "verified_date": "2026-12-29",
+      "verified_commit": "c14303a3c6bb04e09528a6a6867f48422661d26d",
+      "verified_date": "2026-12-30",
       "visibility": "public"
     },
     {

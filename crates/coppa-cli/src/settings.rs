@@ -5,7 +5,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use coppa_daemon::config::{config_candidates, ConfigEnv, DaemonConfig, PttConfig, SharedSettings};
+use coppa_daemon::config::{
+    check_ptt_timing, config_candidates, ConfigEnv, DaemonConfig, PttConfig, PttTimingError,
+    SharedSettings, DEFAULT_MAX_TX_DURATION_S, MAX_MAX_TX_DURATION_S, MIN_MAX_TX_DURATION_S,
+};
+use std::time::Duration;
 
 use crate::RigArgs;
 
@@ -47,6 +51,8 @@ then /etc/coppa/ (Windows: .\\coppad.toml, then %APPDATA%\\coppa\\).
   --frequency-hz  COPPA_FREQUENCY_HZ  [radio] frequency_hz
   --band          COPPA_BAND          [radio] band
   --config        COPPA_CONFIG        (the file itself)
+[radio] max_tx_duration_s (1-3600, default 30) has no flag or variable. tx and tune refuse to
+key PTT for longer than it, and release PTT if a transmission runs past it.
 --verbose shows each value and where it came from.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +322,12 @@ impl Layers {
             "[radio] ptt_tail_delay_ms",
             DEFAULT_PTT_TAIL_MS,
         )?;
+        // The station limit is file-only, shared with coppad.
+        let max_tx = self
+            .shared
+            .max_tx_duration_s
+            .map(|v| Setting::new(v, self.file_source("[radio] max_tx_duration_s")))
+            .unwrap_or_else(|| Setting::new(DEFAULT_MAX_TX_DURATION_S, Source::Default));
         let (frequency_hz, band) = if flags.frequency_hz.is_some() || flags.band.is_some() {
             (
                 flags
@@ -354,6 +366,7 @@ impl Layers {
             rigctld,
             lead,
             tail,
+            max_tx,
             frequency_hz,
             band,
         })
@@ -386,10 +399,37 @@ pub struct RigSettings {
     pub rigctld: Setting<String>,
     pub lead: Setting<u64>,
     pub tail: Setting<u64>,
+    /// COP-333: `[radio] max_tx_duration_s`, from the file or default only.
+    pub max_tx: Setting<u64>,
     pub frequency_hz: Option<Setting<u64>>,
     pub band: Option<Setting<String>>,
 }
 impl RigSettings {
+    /// Validate the entire live key-down before building PTT.
+    pub fn key_down(&self, audio: Duration) -> Result<KeyDown> {
+        let (lead, tail) = self.ptt_delays()?;
+        let max_s = self.max_tx.value;
+        match check_ptt_timing(max_s, self.lead.value, self.tail.value) {
+            Err(PttTimingError::LimitOutOfRange) => anyhow::bail!(
+                "max TX duration of {max_s} s from {} is outside {MIN_MAX_TX_DURATION_S}-{MAX_MAX_TX_DURATION_S} s, the range coppad accepts",
+                self.max_tx.source
+            ),
+            Err(PttTimingError::DelaysFillLimit { delays_ms, .. }) => anyhow::bail!(
+                "PTT lead {} ms ({}) + tail {} ms ({}) = {delays_ms} ms must be less than the {max_s} s max TX duration ({}): coppa would hold PTT with no audio for the whole limit",
+                self.lead.value, self.lead.source, self.tail.value, self.tail.source, self.max_tx.source
+            ),
+            Ok(()) => {}
+        }
+        let max = Duration::from_secs(max_s);
+        let total = lead + audio + tail;
+        if total > max {
+            anyhow::bail!(
+                "coppa would key PTT for {:.2} s ({:.2} s lead + {:.2} s audio + {:.2} s tail), more than the {max_s} s max TX duration ({}): raise [radio] max_tx_duration_s or shorten the transmission",
+                total.as_secs_f64(), lead.as_secs_f64(), audio.as_secs_f64(), tail.as_secs_f64(), self.max_tx.source
+            );
+        }
+        Ok(KeyDown { lead, tail, max })
+    }
     pub fn ptt_method(&self) -> Result<&'static str> {
         if matches!(self.ptt.source, Source::Flag(_)) {
             crate::validate_ptt_method(&self.ptt.value)?;
@@ -475,6 +515,10 @@ impl RigSettings {
             "[verbose] PTT tail: {} ms ({})",
             self.tail.value, self.tail.source
         );
+        eprintln!(
+            "[verbose] Max TX duration: {} s ({})",
+            self.max_tx.value, self.max_tx.source
+        );
         if let Some(freq) = &self.frequency_hz {
             eprintln!("[verbose] Frequency: {} Hz ({})", freq.value, freq.source);
         }
@@ -500,10 +544,19 @@ impl RigSettings {
             rigctld: Setting::new(rigctld.into(), Source::Flag("rigctld")),
             lead: Setting::new(lead, Source::Flag("ptt-lead-ms")),
             tail: Setting::new(tail, Source::Flag("ptt-tail-ms")),
+            max_tx: Setting::new(DEFAULT_MAX_TX_DURATION_S, Source::Default),
             frequency_hz: frequency_hz.map(|v| Setting::new(v, Source::Flag("frequency-hz"))),
             band: band.map(|v| Setting::new(v.into(), Source::Flag("band"))),
         }
     }
+}
+
+/// A validated live key-down interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyDown {
+    pub lead: Duration,
+    pub tail: Duration,
+    pub max: Duration,
 }
 
 pub fn print_setting<T: fmt::Display>(name: &str, setting: &Option<Setting<T>>) {
@@ -517,6 +570,132 @@ mod tests {
     use super::*;
     use std::time::Duration;
     #[test]
+    fn max_tx_duration_comes_from_the_file_or_the_default() {
+        let rig = Layers::for_test(CliEnv::default(), SharedSettings::default())
+            .rig(&RigArgs::default())
+            .unwrap();
+        assert_eq!(rig.max_tx.value, 30);
+        assert_eq!(rig.max_tx.source, Source::Default);
+        let file = SharedSettings {
+            max_tx_duration_s: Some(90),
+            ..Default::default()
+        };
+        let rig = Layers::for_test(CliEnv::default(), file)
+            .rig(&RigArgs::default())
+            .unwrap();
+        assert_eq!(rig.max_tx.value, 90);
+        assert_eq!(
+            rig.max_tx.source.to_string(),
+            "[radio] max_tx_duration_s in station.toml"
+        );
+        assert_eq!(ENV_VARS.len(), 10);
+        assert!(ENV_VARS.iter().all(|name| !name.contains("MAX_TX")));
+    }
+
+    #[test]
+    fn key_down_checks_the_ptt_ceiling_first() {
+        let file = SharedSettings {
+            max_tx_duration_s: Some(0),
+            ..Default::default()
+        };
+        let rig = Layers::for_test(CliEnv::default(), file)
+            .rig(&RigArgs {
+                ptt_lead_ms: Some(45_000),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rig.key_down(Duration::from_secs(1)).unwrap_err().to_string(), "PTT lead of 45000 ms from --ptt-lead-ms is outside 0-5000 ms: coppa would hold PTT with no audio for the whole lead");
+    }
+
+    #[test]
+    fn key_down_refuses_a_limit_outside_1_to_3600() {
+        for value in [0, 3601, u64::MAX] {
+            let file = SharedSettings {
+                max_tx_duration_s: Some(value),
+                ..Default::default()
+            };
+            let rig = Layers::for_test(CliEnv::default(), file)
+                .rig(&RigArgs::default())
+                .unwrap();
+            assert_eq!(rig.key_down(Duration::from_secs(1)).unwrap_err().to_string(), format!("max TX duration of {value} s from [radio] max_tx_duration_s in station.toml is outside 1-3600 s, the range coppad accepts"));
+        }
+    }
+
+    #[test]
+    fn key_down_refuses_delays_that_fill_the_limit_naming_each_source() {
+        let file = SharedSettings {
+            max_tx_duration_s: Some(10),
+            ptt_pre_delay_ms: Some(5000),
+            ptt_tail_delay_ms: Some(5000),
+            ..Default::default()
+        };
+        let rig = Layers::for_test(CliEnv::default(), file)
+            .rig(&RigArgs::default())
+            .unwrap();
+        assert_eq!(rig.key_down(Duration::ZERO).unwrap_err().to_string(), "PTT lead 5000 ms ([radio] ptt_pre_delay_ms in station.toml) + tail 5000 ms ([radio] ptt_tail_delay_ms in station.toml) = 10000 ms must be less than the 10 s max TX duration ([radio] max_tx_duration_s in station.toml): coppa would hold PTT with no audio for the whole limit");
+        let file = SharedSettings {
+            max_tx_duration_s: Some(10),
+            ..Default::default()
+        };
+        let env = CliEnv::from_pairs([("COPPA_PTT_TAIL_MS", "5000".into())]);
+        let rig = Layers::for_test(env, file)
+            .rig(&RigArgs {
+                ptt_lead_ms: Some(5000),
+                ..Default::default()
+            })
+            .unwrap();
+        let err = rig.key_down(Duration::ZERO).unwrap_err().to_string();
+        assert!(
+            err.contains("--ptt-lead-ms") && err.contains("COPPA_PTT_TAIL_MS"),
+            "{err}"
+        );
+        let file = SharedSettings {
+            max_tx_duration_s: Some(10),
+            ptt_pre_delay_ms: Some(4999),
+            ptt_tail_delay_ms: Some(5000),
+            ..Default::default()
+        };
+        let rig = Layers::for_test(CliEnv::default(), file)
+            .rig(&RigArgs::default())
+            .unwrap();
+        assert!(rig.key_down(Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn key_down_refuses_a_transmission_longer_than_the_limit() {
+        let rig = Layers::for_test(CliEnv::default(), SharedSettings::default())
+            .rig(&RigArgs::default())
+            .unwrap();
+        assert_eq!(
+            rig.key_down(Duration::from_millis(29_750)).unwrap(),
+            KeyDown {
+                lead: Duration::from_millis(50),
+                tail: Duration::from_millis(200),
+                max: Duration::from_secs(30)
+            }
+        );
+        assert_eq!(rig.key_down(Duration::from_millis(29_760)).unwrap_err().to_string(), "coppa would key PTT for 30.01 s (0.05 s lead + 29.76 s audio + 0.20 s tail), more than the 30 s max TX duration (default): raise [radio] max_tx_duration_s or shorten the transmission");
+        assert!(rig
+            .key_down(Duration::from_secs(60))
+            .unwrap_err()
+            .to_string()
+            .contains("60.25 s (0.05 s lead + 60.00 s audio + 0.20 s tail)"));
+        let file = SharedSettings {
+            max_tx_duration_s: Some(10),
+            ptt_pre_delay_ms: Some(3000),
+            ..Default::default()
+        };
+        let rig = Layers::for_test(CliEnv::default(), file)
+            .rig(&RigArgs::default())
+            .unwrap();
+        assert!(rig
+            .key_down(Duration::from_millis(6930))
+            .unwrap_err()
+            .to_string()
+            .contains("10.13 s (3.00 s lead + 6.93 s audio + 0.20 s tail)"));
+    }
+
+    #[test]
     fn defaults_and_help() {
         for name in ENV_VARS {
             assert!(SETTINGS_HELP.contains(name), "{name}");
@@ -528,6 +707,17 @@ mod tests {
         assert_eq!(rig.rigctld.value, "127.0.0.1:4532");
         assert_eq!(rig.lead.value, 50);
         assert_eq!(rig.tail.value, 200);
+        assert_eq!(rig.max_tx.value, 30);
+        assert_eq!(rig.max_tx.source, Source::Default);
+        assert_eq!(
+            rig.key_down(Duration::from_secs(1)).unwrap(),
+            KeyDown {
+                lead: Duration::from_millis(50),
+                tail: Duration::from_millis(200),
+                max: Duration::from_secs(30)
+            }
+        );
+        assert!(SETTINGS_HELP.contains(&format!("[radio] max_tx_duration_s ({MIN_MAX_TX_DURATION_S}-{MAX_MAX_TX_DURATION_S}, default {DEFAULT_MAX_TX_DURATION_S})")));
         assert!(rig.device.is_none());
         assert!(rig.frequency_hz.is_none());
         assert!(rig.band.is_none());
