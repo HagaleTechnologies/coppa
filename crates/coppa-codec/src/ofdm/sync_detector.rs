@@ -102,6 +102,8 @@ const DETECT_FIRST_CHUNK: usize = 4096;
 /// far above that floor while still an order of magnitude below the
 /// smallest real defect (a wrong timing position moves the score by
 /// >1e-3; a wrong hypothesis is pinned separately by the CFO equality).
+/// > COP-375 reuses this tolerance for adjacent-position ties: a real one-sample
+/// > error moves the score by more than 1e-3.
 const CONFIRM_SCORE_TOLERANCE: f32 = 1e-5;
 /// COP-285: a correlation position whose derotated window energy is at or
 /// below this fraction of the hypothesis's largest window energy scores 0.
@@ -743,12 +745,20 @@ impl SyncDetector {
         };
         let search = self.confirm_hypotheses_fft(&analytic, lo, hi, fine_hz, window_len);
 
+        #[cfg(debug_assertions)]
+        let fast_scores = search.scores.clone();
         let candidate = confirm_candidate(search, lo, cp);
         #[cfg(feature = "perf-instrument")]
         crate::perf::note_confirmation(confirm_started.elapsed());
 
         #[cfg(debug_assertions)]
-        self.debug_compare_with_reference(coarse_peak, fine_hz, candidate.as_ref());
+        self.debug_compare_with_reference(
+            coarse_peak,
+            fine_hz,
+            candidate.as_ref(),
+            &fast_scores,
+            lo,
+        );
 
         if let Some(candidate) = candidate {
             out.push(candidate);
@@ -756,53 +766,24 @@ impl SyncDetector {
         true
     }
 
-    /// Debug-only dual-run comparator (COP-285, AC2): after the FFT fast path
-    /// has decided, re-run the retained time-domain reference implementation
-    /// on the same coarse peak and verify it makes the same decision —
-    /// identical accept/reject, frame start, CFO (which pins the selected
-    /// hypothesis `j`, since `cfo_hz = fine_hz + j*delta`) and best score
-    /// (within `CONFIRM_SCORE_TOLERANCE`; floored positions are only
-    /// reachable on a rejected window, where accept/reject is still
-    /// compared). Panics with a detailed mismatch message otherwise. Active
-    /// in every debug-profile test run; zero cost in release.
+    /// Debug-only dual-run comparator (COP-285, COP-375). Accept/reject and
+    /// CFO must match exactly, and best scores within CONFIRM_SCORE_TOLERANCE.
+    /// Frame starts must match except for adjacent positions that both paths
+    /// score within that tolerance. Release builds run only the fast path.
     #[cfg(debug_assertions)]
     fn debug_compare_with_reference(
         &mut self,
         coarse_peak: u64,
         fine_hz: f32,
         fast: Option<&SyncCandidate>,
+        fast_scores: &[f32],
+        lo: u64,
     ) {
-        let mut reference_out = Vec::new();
-        let _ = self.try_resolve_one_reference(coarse_peak, fine_hz, &mut reference_out);
-        match (fast, reference_out.first()) {
-            (None, None) => {}
-            (Some(fast), Some(reference)) => {
-                assert_eq!(
-                    fast.frame_start, reference.frame_start,
-                    "COP-285 comparator: FFT confirmation frame start {} != reference {} \
-                     (coarse_peak {coarse_peak}, fine {fine_hz})",
-                    fast.frame_start, reference.frame_start
-                );
-                assert_eq!(
-                    fast.cfo_hz, reference.cfo_hz,
-                    "COP-285 comparator: FFT confirmation CFO {} != reference {} (implies a \
-                     different selected hypothesis j; coarse_peak {coarse_peak}, fine {fine_hz})",
-                    fast.cfo_hz, reference.cfo_hz
-                );
-                assert!(
-                    (fast.confirm_xcorr - reference.confirm_xcorr).abs()
-                        <= CONFIRM_SCORE_TOLERANCE,
-                    "COP-285 comparator: FFT confirmation score {} vs reference {} exceeds \
-                     tolerance {CONFIRM_SCORE_TOLERANCE} (coarse_peak {coarse_peak}, fine {fine_hz})",
-                    fast.confirm_xcorr, reference.confirm_xcorr
-                );
-            }
-            (fast, reference) => {
-                panic!(
-                    "COP-285 comparator: accept/reject mismatch — fast candidate {fast:?}, \
-                     reference candidate {reference:?} (coarse_peak {coarse_peak}, fine {fine_hz})"
-                );
-            }
+        let (reference, reference_scores) = self.try_resolve_one_reference(coarse_peak, fine_hz);
+        if let Err(message) =
+            compare_confirmations(fast, fast_scores, reference.as_ref(), &reference_scores, lo)
+        {
+            panic!("COP-285 comparator: {message} (coarse_peak {coarse_peak}, fine {fine_hz})");
         }
     }
 
@@ -818,8 +799,7 @@ impl SyncDetector {
         &mut self,
         coarse_peak: u64,
         fine_hz: f32,
-        out: &mut Vec<SyncCandidate>,
-    ) -> bool {
+    ) -> (Option<SyncCandidate>, Vec<f32>) {
         let cp = self.profile.cp_samples as u64;
         let ref_len = self.reference.len() as u64;
         let lo = coarse_peak.saturating_sub(cp);
@@ -827,14 +807,14 @@ impl SyncDetector {
         let needed_end = hi + ref_len;
 
         if needed_end > self.total_pushed {
-            return false;
+            return (None, Vec::new());
         }
         let lo = lo.max(self.history_base);
         if lo > hi {
             // Already evicted the data we would have needed (shouldn't happen
             // given `retain_samples`'s margin) — drop rather than search a
             // backwards/empty range.
-            return true;
+            return (None, Vec::new());
         }
 
         let window_start = (lo - self.history_base) as usize;
@@ -851,11 +831,8 @@ impl SyncDetector {
         // depends on it, and the recorded pins use it (ADR-012, COP-295).
         let analytic = super::sync::analytic_signal(&raw_window);
         let search = self.confirm_hypotheses_reference(&analytic, lo, hi, fine_hz);
-        let candidate = confirm_candidate(search, lo, cp);
-        if let Some(candidate) = candidate {
-            out.push(candidate);
-        }
-        true
+        let scores = search.scores.clone();
+        (confirm_candidate(search, lo, cp), scores)
     }
 
     /// The retained time-domain hypothesis search (COP-285): for each of the
@@ -1285,6 +1262,76 @@ fn confirm_candidate(search: HypothesisWinner, lo: u64, cp: u64) -> Option<SyncC
     })
 }
 
+/// Check that two confirmation paths agree, allowing only a scored adjacent tie.
+#[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
+fn compare_confirmations(
+    fast: Option<&SyncCandidate>,
+    fast_scores: &[f32],
+    reference: Option<&SyncCandidate>,
+    reference_scores: &[f32],
+    lo: u64,
+) -> Result<(), String> {
+    let (fast, reference) = match (fast, reference) {
+        (None, None) => return Ok(()),
+        (Some(fast), Some(reference)) => (fast, reference),
+        (fast, reference) => {
+            return Err(format!(
+                "accept/reject mismatch, fast candidate {fast:?}, reference candidate {reference:?}"
+            ));
+        }
+    };
+    if fast.cfo_hz.to_bits() != reference.cfo_hz.to_bits() {
+        return Err(format!(
+            "FFT confirmation CFO {} != reference {} (implies a different selected hypothesis j)",
+            fast.cfo_hz, reference.cfo_hz
+        ));
+    }
+    let score_delta = (fast.confirm_xcorr - reference.confirm_xcorr).abs();
+    if !score_delta.is_finite() || score_delta > CONFIRM_SCORE_TOLERANCE {
+        return Err(format!(
+            "FFT confirmation score {} vs reference {} exceeds tolerance {CONFIRM_SCORE_TOLERANCE}",
+            fast.confirm_xcorr, reference.confirm_xcorr
+        ));
+    }
+    if fast.frame_start == reference.frame_start {
+        return Ok(());
+    }
+    let anchors = || {
+        let anchor = |frame_start: u64| {
+            frame_start
+                .checked_add(TIMING_BACKOFF)?
+                .checked_sub(lo)
+                .and_then(|index| usize::try_from(index).ok())
+        };
+        Some((anchor(fast.frame_start)?, anchor(reference.frame_start)?))
+    };
+    if let Some((a, b)) = anchors() {
+        if let (Some(&fa), Some(&fb), Some(&ra), Some(&rb)) = (
+            fast_scores.get(a),
+            fast_scores.get(b),
+            reference_scores.get(a),
+            reference_scores.get(b),
+        ) {
+            if fast.frame_start > 0
+                && reference.frame_start > 0
+                && fast.frame_start.abs_diff(reference.frame_start) == 1
+                && (fa - fb).abs() <= CONFIRM_SCORE_TOLERANCE
+                && (ra - rb).abs() <= CONFIRM_SCORE_TOLERANCE
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "FFT confirmation frame start {} != reference {}; not a tie: FFT scores {fa} at {a} and {fb} at {b}, reference scores {ra} at {a} and {rb} at {b}",
+                fast.frame_start, reference.frame_start
+            ));
+        }
+    }
+    Err(format!(
+        "FFT confirmation frame start {} != reference {}",
+        fast.frame_start, reference.frame_start
+    ))
+}
+
 /// Parameters of the coarse (Schmidl-Cox plateau) stage. `SyncDetector::new`
 /// builds the identity stage: full rate, no filter. `new_prefiltered` builds a
 /// band-pass decimated one with every length and rate divided by `decimation`.
@@ -1635,6 +1682,106 @@ mod tests {
     use crate::ofdm::frame::{CoppaFrameType, CoppaHeader};
     use crate::ofdm::sync::generate_coppa_preamble;
     use num_complex::Complex32;
+
+    fn tie_inputs() -> (SyncCandidate, SyncCandidate, Vec<f32>, Vec<f32>) {
+        let mut fast_scores = vec![0.1; 601];
+        let mut reference_scores = vec![0.1; 601];
+        fast_scores[272..=275].copy_from_slice(&[0.8530081, 0.8949341, 0.89493597, 0.85545415]);
+        reference_scores[272..=275]
+            .copy_from_slice(&[0.8530087, 0.8949359, 0.89493525, 0.85545444]);
+        (
+            SyncCandidate {
+                frame_start: 24185210,
+                cfo_hz: 0.3,
+                confirm_xcorr: 0.89493597,
+            },
+            SyncCandidate {
+                frame_start: 24185209,
+                cfo_hz: 0.3,
+                confirm_xcorr: 0.8949359,
+            },
+            fast_scores,
+            reference_scores,
+        )
+    }
+
+    #[test]
+    fn comparator_rule_accepts_one_sample_tie() {
+        let (fast, reference, fs, rs) = tie_inputs();
+        let lo = 24184966;
+        assert!(compare_confirmations(None, &[], None, &[], lo).is_ok());
+        assert!(compare_confirmations(Some(&fast), &fs, Some(&fast), &fs, lo).is_ok());
+        assert!(compare_confirmations(Some(&fast), &fs, Some(&reference), &rs, lo).is_ok());
+        assert!(compare_confirmations(Some(&reference), &rs, Some(&fast), &fs, lo).is_ok());
+    }
+
+    #[test]
+    fn comparator_rule_rejects_real_disagreements() {
+        let (fast, reference, fs, rs) = tie_inputs();
+        let lo = 24184966;
+        let check = |f: Option<&SyncCandidate>,
+                     f_scores: &[f32],
+                     r: Option<&SyncCandidate>,
+                     r_scores: &[f32],
+                     expected: &str| {
+            let error = compare_confirmations(f, f_scores, r, r_scores, lo).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        };
+        let mut bad_fs = fs.clone();
+        bad_fs[273] = 0.855;
+        check(Some(&fast), &bad_fs, Some(&reference), &rs, "frame start");
+        let mut bad_rs = rs.clone();
+        bad_rs[274] = 0.855;
+        check(Some(&fast), &fs, Some(&reference), &bad_rs, "frame start");
+        let mut two_away = reference;
+        two_away.frame_start -= 1;
+        let mut flat = fs.clone();
+        flat[272..=276].fill(0.894935);
+        check(Some(&fast), &flat, Some(&two_away), &flat, "frame start");
+        let mut wrong_cfo = reference;
+        wrong_cfo.cfo_hz += 0.1;
+        check(Some(&fast), &fs, Some(&wrong_cfo), &rs, "CFO");
+        let mut wrong_score = reference;
+        wrong_score.confirm_xcorr += 2e-5;
+        check(Some(&fast), &fs, Some(&wrong_score), &rs, "score");
+        check(Some(&fast), &fs, None, &[], "accept/reject");
+        check(None, &[], Some(&reference), &rs, "accept/reject");
+        let mut zero = fast;
+        zero.frame_start = 0;
+        let mut one = reference;
+        one.frame_start = 1;
+        check(Some(&zero), &fs, Some(&one), &rs, "frame start");
+    }
+
+    /// Seed 4351 on x86_64 Linux at 8627287 chose fast 24185210 and
+    /// reference 24185209; the old debug comparator panicked. Other SIMD
+    /// paths may round to the same position, so this asserts the result.
+    #[test]
+    fn debug_comparator_accepts_recorded_one_sample_tie() {
+        let profile = CoppaProfile::hf_standard();
+        let frame = test_frame(&profile);
+        let power = coppa_channel::mean_power(&frame);
+        let sym = profile.fft_size + profile.cp_samples;
+        let mut clean = vec![0.0f32; 30_000];
+        clean.extend(frame);
+        clean.extend(vec![0.0f32; 4 * sym]);
+        let noisy = coppa_channel::awgn_ref_seeded(&clean, 30.0, power, 48_000.0, 1000 + 4351);
+        let filtered = coppa_dsp::fir::Fir::new(coppa_dsp::fir::design_bandpass(
+            601, 48_000.0, 250.0, 2850.0,
+        ))
+        .filter_block(&noisy);
+        let origin = 2_900_000 + 4351 * 977 * 5;
+        let coarse = 30_600 + 4351 % 40;
+        let needed =
+            coarse + profile.cp_samples as u64 + generate_coppa_preamble(&profile, 1).len() as u64;
+        let mut detector = SyncDetector::new(profile, 1).starting_at(origin - origin % 16);
+        assert!(detector.push(&vec![0.0; (origin % 16) as usize]).is_empty());
+        assert!(detector.push(&filtered[..needed as usize]).is_empty());
+        let mut out = Vec::new();
+        assert!(detector.try_resolve_one(origin + coarse, 0.3, &mut out));
+        assert_eq!(out.len(), 1);
+        assert!([24185209, 24185210].contains(&out[0].frame_start));
+    }
 
     /// `SyncDetector` is public API: dropping one of these auto traits is a
     /// semver break that cargo-semver-checks reports. COP-285's lazily-built

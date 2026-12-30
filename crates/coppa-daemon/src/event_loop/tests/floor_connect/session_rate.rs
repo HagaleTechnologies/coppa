@@ -270,8 +270,8 @@ async fn cop305_session_climbs_on_a_clean_channel() {
 /// fixed control. With payload seed `0x0bad_cafe` one preamble confirmation
 /// landed on a one-sample tie between COP-285's FFT path and its debug
 /// reference (frame start 2949384 vs 2949383) on some builds, and the
-/// debug comparator in `sync_detector.rs` panicked. That comparator's tie
-/// sensitivity predates COP-305 and is a codec follow-up.
+/// debug comparator in `sync_detector.rs` panicked. Since COP-375 the
+/// comparator accepts that one-sample tie; this seed stays to match AC1's audio.
 #[tokio::test(start_paused = true)]
 async fn cop305_fixed_sessions_keep_their_level() {
     let (mut a, mut b, mut rx) = pair(CLEAN_DB, false, false);
