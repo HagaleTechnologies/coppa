@@ -1392,7 +1392,11 @@ pub struct EventLoop {
     /// to wait for (the non-ARQ raw path; COP-38: established-session data
     /// waits for its ACK instead and is never counted here).
     /// Cleared at PTT release (`set_ptt(false)`): by then every frame handed
-    /// over earlier has played or been discarded. See `buffered_tx_bytes`.
+    /// over earlier has played or been discarded. COP-367: the one exception
+    /// is the release of a station ID keyed alone from idle ahead of a raw
+    /// payload (`transmit_frames_keyed`). That payload is counted here but
+    /// not yet handed over, so it stays counted until its own release. See
+    /// `buffered_tx_bytes`.
     tx_on_air_bytes: usize,
     /// The last value sent as `BUFFER`, so `report_buffer` emits only on
     /// change.
@@ -3686,7 +3690,9 @@ impl EventLoop {
     ///   window space. A backlog byte that becomes an ARQ segment moves
     ///   between counted terms, leaving the sum unchanged;
     /// - `tx_on_air_bytes`: payloads with no ACK to wait for, counted until
-    ///   PTT releases after they play.
+    ///   PTT releases after they play. COP-367: the release of a station ID
+    ///   keyed alone from idle ahead of such a payload keeps it counted; its
+    ///   own release, or its refusal, drops it.
     ///
     /// MAC, transport and FEC framing are not counted: this is the unit the
     /// host wrote.
@@ -8757,6 +8763,14 @@ impl EventLoop {
                     {
                         let id_frames =
                             self.monitor_tx(&id_pdu.to_bytes(), LinkPhyMode::Ofdm { level: 1 });
+                        // COP-367: keyed from idle, `tx_on_air_bytes` holds only
+                        // the raw payload this call is about to send. The drain
+                        // counted it on popping it, and every release and
+                        // refusal before that cleared the count. So the ID's
+                        // own release must leave it in `BUFFER`. Already keyed,
+                        // the count belongs to audio queued ahead of the ID,
+                        // which has played by the ID's release, so it clears.
+                        let keep_waiting_payload = !self.is_transmitting;
                         if Box::pin(self.transmit_frames_keyed(&id_samples, id_frames)).await == 0 {
                             self.last_id_time = previous_id_time;
                             return 0;
@@ -8782,7 +8796,11 @@ impl EventLoop {
                                     })) => {
                                         if completed && generation == self.tx_generation {
                                             id_complete = true;
-                                            self.set_ptt(false).await;
+                                            self.set_ptt_keeping_payload(
+                                                false,
+                                                keep_waiting_payload,
+                                            )
+                                            .await;
                                         } else {
                                             self.handle_tx_complete(generation, completed).await;
                                         }
@@ -11009,6 +11027,15 @@ impl EventLoop {
     /// (`PTT OFF`, keyed-interval bookkeeping) still ends here, at the first
     /// attempt.
     async fn set_ptt(&mut self, tx: bool) {
+        self.set_ptt_keeping_payload(tx, false).await;
+    }
+
+    /// [`Self::set_ptt`], except that a release with `keep_on_air_bytes`
+    /// leaves `tx_on_air_bytes` and `BUFFER` as they are. COP-367: only the
+    /// release of a station ID keyed alone from idle passes `true`, because
+    /// the raw payload counted before the ID has not been handed over yet
+    /// (`transmit_frames_keyed`). Keying ignores the flag.
+    async fn set_ptt_keeping_payload(&mut self, tx: bool, keep_on_air_bytes: bool) {
         let state = if tx { PttState::Tx } else { PttState::Rx };
         // COP-278: transmit spans are marked in the recording, not muted.
         if tx != self.is_transmitting {
@@ -11051,10 +11078,13 @@ impl EventLoop {
             self.is_transmitting = false;
             self.tx_keyed_since = None;
             self.tx_stall_clock = None;
-            // Every frame handed to `transmit_samples` before this release has
-            // played or been discarded (only the newest generation unkeys).
-            self.tx_on_air_bytes = 0;
-            self.report_buffer().await;
+            if !keep_on_air_bytes {
+                // Every frame handed to `transmit_samples` before this release
+                // has played or been discarded (only the newest generation
+                // unkeys).
+                self.tx_on_air_bytes = 0;
+                self.report_buffer().await;
+            }
         }
     }
 

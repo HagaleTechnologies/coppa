@@ -123,24 +123,35 @@ async fn narrow_station_id_goes_in_its_own_key_up_when_both_would_exceed_the_lim
 
 #[tokio::test(start_paused = true)]
 async fn narrow_split_id_drops_data_on_shutdown() {
-    let mut event = station();
-    event.config.radio.max_tx_duration_s = 10;
-    event.running = true;
+    // COP-367: a counted host write, so the dropped payload must leave
+    // `BUFFER` too.
+    let (mut event, mut vara) = split_id_raw_station();
     let (producer, _consumer) = coppa_audio::audio_ring(1_000_000);
     event.set_audio_out(producer);
-    let data = event.engine.encode_bytes(b"session frame").unwrap();
     let id_len = event.encode_id_beacon_frame().await.unwrap().0.len();
     let sender = event.event_sender();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
         sender.send(DaemonEvent::Shutdown).await.unwrap();
     });
-    assert_eq!(event.transmit_frames_keyed(&data, Vec::new()).await, 0);
+    event
+        .handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"session frame".to_vec(),
+        })
+        .await;
     assert_eq!(
         event.tx_output().submitted() as usize,
         id_len,
         "the data frame was not submitted"
     );
+    assert!(!event.is_transmitting);
+    assert_eq!(
+        event.buffered_tx_bytes(),
+        0,
+        "the dropped payload left BUFFER"
+    );
+    assert_eq!(buffer_counts(&ptt_and_buffer(&mut vara)), [13, 0]);
     // The shutdown is handled only after the ID has finished on air, so that
     // ID counts and is not owed again.
     assert!(
@@ -151,6 +162,219 @@ async fn narrow_split_id_drops_data_on_shutdown() {
         event.deferred_events.front(),
         Some(DaemonEvent::Shutdown)
     ));
+}
+
+/// COP-367: `station()` sending host data sessionless with ARQ off, its 10 s
+/// TX limit forcing a due station ID into its own key-up, with one VARA
+/// command-port client on a real response channel.
+fn split_id_raw_station() -> (EventLoop, mpsc::Receiver<VaraResponse>) {
+    let mut event = station();
+    event.config.radio.max_tx_duration_s = 10;
+    event.config.host.sessionless_tx_enabled = true;
+    event.config.engine.arq_enabled = false;
+    event.running = true;
+    let (tx, rx) = coppa_host::vara::response_channel();
+    event.set_vara_responses(Arc::new(Mutex::new(HashMap::from([(1, tx)]))));
+    (event, rx)
+}
+
+/// The `PTT` and `BUFFER` lines the VARA client has been sent so far.
+fn ptt_and_buffer(rx: &mut mpsc::Receiver<VaraResponse>) -> Vec<VaraResponse> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|r| matches!(r, VaraResponse::Ptt(_) | VaraResponse::Buffer(_)))
+        .collect()
+}
+
+/// The `BUFFER` values among `lines`, in order.
+fn buffer_counts(lines: &[VaraResponse]) -> Vec<usize> {
+    lines
+        .iter()
+        .filter_map(|r| match r {
+            VaraResponse::Buffer(bytes) => Some(*bytes),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Dispatch events, as `run` would, until the keyed transmission's own
+/// completion has been handled. Anything else waits in `deferred_events`.
+async fn complete_keyed_tx(event: &mut EventLoop) {
+    let keyed = event.tx_generation;
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(60), event.event_rx.recv())
+            .await
+            .expect("the keyed transmission completes")
+            .expect("event channel open");
+        match next {
+            DaemonEvent::TxComplete {
+                generation,
+                completed,
+            } => {
+                event.handle_tx_complete(generation, completed).await;
+                if generation == keyed {
+                    return;
+                }
+            }
+            other => event.deferred_events.push_back(other),
+        }
+    }
+}
+
+/// COP-367 AC1, AC2: the station ID's own release leaves the raw payload
+/// waiting behind it in `BUFFER`; the payload's release is the one that
+/// reports zero, on every host surface.
+#[tokio::test(start_paused = true)]
+async fn narrow_split_id_keeps_payload_in_buffer_until_completion() {
+    let (mut event, mut vara) = split_id_raw_station();
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    #[cfg(feature = "ardop")]
+    let mut ardop = {
+        use coppa_host::ardop::FIRST_ARDOP_CMD_CLIENT_ID;
+        let (tx, rx) = coppa_host::ardop::response_channel();
+        event.set_ardop_responses(Arc::new(Mutex::new(HashMap::from([(
+            FIRST_ARDOP_CMD_CLIENT_ID,
+            tx,
+        )]))));
+        rx
+    };
+    #[cfg(feature = "ardop")]
+    fn ardop_ptt_and_buffer(rx: &mut mpsc::Receiver<ArdopResponse>) -> Vec<ArdopResponse> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|r| matches!(r, ArdopResponse::Ptt(_) | ArdopResponse::Buffer(_)))
+            .collect()
+    }
+    #[cfg(feature = "websocket")]
+    let status = {
+        let status = Arc::new(Mutex::new(coppa_host::websocket::WsStatus::default()));
+        event.set_ws_status(status.clone());
+        status
+    };
+    assert!(event.id_due());
+
+    event
+        .handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: vec![b'B'; 40],
+        })
+        .await;
+    assert_eq!(
+        event.tx_generation, 2,
+        "the ID keyed alone, then the payload"
+    );
+    assert!(event.is_transmitting, "the payload is on air");
+    assert_eq!(event.buffered_tx_bytes(), 40);
+    // AC1: no `BUFFER` line at the ID's release; the count stays 40.
+    assert_eq!(
+        ptt_and_buffer(&mut vara),
+        [
+            VaraResponse::Buffer(40),
+            VaraResponse::Ptt(true),
+            VaraResponse::Ptt(false),
+            VaraResponse::Ptt(true),
+        ]
+    );
+    #[cfg(feature = "ardop")]
+    assert_eq!(
+        ardop_ptt_and_buffer(&mut ardop),
+        [
+            ArdopResponse::Buffer(40),
+            ArdopResponse::Ptt(true),
+            ArdopResponse::Ptt(false),
+            ArdopResponse::Ptt(true),
+        ]
+    );
+    #[cfg(feature = "websocket")]
+    assert_eq!(status.lock().await.buffer, Some(40));
+
+    // AC2: the payload's completion releases PTT, then reports zero.
+    complete_keyed_tx(&mut event).await;
+    assert!(!event.is_transmitting);
+    assert_eq!(event.buffered_tx_bytes(), 0);
+    assert_eq!(
+        ptt_and_buffer(&mut vara),
+        [VaraResponse::Ptt(false), VaraResponse::Buffer(0)]
+    );
+    #[cfg(feature = "ardop")]
+    assert_eq!(
+        ardop_ptt_and_buffer(&mut ardop),
+        [ArdopResponse::Ptt(false), ArdopResponse::Buffer(0)]
+    );
+    #[cfg(feature = "websocket")]
+    {
+        let snap = status.lock().await;
+        assert_eq!(snap.buffer, Some(0));
+        assert_eq!(snap.ptt, Some(false));
+    }
+}
+
+/// COP-367 AC3: a write chunked into several frames is counted whole from
+/// the start, and each payload release subtracts only the chunk that played.
+#[tokio::test(start_paused = true)]
+async fn narrow_split_id_counts_every_payload_chunk() {
+    const WRITE: usize = 600;
+    let (mut event, mut vara) = split_id_raw_station();
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    assert!(event.id_due());
+    let queued_bytes =
+        |event: &EventLoop| -> usize { event.tx_queue.iter().map(|(_, data)| data.len()).sum() };
+
+    event
+        .handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: vec![b'B'; WRITE],
+        })
+        .await;
+    assert_eq!(event.tx_generation, 2, "the ID keyed alone, then chunk one");
+    assert!(event.is_transmitting, "chunk one is on air");
+    let first = WRITE - queued_bytes(&event);
+    assert!(first < WRITE, "the write spans several chunks");
+    assert_eq!(event.buffered_tx_bytes(), WRITE);
+    let lines = ptt_and_buffer(&mut vara);
+    assert_eq!(
+        lines[..4],
+        [
+            VaraResponse::Buffer(first),
+            VaraResponse::Ptt(true),
+            VaraResponse::Ptt(false),
+            VaraResponse::Ptt(true),
+        ],
+        "got: {lines:?}"
+    );
+    let counts = buffer_counts(&lines);
+    assert_eq!(counts.len(), lines.len() - 3, "got: {lines:?}");
+    assert!(
+        counts.windows(2).all(|w| w[0] < w[1]),
+        "the count only rises as chunks enqueue, got: {lines:?}"
+    );
+    assert_eq!(counts.last(), Some(&WRITE), "got: {lines:?}");
+
+    let mut expected = WRITE;
+    let mut on_air = first;
+    let mut releases = 0;
+    while event.is_transmitting {
+        complete_keyed_tx(&mut event).await;
+        releases += 1;
+        expected -= on_air;
+        assert_eq!(
+            event.buffered_tx_bytes(),
+            expected,
+            "release {releases} subtracts only the chunk that played"
+        );
+        let lines = ptt_and_buffer(&mut vara);
+        assert_eq!(
+            lines[..2],
+            [VaraResponse::Ptt(false), VaraResponse::Buffer(expected)],
+            "release {releases}, got: {lines:?}"
+        );
+        on_air = expected - queued_bytes(&event);
+    }
+    assert!(releases > 1, "one release per chunk");
+    assert_eq!(
+        expected, 0,
+        "the last payload release brings BUFFER to zero"
+    );
 }
 
 #[test]
@@ -469,15 +693,19 @@ impl PttControl for StuckPtt {
 
 #[tokio::test(start_paused = true)]
 async fn narrow_split_id_does_not_rekey_while_the_id_release_is_pending() {
-    let mut event = station();
-    event.config.radio.max_tx_duration_s = 10;
-    event.running = true;
+    // COP-367: a counted host write, so the dropped payload must leave
+    // `BUFFER` too.
+    let (mut event, mut vara) = split_id_raw_station();
     event.ptt = PttBackend::Other(Box::new(StuckPtt));
     let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
     event.set_audio_out(producer);
-    let data = event.engine.encode_bytes(b"session frame").unwrap();
     let id_len = event.encode_id_beacon_frame().await.unwrap().0.len();
-    assert_eq!(event.transmit_frames_keyed(&data, Vec::new()).await, 0);
+    event
+        .handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"session frame".to_vec(),
+        })
+        .await;
     assert_eq!(
         event.tx_output().submitted() as usize,
         id_len,
@@ -491,6 +719,13 @@ async fn narrow_split_id_does_not_rekey_while_the_id_release_is_pending() {
         event.last_id_time.is_some(),
         "the ID finished on air, so it is not owed again"
     );
+    assert!(!event.is_transmitting);
+    assert_eq!(
+        event.buffered_tx_bytes(),
+        0,
+        "the dropped payload left BUFFER"
+    );
+    assert_eq!(buffer_counts(&ptt_and_buffer(&mut vara)), [13, 0]);
 }
 
 #[tokio::test(start_paused = true)]
