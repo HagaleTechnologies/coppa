@@ -1,8 +1,83 @@
 use super::*;
 use crate::{PttControl, PttState};
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::{accept, Message};
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::{
+    accept, Error as WsError, HandshakeError, Message, WebSocket,
+};
+
+/// The socket under a fake server that watches the client shut down.
+///
+/// Tungstenite writes the automatic Pong for a client Ping at the start of
+/// the next `read()`, before it decodes the frame already buffered behind the
+/// Ping. Once the client has closed, that write fails with `BrokenPipe` or
+/// `ConnectionReset`, and `read()` returns the error instead of the buffered
+/// `AUDIO_STOP:0;` (COP-376). While `read_observed` runs, those two write
+/// errors count as written. Every other result passes through unchanged, and
+/// direct sends and the handshake always see the real result.
+struct FakeTciStream<S> {
+    inner: S,
+    observing: bool,
+}
+
+impl<S> FakeTciStream<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            observing: false,
+        }
+    }
+
+    fn peer_closed_while_observing(&self, error: &io::Error) -> bool {
+        self.observing
+            && matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+    }
+}
+
+impl FakeTciStream<TcpStream> {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+}
+
+impl<S: Read> Read for FakeTciStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for FakeTciStream<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.inner.write(buf) {
+            Err(error) if self.peer_closed_while_observing(&error) => Ok(buf.len()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.inner.flush() {
+            Err(error) if self.peer_closed_while_observing(&error) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+/// Reads the next message for a fake server watching the client shut down,
+/// so a failed automatic Pong cannot hide the frame behind it.
+fn read_observed<S: Read + Write>(
+    ws: &mut WebSocket<FakeTciStream<S>>,
+) -> Result<Message, WsError> {
+    ws.get_mut().observing = true;
+    let message = ws.read();
+    ws.get_mut().observing = false;
+    message
+}
 
 fn fake() -> (String, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12,7 +87,7 @@ fn fake() -> (String, std::thread::JoinHandle<Vec<String>>) {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        let mut ws = accept(stream).unwrap();
+        let mut ws = accept(FakeTciStream::new(stream)).unwrap();
         ws.send(Message::Text(
             "PROTOCOL:Fake,2.1;TX_ENABLE:0,true;VFO:0,0,14105000;READY;".into(),
         ))
@@ -20,7 +95,7 @@ fn fake() -> (String, std::thread::JoinHandle<Vec<String>>) {
         let mut seen = Vec::new();
         let mut keyed = false;
         loop {
-            match ws.read() {
+            match read_observed(&mut ws) {
                 Ok(Message::Text(text)) => {
                     let text = text.to_string();
                     seen.push(text.clone());
@@ -72,8 +147,224 @@ fn connect_negotiates_float32_mono_48k_and_starts_audio() {
     drop(client);
     let seen = thread.join().unwrap();
     assert!(seen.contains(&"AUDIO_START:0;".to_string()));
-    assert!(seen.contains(&"AUDIO_STOP:0;".to_string()));
+    assert!(
+        seen.contains(&"AUDIO_STOP:0;".to_string()),
+        "the fake never read AUDIO_STOP:0;: {seen:?}"
+    );
     assert!(!seen.contains(&"VFO:0,0;".to_string()));
+}
+
+/// A socket for the observer replays. Reads drain `input` and then report
+/// `end`, or end of file when `end` is `None`. The first `write()` fails once
+/// with `write_error`, and the first `flush()` once with `flush_error`.
+#[derive(Default)]
+struct ScriptedStream {
+    input: io::Cursor<Vec<u8>>,
+    end: Option<io::ErrorKind>,
+    write_error: Option<io::ErrorKind>,
+    flush_error: Option<io::ErrorKind>,
+    writes: usize,
+    flushes: usize,
+}
+
+impl Read for ScriptedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.input.read(buf)? {
+            0 if !buf.is_empty() => self.end.map_or(Ok(0), |kind| Err(kind.into())),
+            count => Ok(count),
+        }
+    }
+}
+
+impl Write for ScriptedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        self.write_error
+            .take()
+            .map_or(Ok(buf.len()), |kind| Err(kind.into()))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        self.flush_error
+            .take()
+            .map_or(Ok(()), |kind| Err(kind.into()))
+    }
+}
+
+/// The masked frames a WebSocket client puts on the wire for `messages`.
+fn client_frames(messages: &[Message]) -> Vec<u8> {
+    let mut client = WebSocket::from_raw_socket(io::Cursor::new(Vec::new()), Role::Client, None);
+    for message in messages {
+        client.send(message.clone()).unwrap();
+    }
+    client.into_inner().into_inner()
+}
+
+/// A fake server reading `messages` from the client, whose automatic Pong
+/// fails once with `kind` on `write()`, or on `flush()` when `on_flush`.
+fn pong_fails(
+    messages: &[Message],
+    kind: io::ErrorKind,
+    on_flush: bool,
+) -> WebSocket<FakeTciStream<ScriptedStream>> {
+    let stream = ScriptedStream {
+        input: io::Cursor::new(client_frames(messages)),
+        write_error: (!on_flush).then_some(kind),
+        flush_error: on_flush.then_some(kind),
+        ..Default::default()
+    };
+    WebSocket::from_raw_socket(FakeTciStream::new(stream), Role::Server, None)
+}
+
+fn ping() -> Message {
+    Message::Ping(Default::default())
+}
+
+fn audio_stop() -> Message {
+    Message::Text("AUDIO_STOP:0;".into())
+}
+
+#[test]
+fn fake_reads_audio_stop_after_pong_io_fails() {
+    for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+        for on_flush in [false, true] {
+            let case = format!("{kind:?} on {}", if on_flush { "flush" } else { "write" });
+
+            // A plain read returns the Pong error and never reaches the stop.
+            let mut strict = pong_fails(&[ping(), audio_stop()], kind, on_flush);
+            assert!(matches!(strict.read(), Ok(Message::Ping(_))), "{case}");
+            let message = strict.read();
+            assert!(
+                matches!(&message, Err(WsError::Io(error)) if error.kind() == kind),
+                "{case}: {message:?}"
+            );
+
+            // The observer reads past the failed Pong to the stop behind it.
+            let mut ws = pong_fails(&[ping(), audio_stop()], kind, on_flush);
+            assert!(
+                matches!(read_observed(&mut ws), Ok(Message::Ping(_))),
+                "{case}"
+            );
+            assert_eq!(ws.get_ref().inner.writes, 0, "{case}");
+            let message = read_observed(&mut ws);
+            assert!(
+                matches!(&message, Ok(Message::Text(text)) if text.as_str() == "AUDIO_STOP:0;"),
+                "{case}: {message:?}"
+            );
+            let socket = &ws.get_ref().inner;
+            assert!(socket.writes >= 1, "{case}: the Pong was never written");
+            assert!(!on_flush || socket.flushes >= 1, "{case}: never flushed");
+            assert!(socket.write_error.is_none() && socket.flush_error.is_none());
+            assert!(!ws.get_ref().observing, "{case}");
+        }
+    }
+}
+
+#[test]
+fn fake_shutdown_observer_preserves_other_io_errors() {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, PermissionDenied};
+
+    // A read error after the failed Pong still reaches the caller.
+    let mut ws = pong_fails(&[ping()], BrokenPipe, false);
+    ws.get_mut().inner.end = Some(ConnectionReset);
+    assert!(matches!(read_observed(&mut ws), Ok(Message::Ping(_))));
+    let message = read_observed(&mut ws);
+    assert!(
+        matches!(&message, Err(WsError::Io(error)) if error.kind() == ConnectionReset),
+        "{message:?}"
+    );
+    assert_eq!(ws.get_ref().inner.writes, 1);
+    assert!(!ws.get_ref().observing);
+
+    // A Pong write or flush error that is not a closed peer still surfaces.
+    for on_flush in [false, true] {
+        let mut ws = pong_fails(&[ping(), audio_stop()], PermissionDenied, on_flush);
+        assert!(matches!(read_observed(&mut ws), Ok(Message::Ping(_))));
+        let message = read_observed(&mut ws);
+        assert!(
+            matches!(&message, Err(WsError::Io(error)) if error.kind() == PermissionDenied),
+            "on_flush={on_flush}: {message:?}"
+        );
+        assert!(!ws.get_ref().observing);
+    }
+
+    // Outside an observer read, a direct send reports a closed peer.
+    for kind in [BrokenPipe, ConnectionReset] {
+        for on_flush in [false, true] {
+            let mut ws = pong_fails(&[], kind, on_flush);
+            let sent = ws.send(Message::Text("TRX:0,false;".into()));
+            assert!(
+                matches!(&sent, Err(WsError::Io(error)) if error.kind() == kind),
+                "{kind:?} on_flush={on_flush}: {sent:?}"
+            );
+        }
+    }
+
+    // A direct send after an observer read is strict again.
+    let mut ws = pong_fails(&[ping(), audio_stop()], BrokenPipe, false);
+    assert!(matches!(read_observed(&mut ws), Ok(Message::Ping(_))));
+    assert!(matches!(read_observed(&mut ws), Ok(Message::Text(_))));
+    ws.get_mut().inner.write_error = Some(BrokenPipe);
+    let sent = ws.send(Message::Text("TRX:0,false;".into()));
+    assert!(
+        matches!(&sent, Err(WsError::Io(error)) if error.kind() == BrokenPipe),
+        "{sent:?}"
+    );
+
+    // The handshake reports a closed peer too.
+    let request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
+                   Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let stream = ScriptedStream {
+        input: io::Cursor::new(request.as_bytes().to_vec()),
+        write_error: Some(BrokenPipe),
+        ..Default::default()
+    };
+    let handshake = accept(FakeTciStream::new(stream));
+    assert!(matches!(
+        handshake,
+        Err(HandshakeError::Failure(WsError::Io(error))) if error.kind() == BrokenPipe
+    ));
+}
+
+#[test]
+fn fake_shutdown_observer_does_not_invent_audio_stop() {
+    for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+        for on_flush in [false, true] {
+            let case = format!("{kind:?} on {}", if on_flush { "flush" } else { "write" });
+
+            // Ping then Close: the observer yields the Close.
+            let mut ws = pong_fails(&[ping(), Message::Close(None)], kind, on_flush);
+            assert!(
+                matches!(read_observed(&mut ws), Ok(Message::Ping(_))),
+                "{case}"
+            );
+            let message = read_observed(&mut ws);
+            assert!(
+                matches!(&message, Ok(Message::Close(_))),
+                "{case}: {message:?}"
+            );
+            assert!(ws.get_ref().inner.writes >= 1, "{case}");
+
+            // Ping then end of input: the reset is reported, not a message.
+            let mut ws = pong_fails(&[ping()], kind, on_flush);
+            assert!(
+                matches!(read_observed(&mut ws), Ok(Message::Ping(_))),
+                "{case}"
+            );
+            let message = read_observed(&mut ws);
+            assert!(
+                matches!(
+                    &message,
+                    Err(WsError::Protocol(
+                        ProtocolError::ResetWithoutClosingHandshake
+                    ))
+                ),
+                "{case}: {message:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -365,7 +656,7 @@ fn tx_chrono_is_answered_with_queued_audio_once_keyed_and_progress_counts_it() {
 
 fn control_session<F>(initial: &'static str, action: F) -> (String, std::thread::JoinHandle<()>)
 where
-    F: FnOnce(&mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+    F: FnOnce(&mut WebSocket<FakeTciStream<TcpStream>>) + Send + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -374,7 +665,7 @@ where
         stream
             .set_read_timeout(Some(Duration::from_millis(1500)))
             .unwrap();
-        let mut ws = accept(stream).unwrap();
+        let mut ws = accept(FakeTciStream::new(stream)).unwrap();
         ws.send(Message::Text(initial.into())).unwrap();
         action(&mut ws);
     });
@@ -604,7 +895,7 @@ fn dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio() {
         let mut keyed = false;
         let mut off_seen = false;
         loop {
-            let Ok(message) = ws.read() else {
+            let Ok(message) = read_observed(ws) else {
                 break;
             };
             if let Message::Text(text) = message {
