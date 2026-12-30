@@ -1,4 +1,5 @@
 //! Shared AX.25 HDLC framing.
+//! COP-299 tracks consecutive flags to sense a packet before its body decodes.
 use crc::{Crc, CRC_16_IBM_SDLC};
 /// Convert a byte to 8 bits, LSB first (AX.25 standard).
 pub(crate) fn byte_to_bits_lsb(byte: u8) -> [u8; 8] {
@@ -107,12 +108,68 @@ pub fn append_fcs(frame: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Four consecutive flags suppress random-bit false carrier readings.
+const CARRIER_FLAGS: u32 = 4;
+/// An abort may be followed by a 64-bit FX.25 correlation tag.
+const CARRIER_ABORT_GRACE_BITS: u32 = 64;
+/// Larger than the worst-case stuffed TNC frame, but bounds a lost closing flag.
+const CARRIER_MAX_FRAME_BITS: u32 = 10_000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlagCarrier {
+    run: u32,
+    since_flag: u32,
+    on: bool,
+    grace: u32,
+}
+impl Default for FlagCarrier {
+    fn default() -> Self {
+        Self {
+            run: 0,
+            since_flag: u32::MAX,
+            on: false,
+            grace: 0,
+        }
+    }
+}
+impl FlagCarrier {
+    pub(crate) fn bit(&mut self) {
+        self.grace = self.grace.saturating_sub(1);
+        self.since_flag = self.since_flag.saturating_add(1);
+        if self.since_flag > CARRIER_MAX_FRAME_BITS {
+            self.on = false;
+        }
+    }
+    pub(crate) fn flag(&mut self) {
+        self.run = if self.since_flag == 8 {
+            self.run.saturating_add(1)
+        } else {
+            1
+        };
+        self.since_flag = 0;
+        if self.run >= CARRIER_FLAGS {
+            self.on = true;
+        }
+    }
+    pub(crate) fn abort(&mut self) {
+        if self.on {
+            self.grace = CARRIER_ABORT_GRACE_BITS;
+        }
+        self.on = false;
+        self.run = 0;
+    }
+    pub(crate) fn detected(&self) -> bool {
+        self.on || self.grace > 0
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct HdlcDecoder {
     in_frame: bool,
     bit_buffer: Vec<u8>,
     ones_count: u32,
     frames: Vec<Vec<u8>>,
+    carrier: FlagCarrier,
 }
 impl HdlcDecoder {
     /// HDLC bit-level state machine using ones-counting approach.
@@ -124,9 +181,11 @@ impl HdlcDecoder {
     ///   - 0-bit after ones_count == 6: flag! Remove last 5 pushed 1s from buffer
     ///   - ones_count reaches 7+: abort
     pub(crate) fn process_bit(&mut self, bit: u8) {
+        self.carrier.bit();
         if bit == 1 {
             self.ones_count += 1;
             if self.ones_count >= 7 {
+                self.carrier.abort();
                 // Abort: 7+ consecutive 1s
                 self.in_frame = false;
                 self.bit_buffer.clear();
@@ -147,6 +206,7 @@ impl HdlcDecoder {
             }
 
             if self.ones_count == 6 {
+                self.carrier.flag();
                 // Flag detected (01111110).
                 // We pushed 7 bits into bit_buffer as data: the leading 0 of the
                 // flag plus the 6 ones. Remove all 7.
@@ -177,6 +237,10 @@ impl HdlcDecoder {
                 self.bit_buffer.push(0);
             }
         }
+    }
+
+    pub(crate) fn carrier_detected(&self) -> bool {
+        self.carrier.detected()
     }
 
     /// Attempt to extract a frame from the accumulated bit buffer.
@@ -220,5 +284,91 @@ impl HdlcDecoder {
     /// Extract all completed frames, draining the internal buffer.
     pub(crate) fn take_frames(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn flag(d: &mut HdlcDecoder) {
+        for bit in byte_to_bits_lsb(0x7e) {
+            d.process_bit(bit);
+        }
+    }
+    #[test]
+    fn carrier_needs_four_flags_in_a_row() {
+        let mut d = HdlcDecoder::default();
+        for _ in 0..3 {
+            flag(&mut d);
+            assert!(!d.carrier_detected());
+        }
+        flag(&mut d);
+        assert!(d.carrier_detected());
+        let mut d = HdlcDecoder::default();
+        for _ in 0..2 {
+            flag(&mut d);
+        }
+        d.process_bit(0);
+        for _ in 0..2 {
+            flag(&mut d);
+            assert!(!d.carrier_detected());
+        }
+        for _ in 0..2 {
+            flag(&mut d);
+        }
+        assert!(d.carrier_detected());
+    }
+    #[test]
+    fn carrier_holds_through_a_frame_body() {
+        let mut d = HdlcDecoder::default();
+        for _ in 0..4 {
+            flag(&mut d);
+        }
+        let mut state = 0x9e37u32;
+        let bytes: Vec<u8> = (0..200)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 8) as u8
+            })
+            .collect();
+        let bits: Vec<u8> = bytes.into_iter().flat_map(byte_to_bits_lsb).collect();
+        for bit in bit_stuff(&bits) {
+            d.process_bit(bit);
+            assert!(d.carrier_detected());
+        }
+        flag(&mut d);
+        assert!(d.carrier_detected());
+    }
+    #[test]
+    fn carrier_ends_64_bits_after_an_abort() {
+        let mut d = HdlcDecoder::default();
+        for _ in 0..4 {
+            flag(&mut d);
+        }
+        for _ in 0..7 {
+            d.process_bit(1);
+        }
+        for _ in 0..63 {
+            assert!(d.carrier_detected());
+            d.process_bit(0);
+        }
+        assert!(d.carrier_detected());
+        d.process_bit(0);
+        assert!(!d.carrier_detected());
+    }
+    #[test]
+    fn carrier_ends_after_10_000_bits_without_a_flag() {
+        let mut d = HdlcDecoder::default();
+        for _ in 0..4 {
+            flag(&mut d);
+        }
+        for _ in 0..10_000 {
+            d.process_bit(0);
+            assert!(d.carrier_detected());
+        }
+        d.process_bit(0);
+        assert!(!d.carrier_detected());
     }
 }

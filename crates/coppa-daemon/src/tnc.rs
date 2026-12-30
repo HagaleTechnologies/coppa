@@ -385,6 +385,13 @@ impl TncDemodulator {
         }
     }
 
+    fn carrier_detected(&self) -> bool {
+        match self {
+            Self::Afsk(demod) => demod.carrier_detected(),
+            Self::G3ruh(demod) => demod.carrier_detected(),
+        }
+    }
+
     fn take_frames(&mut self) -> Vec<Vec<u8>> {
         match self {
             Self::Afsk(demod) => demod.take_frames(),
@@ -804,6 +811,11 @@ impl PacketReceiver {
             il2p: (baud == TncBaud::Afsk1200).then(Default::default),
         }
     }
+    /// COP-299: either packet receiver can sense a carrier.
+    fn carrier_detected(&self) -> bool {
+        self.ax25.carrier_detected() || self.il2p.as_ref().is_some_and(|d| d.carrier_detected())
+    }
+
     fn process(&mut self, audio: &[f32]) -> Vec<Vec<u8>> {
         self.ax25.process(audio);
         let mut frames: Vec<_> = self
@@ -817,6 +829,29 @@ impl PacketReceiver {
             frames.extend(il2p.take_frames());
         }
         frames
+    }
+}
+
+/// One input block of the demod worker, combining packet carrier detection
+/// with the spectral detector for host frames and digipeater repeats.
+struct ReceiveChain {
+    receiver: PacketReceiver,
+    gate: coppa_ml::busy_gate::BusyGate,
+}
+impl ReceiveChain {
+    fn new(baud: TncBaud) -> Self {
+        Self {
+            receiver: PacketReceiver::new(baud),
+            gate: coppa_ml::busy_gate::BusyGate::new(48_000.0),
+        }
+    }
+    fn process(&mut self, block: &[f32]) -> Vec<Vec<u8>> {
+        let frames = self.receiver.process(block);
+        self.gate.observe(block);
+        frames
+    }
+    fn channel_busy(&self) -> bool {
+        self.receiver.carrier_detected() || self.gate.current()
     }
 }
 
@@ -1295,9 +1330,8 @@ fn run_demod_worker(
     baud: TncBaud,
     channel_busy: &AtomicBool,
 ) {
-    // Host frames and digipeater repeats both wait on this flag (COP-276).
-    let mut gate = coppa_ml::busy_gate::BusyGate::new(48_000.0);
-    let mut demod = PacketReceiver::new(baud);
+    // Host frames and digipeater repeats wait on both detectors (COP-299).
+    let mut chain = ReceiveChain::new(baud);
     let mut buf = vec![0.0f32; 1024];
     let mut last_input = Instant::now();
     'read: loop {
@@ -1307,9 +1341,8 @@ fn run_demod_worker(
         let n = audio_in.read(&mut buf);
         if n > 0 {
             last_input = Instant::now();
-            let frames = demod.process(&buf[..n]);
-            gate.observe(&buf[..n]);
-            channel_busy.store(gate.current(), Ordering::Release);
+            let frames = chain.process(&buf[..n]);
+            channel_busy.store(chain.channel_busy(), Ordering::Release);
             for frame in frames {
                 // Best-effort send; if the main loop is gone, stop.
                 if demod_tx.blocking_send(frame).is_err() {
@@ -2384,6 +2417,178 @@ mod tests {
             }
             h.run_until_idle(1024);
             assert_eq!(*h.ptt.0.lock().unwrap(), vec![PttState::Tx, PttState::Rx]);
+        }
+    }
+
+    fn carrier_ui(info: usize) -> Vec<u8> {
+        use coppa_protocol::ax25::{Ax25Address, Ax25Frame};
+        Ax25Frame {
+            dest: Ax25Address {
+                callsign: "APRS".into(),
+                ssid: 0,
+            },
+            src: Ax25Address {
+                callsign: "W1AW".into(),
+                ssid: 0,
+            },
+            digipeaters: Vec::new(),
+            info: vec![b'x'; info],
+        }
+        .to_bytes()
+    }
+
+    fn worker_reads_early_busy(baud: TncBaud, packet: &[f32]) {
+        let (mut producer, consumer) = coppa_audio::audio_ring(262144);
+        let (tx, _rx) = mpsc::channel(64);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = shutdown.clone();
+        let worker_busy = busy.clone();
+        let worker = std::thread::spawn(move || {
+            run_demod_worker(consumer, tx, &worker_shutdown, baud, &worker_busy);
+        });
+        let mut samples = vec![0.0; 48_000];
+        samples.extend_from_slice(packet);
+        assert_eq!(producer.write(&samples), samples.len());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !busy.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let observed = busy.load(Ordering::Acquire);
+        shutdown.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(observed, "packet lead-in must publish busy");
+    }
+
+    #[test]
+    fn demod_worker_reads_busy_within_100_ms_of_an_afsk_packet() {
+        let packet = coppa_codec::afsk::modulate(&carrier_ui(64));
+        worker_reads_early_busy(TncBaud::Afsk1200, &packet[..4_800]);
+    }
+
+    #[test]
+    fn demod_worker_reads_busy_before_a_63_ms_g3ruh_packet_ends() {
+        let packet = coppa_codec::g3ruh::modulate(&carrier_ui(20));
+        assert!((60..=66).contains(&(packet.len() / 48)));
+        worker_reads_early_busy(TncBaud::G3ruh9600, &packet[..packet.len() - 80]);
+    }
+
+    #[test]
+    fn receive_chain_flags_short_g3ruh_packets_from_their_lead_in() {
+        for info in [20, 80] {
+            let packet = coppa_codec::g3ruh::modulate(&carrier_ui(info));
+            let mut audio = vec![0.0; 48_000];
+            audio.extend(&packet);
+            audio.extend(vec![0.0; 24_000]);
+            let mut chain = ReceiveChain::new(TncBaud::G3ruh9600);
+            let mut gate = coppa_ml::busy_gate::BusyGate::new(48_000.0);
+            for (i, block) in audio.chunks(1024).enumerate() {
+                chain.process(block);
+                gate.observe(block);
+                let end = (i + 1) * 1024;
+                if end <= 48_000 {
+                    assert!(!chain.channel_busy());
+                }
+                if end > 48_480 && end < 48_000 + packet.len() {
+                    assert!(chain.channel_busy());
+                }
+                assert!(
+                    !gate.current(),
+                    "short packet must not trip the spectral gate"
+                );
+            }
+        }
+    }
+
+    fn white_noise(rng: &mut StdRng, out: &mut [f32]) {
+        for sample in out {
+            let u1 = (1.0 - rng.random::<f32>()).max(1e-10);
+            let theta = rng.random_range(0.0..std::f32::consts::TAU);
+            *sample = 0.1 * (-2.0 * u1.ln()).sqrt() * theta.cos();
+        }
+    }
+    fn noise_busy_percent(baud: TncBaud) -> f64 {
+        let mut rng = StdRng::seed_from_u64(299);
+        let mut chain = ReceiveChain::new(baud);
+        let mut busy_samples = 0usize;
+        let mut remaining = 600 * 48_000;
+        while remaining > 0 {
+            let len = remaining.min(1024);
+            let mut block = vec![0.0; len];
+            white_noise(&mut rng, &mut block);
+            chain.process(&block);
+            if chain.channel_busy() {
+                busy_samples += len;
+            }
+            remaining -= len;
+        }
+        100.0 * busy_samples as f64 / (600.0 * 48_000.0)
+    }
+    #[test]
+    fn receive_chain_reads_busy_under_1_percent_of_10_minutes_of_white_noise_at_1200_baud() {
+        let percent = noise_busy_percent(TncBaud::Afsk1200);
+        println!("1200 busy_percent={percent:.4}");
+        assert!(percent < 1.0);
+    }
+    #[test]
+    fn receive_chain_reads_busy_under_1_percent_of_10_minutes_of_white_noise_at_9600_baud() {
+        let percent = noise_busy_percent(TncBaud::G3ruh9600);
+        println!("9600 busy_percent={percent:.4}");
+        assert!(percent < 1.0);
+    }
+
+    #[test]
+    fn host_frame_queued_100_ms_into_a_heard_packet_waits_for_its_end() {
+        let packet = coppa_codec::afsk::modulate(&carrier_ui(64));
+        for (persistence, seed, offset) in (0..8)
+            .map(|i| (255, 0, i * 128))
+            .chain((0..32).map(|seed| (63, seed, 0)))
+        {
+            let mut audio = vec![0.0f32; 48_000 + offset];
+            audio.extend(&packet);
+            audio.extend(vec![0.0; 72_000]);
+            let mut h = Harness::with_host(kiss_params(24, persistence), seeded(seed));
+            let t0 = h.now;
+            let readings = Arc::new(Mutex::new(Vec::<(Instant, bool, bool)>::new()));
+            let log = readings.clone();
+            let mut chain = ReceiveChain::new(TncBaud::Afsk1200);
+            let mut gate = coppa_ml::busy_gate::BusyGate::new(48_000.0);
+            let mut fed = 0usize;
+            h.busy = Box::new(move |now| {
+                let due = ((now - t0).as_secs_f64() * 48_000.0) as usize;
+                while fed + 1024 <= due.min(audio.len()) {
+                    let block = &audio[fed..fed + 1024];
+                    chain.process(block);
+                    gate.observe(block);
+                    fed += 1024;
+                }
+                let busy = chain.channel_busy();
+                log.lock().unwrap().push((now, busy, gate.current()));
+                busy
+            });
+            let arrive = t0
+                + Duration::from_secs_f64((48_000 + offset) as f64 / 48_000.0)
+                + Duration::from_millis(100);
+            while h.now < arrive {
+                h.tick(1024);
+            }
+            h.submit(b"COP-299 early host frame");
+            let at_arrival = readings.lock().unwrap().last().copied().unwrap();
+            assert!(at_arrival.1 && !at_arrival.2, "offset={offset} seed={seed}");
+            let keyed = tick_until_keyed(&mut h, Duration::from_secs(5));
+            let packet_end =
+                t0 + Duration::from_secs_f64((48_000 + offset + packet.len()) as f64 / 48_000.0);
+            assert!(keyed > packet_end, "offset={offset} seed={seed}");
+            if persistence == 255 {
+                let first_clear = readings
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(at, busy, _)| *at >= arrive && !busy)
+                    .unwrap()
+                    .0;
+                assert_eq!(keyed, first_clear);
+            }
         }
     }
 

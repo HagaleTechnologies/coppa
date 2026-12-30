@@ -135,6 +135,12 @@ impl Demodulator {
             self.sample_index += 1;
         }
     }
+    /// True while a phase bank hears four consecutive HDLC flags and the
+    /// following frame. The descrambler needs at least seven lead-in flags.
+    pub fn carrier_detected(&self) -> bool {
+        self.banks.iter().any(|bank| bank.hdlc.carrier_detected())
+    }
+
     /// Drain the FCS-valid frames recovered so far.
     pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.frames)
@@ -148,6 +154,59 @@ impl Demodulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn carrier_frame(n: usize) -> Vec<u8> {
+        let mut f = vec![
+            0x82, 0xa0, 0xa4, 0xa6, 0x40, 0x40, 0x60, 0xae, 0x62, 0x82, 0xae, 0x40, 0x40, 0x61,
+            0x03, 0xf0,
+        ];
+        f.extend(vec![b'x'; n]);
+        append_fcs(&f)
+    }
+    fn carrier_trace(audio: &[f32]) -> Vec<bool> {
+        let mut d = Demodulator::new();
+        let mut states = Vec::new();
+        for block in audio.chunks(48) {
+            d.process(block);
+            states.push(d.carrier_detected());
+        }
+        states
+    }
+    #[test]
+    fn carrier_detected_through_short_packets() {
+        for (n, ms) in [(20, 63.3), (80, 113.4)] {
+            let packet = modulate(&carrier_frame(n));
+            assert!((packet.len() as f64 / 48.0 - ms).abs() < 1.0);
+            let mut audio = vec![0.0; 48_000];
+            audio.extend(&packet);
+            audio.extend(vec![0.0; 24_000]);
+            let trace = carrier_trace(&audio);
+            assert!(trace[..1000].iter().all(|&b| !b));
+            let first = trace.iter().position(|&b| b).unwrap();
+            assert!(first < 1010);
+            assert!(trace[first..(48_000 + packet.len()) / 48]
+                .iter()
+                .all(|&b| b));
+            assert!(trace[(48_000 + packet.len()) / 48 + 15..]
+                .iter()
+                .all(|&b| !b));
+        }
+    }
+    #[test]
+    fn carrier_needs_a_lead_in_of_seven_flags() {
+        let f = carrier_frame(20);
+        for i in 0..10 {
+            for (flags, expected) in [(3, false), (7, true)] {
+                let mut audio = vec![0.0; 48_000 + i];
+                audio.extend(modulate_with_preamble(&f, flags));
+                assert_eq!(
+                    carrier_trace(&audio).iter().any(|&b| b),
+                    expected,
+                    "flags={flags}, offset={i}"
+                );
+            }
+        }
+    }
+
     fn decode(audio: &[f32]) -> Vec<Vec<u8>> {
         let mut d = Demodulator::new();
         let mut frames = Vec::new();

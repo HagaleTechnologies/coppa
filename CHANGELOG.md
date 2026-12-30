@@ -16,6 +16,8 @@ Older releases have no entry here. Their on-air breaks are listed in
 
 ## Unreleased: 0.22.0
 
+- COP-299: the KISS TNC hears another station's packet from its lead-in. Its channel-busy flag, which host frames and digipeater repeats wait on, now also reads busy while the AX.25, FX.25 or IL2P receiver hears a packet: from the fourth HDLC flag in a row, or the fourth byte of an IL2P `0x55` lead-in, until the frame ends. Measured on modulator audio: an 800 ms AFSK 1200 packet reads busy 45 ms after it starts (237 ms before), and 63 ms and 113 ms G3RUH 9600 packets read busy 24 ms after they start (never before). Ten minutes of white noise read busy at most 0.03 percent of the time. New public items in `coppa-codec`: `afsk::Demodulator::carrier_detected`, `g3ruh::Demodulator::carrier_detected` and `il2p::Demodulator::carrier_detected`. Crate, air-protocol, host-API and C ABI versions do not change.
+
 - COP-330: the KISS TNC (`coppad --tnc`, `coppa tnc`) no longer keeps running deaf when its sound card disappears. When the audio input or output stream fails after `TNC ready.`, it logs `Audio device lost; stopping the TNC so its supervisor can restart it` at ERROR, releases PTT if a frame is keyed or queued, and exits with status 1 (`Error: audio input device lost` or `Error: audio output device lost`). The line `Audio input lost; the TNC no longer receives` is gone. An xrun is still not fatal. If teardown hangs on the vanished device, `coppad --tnc` exits 1 after 5 s and `coppa tnc` stops waiting for its audio threads after 5 s. No packaged unit runs the TNC; `docs/TNC.md` says how to run it under a supervisor that restarts it. No public Rust API is added or removed.
 
 This release also includes TCI audio, PTT and frequency control (COP-282).
