@@ -72,6 +72,7 @@ const VECTORS: &[(&str, &str)] = &[
         "P29",
         "fe2b000000a002ff10ff5dffc0bffc030200e147fdbffc0ff846bff00ff00ff01f0600a00ff00ff00ff00a555540",
     ),
+    ("P30", "1158b7810830005dc057000000000200010000000004"),
     ("N01", "1b5dc05700000058b781083000000100000000000048454c4c4f"),
     ("N02", "f05dc05700000058b781083000000100000000000048454c4c4f"),
     ("N03", "010000000000004142434445464748494a"),
@@ -481,6 +482,41 @@ fn data_ack_exchange_is_p04_to_p07() {
             "air protocol v1: {id} transport"
         );
     }
+}
+
+/// P30 (COP-305): a session ACK carrying the receiver's recommended speed
+/// level is P05 plus one payload byte (§18.3), and a parser that reads only
+/// `ack_num` and `ack_bitmap` sees exactly P05's acknowledgement (§18.4).
+#[test]
+fn session_ack_with_suggestion_is_p30() {
+    let a = call("VK3ABC");
+    let b = call("W1AW");
+    let mut rx = ArqRx::new(1);
+    rx.receive(0, b"HELLO".to_vec());
+    let (ack_num, bitmap) = rx.ack_info();
+    let ack = TransportPdu::new_ack_with_rate(0, ack_num, bitmap, 4);
+    let frame = MacPdu::new(MacFrameType::Ack, a.clone(), b.clone(), 0, ack.to_bytes()).to_bytes();
+    assert_eq!(hex(&frame), vector("P30"), "air protocol v1: vector P30");
+    assert_mac("P30", 1, "VK3ABC", "W1AW", 0, 22);
+    let bytes = bytes_of("P30");
+    let t = split_transport(split_mac(&bytes).payload);
+    assert_eq!(
+        (
+            t.session_id,
+            t.transport_type,
+            t.seq,
+            t.ack,
+            t.bitmap,
+            t.payload
+        ),
+        (0, 2, 0, 1, 0, &[4u8][..]),
+        "air protocol v1: P30 transport"
+    );
+    let parsed = TransportPdu::from_bytes(split_mac(&bytes).payload).unwrap();
+    assert_eq!((parsed.ack_num, parsed.ack_bitmap), (1, 0));
+    assert_eq!(parsed.suggested_rate(), Some(4));
+    let p05 = TransportPdu::from_bytes(split_mac(&bytes_of("P05")).payload).unwrap();
+    assert_eq!(p05.suggested_rate(), None);
 }
 
 /// P08/P09: Keepalive and Disconnect are bare 14-byte MAC headers.

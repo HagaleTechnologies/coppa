@@ -128,7 +128,9 @@ pub enum AutoKeyword {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SpeedLevelMode {
-    /// The rate loop chooses.
+    /// No manual pin. The rate loop chooses; inside a connected session the
+    /// session controller does (`[session] adaptive_speed_level`, COP-305),
+    /// else the session keeps the level it started at.
     Auto,
     /// Pinned by `set_speed_level`.
     Manual,
@@ -300,8 +302,9 @@ pub enum WsServerMessage {
         /// peer's, as decoded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speed_level: Option<u8>,
-        /// COP-83: `auto` (the rate loop chooses) or `manual` (pinned by
-        /// `set_speed_level`).
+        /// COP-83: `auto` (no pin: the rate loop chooses, or in a connected
+        /// session the session controller or the session's starting level)
+        /// or `manual` (pinned by `set_speed_level`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speed_level_mode: Option<SpeedLevelMode>,
         /// COP-83: levels `set_speed_level` accepts on this engine.

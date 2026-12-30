@@ -62,13 +62,37 @@ See the [0.21.0 notes](#unreleased-0210) for its configuration.
   `LinkEvent.Connected` before `send`. `tools/ffi/install-gradle.sh` and
   `tools/ffi/install-android-ndk.sh` now replace an earlier install in the
   same directory instead of failing.
+- COP-305: a connected session can change its speed level with the
+  channel. Every session ACK that answers an OFDM frame now carries one
+  payload byte, the receiver's recommended level for that frame (SPEC
+  §18.3); an ACK to a floor frame or fragment carries none. coppad sends it
+  whatever its own settings. The new restart-only key
+  `[session] adaptive_speed_level` (default `false`) makes this station act
+  on it: new segments climb one level per ACK that recommends more and drop
+  at once to a lower recommendation, and a retransmission may step down one
+  level per unanswered window before its retry budget is spent, only to a
+  level that holds the segment at its codeword count. A pinned level, the
+  low-rate floor and COP-68 fade hold still take precedence, and the
+  controller is off on HF_NARROW and under RS(12,6) fade protection. With
+  the key on, `status.speed_level` and the `speed_level` push move during a
+  session, and the engine returns to its sessionless level when the session
+  ends. The key ships off because adaptation has not been measured on
+  fading channels; the benchmark is a follow-up (`docs/LIMITATIONS.md`).
+  A peer that sends no recommendation (the library `Link`, coppad before
+  0.22.0) leaves the session at a fixed level. A channel-monitor `ack`
+  message for a session ACK shows `payload_bytes` 8 instead of 7 when a
+  0.22.0 peer answers an OFDM frame. New public type
+  `coppa_ml::SessionRateControl`.
 - **Crate version:** 0.22.0. Minor bump over 0.21.0 for the `coppa-host`
   enum and struct changes above.
 - **Air-protocol version:** 1, unchanged. The new records use the existing
   `AppProtocol::FileTransfer` id on stream 1, which older receivers skip by
-  length (SPEC §23.5 rule 3). No capability bit is added.
+  length (SPEC §23.5 rule 3). No capability bit is added. The COP-305 ACK
+  byte is the optional suggestion SPEC §18.3 already allowed; older
+  receivers keep it as payload and ignore it (§18.4).
 - **Host-API version:** 1, unchanged. The file requests, pushes and the
-  `status.files` field are additive.
+  `status.files` field are additive. COP-305 changes only the monitor
+  `payload_bytes` of a session ACK.
 - **C ABI version:** unchanged.
 
 ## Unreleased: 0.21.0

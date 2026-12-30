@@ -43,6 +43,19 @@ by the CP-control pair.
    **COP-271 update (2026-12-22):** a CONNECT_REQ from the current peer on the same SSID, 30 s or more after establishment, now ends the session without a frame and is answered, and an idle session ends after 180 s with no frame from the peer. See [ADR-015](015-cop271-session-restart-and-idle-liveness.md).
 3. **Wire shape (D3).** See the table below. ACK fields in data frames are
    zero, so a retransmission is byte-identical to the first send.
+   **COP-305 update (2026-12-29):** a coppad 0.22.0 session ACK that answers
+   an OFDM frame carries one payload byte, the receiver's recommended level
+   for that frame; an ACK to a floor frame or fragment carries none (SPEC
+   §18.3). The byte is the optional suggestion §18.3 already allowed on any
+   `Ack`, so no `LinkCapabilities` bit is added: the flags byte is full,
+   older receivers keep the byte as payload and ignore it, and the sender
+   sees in each ACK whether a suggestion came. The receiver always sends it,
+   whatever its own pin or `[session] adaptive_speed_level`. The sender acts
+   on it only with that key on (`coppa_ml::SessionRateControl`), with this
+   precedence: a pinned level, then the floor, then fade hold (COP-68), then
+   the session controller, then the engine level. The key ships `false`: the
+   fading-channel benchmark that would decide the default is deferred to a
+   follow-up, so adaptation is unmeasured (`docs/LIMITATIONS.md`).
 4. **Window 1, stop-and-wait (D4).** With one ACK per frame and a
    receive-side-only turnaround hold, a second in-flight frame would collide
    with the peer's ACK.
@@ -108,9 +121,16 @@ The MAC header `version` stays 1.
   that restarted cannot reconnect until then. A host that lost track of a
   session must send DISCONNECT before it can dial. VARA `ABORT` does nothing,
   so a host that gave up on a dial is refused for up to the 30 s handshake
-  timeout if it dials again. Session ACKs do not feed `RateLoop`.
+  timeout if it dials again. Session ACKs carry the receiver's
+  recommendation; the sender acts on it only with
+  `[session] adaptive_speed_level` (COP-305).
   **COP-271 update (2026-12-22):** a CONNECT_REQ from the current peer on the same SSID, 30 s or more after establishment, now ends the session without a frame and is answered, and an idle session ends after 180 s with no frame from the peer. See [ADR-015](015-cop271-session-restart-and-idle-liveness.md).
 - `DataOut` is still `try_send`: a full host channel drops bytes that were
   already ACKed (COP-39).
 - A speed-level change mid-flight can leave a retransmission that no longer
-  encodes; it then fails the link after the budget.
+  encodes; it then fails the link after the budget. The COP-305 session
+  controller applies its level between segments. The exception is an unpin
+  mid-flight (D12), which applies an engaged controller's level at once.
+  A controller-chosen retry of the in-flight segment then stays at or below
+  the segment's first-send level, and fade hold searches up to that level,
+  so both still hold the segment.

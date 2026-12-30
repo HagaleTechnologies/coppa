@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-29T05:55:24Z",
-  "head_commit": "63a9f2f",
+  "generated_at": "2026-12-29T09:01:25Z",
+  "head_commit": "20dac8f",
   "pages": [
     {
       "hash": "sha256:f1d4c028ddfd6a12e63a48b8e14db25e6d06f8d2991f85c3c70d123e9e459f6e",
@@ -767,12 +767,13 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:a3a142e2bbf051ccdb209cb592a3976f3bd3908f0adf5a936d137bacdca28c4a",
+      "hash": "sha256:769e8cc56157cc06780dd2f8522632ad5b17b90a8ab6e13329b29fc11e3e3841",
       "id": "low-rate-floor",
       "kind": "gotcha",
       "links": [
         "coppa-protocol",
-        "band-conventions"
+        "band-conventions",
+        "session-speed-adaptation"
       ],
       "locked": false,
       "maintainer": "agent",
@@ -964,12 +965,13 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:820d9230b7d64bf20d87da3b702a191254709b39f5e1d77914cbfd23b7c7fc89",
+      "hash": "sha256:9ed367ebfd0e4a521c80775f5a60f3db8e072fa7065eeb9c0102ee16b9804f16",
       "id": "session-fade-protection",
       "kind": "gotcha",
       "links": [
         "coppa-protocol",
-        "overview"
+        "overview",
+        "session-speed-adaptation"
       ],
       "locked": false,
       "maintainer": "agent",
@@ -984,6 +986,32 @@
       "title": "What will bite you about session fade protection?",
       "verified_commit": "1ac3273",
       "verified_date": "2026-11-11",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:64bf409d265af929404de4e8afbfb3e3bde9aac4ac6c58a504e54a89241fc6d0",
+      "id": "session-speed-adaptation",
+      "kind": "gotcha",
+      "links": [
+        "low-rate-floor",
+        "session-fade-protection",
+        "hf-narrow-sessions"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/session-speed-adaptation.md",
+      "sources": [
+        "docs/SPEC.md",
+        "docs/OPERATING.md",
+        "docs/LIMITATIONS.md",
+        "docs/adr/010-cop38-session-arq.md",
+        "crates/coppa-ml/src/session_rate.rs",
+        "crates/coppa-daemon/src/event_loop.rs"
+      ],
+      "status": "current",
+      "title": "What will bite you about connected-session speed adaptation?",
+      "verified_commit": "20dac8f6cb833c354a79039cd7929ce5a9809d8d",
+      "verified_date": "2026-12-29",
       "visibility": "public"
     },
     {

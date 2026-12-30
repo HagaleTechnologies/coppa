@@ -31,6 +31,7 @@ pub mod busy_gate;
 pub mod cp_gate;
 pub mod mcs;
 pub mod rate_loop;
+pub mod session_rate;
 pub mod spectrum_sensor;
 
 pub use busy_gate::BusyGate;
@@ -41,4 +42,5 @@ pub use mcs::{
     SPEED_LEVEL_MIN_CAPACITY,
 };
 pub use rate_loop::{RateLoop, VALID_SPEED_LEVELS};
+pub use session_rate::SessionRateControl;
 pub use spectrum_sensor::SpectrumSensor;
