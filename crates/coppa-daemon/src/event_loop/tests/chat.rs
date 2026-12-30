@@ -368,12 +368,12 @@ async fn chat_is_negotiated_only_when_both_stations_enable_the_websocket_api() {
     let mut on = DaemonConfig::default();
     on.host.websocket_enabled = true;
     assert_eq!(
-        hex(&local_link_caps(&on, true).to_bytes()),
+        hex(&local_link_caps(&on, true, false).to_bytes()),
         "00c8010208d600"
     );
     on.session.fade_protection = crate::config::FadeProtection::Off;
     assert_eq!(
-        hex(&local_link_caps(&on, true).to_bytes()),
+        hex(&local_link_caps(&on, true, false).to_bytes()),
         "00c8010208d200"
     );
 

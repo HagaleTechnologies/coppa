@@ -226,6 +226,19 @@ impl TransmitHalf {
         self.encode_bytes_at(data, level, codewords)
     }
 
+    /// COP-300 twin of
+    /// [`CoppaCore::encode_uncompressed_with_level_and_codewords`].
+    pub fn encode_uncompressed_with_level_and_codewords(
+        &self,
+        data: &[u8],
+        level: u8,
+        codewords: u8,
+    ) -> Result<Vec<f32>, EngineError> {
+        CoppaCore::check_codewords(codewords)?;
+        self.check_level(level)?;
+        self.transmit_data_packet(data, level, codewords, 0, 0)
+    }
+
     /// COP-168/258 twin of [`CoppaCore::encode_bytes_tagged`].
     pub fn encode_bytes_tagged(
         &self,
@@ -763,6 +776,40 @@ impl CoppaCore {
     ) -> Result<Vec<f32>, EngineError> {
         self.transmit_half()?
             .encode_uncompressed_with_codewords(data, codewords)
+    }
+
+    /// COP-300: [`Self::encode_bytes_with_level_and_codewords`]' exact
+    /// header (`CoppaFrameType::Data` at `level`, `codewords` codewords,
+    /// `seq_num` 0, `fec_type` 0) without the §15.1 envelope, whatever this
+    /// engine's compression config says.
+    ///
+    /// This is the send half of a session frame whose negotiated
+    /// `compression` capability is clear (SPEC §15.5): the caller holds the
+    /// negotiated bit and is its source of truth. A caller that sizes a
+    /// frame with [`Self::encoded_payload_len_uncompressed`] must send it
+    /// through this twin or [`Self::encode_uncompressed_with_codewords`], so
+    /// measuring and sending cannot disagree. A session MAC frame starts with
+    /// its version/type byte (`0x1n`), so a compression-enabled receiver
+    /// never mistakes it for the `0xFE` envelope.
+    pub fn encode_uncompressed_with_level_and_codewords(
+        &self,
+        data: &[u8],
+        level: u8,
+        codewords: u8,
+    ) -> Result<Vec<f32>, EngineError> {
+        self.transmit_half()?
+            .encode_uncompressed_with_level_and_codewords(data, level, codewords)
+    }
+
+    /// COP-300: the payload length the uncompressed twins
+    /// ([`Self::encode_uncompressed_with_codewords`],
+    /// [`Self::encode_uncompressed_with_level_and_codewords`]) hand the
+    /// transceiver for `data`: `data.len()`, because they never apply the
+    /// envelope. The session sizes a frame with this when its negotiated
+    /// `compression` capability is clear, and must then send it through one
+    /// of those twins.
+    pub fn encoded_payload_len_uncompressed(&self, data: &[u8]) -> usize {
+        data.len()
     }
 
     /// COP-69: shared codeword-count validation for the codeword-aware
@@ -3653,6 +3700,130 @@ mod tests {
             );
             assert!(core.encode_bytes_with_codewords(&over, codewords).is_err());
         }
+    }
+
+    /// COP-300: compressible session-like bytes (uppercase text behind a
+    /// MAC-style `0x10` first byte) that the envelope shrinks.
+    fn cop300_compressible() -> Vec<u8> {
+        let mut data = vec![0x10u8];
+        data.extend(b"CQ CQ CQ DE W1AW W1AW W1AW PSE K ".repeat(8));
+        data
+    }
+
+    /// COP-300: decode one frame's header and raw payload (no decompression).
+    fn cop300_receive(core: &CoppaCore, samples: &[f32]) -> (CoppaHeader, Vec<u8>) {
+        let transceiver = coppa_protocol::modem::transceiver::CoppaTransceiver::new(
+            core.ofdm_profile().clone(),
+            WIRE_FORMAT_VERSION,
+        );
+        let (header, payload, _) = transceiver.receive(samples).expect("frame decodes");
+        (header, payload)
+    }
+
+    /// COP-300: the uncompressed level-and-codewords twin round-trips raw
+    /// bytes at every offered level and codeword count, on a compressing
+    /// engine, and never applies the envelope.
+    #[test]
+    fn cop300_uncompressed_level_twin_round_trips_raw_bytes() {
+        let core = CoppaCore::from_profile(&crate::profiles::HF_STANDARD);
+        assert!(core.config().compression_enabled);
+        let data = cop300_compressible();
+        for level in core.available_speed_levels() {
+            for codewords in 1u8..=8 {
+                let budget = |c: u8| {
+                    coppa_protocol::modem::speed_levels::max_multi_payload_for_level(level, c)
+                        .unwrap()
+                };
+                let chunk = &data[..data.len().min(budget(codewords))];
+                // The session sends the fewest codewords that hold a frame.
+                if codewords > 1 && budget(codewords - 1) >= chunk.len() {
+                    continue;
+                }
+                let frame = core
+                    .encode_uncompressed_with_level_and_codewords(chunk, level, codewords)
+                    .unwrap();
+                let mut samples = vec![0.0f32; 4_800];
+                samples.extend(frame);
+                samples.extend(std::iter::repeat_n(0.0f32, 48_000));
+                // A compressing streaming receiver: the raw frame starts
+                // 0x10, so it is delivered as sent, never decompressed.
+                let mut rx = CoppaCore::from_profile(&crate::profiles::HF_STANDARD);
+                let frames = rx.push_samples(&samples);
+                assert_eq!(frames.len(), 1, "level {level}, {codewords} codewords");
+                assert_eq!(frames[0].speed_level, level);
+                assert_eq!(
+                    frames[0].payload.as_deref().unwrap(),
+                    chunk,
+                    "level {level}, {codewords} codewords"
+                );
+            }
+        }
+        assert!(core
+            .encode_uncompressed_with_level_and_codewords(b"x", 1, 0)
+            .is_err());
+        assert!(core
+            .encode_uncompressed_with_level_and_codewords(b"x", 9, 1)
+            .is_err());
+    }
+
+    /// COP-300: on incompressible input the uncompressed twin's frame is
+    /// the compressed twin's frame: same `Data` header fields, same payload.
+    #[test]
+    fn cop300_uncompressed_level_twin_header_matches_the_compressed_twin() {
+        let core = CoppaCore::from_profile(&crate::profiles::HF_STANDARD);
+        let data = datagram_test_payload();
+        let budget =
+            coppa_protocol::modem::speed_levels::max_multi_payload_for_level(2, 5).unwrap();
+        let data = &data[..data.len().min(budget)];
+        assert_eq!(core.encoded_payload_len(data), data.len(), "incompressible");
+        let raw = core
+            .encode_uncompressed_with_level_and_codewords(data, 2, 5)
+            .unwrap();
+        let compressed = core
+            .encode_bytes_with_level_and_codewords(data, 2, 5)
+            .unwrap();
+        let (raw_header, raw_payload) = cop300_receive(&core, &raw);
+        let (header, payload) = cop300_receive(&core, &compressed);
+        assert_eq!(raw_payload, payload);
+        assert_eq!(raw_header.frame_type, CoppaFrameType::Data);
+        assert_eq!(raw_header.frame_type, header.frame_type);
+        assert_eq!(raw_header.speed_level, header.speed_level);
+        assert_eq!(raw_header.codewords, header.codewords);
+        assert_eq!(raw_header.seq_num, 0);
+        assert_eq!(raw_header.seq_num, header.seq_num);
+        assert_eq!(raw_header.fec_type, 0);
+        assert_eq!(raw_header.fec_type, header.fec_type);
+        assert_eq!(raw, compressed, "byte-identical samples");
+    }
+
+    /// COP-300: the raw length query is the input length, marker-first
+    /// bytes included, and it measures exactly what the twin sends.
+    #[test]
+    fn cop300_uncompressed_len_measures_what_the_twin_sends() {
+        let core = CoppaCore::from_profile(&crate::profiles::HF_STANDARD);
+        let data = cop300_compressible();
+        assert!(
+            core.encoded_payload_len(&data) < data.len(),
+            "precondition: the envelope shrinks this input"
+        );
+        assert_eq!(core.encoded_payload_len_uncompressed(&data), data.len());
+        let mut marker_first = data.clone();
+        marker_first[0] = COMPRESSION_MARKER;
+        assert_eq!(
+            core.encoded_payload_len_uncompressed(&marker_first),
+            marker_first.len()
+        );
+        assert_eq!(core.encoded_payload_len_uncompressed(&[]), 0);
+        let samples = core
+            .encode_uncompressed_with_level_and_codewords(&data, 2, 3)
+            .unwrap();
+        let (header, payload) = cop300_receive(&core, &samples);
+        assert_eq!(
+            usize::from(header.payload_len),
+            core.encoded_payload_len_uncompressed(&data)
+        );
+        assert_eq!(payload.len(), core.encoded_payload_len_uncompressed(&data));
+        assert_ne!(payload[0], COMPRESSION_MARKER);
     }
 }
 

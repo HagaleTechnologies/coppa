@@ -1228,10 +1228,17 @@ A conforming **transmitter** MUST:
 - [ ] If it compresses at all (§15.5's gating is each station's own
       configuration), send the envelope for every payload whose first byte
       is `0xFE`, and send any other payload raw when the envelope is not
-      shorter (§15.5's sender rule). Whenever it sends the envelope, apply
-      §15.2's exact transform order: Huffman encode (§15.3, table of
-      §15.3.1), then LZ4 compress (§15.4), then prepend the `0xFE` marker.
-      Count envelope bytes in the header's `payload_len` (§15.1).
+      shorter (§15.5's sender rule). For the frames of a negotiated
+      session, a transmitter applies this rule only when the session's
+      negotiated `compression` bit is set (§20); when the bit is clear the
+      session frame is sent raw, whatever the transmitter's own
+      configuration. Handshake frames are sent before the negotiated value
+      exists and sessionless frames have none, so for those the own
+      configuration alone decides (§15.5 consequence 1). Whenever it sends
+      the envelope, apply §15.2's exact transform order: Huffman encode
+      (§15.3, table of §15.3.1), then LZ4 compress (§15.4), then prepend
+      the `0xFE` marker. Count envelope bytes in the header's
+      `payload_len` (§15.1).
 - [ ] To interoperate with coppad's connected sessions: build MAC frames
       per §17, transport PDUs per §18 and capabilities per §20.1; run the
       three-way handshake of §20.1; send session data as MAC `Data` +
@@ -1568,11 +1575,13 @@ or as the per-frame `Err` in `StreamFrame::payload` of `push_samples`
 (the FFI drops it without consuming a `seq`,
 `crates/coppa-ffi/src/lib.rs:98-105`).
 
-### 15.5 Signaling and gating (asymmetric, by design)
+### 15.5 Signaling and gating (asymmetric by configuration, negotiated per session)
 
-Compression is gated by each station's **own** configuration only; there
-is no in-band negotiation and no per-frame compression flag anywhere in
-the §4.2 header:
+Compression is gated by each station's **own** configuration, and for the
+frames of a negotiated session (§20) by the session's negotiated
+`compression` capability, flags byte bit 0: a station MUST NOT apply the
+§15.1 envelope to a session frame when the negotiated bit is clear. There
+is no per-frame compression flag anywhere in the §4.2 header:
 
 - Station-ID/beacon frames and Datagram MAC PDUs bypass compression. A
   Datagram starts with `0x19`, so a compression-enabled receiver passes it
@@ -1592,6 +1601,17 @@ the §4.2 header:
   No header bit records the choice. A transmitter that always sends the
   envelope, as every release before COP-274 did, stays conforming, because
   every receiver applies the first-byte rule below to each payload.
+
+  For the frames of a negotiated session, a transmitter applies this rule
+  only when the session's negotiated `compression` bit is set (§20); when
+  the bit is clear the session frame is sent raw, whatever the
+  transmitter's own configuration (COP-300). Handshake frames are sent
+  before the negotiated value exists and sessionless frames have none, so
+  for those the own configuration alone decides (consequence 1 below).
+  coppad and the library `Link` send a session frame raw whenever the
+  negotiated value is absent, so their handshake frames always go raw.
+  A session frame sent raw starts with its MAC version/type byte (`0x1n`,
+  §17), so a compression-enabled receiver never misreads it.
 - A receiver decompresses iff its own `compression_enabled` is set **and**
   the payload's first byte is `0xFE`
   (`crates/coppa-engine/src/engine.rs:458-470`). A receiver whose
@@ -1617,11 +1637,16 @@ Three consequences of this asymmetry, stated rather than hidden:
    transmitter never sends such a payload raw (sender rule above), so the
    collision needs a compression-disabled sender.
 3. Short or incompressible frames, including the §20.1 CONNECT handshake,
-   go raw under the sender rule. A compression-disabled station can
-   therefore complete a session with a compression-enabled peer, and then
-   receives the envelope bytes of every frame the envelope shrank
-   (consequence 1), which §16.2 step 3 hands to its host as raw data.
-   Stations MUST still share a profile (§1.3). See `docs/LIMITATIONS.md`.
+   go raw under the sender rule, so a compression-disabled station
+   completes a session with a compression-enabled peer. When the
+   compressing station honors the negotiated bit (COP-300), every session
+   frame it sends in that session is raw, so the session delivers host
+   bytes intact. A compression-enabled transmitter that ignores the
+   negotiated bit (every release before COP-300) still hands the peer's
+   host the envelope bytes of every frame the envelope shrank
+   (consequence 1), so a mixed-profile pair needs the compressing station
+   to be the updated one. Stations MUST still share a profile (§1.3). See
+   `docs/LIMITATIONS.md`.
 
 Station-ID/beacon frames are **never compressed**: they are built by
 `encode_bytes_at_level` (`crates/coppa-engine/src/engine.rs:309-332`),
@@ -1727,7 +1752,8 @@ builds every frame from the inside out:
 host bytes (one chunk, sized so the whole frame fits the level's budget)
   → transport PDU, type Reliable, 7-byte header (§18)
   → MAC frame, type Data, 14-byte header (§17)
-  → optional §15 envelope over the whole MAC frame
+  → optional §15 envelope over the whole MAC frame (only when the
+    session's negotiated `compression` bit is set, §15.5)
   → PHY frame, §4 header + §5–§10 FEC and waveform
 ```
 
@@ -2192,7 +2218,7 @@ complete exchange.
 | 2 | 1 | `fec_rate_num` | 1 | 1 |
 | 3 | 1 | `fec_rate_den` | 2 | 2 |
 | 4 | 1 | `arq_window` | 8 | 8 |
-| 5 | 1 | flags: bit 0 `compression`, bit 1 `multi_frame_ack`, bits 2–3 outer-code capability (§22.1, COP-119), bit 4 `app_messages` (§23.1, COP-121), bit 5 `windowed_arq` (COP-168), bit 6 `robust_floor`, bit 7 `floor_fragments` (COP-222) | `0x00` | `0xc6`; `0xd6` with the WebSocket API on; `0xc2` with `fade_protection = "off"`. Bits 6 and 7 are clear while a numbered speed level is pinned |
+| 5 | 1 | flags: bit 0 `compression`, bit 1 `multi_frame_ack`, bits 2–3 outer-code capability (§22.1, COP-119), bit 4 `app_messages` (§23.1, COP-121), bit 5 `windowed_arq` (COP-168), bit 6 `robust_floor`, bit 7 `floor_fragments` (COP-222) | `0x00` | `0xc7`; `0xd7` with the WebSocket API on; `0xc3` with `fade_protection = "off"`. Bit 0 follows the engine's compression (clear on HF_ROBUST and EMERGENCY, so `0xc6`, `0xd6`, `0xc2`). Bits 6 and 7 are clear while a numbered speed level is pinned |
 | 6 | 1 | `mcs_index` | 0 | 0 |
 
 The library default encodes as `00c80102080000` (P24). coppad sets
@@ -2202,7 +2228,13 @@ station with `[session] fade_protection = "off"`, sends `00c80102080200`
 sends `00c80102080600` (§22.1). A 0.11.0 coppad sets bit 4 as well when it
 was built with the `websocket` feature and `[host] websocket_enabled = true`
 (row A03, §23.7); with the default configuration it still sends the 0.9.0
-bytes. Bit 5, `windowed_arq` (COP-168), names the windowed session ARQ
+bytes. Before COP-300 coppad left bit 0 clear even while it compressed;
+from COP-300 coppad and the library `Link` set bit 0 iff their engine's
+`compression_enabled` is set, so a default coppad (HF_STANDARD, floor on)
+sends `00c8010208c700` (P31), `00c8010208d700` with the WebSocket API on,
+and `00c80102080300` with `fade_protection = "off"` and a pinned speed
+level. P23 stays the pre-COP-300 bytes; a compression-off coppad with that
+configuration still sends them. Bit 5, `windowed_arq` (COP-168), names the windowed session ARQ
 capability. Its rules are not specified yet, so a transmitter MUST send it
 as 0 until a later revision adds them; no coppad release sets it. A receiver
 parses it and ANDs it like bit 4. Transmitters MUST send reserved flag bits as 0. Receivers ignore them, ignore bytes after offset 6, and reject fewer
@@ -2238,9 +2270,12 @@ does not change the ACK format. A receiver decodes a multi-codeword frame
 from the PHY header alone (§4.2, §9). `arq_window` does not change the
 window (§19.4); `windowed_arq` (bit 5), which would make it the session
 window, is sent as 0 until its rules are specified. `max_payload_size`, the FEC rate and `mcs_index` are parsed
-and validated but not used. `compression` is not used: each station
-compresses by its own configuration (§15.5), and coppad advertises
-`compression = false` while it may still compress. There is no capability
+and validated but not used. `compression` gates the §15 envelope on
+session frames: a station MUST NOT apply it to a session frame when the
+negotiated bit is clear (§15.5, COP-300), and coppad and the library
+`Link` advertise the bit truthfully from their engine's configuration, so
+a compressing station and a compression-off station negotiate it clear and
+exchange every session frame raw. There is no capability
 for speed levels, profiles or the CP mode; the session ACK's suggestion
 byte needs none (§18.3).
 
@@ -2481,6 +2516,7 @@ zero grid length, so no grid.
 | P22 | `CpControl` bare ack, ack 2, proposer → responder (new profile) | 7 | `05000200000000` |
 | P23 | capabilities, coppad 0.6.0 / 0.9.0 with fade protection off | 7 | `00c80102080200` |
 | P24 | capabilities, library default | 7 | `00c80102080000` |
+| P31 | capabilities, default coppad 0.22.0 and later (COP-300): HF_STANDARD compression on, floor on, fade protection `accept` | 7 | `00c8010208c700` |
 | P25 | capabilities A: 200, 3/4, window 8, both flags, mcs 5 | 7 | `00c80304080305` |
 | P26 | capabilities B: 120, 1/2, window 4, `multi_frame_ack`, mcs 3 | 7 | `00780102040203` |
 | P27 | `negotiate(A, B)` and `negotiate(B, A)` | 7 | `00780102040203` |

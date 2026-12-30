@@ -472,10 +472,12 @@ async fn optional_features_negotiate_down() {
             );
             let answered = first("link", MacFrameType::ConnectAck);
             let confirmed = first("coppad", MacFrameType::ConnectCfm);
-            assert_eq!(answered.to_bytes()[5], 0, "the Link's CONNECT_ACK flags");
+            // COP-300: both ends compress (HF_STANDARD) and advertise it, so
+            // bit 0 is the one flag the Link sets and the one that survives.
+            assert_eq!(answered.to_bytes()[5], 0x01, "the Link's CONNECT_ACK flags");
             assert_eq!(
                 confirmed.to_bytes()[5],
-                0,
+                0x01,
                 "the negotiated (CONNECT_CFM) flags"
             );
 

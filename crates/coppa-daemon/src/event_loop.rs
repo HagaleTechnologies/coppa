@@ -389,8 +389,17 @@ fn host_phy_mode(mode: LinkPhyMode) -> Option<coppa_host::websocket::PhyMode> {
 /// samples).
 /// `robust_floor` is the daemon's floor enable (COP-202: the speed level is
 /// automatic, `EventLoop::floor_enabled`).
-fn local_link_caps(config: &DaemonConfig, robust_floor: bool) -> LinkCapabilities {
+/// `compression` is the engine's live `compression_enabled` (COP-300): the
+/// station advertises flags bit 0 truthfully, and its session senders apply
+/// the §15.1 envelope only when the negotiated AND of both sides is set
+/// (SPEC §15.5).
+fn local_link_caps(
+    config: &DaemonConfig,
+    robust_floor: bool,
+    compression: bool,
+) -> LinkCapabilities {
     LinkCapabilities {
+        compression,
         robust_floor,
         floor_fragments: robust_floor,
         multi_frame_ack: true,
@@ -405,6 +414,20 @@ fn local_link_caps(config: &DaemonConfig, robust_floor: bool) -> LinkCapabilitie
         // exist would promise a peer a protocol coppad does not speak.
         windowed_arq: false,
         ..LinkCapabilities::default()
+    }
+}
+
+/// COP-300: the payload length a session frame goes on air with. With the
+/// session's negotiated `compression` bit set, the engine's §15.5 sender
+/// rule (the envelope when it is shorter); with it clear, `frame.len()`,
+/// because the session senders then send raw through the uncompressed
+/// twins. Every session length query goes through this so sizing and
+/// sending can never disagree.
+fn session_payload_len(engine: &CoppaCore, compress: bool, frame: &[u8], codewords: u8) -> usize {
+    if compress {
+        engine.encoded_payload_len_with_codewords(frame, codewords)
+    } else {
+        engine.encoded_payload_len_uncompressed(frame)
     }
 }
 
@@ -2317,7 +2340,7 @@ impl EventLoop {
         }
         let link = self.session_link.as_ref()?;
         link.rate.level()?;
-        let encoded_len = self.engine.encoded_payload_len(frame);
+        let encoded_len = self.session_encoded_len_with_codewords(frame, codewords);
         let sent = link.tx_level;
         let level = link.rate.retry_level(sent, |l| {
             max_multi_payload_for_level(l, codewords).is_some_and(|budget| budget >= encoded_len)
@@ -2418,9 +2441,7 @@ impl EventLoop {
             return wanted;
         };
         let codewords = codewords.max(1);
-        let encoded = self
-            .engine
-            .encoded_payload_len_with_codewords(frame, codewords);
+        let encoded = self.session_encoded_len_with_codewords(frame, codewords);
         self.engine
             .available_speed_levels()
             .into_iter()
@@ -3991,8 +4012,9 @@ impl EventLoop {
         }
         let ack = session_ack_frame(link, self.session_ack_suggestion(link.block_suggestion));
         // COP-210: `encode_bytes` encodes at the engine's current level.
+        // COP-300: the envelope only while the negotiated bit is set.
         let level = self.engine.speed_level();
-        match self.tx_encode_bytes(&ack).await {
+        match self.tx_encode_session_with_codewords(&ack, 1).await {
             Ok(samples) => {
                 let doubled = [samples.as_slice(), samples.as_slice()].concat();
                 // COP-275: two ACK copies on the air, two monitor records.
@@ -4168,6 +4190,10 @@ impl EventLoop {
         // full budget first, may grow past the raw target while it still
         // fits (up to `SESSION_MAX_CHUNK_BYTES`), and the count is the
         // fewest codewords whose budget holds the encoded frame.
+        // COP-300: "encoded" is the gated length. With the session's
+        // negotiated `compression` bit clear the frame goes raw, so the cut
+        // and the count are judged against `frame.len()`, never against a
+        // compressed length the send would not produce.
         // COP-305 (D5, D7): between segments, an adaptive session takes its
         // controller's level; a floor segment, fade hold and a pin keep theirs.
         if !floor_segment {
@@ -4213,6 +4239,7 @@ impl EventLoop {
             .and_then(|l| self.session_mgr.get(l.session_id))
             .and_then(|s| s.negotiated.as_ref())
             .map_or(0, |c| floor_policy::floor_segment_limit(c.max_payload_size));
+        let compress = self.session_compress();
         let (seq, take, frame, codewords, stream) = {
             let Some(link) = self.session_link.as_mut() else {
                 return;
@@ -4233,7 +4260,9 @@ impl EventLoop {
             let backlog = link.stream_backlog(stream).as_slices().0;
             let header_len = MacPdu::HEADER_SIZE + TRANSPORT_HEADER_SIZE;
             let fits = |c: &[u8]| {
-                engine.encoded_payload_len_with_codewords(
+                session_payload_len(
+                    engine,
+                    compress,
                     &session_stream_frame(link, stream, seq, c),
                     cap,
                 ) <= cap_budget
@@ -4242,7 +4271,7 @@ impl EventLoop {
                 let fits_floor = |c: &[u8]| {
                     let frame = session_stream_frame(link, stream, seq, c);
                     frame.len() <= FLOOR_MAX_PAYLOAD
-                        && engine.encoded_payload_len(&frame) <= floor_budget
+                        && session_payload_len(engine, compress, &frame, 1) <= floor_budget
                 };
                 next_chunk_len(
                     backlog,
@@ -4265,7 +4294,7 @@ impl EventLoop {
             let codewords = if cap == 1 {
                 1
             } else {
-                let encoded = engine.encoded_payload_len_with_codewords(&frame, cap);
+                let encoded = session_payload_len(engine, compress, &frame, cap);
                 (1..=cap)
                     .find(|&c| max_multi_payload_for_level(level, c).is_some_and(|b| b >= encoded))
                     .unwrap_or(cap)
@@ -4279,7 +4308,7 @@ impl EventLoop {
         let encoded = if floor_segment {
             self.encode_session_frame(&frame, None).await
         } else {
-            self.tx_encode_bytes_with_codewords(&frame, codewords)
+            self.tx_encode_session_with_codewords(&frame, codewords)
                 .await
                 .map(|samples| (samples, LinkPhyMode::Ofdm { level }))
                 .map_err(|e| e.to_string())
@@ -4672,12 +4701,34 @@ impl EventLoop {
         }
     }
 
+    /// COP-300: the session's negotiated `compression` capability (flags
+    /// byte bit 0, the AND of both sides). False with no session or before
+    /// the negotiated value exists, so a sender that cannot tell sends raw,
+    /// the direction no receiver can misread.
+    fn session_compress(&self) -> bool {
+        self.session_link
+            .as_ref()
+            .and_then(|l| self.session_mgr.get(l.session_id))
+            .and_then(|s| s.negotiated.as_ref())
+            .is_some_and(|c| c.compression)
+    }
+
+    /// COP-300: [`session_payload_len`] for this station's session at
+    /// `codewords` codewords.
+    fn session_encoded_len_with_codewords(&self, frame: &[u8], codewords: u8) -> usize {
+        session_payload_len(&self.engine, self.session_compress(), frame, codewords)
+    }
+
     /// COP-202: the floor is enabled while the speed level is automatic. A
     /// numbered speed level pins OFDM (COP-195's approved design).
     /// The capabilities this station puts in CONNECT_REQ/ACK.
     fn advertised_link_caps(&self, robust_floor: bool) -> LinkCapabilities {
         #[allow(unused_mut)]
-        let mut caps = local_link_caps(&self.config, robust_floor);
+        let mut caps = local_link_caps(
+            &self.config,
+            robust_floor,
+            self.engine.config().compression_enabled,
+        );
         if self.engine.on_narrow_profile() {
             caps.outer_code_rx = false;
             caps.outer_code_req = false;
@@ -4980,8 +5031,10 @@ impl EventLoop {
         let bytes = bytes.to_vec();
         match mode {
             LinkPhyMode::Floor => self.tx_encode_floor(&bytes).await,
+            // COP-300: the engine-level encode carries the envelope only
+            // while the session's negotiated `compression` bit is set.
             LinkPhyMode::Ofdm { level: l } if l == level => self
-                .tx_encode_bytes(&bytes)
+                .tx_encode_session_with_codewords(&bytes, 1)
                 .await
                 .map_err(|e| e.to_string()),
             LinkPhyMode::Ofdm { level: l } => self
@@ -4989,7 +5042,7 @@ impl EventLoop {
                 .await
                 .map_err(|e| e.to_string()),
             _ => self
-                .tx_encode_bytes(&bytes)
+                .tx_encode_session_with_codewords(&bytes, 1)
                 .await
                 .map_err(|e| e.to_string()),
         }
@@ -5355,7 +5408,11 @@ impl EventLoop {
                 };
                 match fallback {
                     Some(fallback_level) => self
-                        .tx_encode_bytes_with_level_and_codewords(&frame, fallback_level, codewords)
+                        .tx_encode_session_with_level_and_codewords(
+                            &frame,
+                            fallback_level,
+                            codewords,
+                        )
                         .await
                         .map(|samples| {
                             (
@@ -5367,7 +5424,7 @@ impl EventLoop {
                         })
                         .map_err(|e| e.to_string()),
                     None => self
-                        .tx_encode_bytes_with_codewords(&frame, codewords)
+                        .tx_encode_session_with_codewords(&frame, codewords)
                         .await
                         .map(|samples| (samples, LinkPhyMode::Ofdm { level }))
                         .map_err(|e| e.to_string()),
@@ -5394,6 +5451,7 @@ impl EventLoop {
             // (COP-1 (d)): a budget only successful sends advance can never
             // run out.
             let controller_owns_level = self.session_rate_level().is_some();
+            let compress = self.session_compress();
             if let Some(link) = self.session_link.as_mut() {
                 let _ = link.tx.mark_retransmitted(seq, clock_now());
                 if link.tx.is_failed(seq) && link.fallback.is_none() {
@@ -5408,7 +5466,7 @@ impl EventLoop {
                     // twin returned the current level, logged here rather
                     // than silently).
                     let level = session_fade_level(
-                        self.engine.encoded_payload_len(&frame),
+                        session_payload_len(&self.engine, compress, &frame, codewords),
                         controller_owns_level.then_some(link.tx_level),
                         self.engine.speed_level(),
                         codewords,
@@ -5498,13 +5556,14 @@ impl EventLoop {
         // frame at the fallback level, so size it from that frame and the
         // segment's codeword count, as the OFDM retry path does.
         let controller_owns_level = self.session_rate_level().is_some();
+        let compress = self.session_compress();
         let fallback_level = self.session_link.as_ref().and_then(|l| {
             let tx = l.fragment_tx.as_ref()?;
             let frame =
                 MacPdu::new_data(l.remote.clone(), l.local.clone(), l.ssid, tx.data.clone())
                     .to_bytes();
             Some(session_fade_level(
-                self.engine.encoded_payload_len(&frame),
+                session_payload_len(&self.engine, compress, &frame, l.tx_codewords.max(1)),
                 controller_owns_level.then_some(l.tx_level),
                 self.engine.speed_level(),
                 l.tx_codewords.max(1),
@@ -7870,6 +7929,57 @@ impl EventLoop {
         })
         .await
         .and_then(|encoded| encoded)
+    }
+
+    /// [`CoppaCore::encode_uncompressed_with_level_and_codewords`] off the
+    /// loop: the raw fade-hold retransmit of a session whose negotiated
+    /// `compression` bit is clear (COP-300).
+    async fn tx_encode_uncompressed_with_level_and_codewords(
+        &mut self,
+        data: &[u8],
+        level: u8,
+        codewords: u8,
+    ) -> Result<Vec<f32>, EngineError> {
+        let data = data.to_vec();
+        self.run_tx_encode_job(move |half| {
+            half.encode_uncompressed_with_level_and_codewords(&data, level, codewords)
+        })
+        .await
+        .and_then(|encoded| encoded)
+    }
+
+    /// COP-300: a session frame at the engine level with `codewords`
+    /// codewords. The §15.1 envelope (under the §15.5 sender rule) only while
+    /// the session's negotiated `compression` bit is set; raw otherwise,
+    /// matching [`session_payload_len`].
+    async fn tx_encode_session_with_codewords(
+        &mut self,
+        data: &[u8],
+        codewords: u8,
+    ) -> Result<Vec<f32>, EngineError> {
+        if self.session_compress() {
+            self.tx_encode_bytes_with_codewords(data, codewords).await
+        } else {
+            self.tx_encode_uncompressed_with_codewords(data, codewords)
+                .await
+        }
+    }
+
+    /// COP-300: [`Self::tx_encode_session_with_codewords`] at an explicit
+    /// fallback `level` (the fade hold and the COP-279/305 retry levels).
+    async fn tx_encode_session_with_level_and_codewords(
+        &mut self,
+        data: &[u8],
+        level: u8,
+        codewords: u8,
+    ) -> Result<Vec<f32>, EngineError> {
+        if self.session_compress() {
+            self.tx_encode_bytes_with_level_and_codewords(data, level, codewords)
+                .await
+        } else {
+            self.tx_encode_uncompressed_with_level_and_codewords(data, level, codewords)
+                .await
+        }
     }
 
     /// [`CoppaCore::encode_bytes_at_level`] off the loop (COP-258): the
@@ -23042,21 +23152,51 @@ mod tests {
             off_config.session.fade_protection = crate::config::FadeProtection::Off;
             // COP-202: P23 is reproduced with fade protection off and the
             // floor off (a pinned speed level); in Auto coppad sets bit 6.
+            // COP-300: P23 is now a compression-off engine's caps; a
+            // compressing engine (the default HF_STANDARD) sets bit 0.
             assert_eq!(
-                hex(&local_link_caps(&off_config, false).to_bytes()),
+                hex(&local_link_caps(&off_config, false, false).to_bytes()),
                 "00c80102080200"
             );
             assert_eq!(
-                hex(&local_link_caps(&off_config, true).to_bytes()),
+                hex(&local_link_caps(&off_config, false, true).to_bytes()),
+                "00c80102080300"
+            );
+            assert_eq!(
+                hex(&local_link_caps(&off_config, true, false).to_bytes()),
                 "00c8010208c200"
             );
             assert_eq!(
-                hex(&local_link_caps(&DaemonConfig::default(), true).to_bytes()),
+                hex(&local_link_caps(&off_config, true, true).to_bytes()),
+                "00c8010208c300"
+            );
+            assert_eq!(
+                hex(&local_link_caps(&DaemonConfig::default(), true, false).to_bytes()),
                 "00c8010208c600"
             );
             assert_eq!(
-                hex(&local_link_caps(&DaemonConfig::default(), false).to_bytes()),
+                hex(&local_link_caps(&DaemonConfig::default(), false, false).to_bytes()),
                 "00c80102080600"
+            );
+            // COP-300: P31 (SPEC §21), the default coppad 0.22.0 and later:
+            // HF_STANDARD compresses, the floor is on, fade protection accepts.
+            let default_station = EventLoop::new(DaemonConfig::default()).unwrap();
+            assert!(default_station.engine.config().compression_enabled);
+            assert_eq!(
+                hex(&default_station.advertised_link_caps(true).to_bytes()),
+                "00c8010208c700"
+            );
+            assert_eq!(
+                hex(&default_station.advertised_link_caps(false).to_bytes()),
+                "00c80102080700"
+            );
+            let mut robust_config = DaemonConfig::default();
+            robust_config.engine.profile = "HF_ROBUST".into();
+            let robust_station = EventLoop::new(robust_config).unwrap();
+            assert!(!robust_station.engine.config().compression_enabled);
+            assert_eq!(
+                hex(&robust_station.advertised_link_caps(true).to_bytes()),
+                "00c8010208c600"
             );
             // COP-121: host bytes on stream 0 are still P04, byte for byte,
             // and a chat record on stream 1 is SPEC §23's A02.
@@ -23080,8 +23220,12 @@ mod tests {
                 let mut chat_config = DaemonConfig::default();
                 chat_config.host.websocket_enabled = true;
                 assert_eq!(
-                    hex(&local_link_caps(&chat_config, true).to_bytes()),
+                    hex(&local_link_caps(&chat_config, true, false).to_bytes()),
                     "00c8010208d600"
+                );
+                assert_eq!(
+                    hex(&local_link_caps(&chat_config, true, true).to_bytes()),
+                    "00c8010208d700"
                 );
             }
         }
@@ -23646,13 +23790,17 @@ mod tests {
 
         /// COP-69 test rig: `seed_established` with both ends advertising
         /// `multi_frame_ack`, so the negotiated caps allow multi-codeword
-        /// session frames.
+        /// session frames. COP-300: both ends also advertise `compression`,
+        /// as two HF_STANDARD coppads do, so the session keeps the envelope
+        /// these compression tests exercise.
         fn seed_established_multi_frame_ack(event_loop: &mut EventLoop) -> u8 {
             let local = LinkCapabilities {
+                compression: true,
                 multi_frame_ack: true,
                 ..LinkCapabilities::default()
             };
             let peer = LinkCapabilities {
+                compression: true,
                 multi_frame_ack: true,
                 ..LinkCapabilities::default()
             };
@@ -24367,6 +24515,353 @@ mod tests {
                 "upper-cased text: {} on-air bytes",
                 wires[1]
             );
+        }
+
+        /// COP-300 rig: an established OFDM session between `a` (VK3ABC,
+        /// HF_STANDARD, compresses) and `b` (W1AW, on `b_profile`), both
+        /// pinned to `level` before the handshake.
+        async fn cop300_pair(
+            b_profile: &str,
+            level: u8,
+        ) -> (
+            EventLoop,
+            EventLoop,
+            coppa_audio::AudioRingConsumer,
+            coppa_audio::AudioRingConsumer,
+        ) {
+            let b_profile = b_profile.to_string();
+            let (mut a, mut b, mut a_consumer, mut b_consumer) =
+                unconnected_pair(0, |_| {}, move |c| c.engine.profile = b_profile);
+            for station in [&mut a, &mut b] {
+                station.engine.set_speed_level(level).unwrap();
+                station.manual_speed_level = Some(level);
+            }
+            handshake_pair(&mut a, &mut b, &mut a_consumer, &mut b_consumer).await;
+            (a, b, a_consumer, b_consumer)
+        }
+
+        /// COP-300: a station's negotiated and peer-advertised caps.
+        fn cop300_caps(station: &EventLoop) -> (LinkCapabilities, LinkCapabilities) {
+            let session = station
+                .session_mgr
+                .get(station.session_link.as_ref().unwrap().session_id)
+                .unwrap();
+            (
+                session.negotiated.clone().unwrap(),
+                session.remote_caps.clone().unwrap(),
+            )
+        }
+
+        /// COP-300 rig: relay `audio` (the sender's first data frame) and
+        /// every later one to `receiver`, and each ACK back, until
+        /// `receiver`'s host has `len` bytes. Returns each data frame's
+        /// on-air payload and each chunk the host received.
+        async fn cop300_relay(
+            sender: &mut EventLoop,
+            receiver: &mut EventLoop,
+            sender_out: &mut coppa_audio::AudioRingConsumer,
+            receiver_out: &mut coppa_audio::AudioRingConsumer,
+            host: &mut mpsc::UnboundedReceiver<coppa_host::HostResponse>,
+            mut audio: Vec<f32>,
+            len: usize,
+        ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let (mut frames, mut chunks, mut delivered) = (Vec::new(), Vec::new(), 0);
+            loop {
+                assert!(frames.len() < 64, "transfer did not finish");
+                frames.push(cop69_decode(&audio).1);
+                unstick_decoder(receiver);
+                receiver.decode_and_dispatch_audio(&audio).await;
+                for chunk in drain_data_out(host) {
+                    delivered += chunk.len();
+                    chunks.push(chunk);
+                }
+                let ack = take_leg(receiver_out, "the receiver's ACK");
+                unstick_decoder(sender);
+                sender.decode_and_dispatch_audio(&ack).await;
+                sender.handle_ptt_change(false).await;
+                receiver.handle_ptt_change(false).await;
+                if delivered >= len {
+                    return (frames, chunks);
+                }
+                audio = take_leg(sender_out, "the next data frame");
+            }
+        }
+
+        /// COP-300 rig: `sender`'s host writes `data`; relay it to
+        /// `receiver`'s host (see [`cop300_relay`]).
+        async fn cop300_send(
+            sender: &mut EventLoop,
+            receiver: &mut EventLoop,
+            sender_out: &mut coppa_audio::AudioRingConsumer,
+            receiver_out: &mut coppa_audio::AudioRingConsumer,
+            data: &[u8],
+        ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let (host_tx, mut host) = mpsc::unbounded_channel();
+            receiver.set_response_tx(host_tx);
+            sender
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: data.to_vec(),
+                })
+                .await;
+            let first = take_leg(sender_out, "the first data frame");
+            cop300_relay(
+                sender,
+                receiver,
+                sender_out,
+                receiver_out,
+                &mut host,
+                first,
+                data.len(),
+            )
+            .await
+        }
+
+        /// COP-300: every on-air frame is a raw MAC `Data` frame whose
+        /// `Reliable` transport payload is the next slice of `data`, and the
+        /// host chunks are `data` with none starting with the envelope.
+        fn cop300_assert_raw_and_intact(frames: &[Vec<u8>], chunks: &[Vec<u8>], data: &[u8]) {
+            let mut offset = 0;
+            for (i, on_air) in frames.iter().enumerate() {
+                assert_ne!(on_air[0], 0xFE, "frame {i}: no compression envelope");
+                let mac = MacPdu::from_bytes(on_air).expect("a raw MAC frame");
+                assert_eq!(mac.frame_type, MacFrameType::Data, "frame {i}");
+                let transport = TransportPdu::from_bytes(&mac.payload).expect("a transport PDU");
+                assert_eq!(transport.transport_type, TransportType::Reliable);
+                assert_eq!(
+                    transport.payload,
+                    data[offset..offset + transport.payload.len()],
+                    "frame {i} carries the next contiguous slice (raw sizing)"
+                );
+                offset += transport.payload.len();
+            }
+            assert_eq!(offset, data.len());
+            for (i, chunk) in chunks.iter().enumerate() {
+                assert_ne!(
+                    chunk.first(),
+                    Some(&0xFE),
+                    "host chunk {i} is not an envelope"
+                );
+            }
+            assert_eq!(chunks.concat(), data);
+        }
+
+        /// COP-300 AC1, AC2, AC4: an HF_STANDARD coppad and an HF_ROBUST
+        /// coppad exchange 2,000 bytes of uppercase text intact in both
+        /// directions, every session frame raw. Before COP-300 the first
+        /// frame went on air as a 936-byte envelope starting 0xFE, the
+        /// HF_ROBUST host received it as mail and the session stalled.
+        #[tokio::test]
+        async fn cop300_mixed_profile_session_delivers_intact() {
+            let data = COP274_ENGLISH[..2000].to_ascii_uppercase();
+            let (mut a, mut b, mut a_out, mut b_out) = cop300_pair("HF_ROBUST", 2).await;
+            assert!(a.engine.config().compression_enabled);
+            assert!(!b.engine.config().compression_enabled);
+            let (a_negotiated, a_remote) = cop300_caps(&a);
+            let (b_negotiated, b_remote) = cop300_caps(&b);
+            assert!(!a_negotiated.compression && !b_negotiated.compression);
+            assert!(
+                !a_remote.compression,
+                "HF_ROBUST advertises compression off"
+            );
+            assert!(
+                b_remote.compression,
+                "HF_STANDARD advertises compression on"
+            );
+            assert!(!a.session_compress() && !b.session_compress());
+
+            let (frames, chunks) = cop300_send(&mut a, &mut b, &mut a_out, &mut b_out, &data).await;
+            assert!(frames.len() >= 3, "raw sizing: {} frames", frames.len());
+            cop300_assert_raw_and_intact(&frames, &chunks, &data);
+
+            let (frames, chunks) = cop300_send(&mut b, &mut a, &mut b_out, &mut a_out, &data).await;
+            cop300_assert_raw_and_intact(&frames, &chunks, &data);
+        }
+
+        /// COP-300 AC3: two HF_STANDARD coppads still envelope compressible
+        /// session data, and it arrives intact.
+        #[tokio::test]
+        async fn cop300_matching_profiles_still_compress() {
+            let data = COP274_ENGLISH[..2000].to_ascii_uppercase();
+            let (mut a, mut b, mut a_out, mut b_out) = cop300_pair("HF_STANDARD", 2).await;
+            let (negotiated, remote) = cop300_caps(&b);
+            assert!(negotiated.compression && remote.compression);
+            assert!(a.session_compress() && b.session_compress());
+            let (frames, chunks) = cop300_send(&mut a, &mut b, &mut a_out, &mut b_out, &data).await;
+            assert!(
+                frames.iter().any(|f| f[0] == 0xFE),
+                "a matching pair still sends the envelope"
+            );
+            assert!(chunks.iter().all(|c| c.first() != Some(&0xFE)));
+            assert_eq!(chunks.concat(), data);
+        }
+
+        /// COP-300 AC5: in a mixed session a lost first frame is
+        /// retransmitted byte-identically raw, and the transfer completes.
+        #[tokio::test(start_paused = true)]
+        async fn cop300_mixed_profile_retransmit_stays_raw() {
+            let data = COP274_ENGLISH[..2000].to_ascii_uppercase();
+            let (mut a, mut b, mut a_out, mut b_out) = cop300_pair("HF_ROBUST", 2).await;
+            let (host_tx, mut host) = mpsc::unbounded_channel();
+            b.set_response_tx(host_tx);
+            fast_session_rto(&mut a);
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: data.clone(),
+            })
+            .await;
+            let (first_header, first_payload) = cop69_decode(&read_all(&mut a_out)); // lost
+            assert_ne!(first_payload[0], 0xFE);
+
+            a.handle_ptt_change(false).await;
+            advance_past_session_rto(&a).await;
+            a.check_session_retransmits().await;
+            let again = with_lead_and_trail(&read_all(&mut a_out));
+            let (header, payload) = cop69_decode(&again);
+            assert_eq!(header.codewords, first_header.codewords);
+            assert_eq!(header.speed_level, first_header.speed_level);
+            assert_eq!(payload, first_payload, "the retry is byte-identical");
+            assert_ne!(payload[0], 0xFE);
+            let first_seq =
+                TransportPdu::from_bytes(&MacPdu::from_bytes(&first_payload).unwrap().payload)
+                    .unwrap()
+                    .seq_num;
+            let retry_seq =
+                TransportPdu::from_bytes(&MacPdu::from_bytes(&payload).unwrap().payload)
+                    .unwrap()
+                    .seq_num;
+            assert_eq!(retry_seq, first_seq);
+
+            let (frames, chunks) = cop300_relay(
+                &mut a,
+                &mut b,
+                &mut a_out,
+                &mut b_out,
+                &mut host,
+                again,
+                data.len(),
+            )
+            .await;
+            cop300_assert_raw_and_intact(&frames, &chunks, &data);
+        }
+
+        /// COP-300 AC5: a mixed-session segment that exhausts its budget into
+        /// the fade hold re-encodes raw at a level whose budget holds the raw
+        /// frame. Pinned at level 4, the raw 8-codeword frame fits no lower
+        /// level; its compressed length would fit level 2, so a fade level
+        /// sized on the compressed length could not encode the raw frame.
+        #[tokio::test(start_paused = true)]
+        async fn cop300_mixed_profile_fade_hold_sizes_the_raw_frame() {
+            let data = COP274_ENGLISH[..2000].to_ascii_uppercase();
+            let (mut a, _b, mut a_out, _b_out) = cop300_pair("HF_ROBUST", 4).await;
+            fast_session_rto(&mut a);
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: data.clone(),
+            })
+            .await;
+            read_all(&mut a_out); // the data frame is lost
+            exhaust_into_fade_hold(&mut a, &mut a_out, 20).await;
+            let fallback_level = a
+                .session_link
+                .as_ref()
+                .and_then(|l| l.fallback.as_ref())
+                .map(|f| f.level)
+                .unwrap();
+            a.handle_ptt_change(false).await;
+            advance_past_session_rto(&a).await;
+            a.check_session_retransmits().await;
+            let held = read_all(&mut a_out);
+            assert!(!held.is_empty(), "the fade-hold retransmission encodes");
+            let (header, payload) = cop69_decode(&with_lead_and_trail(&held));
+            let link = a.session_link.as_ref().unwrap();
+            let seq = link.tx.send_base();
+            let frame = session_data_frame(link, seq, link.tx.get_segment_data(seq).unwrap());
+            assert_eq!(payload, frame, "the held frame goes on air raw");
+            assert_ne!(payload[0], 0xFE);
+            assert_eq!(header.speed_level, fallback_level);
+            assert_eq!(header.codewords, link.tx_codewords);
+            assert!(
+                max_multi_payload_for_level(fallback_level, link.tx_codewords).unwrap()
+                    >= frame.len(),
+                "the fade level's budget holds the raw frame"
+            );
+            assert!(
+                a.engine.encoded_payload_len(&frame) < frame.len(),
+                "precondition: the envelope would have shrunk the frame"
+            );
+        }
+
+        /// COP-300 rig: seed an established session whose both ends
+        /// advertised `compression`.
+        fn cop300_seed(event_loop: &mut EventLoop, compression: bool) -> u8 {
+            let caps = LinkCapabilities {
+                compression,
+                multi_frame_ack: true,
+                ..LinkCapabilities::default()
+            };
+            let now = std::time::Instant::now();
+            let id = event_loop
+                .session_mgr
+                .create(
+                    Callsign::new("VK3ABC").unwrap(),
+                    Callsign::new("W1AW").unwrap(),
+                    0,
+                    caps.clone(),
+                    now,
+                )
+                .unwrap();
+            let req = event_loop
+                .session_mgr
+                .get_mut(id)
+                .unwrap()
+                .initiate(now)
+                .unwrap();
+            let mut peer = coppa_protocol::session::Session::new(
+                0,
+                Callsign::new("W1AW").unwrap(),
+                Callsign::new("VK3ABC").unwrap(),
+                0,
+                caps,
+                now,
+            );
+            let ack = peer.handle_connect_req(&req.payload, now).unwrap();
+            event_loop
+                .session_mgr
+                .get_mut(id)
+                .unwrap()
+                .handle_connect_ack(&ack.payload, now)
+                .unwrap();
+            event_loop.ensure_session_link(id);
+            id
+        }
+
+        /// COP-300 AC4: the session length query follows the negotiated bit:
+        /// the compressed length when it is set, `frame.len()` when clear.
+        #[test]
+        fn session_encoded_len_follows_the_negotiated_bit() {
+            for compression in [true, false] {
+                let mut event_loop = EventLoop::new(cop69_station_config()).unwrap();
+                assert!(event_loop.engine.config().compression_enabled);
+                cop300_seed(&mut event_loop, compression);
+                assert_eq!(event_loop.session_compress(), compression);
+                let link = event_loop.session_link.as_ref().unwrap();
+                let frame =
+                    session_data_frame(link, 0, &COP274_ENGLISH[..800].to_ascii_uppercase());
+                let compressed = event_loop.engine.encoded_payload_len(&frame);
+                assert!(
+                    compressed < frame.len(),
+                    "precondition: the text compresses"
+                );
+                for codewords in [1, 4, 8] {
+                    let len = event_loop.session_encoded_len_with_codewords(&frame, codewords);
+                    if compression {
+                        assert_eq!(len, compressed);
+                    } else {
+                        assert_eq!(len, frame.len());
+                    }
+                }
+            }
         }
 
         /// COP-69: without the negotiated capability the session link keeps
@@ -30970,9 +31465,11 @@ mod tests {
                 multi_frame_ack: true,
                 ..LinkCapabilities::default()
             };
-            // 0.6.0 has no outer bits; disabling them produces exactly its caps.
+            // 0.6.0 has no outer bits; disabling them produces exactly its
+            // caps. COP-300: 0.6.0 advertised compression off, which a
+            // compression-off engine reproduces.
             assert_eq!(
-                local_link_caps(&legacy_config, false).to_bytes(),
+                local_link_caps(&legacy_config, false, false).to_bytes(),
                 legacy_caps.to_bytes()
             );
             let payload = vec![47; 200];
@@ -34285,7 +34782,7 @@ mod tests {
                     Callsign::new("VK3ABC").unwrap(),
                     Callsign::new("W1AW").unwrap(),
                     0,
-                    local_link_caps(&station.config, true),
+                    station.advertised_link_caps(true),
                     clock_now(),
                 )
                 .initiate(clock_now())
@@ -34373,7 +34870,11 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn floor_daemon_manual_level_pins_ofdm() {
             let mut a = FloorStation::new("VK3ABC", SEED_BASE, 0, floor_reference_power());
-            assert!(local_link_caps(&a.station.config, a.station.floor_enabled()).robust_floor);
+            assert!(
+                a.station
+                    .advertised_link_caps(a.station.floor_enabled())
+                    .robust_floor
+            );
             a.station
                 .handle_host_event(HostEvent::SetSpeedLevel {
                     client_id: 1,
@@ -34381,7 +34882,11 @@ mod tests {
                 })
                 .await;
             assert!(!a.station.floor_enabled());
-            assert!(!local_link_caps(&a.station.config, a.station.floor_enabled()).robust_floor);
+            assert!(
+                !a.station
+                    .advertised_link_caps(a.station.floor_enabled())
+                    .robust_floor
+            );
             let (keys, _) = dial_key_ups(&mut a, 40).await;
             assert_eq!(
                 keys.iter().map(|&(_, m)| m).collect::<Vec<_>>(),
