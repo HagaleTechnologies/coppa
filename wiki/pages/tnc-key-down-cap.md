@@ -10,13 +10,15 @@ sources:
   - docs/TNC.md
   - docs/LIMITATIONS.md
 verified:
-  commit: c2b9fc9
-  date: 2026-12-26
+  commit: 7458b8e
+  date: 2026-12-30
 links:
   - overview
 ---
-COP-317 caps every TNC key-down at 30 s (`MAX_KEY_DOWN`) and drops host frames
-over 1024 bytes (`MAX_HOST_FRAME_LEN`) in `crates/coppa-daemon/src/tnc.rs`.
+COP-317 adds the 30 s TNC key-down cap (`MAX_KEY_DOWN`) and rejects host frames
+over 1024 bytes without FCS (`MAX_HOST_FRAME_LEN`). COP-331 rejects digipeater
+repeats over 1024 bytes without FCS using the same limit. Both length checks
+live in `crates/coppa-daemon/src/tnc.rs`.
 Five things about how those caps are wired:
 
 - `PlayoutWatch::poll` checks `played >= target` **before** its watchdog, so a
@@ -30,10 +32,10 @@ Five things about how those caps are wired:
   carries its own `until` and `cut` (nominal duration capped at
   `MAX_KEY_DOWN`). A cap changed in one arm does not cap the other; both arms
   log the same `TNC key-down reached the 30 s limit` ERROR line.
-- The 1024-byte check lives in `HostTx::accept` only. `Digipeater::submit`
-  deliberately bypasses it (repeats are bounded by the 30 s cap; a follow-up
-  ticket covers the length check), so do not move the check into
-  `TxMode::encode` and assume the digipeater path is covered.
+- The 1024-byte check lives in two places: `HostTx::accept` for host frames
+  and `Digipeater::on_air_frame` for repeats (COP-331), both before encoding.
+  `TxMode::encode` has no check, so a new path into `TncTx::submit` needs its
+  own.
 - `MAX_KISS_FRAME_LEN` (64 KiB, closes the connection) in
   `coppa-host/src/kiss.rs` is a different limit shared with the OFDM datagram
   port, which has its own per-level size limit. Do not lower it to 1024 to
