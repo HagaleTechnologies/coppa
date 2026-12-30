@@ -20,6 +20,7 @@ pub mod sync_threshold;
 pub mod transfer;
 
 pub mod session_harq;
+pub mod session_rate;
 
 // COP-283: this crate's own lib tests count allocations through the scoped
 // allocator. Only under `cfg(test)`: other crates link this lib as a

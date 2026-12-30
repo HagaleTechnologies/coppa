@@ -63,6 +63,17 @@ See the [0.21.0 notes](#unreleased-0210) for its configuration.
   `LinkEvent.Connected` before `send`. `tools/ffi/install-gradle.sh` and
   `tools/ffi/install-android-ndk.sh` now replace an earlier install in the
   same directory instead of failing.
+- COP-368: the connected-session speed-level controller is measured.
+  `COPPA_CL_SESSION=1 cargo run -p coppa-bench --release --example
+  closed_loop_arq` runs 20,000-byte stop-and-wait transfers through a real
+  `ArqTx` and `SessionRateControl` over a real `CoppaCore` and
+  `PersistentChannel` link, adaptive against fixed levels 1 to 8, on seven
+  channels (AWGN 30, 20 and 15 dB, AWGN 30 to 15 dB at 60 s, Watterson Good,
+  Moderate and Poor at 24 dB) and ten seeds (BENCHMARKS.md, "COP-305:
+  connected-session speed-level adaptation"). Decision D8 of the COP-305 plan
+  failed, so `[session] adaptive_speed_level` stays `false`.
+  No public Rust API is removed; `coppa-bench` gains the `session_rate`
+  module.
 - COP-305: a connected session can change its speed level with the
   channel. Every session ACK that answers an OFDM frame now carries one
   payload byte, the receiver's recommended level for that frame (SPEC
@@ -77,8 +88,8 @@ See the [0.21.0 notes](#unreleased-0210) for its configuration.
   controller is off on HF_NARROW and under RS(12,6) fade protection. With
   the key on, `status.speed_level` and the `speed_level` push move during a
   session, and the engine returns to its sessionless level when the session
-  ends. The key ships off because adaptation has not been measured on
-  fading channels; the benchmark is a follow-up (`docs/LIMITATIONS.md`).
+  ends. The key ships off: the COP-368 benchmark did not pass Decision D8
+  (`docs/LIMITATIONS.md`).
   A peer that sends no recommendation (the library `Link`, coppad before
   0.22.0) leaves the session at a fixed level. A channel-monitor `ack`
   message for a session ACK shows `payload_bytes` 8 instead of 7 when a

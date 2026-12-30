@@ -11,16 +11,19 @@ sources:
   - docs/adr/010-cop38-session-arq.md
   - crates/coppa-ml/src/session_rate.rs
   - crates/coppa-daemon/src/event_loop.rs
+  - BENCHMARKS.md
+  - crates/coppa-bench/src/session_rate.rs
 verified:
-  commit: 20dac8f6cb833c354a79039cd7929ce5a9809d8d
-  date: 2026-12-29
+  commit: 2ca31c366aeb70cf971cf38acc47866f59491d94
+  date: 2026-12-30
 links:
   - low-rate-floor
   - session-fade-protection
   - hf-narrow-sessions
 ---
 COP-305 lets a coppad session follow the receiver's recommended level,
-behind `[session] adaptive_speed_level` (off by default). Operator behaviour
+behind `[session] adaptive_speed_level` (off by default; COP-368 measured it and Decision D8 failed;
+see BENCHMARKS.md's COP-305 section). Operator behaviour
 is in [Session speed level](../../docs/OPERATING.md#session-speed-level),
 the wire rule in SPEC §18.3, the choices in ADR-010's COP-305 update, and
 the open gaps in
@@ -53,3 +56,9 @@ A test that builds a session ACK itself passes `None` to
 receiver's ACK to an OFDM frame sees 8 payload bytes, and the channel
 monitor reports `payload_bytes` 8. Peers that emulate an older coppad use
 the `legacy_session_acks` test seam.
+
+The bench session arm (`crates/coppa-bench/src/session_rate.rs`, run by
+`COPPA_CL_SESSION=1` in `closed_loop_arq`) copies five private constants
+and the fade-hold level rule from `event_loop.rs`, each marked
+`// copy of event_loop.rs`. Nothing ties them together: change both, or the
+bench stops measuring what coppad does.
