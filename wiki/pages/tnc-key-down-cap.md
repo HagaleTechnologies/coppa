@@ -15,9 +15,10 @@ verified:
 links:
   - overview
 ---
-COP-317 caps every TNC key-down at 30 s (`MAX_KEY_DOWN`) and drops host frames
-and digipeater repeats over 1024 bytes (`MAX_HOST_FRAME_LEN`) in
-`crates/coppa-daemon/src/tnc.rs`.
+COP-317 adds the 30 s TNC key-down cap (`MAX_KEY_DOWN`) and rejects host frames
+over 1024 bytes without FCS (`MAX_HOST_FRAME_LEN`). COP-331 rejects digipeater
+repeats over 1024 bytes without FCS using the same limit. Both length checks
+live in `crates/coppa-daemon/src/tnc.rs`.
 Five things about how those caps are wired:
 
 - `PlayoutWatch::poll` checks `played >= target` **before** its watchdog, so a
