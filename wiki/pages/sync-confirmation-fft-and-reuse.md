@@ -9,8 +9,8 @@ sources:
   - crates/coppa-protocol/src/modem/streaming.rs
   - BENCHMARKS.md
 verified:
-  commit: 865296d
-  date: 2026-12-24
+  commit: 86272870a91fff84545f0d3d7fc6363e5d9eb999
+  date: 2026-12-30
 links:
   - adr-004-strongest-path-timing
   - adr-011-decimated-sync-prefilter
@@ -26,8 +26,10 @@ twice. Five traps from that work will bite the next change in this area.
   tolerance comparing a new confirmation against it must sit ABOVE
   `sqrt(2520) * f32::EPS` (the debug dual-run comparator uses 1e-5;
   COP-285's plan said 2.5e-6 and one noisy seed measured 3.0e-6 with no
-  decision difference). Compare decisions bit-exactly, compare scores
-  loosely.
+  decision difference). Compare accept/reject and CFO exactly, and
+  scores loosely. Frame starts match exactly unless both paths score two
+  adjacent positions within the tolerance. Gaps down to 3.9e-7 are
+  rounding ties, not fast-path errors (COP-375).
 - FFT rounding noise divided by a near-zero window energy produces false
   candidates in near-silent tails (one measured at 0.66 where the direct
   sum reads 0.0686). The energy floor (`CONFIRM_ENERGY_FLOOR`, 1e-9 of the
@@ -56,6 +58,10 @@ twice. Five traps from that work will bite the next change in this area.
   `sync_detector_keeps_its_auto_traits` pins the traits.
 
 ## When this bites
+
+- Exact frame-start equality between two f32 paths fails about once per
+  10^4 confirmations (1 in 24,000 at 30 dB here, 2 in 36,000 in the
+  research). Reseeding a test only hides the tie.
 
 - Retuning `CONFIRM_SCORE_TOLERANCE` below the f32 noise floor makes the
   debug comparator panic on legitimately identical decisions.
