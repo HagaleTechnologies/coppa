@@ -11,6 +11,9 @@
 # environment override and a CLI flag; flags win over environment, then file.
 # coppa tx and coppa tune refuse a ptt_pre_delay_ms or ptt_tail_delay_ms above
 # 5000 before keying (COP-334), even where coppad's own rule below allows it.
+# They also read [radio] max_tx_duration_s, which has no flag or variable.
+# They apply coppad's rule below to it, refuse a transmission that would key
+# PTT for longer, and release PTT if one runs past it (COP-333).
 # The profile below changes what coppa tx sends and coppa rx expects: a peer
 # using the CLI's built-in no-file default may need the same profile.
 # Use coppa --config PATH or COPPA_CONFIG to select a specific file.
@@ -79,7 +82,8 @@ ptt_pre_delay_ms = 50
 ptt_tail_delay_ms = 200
 # Safety: max TX duration in seconds before forced unkey, 1-3600. A frame
 # that joins a keyed transmission near this limit has its pre-delay cut at
-# the limit and is cancelled there.
+# the limit and is cancelled there. coppa tx and coppa tune refuse to key for
+# longer than this; coppa tune --duration counts against it (COP-333).
 max_tx_duration_s = 30
 # COP-31: PTT guardian. With rigctld, GPIO or CM108 PTT, coppad starts a small
 # helper process ("coppad --ptt-guardian ...") that releases PTT if coppad

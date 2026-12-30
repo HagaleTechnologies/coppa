@@ -189,7 +189,9 @@ across all carriers at once and wrecks decode on every one of them.
    VARA command port. This transmits a standard two-tone signal (700 Hz +
    1900 Hz, equal amplitude) — the same drive-level convention hams use for
    SSB two-tone tests. The daemon caps a TUNE at `[radio] max_tx_duration_s`
-   (and never more than 120 s). From the dashboard or any WebSocket client,
+   (and never more than 120 s). `coppa tune` refuses a `--duration` whose
+   PTT lead, tone and tail add up to more than `max_tx_duration_s`. From the
+   dashboard or any WebSocket client,
    send `{"type":"tune"}` (optional `seconds`, `single_hz`); see
    [Operator dashboard](#operator-dashboard).
 4. Slowly advance your audio drive level until the ALC meter *just* begins to
@@ -318,9 +320,13 @@ is outside 1-3600 or if `ptt_pre_delay_ms` plus `ptt_tail_delay_ms` is not
 less than `max_tx_duration_s` x 1000 (COP-321). A frame that joins a keyed
 transmission near its limit has its pre-delay cut at the limit: coppad logs
 `PTT pre-delay exceeds what is left of max TX; capping it` and cancels the
-frame there. `coppa tx` and `coppa tune` do not apply this rule. They refuse
-a PTT lead or tail above 5000 ms, from a flag, a `COPPA_*` variable or this
-file, before they contact rigctld or key (COP-334).
+frame there. `coppa tx` and `coppa tune` refuse a PTT lead or tail above
+5000 ms, from a flag, a `COPPA_*` variable or this file, before they contact
+rigctld or key (COP-334). They also apply this rule to the file's
+`max_tx_duration_s` (default 30), which has no flag or variable, and refuse
+a transmission whose lead, audio and tail add up to more than it. If playback
+runs past the limit anyway, they release PTT there and exit with status 1
+(COP-333).
 
 The KISS TNC (`coppad --tnc`, `coppa tnc`) also releases PTT on SIGTERM,
 Ctrl-C, and SIGHUP when a terminal closes or an SSH session drops, and when its sound card is lost (COP-330), before it exits with status 1.

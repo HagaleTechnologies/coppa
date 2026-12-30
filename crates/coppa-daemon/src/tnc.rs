@@ -39,8 +39,9 @@ const MAX_QUEUED_FRAMES: usize = 1;
 /// figures are the codec's own limits. The AGWPE listener applies its own
 /// separate 1024-byte body limit, which counts the one-byte port prefix of
 /// raw `K`, so AGWPE frames reach this check at no more than 1023 bytes.
-/// Longer frames are dropped before PTT with one warning,
-/// so one bad frame cannot key the rig for minutes (COP-317). The KISS
+/// Longer frames are dropped before PTT with one warning, so one bad frame
+/// cannot key the rig for minutes (COP-317). Digipeater repeats are held to
+/// the same limit in `Digipeater::on_air_frame` (COP-331). The KISS
 /// server's own 64 KiB disconnect threshold stays as it is: the OFDM
 /// datagram port shares that decoder and has its own per-level limit.
 const MAX_HOST_FRAME_LEN: usize = 1024;
@@ -50,9 +51,10 @@ const MAX_HOST_FRAME_LEN: usize = 1024;
 /// rest dropped, with or without an output device; a frame that finishes
 /// playing at the limit releases PTT with no tail time left (COP-317). A
 /// refused release is retried like any other (COP-319). A legal
-/// 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, so at
-/// real-time playback the limit cuts only frames the 1024-byte check never
-/// saw; slow playback of an accepted frame is cut too.
+/// 1024-byte frame at 1200 baud keys for about 7.2 s at TXDELAY 30, and
+/// every frame passes a 1024-byte check (host frames in `HostTx::accept`,
+/// repeats in `Digipeater::on_air_frame`), so the limit cuts a frame only
+/// when its playback runs slower than real time.
 const MAX_KEY_DOWN: Duration = Duration::from_secs(30);
 
 /// Where the active TNC transmission is.
@@ -408,6 +410,19 @@ fn format_address(address: &coppa_protocol::ax25::Ax25Address) -> String {
     }
 }
 
+/// `(src, dest)` of an on-air frame, formatted as [`format_address`] does;
+/// an address that does not decode is empty.
+fn route(frame: &[u8]) -> (String, String) {
+    use coppa_protocol::ax25::Ax25Address;
+    let address = |bytes: Option<&[u8]>| {
+        bytes
+            .and_then(Ax25Address::from_bytes)
+            .map(|a| format_address(&a))
+            .unwrap_or_default()
+    };
+    (address(frame.get(7..14)), address(frame.get(..7)))
+}
+
 const DEDUPE_WINDOW: Duration = Duration::from_secs(30);
 const BUSY_WAIT: Duration = Duration::from_secs(5);
 
@@ -424,7 +439,26 @@ impl Digipeater {
         }
     }
 
+    /// The marked repeat of a frame heard on air (FCS included), or `None`.
+    /// A repeat longer than [`MAX_HOST_FRAME_LEN`] FCS-free bytes is dropped
+    /// here with one warning naming its length and the limit, before it is
+    /// parked or encoded, so PTT never keys for it (COP-331).
     fn on_air_frame(&mut self, now: Instant, frame: &[u8]) -> Option<Vec<u8>> {
+        let marked = self.mark(now, frame)?;
+        let bytes = marked.len().saturating_sub(2);
+        if bytes > MAX_HOST_FRAME_LEN {
+            let (src, dest) = route(&marked);
+            tracing::warn!(
+                bytes,
+                max_bytes = MAX_HOST_FRAME_LEN,
+                "TNC digipeater frame {src}>{dest} is longer than 1024 bytes; not repeated"
+            );
+            return None;
+        }
+        Some(marked)
+    }
+
+    fn mark(&mut self, now: Instant, frame: &[u8]) -> Option<Vec<u8>> {
         self.seen
             .retain(|(_, at)| now.duration_since(*at) < DEDUPE_WINDOW);
         // Only UI traffic is deduplicated. Connected-mode senders retransmit
@@ -448,12 +482,7 @@ impl Digipeater {
 
     fn submit(&self, frame: Vec<u8>, tx: &mut TncTx, mode: TxMode, baud: TncBaud) {
         use coppa_protocol::ax25::Ax25Address;
-        let dest = Ax25Address::from_bytes(&frame[..7])
-            .map(|a| format_address(&a))
-            .unwrap_or_default();
-        let src = Ax25Address::from_bytes(&frame[7..14])
-            .map(|a| format_address(&a))
-            .unwrap_or_default();
+        let (src, dest) = route(&frame);
         let alias = Ax25Address {
             callsign: self.alias.0.clone(),
             ssid: self.alias.1,
@@ -3748,6 +3777,89 @@ mod tests {
             tx.frames[0],
             coppa_codec::afsk::modulate_with_preamble(&marked, 36)
         );
+    }
+
+    /// `repeat_frame()` (through N0CALL-2) padded to `len` FCS-free bytes,
+    /// FCS appended, as `run_tnc` hands a heard frame to `on_air_frame`.
+    /// `Ax25Frame::to_bytes` clamps the information field to 256 bytes, so
+    /// this pads the encoded frame instead.
+    fn heard_frame_of_len(len: usize) -> Vec<u8> {
+        let mut kiss = air_to_kiss(repeat_frame());
+        kiss.resize(len, b'x');
+        coppa_codec::afsk::append_fcs(&kiss)
+    }
+
+    /// COP-331: a repeat longer than 1024 FCS-free bytes is dropped when it
+    /// is heard, with one WARN naming the route, its length and the limit,
+    /// and PTT never keys. A copy heard again inside the dedupe window adds
+    /// no WARN; a connected-mode frame over the limit is refused with its
+    /// own. A 1024-byte repeat keys as before.
+    #[test]
+    fn oversize_repeat_is_never_keyed() {
+        let capture = LogCapture::default();
+        let _guard = capture.install();
+        let mut digi = Digipeater::new(("N0CALL".into(), 2));
+        let mut pending = PendingRepeat::default();
+        let mut tx = TncTx::new(None, 48_000);
+        let (mut out, _consumer) = coppa_audio::audio_ring(65536);
+        let mut ptt = RecordingPtt::default();
+        let now = Instant::now();
+        let heard = heard_frame_of_len(1025);
+        // The calls `run_tnc`'s receive arm makes for a heard frame, then
+        // its tick arm's repeat poll.
+        for at in [now, now + Duration::from_secs(1)] {
+            if let Some(marked) = digi.on_air_frame(at, &heard) {
+                pending.park(marked, at);
+                if let Some(ready) = pending.poll(at, false, tx.can_repeat()) {
+                    digi.submit(ready, &mut tx, TxMode::Ax25, TncBaud::Afsk1200);
+                    tx.poll(at, &mut out, &mut ptt);
+                }
+            }
+            if let Some(ready) = pending.poll(at, false, tx.can_repeat()) {
+                digi.submit(ready, &mut tx, TxMode::Ax25, TncBaud::Afsk1200);
+            }
+            tx.poll(at, &mut out, &mut ptt);
+        }
+        assert!(pending.0.is_none(), "nothing is parked");
+        assert!(!tx.is_busy());
+        assert!(ptt.attempts().is_empty());
+        let contents = capture.contents();
+        let warns = logged(&capture, "WARN", "TNC digipeater frame");
+        assert_eq!(warns.len(), 1, "{contents}");
+        assert!(warns[0].contains("W1AW>APRS"), "{contents}");
+        assert!(warns[0].contains("bytes=1025"), "{contents}");
+        assert!(warns[0].contains("max_bytes=1024"), "{contents}");
+        assert!(logged(&capture, "", "Digipeated").is_empty(), "{contents}");
+
+        // A connected-mode (I) frame over the limit: never deduplicated, so
+        // it is refused with its own WARN.
+        let mut i_frame = air_to_kiss(heard_frame_of_len(1025));
+        i_frame[21] = 0x00;
+        let i_frame = coppa_codec::afsk::append_fcs(&i_frame);
+        assert!(!coppa_protocol::ax25::is_ui(&i_frame));
+        assert!(digi
+            .on_air_frame(now + Duration::from_secs(2), &i_frame)
+            .is_none());
+        let contents = capture.contents();
+        assert_eq!(
+            logged(&capture, "WARN", "TNC digipeater frame").len(),
+            2,
+            "{contents}"
+        );
+
+        // The limit is exactly 1024: such a repeat keys PTT, with no WARN.
+        let at = now + Duration::from_secs(3);
+        let marked = digi.on_air_frame(at, &heard_frame_of_len(1024)).unwrap();
+        digi.submit(marked, &mut tx, TxMode::Ax25, TncBaud::Afsk1200);
+        tx.poll(at, &mut out, &mut ptt);
+        assert_eq!(ptt.attempts(), vec![PttState::Tx]);
+        let contents = capture.contents();
+        assert_eq!(
+            logged(&capture, "WARN", "TNC digipeater frame").len(),
+            2,
+            "{contents}"
+        );
+        assert_eq!(logged(&capture, "", "Digipeated").len(), 1, "{contents}");
     }
 
     /// The AGWPE `y` count includes a host frame waiting for the channel.

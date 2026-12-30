@@ -847,6 +847,37 @@ pub const MIN_MAX_TX_DURATION_S: u64 = 1;
 /// COP-321: longest `[radio] max_tx_duration_s` run mode accepts. It keeps
 /// the event loop's keyed-interval deadline arithmetic far from overflow.
 pub const MAX_MAX_TX_DURATION_S: u64 = 3600;
+/// Default station key-down limit shared by coppad and the CLI.
+pub const DEFAULT_MAX_TX_DURATION_S: u64 = 30;
+
+/// Failure of the shared PTT timing rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttTimingError {
+    /// The key-down limit is outside the supported range.
+    LimitOutOfRange,
+    /// The two silent delays fill or exceed the limit.
+    DelaysFillLimit { delays_ms: u64, limit_ms: u64 },
+}
+
+/// Validate PTT timing at daemon startup/reload and before CLI keying.
+pub fn check_ptt_timing(
+    max_tx_duration_s: u64,
+    lead_ms: u64,
+    tail_ms: u64,
+) -> Result<(), PttTimingError> {
+    if !(MIN_MAX_TX_DURATION_S..=MAX_MAX_TX_DURATION_S).contains(&max_tx_duration_s) {
+        return Err(PttTimingError::LimitOutOfRange);
+    }
+    let delays_ms = lead_ms.saturating_add(tail_ms);
+    let limit_ms = max_tx_duration_s * 1000;
+    if delays_ms >= limit_ms {
+        return Err(PttTimingError::DelaysFillLimit {
+            delays_ms,
+            limit_ms,
+        });
+    }
+    Ok(())
+}
 
 impl Default for RecordingConfig {
     fn default() -> Self {
@@ -900,7 +931,7 @@ impl Default for RadioConfig {
             tci_address: None,
             ptt_pre_delay_ms: 50,
             ptt_tail_delay_ms: 200,
-            max_tx_duration_s: 30,
+            max_tx_duration_s: DEFAULT_MAX_TX_DURATION_S,
             turnaround_ms: 500,
             frequency_hz: None,
             band: None,
@@ -1101,6 +1132,8 @@ pub struct SharedSettings {
     pub rigctld_address: Option<String>,
     pub ptt_pre_delay_ms: Option<u64>,
     pub ptt_tail_delay_ms: Option<u64>,
+    /// COP-333: station key-down limit read by `coppa tx` and `coppa tune`.
+    pub max_tx_duration_s: Option<u64>,
     pub frequency_hz: Option<u64>,
     pub band: Option<String>,
 }
@@ -1131,6 +1164,7 @@ struct SharedRadio {
     rigctld_address: Option<String>,
     ptt_pre_delay_ms: Option<u64>,
     ptt_tail_delay_ms: Option<u64>,
+    max_tx_duration_s: Option<u64>,
     frequency_hz: Option<u64>,
     band: Option<String>,
 }
@@ -1147,6 +1181,7 @@ impl SharedSettings {
             rigctld_address: view.radio.rigctld_address,
             ptt_pre_delay_ms: view.radio.ptt_pre_delay_ms,
             ptt_tail_delay_ms: view.radio.ptt_tail_delay_ms,
+            max_tx_duration_s: view.radio.max_tx_duration_s,
             frequency_hz: view.radio.frequency_hz,
             band: view.radio.band,
         })
@@ -1558,24 +1593,22 @@ impl DaemonConfig {
     pub fn check_radio_timing(&self) -> Result<(), String> {
         let radio = &self.radio;
         let max = radio.max_tx_duration_s;
-        if !(MIN_MAX_TX_DURATION_S..=MAX_MAX_TX_DURATION_S).contains(&max) {
-            return Err(format!(
-                "[radio] max_tx_duration_s = {max} is outside \
-                 {MIN_MAX_TX_DURATION_S}-{MAX_MAX_TX_DURATION_S}"
-            ));
-        }
         let pre = radio.ptt_pre_delay_ms;
         let tail = radio.ptt_tail_delay_ms;
-        let delays = pre.saturating_add(tail);
-        // Cannot overflow: the range check above caps `max` at 3600.
-        let limit_ms = max * 1000;
-        if delays >= limit_ms {
-            return Err(format!(
-                "[radio] ptt_pre_delay_ms ({pre}) + ptt_tail_delay_ms ({tail}) = {delays} ms \
+        match check_ptt_timing(max, pre, tail) {
+            Err(PttTimingError::LimitOutOfRange) => Err(format!(
+                "[radio] max_tx_duration_s = {max} is outside \
+                 {MIN_MAX_TX_DURATION_S}-{MAX_MAX_TX_DURATION_S}"
+            )),
+            Err(PttTimingError::DelaysFillLimit {
+                delays_ms,
+                limit_ms,
+            }) => Err(format!(
+                "[radio] ptt_pre_delay_ms ({pre}) + ptt_tail_delay_ms ({tail}) = {delays_ms} ms \
                  must be less than [radio] max_tx_duration_s ({max} s = {limit_ms} ms)"
-            ));
+            )),
+            Ok(()) => Ok(()),
         }
-        Ok(())
     }
 
     /// Refuse a profile whose shortest station-ID frame outlasts the TX watchdog.
@@ -2591,6 +2624,38 @@ beacon_interval_secs = 600
             with_wpm(25).unwrap_err(),
             "[station_id] cwid_wpm = 25 is outside 10-20; 47 CFR 97.119(b)(1) caps an \
              automatic CW ID at 20 WPM"
+        );
+    }
+
+    /// Shared CLI and daemon timing bounds, including saturating delay sums.
+    #[test]
+    fn cop333_check_ptt_timing_matches_the_coppad_rule() {
+        assert_eq!(check_ptt_timing(1, 0, 0), Ok(()));
+        assert_eq!(check_ptt_timing(3600, 0, 0), Ok(()));
+        assert_eq!(check_ptt_timing(30, 29_799, 200), Ok(()));
+        for max in [0, 3601, u64::MAX] {
+            assert_eq!(
+                check_ptt_timing(max, 0, 0),
+                Err(PttTimingError::LimitOutOfRange)
+            );
+        }
+        assert_eq!(
+            check_ptt_timing(0, 45_000, 0),
+            Err(PttTimingError::LimitOutOfRange)
+        );
+        assert_eq!(
+            check_ptt_timing(30, 29_800, 200),
+            Err(PttTimingError::DelaysFillLimit {
+                delays_ms: 30_000,
+                limit_ms: 30_000
+            })
+        );
+        assert_eq!(
+            check_ptt_timing(30, u64::MAX, 200),
+            Err(PttTimingError::DelaysFillLimit {
+                delays_ms: u64::MAX,
+                limit_ms: 30_000
+            })
         );
     }
 
@@ -3617,6 +3682,29 @@ beacon_interval_secs = 600
     }
 
     #[test]
+    fn cop333_shared_view_reports_max_tx_duration_only_when_written() {
+        assert_eq!(
+            SharedSettings::from_validated_toml("")
+                .unwrap()
+                .max_tx_duration_s,
+            None
+        );
+        for value in [90, 0, 3601] {
+            let text = format!("[radio]\nmax_tx_duration_s = {value}\n");
+            assert_eq!(
+                SharedSettings::from_validated_toml(&text)
+                    .unwrap()
+                    .max_tx_duration_s,
+                Some(value)
+            );
+        }
+        assert_eq!(
+            RadioConfig::default().max_tx_duration_s,
+            DEFAULT_MAX_TX_DURATION_S
+        );
+    }
+
+    #[test]
     fn shared_view_covers_every_cli_key_in_a_full_config() {
         let config = DaemonConfig::default();
         let text = toml::to_string(&config).unwrap();
@@ -3626,6 +3714,7 @@ beacon_interval_secs = 600
         assert!(shared.rigctld_address.is_some());
         assert!(shared.ptt_pre_delay_ms.is_some());
         assert!(shared.ptt_tail_delay_ms.is_some());
+        assert_eq!(shared.max_tx_duration_s, Some(DEFAULT_MAX_TX_DURATION_S));
         // Optional frequency and band are absent in the daemon default;
         // writing them makes the presence view report them too.
         let mut config = config;

@@ -617,7 +617,7 @@ enum Commands {
     )]
     #[command(after_help = SETTINGS_HELP)]
     Tune {
-        /// How long to key the tone, in seconds (more than 0, at most 120).
+        /// How long to key the tone, in seconds (more than 0, at most 120). Live, the PTT lead, the tone and the tail must also fit in [radio] max_tx_duration_s (default 30).
         #[arg(
             short,
             long,
@@ -1347,7 +1347,9 @@ fn sleep_unless_interrupted(
 /// Key PTT, wait `lead`, feed every sample of `samples` into `sink`
 /// (retaining the unwritten suffix on short writes and yielding while the
 /// sink is full), wait until the last accepted sample is predicted to have
-/// finished playing, wait `tail`, then unkey PTT and stop the sink.
+/// finished playing, wait up to `tail`, then unkey PTT and stop the sink.
+/// The lead and tail are cut at `max_keyed` from key-up; audio still playing
+/// there is an error, and PTT is released and the sink stopped.
 ///
 /// Returns the number of samples delivered. Errors from the sink, from
 /// `progress`, or five seconds without downstream progress still unkey PTT
@@ -1363,6 +1365,7 @@ fn play_keyed<S: coppa_audio::AudioSink>(
     samples: &[f32],
     lead: std::time::Duration,
     tail: std::time::Duration,
+    max_keyed: std::time::Duration,
     clock: &mut dyn PlaybackClock,
 ) -> Result<u64> {
     use coppa_radio::PttState;
@@ -1375,9 +1378,20 @@ fn play_keyed<S: coppa_audio::AudioSink>(
             .map_err(|e| anyhow::anyhow!("failed to key PTT: {e}"))
     };
     let result = match keyed {
-        Ok(()) => sleep_unless_interrupted(clock, lead)
-            .and_then(|()| feed_until_played(sink, &progress, &finish, samples, clock))
-            .and_then(|delivered| sleep_unless_interrupted(clock, tail).map(|()| delivered)),
+        Ok(()) => {
+            let deadline = clock.now() + max_keyed;
+            let remaining = deadline.saturating_duration_since(clock.now());
+            sleep_unless_interrupted(clock, lead.min(remaining))
+                .and_then(|()| {
+                    feed_until_played(
+                        sink, &progress, &finish, samples, deadline, max_keyed, clock,
+                    )
+                })
+                .and_then(|delivered| {
+                    let remaining = deadline.saturating_duration_since(clock.now());
+                    sleep_unless_interrupted(clock, tail.min(remaining)).map(|()| delivered)
+                })
+        }
         Err(e) => Err(e),
     };
 
@@ -1423,6 +1437,8 @@ fn feed_until_played<S: coppa_audio::AudioSink>(
     progress: &impl Fn(&S) -> Result<coppa_audio::PlaybackProgress>,
     finish: &impl Fn(&mut S) -> Result<()>,
     samples: &[f32],
+    deadline: std::time::Instant,
+    max_keyed: std::time::Duration,
     clock: &mut dyn PlaybackClock,
 ) -> Result<u64> {
     let mut offset = 0usize;
@@ -1449,6 +1465,14 @@ fn feed_until_played<S: coppa_audio::AudioSink>(
             return Ok(accepted);
         }
         let now = clock.now();
+        if now >= deadline {
+            anyhow::bail!(
+                "audio still playing after the {} s max TX duration ({} of {} samples played)",
+                max_keyed.as_secs(),
+                snapshot.consumed_samples,
+                samples.len()
+            );
+        }
         if snapshot.consumed_samples > last_consumed {
             last_consumed = snapshot.consumed_samples;
             last_progress_at = now;
@@ -1468,7 +1492,10 @@ fn feed_until_played<S: coppa_audio::AudioSink>(
         } else {
             PLAYBACK_POLL
         };
-        clock.sleep(wait.max(std::time::Duration::from_micros(100)));
+        clock.sleep(
+            wait.max(std::time::Duration::from_micros(100))
+                .min(deadline.saturating_duration_since(now)),
+        );
     }
 }
 
@@ -1562,8 +1589,7 @@ fn transmit_live(
     selection: AudioOutputSelection<'_>,
     ptt: &str,
     rigctld_addr: &str,
-    ptt_lead: std::time::Duration,
-    ptt_tail: std::time::Duration,
+    key_down: settings::KeyDown,
     gate: LiveTxGate<'_>,
     verbosity: Verbosity,
 ) -> Result<()> {
@@ -1621,8 +1647,9 @@ fn transmit_live(
         |sink| sink.finish_input(),
         &mut ptt_ctrl,
         samples,
-        ptt_lead,
-        ptt_tail,
+        key_down.lead,
+        key_down.tail,
+        key_down.max,
         &mut SystemClock {
             interrupt: Some(&interrupt),
         },
@@ -1634,6 +1661,10 @@ fn transmit_live(
     }
 
     Ok(())
+}
+
+fn audio_duration(samples: &[f32], sample_rate: u32) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(samples.len() as f64 / f64::from(sample_rate))
 }
 
 fn cmd_tx(
@@ -1679,17 +1710,16 @@ fn cmd_tx(
             #[cfg(feature = "cpal-backend")]
             {
                 let ptt = rig.ptt_method()?;
-                // COP-334: refuse a minutes-long lead or tail before rigctld
+                // COP-334/COP-333: refuse unsafe PTT timing before rigctld
                 // is contacted, the audio device opened or PTT keyed.
-                let (lead, tail) = rig.ptt_delays()?;
+                let key_down = rig.key_down(audio_duration(&samples, core.config().sample_rate))?;
                 transmit_live(
                     &samples,
                     core.config().sample_rate,
                     AudioOutputSelection::from_rig(rig),
                     ptt,
                     &rig.rigctld.value,
-                    lead,
-                    tail,
+                    key_down,
                     gate,
                     verbosity,
                 )?;
@@ -1701,7 +1731,7 @@ fn cmd_tx(
                 // rejected exactly as the audio build rejects it, and a
                 // wideband request is still refused, not silently accepted.
                 rig.ptt_method()?;
-                rig.ptt_delays()?;
+                rig.key_down(audio_duration(&samples, core.config().sample_rate))?;
                 cli_gate_decision(gate.profile, gate.occupied_hz, None, gate.stated)?;
                 let _ = rig;
                 if verbosity != Verbosity::Quiet {
@@ -1774,17 +1804,16 @@ fn cmd_tune(
             #[cfg(feature = "cpal-backend")]
             {
                 let ptt = rig.ptt_method()?;
-                // COP-334: refuse a minutes-long lead or tail before rigctld
+                // COP-334/COP-333: refuse unsafe PTT timing before rigctld
                 // is contacted, the audio device opened or PTT keyed.
-                let (lead, tail) = rig.ptt_delays()?;
+                let key_down = rig.key_down(audio_duration(&samples, core.config().sample_rate))?;
                 transmit_live(
                     &samples,
                     core.config().sample_rate,
                     AudioOutputSelection::from_rig(rig),
                     ptt,
                     &rig.rigctld.value,
-                    lead,
-                    tail,
+                    key_down,
                     gate,
                     verbosity,
                 )?;
@@ -1796,7 +1825,7 @@ fn cmd_tune(
                 // rejected exactly as the audio build rejects it, and a
                 // wideband request is still refused, not silently accepted.
                 rig.ptt_method()?;
-                rig.ptt_delays()?;
+                rig.key_down(audio_duration(&samples, core.config().sample_rate))?;
                 cli_gate_decision(gate.profile, gate.occupied_hz, None, gate.stated)?;
                 let _ = rig;
                 if verbosity != Verbosity::Quiet {
@@ -3683,6 +3712,23 @@ mod tests {
         lead_ms: u64,
         tail_ms: u64,
     ) -> Result<u64> {
+        run_play_keyed_limited(
+            device,
+            samples,
+            lead_ms,
+            tail_ms,
+            coppa_daemon::config::MAX_MAX_TX_DURATION_S * 1000,
+        )
+    }
+
+    #[cfg(feature = "cpal-backend")]
+    fn run_play_keyed_limited(
+        device: &std::sync::Arc<std::sync::Mutex<sim::Device>>,
+        samples: &[f32],
+        lead_ms: u64,
+        tail_ms: u64,
+        max_ms: u64,
+    ) -> Result<u64> {
         let mut sink = sim::Sink(device.clone());
         let mut ptt = sim::Ptt(device.clone());
         let mut clock = sim::Clock(device.clone());
@@ -3694,8 +3740,67 @@ mod tests {
             samples,
             std::time::Duration::from_millis(lead_ms),
             std::time::Duration::from_millis(tail_ms),
+            std::time::Duration::from_millis(max_ms),
             &mut clock,
         )
+    }
+
+    #[cfg(feature = "cpal-backend")]
+    #[test]
+    fn play_keyed_releases_ptt_when_audio_outlasts_the_limit() {
+        let device = sim::Device::new(std::time::Duration::from_millis(40));
+        {
+            let mut d = device.lock().unwrap();
+            d.paused_until = d.now + std::time::Duration::from_secs(4);
+        }
+        let error = run_play_keyed_limited(&device, &[0.25; 48_000], 500, 200, 2000).unwrap_err();
+        assert!(
+            error.to_string().starts_with(
+                "audio still playing after the 2 s max TX duration (0 of 48000 samples played)"
+            ),
+            "{error}"
+        );
+        let at = event_time(&device, "ptt RX");
+        assert!(
+            at >= std::time::Duration::from_secs(2) && at < std::time::Duration::from_millis(2010),
+            "{at:?}"
+        );
+        assert!(event_names(&device).ends_with(&["ptt RX".into(), "stop".into()]));
+    }
+
+    #[cfg(feature = "cpal-backend")]
+    #[test]
+    fn play_keyed_cuts_the_tail_at_the_limit() {
+        let device = sim::Device::new(std::time::Duration::from_millis(40));
+        assert_eq!(
+            run_play_keyed_limited(&device, &[0.25; 48_000], 0, 3000, 2000).unwrap(),
+            48_000
+        );
+        let at = event_time(&device, "ptt RX");
+        assert!(
+            at >= std::time::Duration::from_secs(2) && at < std::time::Duration::from_millis(2010),
+            "{at:?}"
+        );
+    }
+
+    #[cfg(feature = "cpal-backend")]
+    #[test]
+    fn play_keyed_cuts_the_lead_at_the_limit() {
+        let device = sim::Device::new(std::time::Duration::from_millis(40));
+        let error = run_play_keyed_limited(&device, &[0.25; 4800], 3000, 200, 2000).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("audio still playing after the 2 s max TX duration"),
+            "{error}"
+        );
+        let names = event_names(&device);
+        assert_eq!(&names[..2], &["ptt TX", "sleep 2000ms"]);
+        let at = event_time(&device, "ptt RX");
+        assert!(
+            at >= std::time::Duration::from_secs(2) && at < std::time::Duration::from_millis(2010),
+            "{at:?}"
+        );
     }
 
     #[cfg(feature = "cpal-backend")]
@@ -3790,6 +3895,7 @@ mod tests {
             &samples,
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
+            std::time::Duration::from_secs(coppa_daemon::config::MAX_MAX_TX_DURATION_S),
             &mut clock,
         )
         .unwrap();
@@ -3825,6 +3931,7 @@ mod tests {
             &[0.5; 7],
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
+            std::time::Duration::from_secs(coppa_daemon::config::MAX_MAX_TX_DURATION_S),
             &mut clock,
         )
         .unwrap_err();
@@ -4037,6 +4144,38 @@ mod tests {
             message.contains("rigctld connection failed") && message.contains(&addr),
             "{message}"
         );
+    }
+
+    #[test]
+    fn tx_and_tune_refuse_a_key_down_over_the_limit_before_rigctld() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        for (max, lead, tail, needle) in [
+            (0, 50, 200, "is outside 1-3600 s"),
+            (10, 5000, 5000, "must be less than the 10 s max TX duration"),
+            (1, 50, 200, "more than the 1 s max TX duration"),
+        ] {
+            let mut rig = RigSettings::test_values(None, "rigctld", &addr, lead, tail, None, None);
+            rig.max_tx = settings::Setting {
+                value: max,
+                source: settings::Source::File {
+                    key: "[radio] max_tx_duration_s",
+                    path: "station.toml".into(),
+                },
+            };
+            for error in [
+                cmd_tx("HI", None, None, None, &rig, Verbosity::Quiet).unwrap_err(),
+                cmd_tune(1.0, None, None, None, &rig, Verbosity::Quiet).unwrap_err(),
+            ] {
+                let message = error.to_string();
+                assert!(message.contains(needle), "{message}");
+                for absent in ["rigctld connection failed", "ALSA", "audio device"] {
+                    assert!(!message.contains(absent), "{message}");
+                }
+            }
+        }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     /// COP-334: a lead or tail above the ceiling is refused before rigctld

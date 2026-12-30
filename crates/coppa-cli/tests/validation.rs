@@ -226,11 +226,23 @@ fn help_layout() {
             "tune --help lacks {needle:?}:\n{tune}"
         );
     }
+    let start = tune.find("-d, --duration <SECONDS>").unwrap();
+    let rest = &tune[start + "-d, --duration <SECONDS>".len()..];
+    assert!(
+        rest[..rest.find("--").unwrap_or(rest.len())].contains("max_tx_duration_s"),
+        "{tune}"
+    );
     assert!(!tune.contains("--seconds"), "{tune}");
 
     let tx = run(&["tx", "--help"]);
     assert_ok(&tx);
     let tx = stdout(&tx);
+    for help in [&tune, &tx] {
+        assert!(
+            help.contains("[radio] max_tx_duration_s (1-3600, default 30) has no flag or variable"),
+            "{help}"
+        );
+    }
     let heading = tx.find("Global options:").expect("Global options heading");
     let quiet = tx.find("-q, --quiet").expect("--quiet row");
     assert!(quiet > heading, "{tx}");
