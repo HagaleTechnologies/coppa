@@ -25,11 +25,15 @@ impl TxQueue {
     }
     /// Return the accepted prefix. A healthy full queue applies backpressure
     /// through the caller's retained output chunk instead of losing audio.
-    pub fn write(&mut self, samples: &[f32], connected: bool) -> usize {
+    /// A full queue is starved, and accepts and drops the write, when coppad
+    /// holds no accepted key (`keyed` false: never keyed, released, or refused
+    /// under `TX_ENABLE:0,false`) or when it has sent no real sample for 1 s.
+    pub fn write(&mut self, samples: &[f32], connected: bool, keyed: bool) -> usize {
         let starved = self.samples.len() == self.capacity
-            && self
-                .last_real_send
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(1));
+            && (!keyed
+                || self
+                    .last_real_send
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(1)));
         if !connected || starved {
             self.dropped += samples.len() as u64;
             return samples.len();
