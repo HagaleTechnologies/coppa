@@ -9,7 +9,7 @@ This page covers the separate packet TNC mode.
 (Bell 202); `--baud 9600` selects G3RUH. Use it for
 KISS bring-up and testing: checking that a KISS client, your audio routing and your PTT reach
 coppa. It is not a Direwolf replacement. Digipeating is opt-in with
-`--digipeat CALL[-SSID]`; a spectral busy check gates automatic repeats. KISS and AGWPE
+`--digipeat CALL[-SSID]`; a busy check (carrier detect and spectral detector) gates automatic repeats. KISS and AGWPE
 transmissions wait for a clear channel and follow the KISS TXDELAY, persistence, slot time and
 full-duplex commands; see [Channel access](#channel-access).
 AGWPE is connectionless only. It has no beaconing. It runs at 1200 baud (AFSK) or 9600 baud (G3RUH). Remaining parity work
@@ -165,12 +165,7 @@ A `KISS ... changed` line prints only when a command changes the stored value, s
 repeats its settings before every frame does not fill the log. `busy` on the warning is the
 last busy reading; `busy=false` means the persistence draws never succeeded.
 
-**Detector limits.** The busy check is the same spectral detector the digipeater uses, and it
-is slow. On an 800 ms AFSK 1200 packet it reads busy 237 ms after the packet starts and reads
-clear 268 ms after it ends. A frame queued in the first 237 ms of another station's packet can
-still key over it. At 9600 baud, G3RUH packets of 63 ms and 113 ms were never sensed, so
-channel access does little for most 9600 traffic. COP-299 tracks a faster carrier detect built
-on the demodulators' HDLC flags. See [LIMITATIONS.md](LIMITATIONS.md).
+**Detector limits.** The busy flag reads busy when either of two detectors does (COP-299). The receivers' carrier detect flags another station's packet from the fourth HDLC flag in a row of its lead-in, or from the fourth byte of an IL2P `0x55` lead-in, and holds until the frame ends. The spectral detector, which was the whole check before COP-299, flags any signal that lasts 250 ms. Measured on modulator audio fed in 1024-sample blocks: an 800 ms AFSK 1200 packet reads busy 45 ms after it starts, and 63 ms and 113 ms G3RUH 9600 packets read busy 24 ms after they start. The receivers see the lead-in after 32 ms (AFSK) and 6 ms (G3RUH). The rest is the wait for the end of an audio block, at most 21 ms. After a packet of 250 ms or more, the flag reads clear about 268 ms after it ends, because the spectral detector still holds it. After a shorter packet it reads clear about 10 ms (9600 baud) after it ends. A packet whose lead-in is shorter than 5 flags at 1200 baud, 7 flags at 9600 baud or 3 IL2P lead-in bytes is seen only by the spectral detector. On another coppa TNC that is TXDELAY 2 or less for AX.25 at 1200 baud, TXDELAY 1 or less for IL2P, and TXDELAY 0 at 9600 baud. On 10 minutes of white noise the flag read busy at most 0.03 percent of the time at 1200 baud and never at 9600 baud. On white noise filtered to 300-2700 Hz, as an SSB receiver passes it, the spectral detector read busy 99.95 percent of the time. On such a receiver host frames wait until their 60 s drop; a follow-up ticket covers it. See [LIMITATIONS.md](LIMITATIONS.md).
 
 ## PTT failures
 
@@ -243,11 +238,13 @@ All decoded frames still reach KISS clients, whether repeated or not.
 Duplicate UI frames are suppressed for 30 s, ignoring path used bits and FCS. The cache
 holds 64 frames. Connected-mode frames (SABM, I, S and other non-UI frames) are never
 deduplicated, because their senders retransmit identical frames after a loss. One pending repeat is retained; a newer repeat replaces it. Every automatic
-transmit checks the spectral channel-busy flag and available transmitter space. A
+transmit checks the channel-busy flag (see [Channel access](#channel-access)) and available transmitter space. A
 repeat waiting for a busy channel is dropped after 5 s, with a DEBUG log line:
 `digipeat frame dropped: channel busy for 5s`.
 
-The detector reuses the daemon's BusyGate, with roughly 0.25 s detection latency
+Since COP-299 the flag also reads busy while the receivers hear a packet, so a repeat waits for the carrier detect to clear after the frame it repeats: about 71 ms at 1200 baud and 10 ms at 9600 baud.
+
+The spectral detector reuses the daemon's BusyGate, with roughly 0.25 s detection latency
 on onset and release. The release delay provides a courtesy gap. Synthetic in-memory
 probes measured modulated Bell 202 detection at full scale and 0.1 full scale,
 a 5 s carrier staying busy throughout, and detection of a 400 ms burst.
