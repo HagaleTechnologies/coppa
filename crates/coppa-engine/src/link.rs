@@ -668,6 +668,17 @@ impl Link {
         (self.tx_mode, self.rx_mode)
     }
 
+    /// COP-300: the session's negotiated `compression` capability (flags
+    /// bit 0, the AND of both sides). False with no session or before the
+    /// negotiated value exists, so the Link then sends raw. Read per call,
+    /// so the key-up `reconfigure` cannot change a session's choice.
+    fn session_compress(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.negotiated.as_ref())
+            .is_some_and(|caps| caps.compression)
+    }
+
     fn floor_negotiated(&self) -> bool {
         self.session
             .as_ref()
@@ -754,6 +765,10 @@ impl Link {
             remote,
             ssid,
             LinkCapabilities {
+                // COP-300: advertise flags bit 0 truthfully from the engine,
+                // as coppad does; the AND decides whether session frames
+                // carry the §15.1 envelope (SPEC §15.5).
+                compression: self.config.engine.compression_enabled,
                 robust_floor: self.config.robust_floor,
                 // Bit 7 follows bit 6, as coppad's `local_link_caps` does: a
                 // segment cut at the OFDM budget can then fall back to the
@@ -1862,19 +1877,25 @@ impl Link {
                 level: self.core.speed_level(),
             };
         }
-        let encoded = match mode {
-            LinkPhyMode::Floor => {
-                self.core
-                    .floor()
-                    .encode(&frame.bytes)
-                    .map_err(|_| EngineError::PayloadTooLarge {
+        let encoded =
+            match mode {
+                LinkPhyMode::Floor => self.core.floor().encode(&frame.bytes).map_err(|_| {
+                    EngineError::PayloadTooLarge {
                         len: frame.bytes.len(),
                         max: 40,
-                    })
-            }
-            LinkPhyMode::Ofdm { level } => self.core.encode_bytes_with_level(&frame.bytes, level),
-            _ => unreachable!("unknown physical mode"),
-        };
+                    }
+                }),
+                // COP-300: the §15.1 envelope only while the session's
+                // negotiated `compression` bit is set; raw otherwise, matching
+                // `fit_chunk_len`'s measure.
+                LinkPhyMode::Ofdm { level } if self.session_compress() => {
+                    self.core.encode_bytes_with_level(&frame.bytes, level)
+                }
+                LinkPhyMode::Ofdm { level } => self
+                    .core
+                    .encode_uncompressed_with_level_and_codewords(&frame.bytes, level, 1),
+                _ => unreachable!("unknown physical mode"),
+            };
         match encoded {
             Ok(samples) => {
                 // Capture is discontinuous while keyed. Discard both receive
@@ -1988,10 +2009,17 @@ impl Link {
         let Some(session) = self.session.as_ref() else {
             return 1;
         };
+        // COP-300: measure what `key` sends, the envelope only while the
+        // session's negotiated `compression` bit is set.
+        let compress = self.session_compress();
         let fits = |c: &[u8]| {
-            self.core
-                .encoded_payload_len(&session_data_frame(session, seq, c))
-                <= budget
+            let frame = session_data_frame(session, seq, c);
+            let len = if compress {
+                self.core.encoded_payload_len(&frame)
+            } else {
+                self.core.encoded_payload_len_uncompressed(&frame)
+            };
+            len <= budget
         };
         let mut target = optimistic.min(rest.len());
         let mut rejected = None;
