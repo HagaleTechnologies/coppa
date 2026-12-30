@@ -101,7 +101,7 @@ fn connect_with_audio_off_never_starts_audio_and_keys_without_the_tci_source() {
 #[test]
 fn tx_queue_accounts_every_sample_as_consumed_or_discarded() {
     let mut tx = queue::TxQueue::new(48_000, 2);
-    tx.write(&vec![1.0; 10_000], true);
+    tx.write(&vec![1.0; 10_000], true, true);
     assert_eq!(tx.len(), 10_000);
     let mut sent = vec![0.0; 3_000];
     tx.pop_into(&mut sent, true, 48_000);
@@ -113,7 +113,7 @@ fn tx_queue_accounts_every_sample_as_consumed_or_discarded() {
 fn tx_write_drops_instead_of_blocking_while_down_or_starved() {
     let mut tx = queue::TxQueue::new(48_000, 2);
     let start = std::time::Instant::now();
-    tx.write(&vec![1.0; 20_000], false);
+    tx.write(&vec![1.0; 20_000], false, true);
     assert!(start.elapsed() < Duration::from_millis(50));
     assert_eq!(tx.discard(), 20_000);
 }
@@ -210,6 +210,13 @@ fn session<F>(action: F) -> (String, std::thread::JoinHandle<()>)
 where
     F: FnOnce(&mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
 {
+    session_with("PROTOCOL:Fake,2.1;TX_ENABLE:0,true;READY;", action)
+}
+
+fn session_with<F>(initial: &'static str, action: F) -> (String, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(&mut tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let thread = std::thread::spawn(move || {
@@ -218,10 +225,7 @@ where
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut ws = accept(stream).unwrap();
-        ws.send(Message::Text(
-            "PROTOCOL:Fake,2.1;TX_ENABLE:0,true;READY;".into(),
-        ))
-        .unwrap();
+        ws.send(Message::Text(initial.into())).unwrap();
         loop {
             let Ok(message) = ws.read() else {
                 return;
@@ -792,16 +796,103 @@ fn an_oversized_message_drops_the_connection_without_buffering_it() {
 #[test]
 fn healthy_full_queue_retains_audio_and_a_new_key_resets_starvation() {
     let mut tx = queue::TxQueue::new(4, 1);
-    assert_eq!(tx.write(&[1.0; 6], true), 4);
+    assert_eq!(tx.write(&[1.0; 6], true, true), 4);
     let mut played = [0.0; 4];
     tx.pop_into(&mut played, true, 4);
     assert_eq!(played, [1.0; 4]);
     std::thread::sleep(Duration::from_millis(1100));
     tx.on_key();
-    assert_eq!(tx.write(&[2.0; 2], true), 2);
+    assert_eq!(tx.write(&[2.0; 2], true, true), 2);
     let mut next = [0.0; 2];
     tx.pop_into(&mut next, true, 4);
     assert_eq!(next, [2.0; 2]);
     assert_eq!(tx.consumed, 6);
     assert_eq!(tx.discard(), 0);
+}
+
+#[test]
+fn a_refused_key_drops_audio_written_to_a_full_tx_queue_at_once() {
+    let (address, thread) = session_with("PROTOCOL:Fake,2.1;TX_ENABLE:0,false;READY;", |ws| {
+        while ws.read().is_ok() {}
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    let mut ptt = client.ptt();
+    let mut tx = client.tx_audio().unwrap();
+    assert!(format!("{:#}", ptt.set_ptt(PttState::Tx).unwrap_err()).contains("TX_ENABLE"));
+    // The 2 s queue at 48 kHz holds exactly 96,000 samples; this fills it.
+    assert_eq!(tx.write(&vec![1.0; 96_000]).unwrap(), 96_000);
+    let start = std::time::Instant::now();
+    let accepted = tx.write(&vec![1.0; 4_000]).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(accepted, 4_000, "a refused key must not push back");
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "write took {elapsed:?}"
+    );
+    assert_eq!(tx.progress().unwrap().consumed, 0);
+    assert_eq!(tx.discard().unwrap(), 100_000);
+    drop(tx);
+    drop(ptt);
+    drop(client);
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_full_tx_queue_drops_at_once_while_no_key_is_active() {
+    let mut tx = queue::TxQueue::new(4, 1);
+    // Never keyed: a full queue accepts and drops further writes.
+    assert_eq!(tx.write(&[1.0; 4], true, false), 4);
+    assert_eq!(tx.len(), 4);
+    assert_eq!(tx.write(&[1.0; 2], true, false), 2);
+    assert_eq!(tx.len(), 4);
+    assert_eq!(tx.discard(), 6);
+
+    // A key refused straight after a finished job: the last real sample went
+    // out 0 s ago, yet the full queue still drops at once.
+    tx.on_key();
+    assert_eq!(tx.write(&[1.0; 4], true, true), 4);
+    let mut played = [0.0; 4];
+    tx.pop_into(&mut played, true, 4);
+    assert_eq!(played, [1.0; 4]);
+    assert_eq!(tx.write(&[2.0; 4], true, false), 4);
+    assert_eq!(tx.len(), 4);
+    let start = std::time::Instant::now();
+    assert_eq!(tx.write(&[2.0; 2], true, false), 2);
+    assert!(start.elapsed() < Duration::from_millis(50));
+    assert_eq!(tx.len(), 4);
+
+    // A keyed full queue with a recent real send keeps its backpressure.
+    assert_eq!(tx.write(&[2.0; 2], true, true), 0);
+    assert_eq!(tx.len(), 4);
+
+    // Every accepted sample is consumed or returned by discard().
+    assert_eq!(tx.consumed + tx.discard(), 10);
+}
+
+#[test]
+fn a_keyed_full_tx_queue_pushes_back_then_drops_once_starved_for_1_s() {
+    let (address, thread) = session(|ws| {
+        while let Ok(message) = ws.read() {
+            if let Message::Text(text) = message {
+                if text.starts_with("TRX:0,true") || text.as_str() == "TRX:0;" {
+                    let _ = ws.send(Message::Text("TRX:0,true;".into()));
+                }
+            }
+        }
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    let mut ptt = client.ptt();
+    let mut tx = client.tx_audio().unwrap();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    // No TX_CHRONO ever arrives, so nothing is sent and the queue fills.
+    assert_eq!(tx.write(&vec![1.0; 96_000]).unwrap(), 96_000);
+    assert_eq!(tx.write(&vec![1.0; 4_000]).unwrap(), 0);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(tx.write(&vec![1.0; 4_000]).unwrap(), 4_000);
+    assert_eq!(tx.progress().unwrap().consumed, 0);
+    assert_eq!(tx.discard().unwrap(), 100_000);
+    drop(tx);
+    drop(ptt);
+    drop(client);
+    thread.join().unwrap();
 }

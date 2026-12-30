@@ -378,3 +378,35 @@ fn a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect
         daemon.output()
     );
 }
+/// COP-356: a server that confirms 24 kHz and refuses transmit
+/// (`TX_ENABLE:0,false`) must not stop coppad. Before the fix the refused key
+/// left the TCI queue full and pushing back, so the resampled tail flush of a
+/// 2 s `TUNE` stalled for 5 s and coppad exited with status 1.
+#[test]
+fn a_refused_tci_key_on_a_24_khz_stream_does_not_stop_coppad() {
+    let fake = FakeTci::start();
+    fake.set_audio_rate(24_000);
+    fake.set_tx_enable(false);
+    let mut daemon = Daemon::start("tci-refused", &config(&fake, ""), Duration::from_secs(30));
+    let mut cmd = connect(daemon.vara_ports().0);
+    cmd.write_all(b"TUNE 2\r").unwrap();
+    daemon.wait_for_log("TX_ENABLE:0,false", Duration::from_secs(5));
+    daemon.wait_for_log(
+        "Transmission cancelled before it finished playing",
+        Duration::from_secs(10),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(daemon.try_exit().is_none(), "{}", daemon.output());
+    let output = daemon.output();
+    assert!(
+        !output.contains("stalled while finalizing resampled tail"),
+        "{output}"
+    );
+    assert!(!output.contains("Audio device lost"), "{output}");
+    let keyed: Vec<_> = text_events(&fake)
+        .into_iter()
+        .filter(|t| t.starts_with("trx:0,true"))
+        .collect();
+    assert!(keyed.is_empty(), "the radio was keyed: {keyed:?}");
+    assert!(reply(&mut cmd, "VERSION", "VERSION ").starts_with("VERSION "));
+}

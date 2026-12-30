@@ -376,14 +376,17 @@ impl TciTxAudio {
         if self.handle.shared.radio.lock().unwrap().stopped {
             bail!("TCI client stopped");
         }
-        let connected = self.handle.shared.radio.lock().unwrap().connected;
+        let (connected, keyed) = {
+            let state = self.handle.shared.radio.lock().unwrap();
+            (state.connected, state.want_tx)
+        };
         Ok(self
             .handle
             .shared
             .tx
             .lock()
             .unwrap()
-            .write(samples, connected))
+            .write(samples, connected, keyed))
     }
     pub fn progress(&self) -> Result<TciTxProgress> {
         if self.handle.shared.radio.lock().unwrap().stopped {

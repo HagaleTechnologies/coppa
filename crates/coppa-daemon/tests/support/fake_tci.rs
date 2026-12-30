@@ -37,6 +37,8 @@ pub struct FakeTci {
     vfo: Arc<AtomicU64>,
     drop_after: Arc<AtomicU64>,
     period_ms: Arc<AtomicU64>,
+    rate: Arc<AtomicU64>,
+    tx_enable: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -51,14 +53,18 @@ impl FakeTci {
         let rx_enabled = Arc::new(AtomicBool::new(false));
         let drop_after = Arc::new(AtomicU64::new(u64::MAX));
         let period_ms = Arc::new(AtomicU64::new(43));
+        let rate = Arc::new(AtomicU64::new(48_000));
+        let tx_enable = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let (e, r, x, v, d, p, s) = (
+        let (e, r, x, v, d, p, a, t, s) = (
             events.clone(),
             rx.clone(),
             rx_enabled.clone(),
             vfo.clone(),
             drop_after.clone(),
             period_ms.clone(),
+            rate.clone(),
+            tx_enable.clone(),
             stop.clone(),
         );
         let thread = thread::spawn(move || {
@@ -77,6 +83,8 @@ impl FakeTci {
                                 vfo: &v,
                                 drop_after: &d,
                                 period_ms: &p,
+                                rate: &a,
+                                tx_enable: &t,
                                 stop: &s,
                             },
                         );
@@ -96,6 +104,8 @@ impl FakeTci {
             vfo,
             drop_after,
             period_ms,
+            rate,
+            tx_enable,
             stop,
             thread: Some(thread),
         }
@@ -121,6 +131,15 @@ impl FakeTci {
     pub fn set_chrono_period(&self, period: Duration) {
         self.period_ms
             .store(period.as_millis() as u64, Ordering::Relaxed);
+    }
+    /// The rate the next connection answers to `AUDIO_SAMPLERATE` and writes
+    /// in its `TX_CHRONO` headers (default 48,000 Hz).
+    pub fn set_audio_rate(&self, hz: u32) {
+        self.rate.store(u64::from(hz), Ordering::Relaxed);
+    }
+    /// The `TX_ENABLE:0,{}` value the next connection greets with (default true).
+    pub fn set_tx_enable(&self, enabled: bool) {
+        self.tx_enable.store(enabled, Ordering::Relaxed);
     }
 }
 impl Drop for FakeTci {
@@ -162,6 +181,8 @@ struct ServeState<'a> {
     vfo: &'a AtomicU64,
     drop_after: &'a AtomicU64,
     period_ms: &'a AtomicU64,
+    rate: &'a AtomicU64,
+    tx_enable: &'a AtomicBool,
     stop: &'a AtomicBool,
 }
 fn serve(stream: TcpStream, connection: usize, state: ServeState<'_>) {
@@ -172,8 +193,13 @@ fn serve(stream: TcpStream, connection: usize, state: ServeState<'_>) {
         vfo,
         drop_after,
         period_ms,
+        rate,
+        tx_enable,
         stop,
     } = state;
+    // Read once per connection, like a real server's settings.
+    let rate = rate.load(Ordering::Relaxed) as u32;
+    let tx_enable = tx_enable.load(Ordering::Relaxed);
     let Ok(mut ws) = accept(stream) else {
         return;
     };
@@ -181,7 +207,7 @@ fn serve(stream: TcpStream, connection: usize, state: ServeState<'_>) {
         .set_read_timeout(Some(Duration::from_millis(5)))
         .unwrap();
     let initial = format!(
-        "PROTOCOL:FakeTci,2.1;TX_ENABLE:0,true;VFO:0,0,{};READY;",
+        "PROTOCOL:FakeTci,2.1;TX_ENABLE:0,{tx_enable};VFO:0,0,{};READY;",
         vfo.load(Ordering::Relaxed)
     );
     if ws.send(Message::Text(initial.into())).is_err() {
@@ -201,7 +227,7 @@ fn serve(stream: TcpStream, connection: usize, state: ServeState<'_>) {
                     let lower = command.to_ascii_lowercase();
                     record(events, connection, Event::Text(lower.clone()));
                     let reply = if lower == "audio_samplerate" {
-                        Some("AUDIO_SAMPLERATE:48000;".to_string())
+                        Some(format!("AUDIO_SAMPLERATE:{rate};"))
                     } else if lower == "audio_stream_sample_type" {
                         Some("AUDIO_STREAM_SAMPLE_TYPE:float32;".to_string())
                     } else if lower == "audio_stream_channels" {
@@ -274,7 +300,7 @@ fn serve(stream: TcpStream, connection: usize, state: ServeState<'_>) {
             break;
         }
         if keyed && Instant::now() >= next_chrono {
-            let b = header(48_000, 2048, 3, chrono_count);
+            let b = header(rate, 2048, 3, chrono_count);
             if ws.send(Message::Binary(b.into())).is_err() {
                 break;
             }
