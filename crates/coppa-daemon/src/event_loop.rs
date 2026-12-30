@@ -1346,6 +1346,10 @@ pub struct EventLoop {
     /// carried, in order (AC5, AC8).
     #[cfg(test)]
     session_ack_log: Vec<Option<u8>>,
+    /// Recommendations observed on decoded OFDM session data frames, before
+    /// the session handler builds their ACKs.
+    #[cfg(test)]
+    decoded_session_data_recommendations: Vec<u8>,
     /// Optional map of connected VARA command-port clients' response senders, for
     /// broadcasting `VaraResponse` telemetry (SNR/PTT/BUFFER/BUSY — decision 8).
     /// Wired by `main.rs` from `VaraServer::response_senders()`.
@@ -1747,6 +1751,8 @@ impl EventLoop {
             legacy_session_acks: false,
             #[cfg(test)]
             session_ack_log: Vec::new(),
+            #[cfg(test)]
+            decoded_session_data_recommendations: Vec::new(),
             vara_responses: None,
             #[cfg(feature = "ardop")]
             ardop_responses: None,
@@ -8117,6 +8123,11 @@ impl EventLoop {
                         // COP-305: the session ACK answering this frame
                         // carries its recommendation.
                         self.rx_suggestion = Some(recommended_level);
+                        #[cfg(test)]
+                        if mac_pdu.frame_type == MacFrameType::Data && self.session_link.is_some() {
+                            self.decoded_session_data_recommendations
+                                .push(recommended_level);
+                        }
                         if mac_pdu.frame_type == MacFrameType::OuterData {
                             self.handle_session_outer_data(mac_pdu, frame.speed_level)
                                 .await;

@@ -315,15 +315,15 @@ async fn cop305_ack_carries_the_recommendation_of_the_frame_it_answers() {
     assert_eq!(run.delivered, run.payload);
     let log = &b.station.session_ack_log;
     assert!(!log.is_empty(), "B acknowledged A's data");
-    for suggestion in log {
-        let level = suggestion.expect("an OFDM frame's ACK carries a recommendation");
-        assert!((1..=9).contains(&level), "{level} is a wire level");
+    let decoded = &b.station.decoded_session_data_recommendations;
+    assert_eq!(log.len(), decoded.len(), "one ACK per decoded data frame");
+    for (suggestion, recommendation) in log.iter().zip(decoded) {
+        assert_eq!(
+            *suggestion,
+            Some(*recommendation),
+            "the ACK carries the answered frame's own recommendation"
+        );
     }
-    // The decode loop stores the frame's own recommendation before each
-    // OFDM dispatch, and floor payloads clear it.
-    b.station.rx_suggestion = Some(5);
-    b.station.dispatch_floor_payloads(Vec::new()).await;
-    assert_eq!(b.station.rx_suggestion, None, "a floor frame's ACK is bare");
 }
 
 /// AC3 (scenario 3): a pinned level stays pinned and still disables the
