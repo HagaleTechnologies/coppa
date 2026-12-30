@@ -61,7 +61,23 @@ impl VaraDataPort {
         stream: TcpStream,
         client_id: u32,
         event_tx: mpsc::Sender<HostEvent>,
+        data_rx: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<(), HostError> {
+        Self::serve(stream, client_id, event_tx, data_rx, || {}).await
+    }
+
+    /// Serve one data-port client, as [`Self::handle_client`] does, and call
+    /// `finished_sending` once when the host closes its sending side cleanly
+    /// (a full close or a half-close; the server cannot tell them apart).
+    /// The connection stays open: a half-closed host still receives data
+    /// until its sender is dropped. COP-337: the server uses the call to
+    /// give such a connection's slot to a new one when the port is full.
+    pub(crate) async fn serve(
+        stream: TcpStream,
+        client_id: u32,
+        event_tx: mpsc::Sender<HostEvent>,
         mut data_rx: mpsc::Receiver<Vec<u8>>,
+        finished_sending: impl FnOnce() + Send + 'static,
     ) -> Result<(), HostError> {
         let peer = stream.peer_addr().ok();
         let (reader, mut writer) = stream.into_split();
@@ -71,7 +87,8 @@ impl VaraDataPort {
         let event_tx_clone = event_tx.clone();
         // A read error, a refused web request among them, stops the writer
         // too, so the socket closes. A clean end of stream does not: a host
-        // that half-closes still receives data, as before.
+        // that half-closes still receives data, as before. It calls
+        // `finished_sending` instead (COP-337).
         let (read_failed_tx, mut read_failed_rx) = mpsc::channel::<()>(1);
 
         // Read data from client
@@ -79,7 +96,10 @@ impl VaraDataPort {
             let mut buf = vec![0u8; 4096];
             loop {
                 match reader.read(&mut buf).await {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        finished_sending();
+                        break;
+                    }
                     Ok(n) => {
                         let event = HostEvent::DataReceived {
                             client_id,

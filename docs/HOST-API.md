@@ -235,7 +235,11 @@ unavailable", not as a version. The WebSocket `hello` carries the same three fie
 
 ### Limits and timing
 
-- 16 clients at once on each port. A 17th connection is closed with no greeting.
+- 16 clients at once on each port. A 17th command connection is closed with no greeting.
+- On the data port, a connection whose host has closed its sending side (a full close or a
+  half-close) keeps its slot, and keeps receiving data, until a new connection needs the slot.
+  A 17th data connection then closes the oldest such connection and takes its slot. If all 16
+  hosts are still sending, the 17th data connection is closed within about 1 s.
 - coppad queues up to 1024 lines for each client. Once 64 are waiting it drops `BUSY` and `SNR`
   for that client (the next change sends a fresh value). At 1024 it closes the connection
   ([OPERATING.md](OPERATING.md#host-clients-that-stop-reading)). Every other line reaches a
@@ -310,6 +314,8 @@ dirty disconnect, `IAMALIVE` comes every 60 s, `BUFFER` falls when bytes are ack
 - **Slow readers.** coppad keeps every received payload. A client with 1024 payloads waiting is
   disconnected; its command connection stays up
   ([OPERATING.md](OPERATING.md#host-clients-that-stop-reading)).
+- **Half-close.** A host that shuts down its sending side still receives data. On a full port
+  its connection is the first to be closed (see "Limits and timing").
 
 ### A two-station session
 
