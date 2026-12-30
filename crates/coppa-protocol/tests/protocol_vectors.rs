@@ -73,6 +73,7 @@ const VECTORS: &[(&str, &str)] = &[
         "fe2b000000a002ff10ff5dffc0bffc030200e147fdbffc0ff846bff00ff00ff01f0600a00ff00ff00ff00a555540",
     ),
     ("P30", "1158b7810830005dc057000000000200010000000004"),
+    ("P31", "00c8010208c700"),
     ("N01", "1b5dc05700000058b781083000000100000000000048454c4c4f"),
     ("N02", "f05dc05700000058b781083000000100000000000048454c4c4f"),
     ("N03", "010000000000004142434445464748494a"),
@@ -906,6 +907,22 @@ fn capabilities_are_p23_to_p27() {
         split_caps(&bytes_of("P24")),
         (200, 1, 2, 8, false, false, 0, 0),
         "air protocol v1: split_caps(&bytes_of(\"P24\"))"
+    );
+    // COP-300: P31, a default coppad that advertises its HF_STANDARD
+    // compression (bit 0) next to P23's bits and the floor bits.
+    let p31 = LinkCapabilities::from_bytes(&bytes_of("P31")).unwrap();
+    assert!(
+        p31.compression && p31.multi_frame_ack && p31.outer_code_rx,
+        "air protocol v1: P31 flags {p31:?}"
+    );
+    assert!(
+        p31.robust_floor && p31.floor_fragments && !p31.outer_code_req,
+        "air protocol v1: P31 flags {p31:?}"
+    );
+    assert_eq!(
+        hex(&p31.to_bytes()),
+        vector("P31"),
+        "air protocol v1: vector P31"
     );
 
     let a = LinkCapabilities {

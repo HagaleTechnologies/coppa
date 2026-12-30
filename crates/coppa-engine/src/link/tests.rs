@@ -2460,3 +2460,92 @@ fn busy_channel_turnaround_hold_stays_bounded() {
         vec![disconnected("N0BBB", DisconnectReason::HandshakeFailed)]
     );
 }
+
+// ── COP-300: the negotiated compression bit gates session frames ──
+
+/// COP-300: 2,000 bytes of uppercase ham text.
+fn cop300_text() -> Vec<u8> {
+    b"CQ CQ CQ DE N0AAA N0AAA PSE K. QTH IS DENVER, RIG RUNS 100 WATTS INTO A DIPOLE. "
+        .iter()
+        .copied()
+        .cycle()
+        .take(2000)
+        .collect()
+}
+
+/// COP-300: an HF_STANDARD engine at level 8, compression as given.
+fn cop300_engine(compression: bool) -> EngineConfig {
+    EngineConfig {
+        speed_level: 8,
+        compression_enabled: compression,
+        ..EngineConfig::from_profile(&crate::profiles::HF_STANDARD)
+    }
+}
+
+/// COP-300: connect A (engine `a`) to B (engine `b`), send `data` from A,
+/// and return every on-air OFDM payload A keyed after the handshake (raw,
+/// before any decompression) and the bytes B's host received.
+fn cop300_transfer(a: EngineConfig, b: EngineConfig, data: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut a_config = LinkConfig::new("N0AAA");
+    a_config.engine = a;
+    let mut b_config = LinkConfig::new("N0BBB");
+    b_config.engine = b;
+    let mut c = Cable::new(a_config, b_config);
+    c.b.set_listening(true);
+    c.connect();
+    // A compression-off tap on A's audio sees the raw on-air payloads.
+    let mut tap = CoppaCore::with_config(cop300_engine(false));
+    c.a.send(data).expect("send");
+    let (mut frames, mut received) = (Vec::new(), Vec::new());
+    let end = c.t + Duration::from_secs(900);
+    while received.len() < data.len() && c.t < end {
+        c.tick();
+        for frame in tap.push_samples(&c.a_out) {
+            frames.push(frame.payload.expect("the tap decodes A's frames"));
+        }
+        received.extend(Cable::recv_all(&mut c.b));
+    }
+    (frames, received)
+}
+
+/// COP-300 (AC6): the Link advertises flags bit 0 from its engine config.
+#[test]
+fn cop300_session_caps_follow_the_engine_compression() {
+    for compression in [false, true] {
+        let mut config = LinkConfig::new("N0AAA");
+        config.engine = cop300_engine(compression);
+        let link = Link::new(config).unwrap();
+        let session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+        assert_eq!(session.local_caps.compression, compression);
+    }
+    let link = Link::new(LinkConfig::new("N0AAA")).unwrap();
+    let session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+    assert!(
+        !session.local_caps.compression,
+        "the library default does not compress (P24)"
+    );
+}
+
+/// COP-300 (AC7): a compressing Link in session with a compression-off
+/// peer sends every session frame raw, and the peer's host receives
+/// exactly the bytes sent. A matching compressing pair still envelopes.
+#[test]
+fn cop300_mixed_compression_links_deliver_intact() {
+    let data = cop300_text();
+    let (frames, received) = cop300_transfer(cop300_engine(true), cop300_engine(false), &data);
+    assert_eq!(
+        received, data,
+        "the compression-off host gets the text intact"
+    );
+    assert!(!frames.is_empty());
+    for (i, frame) in frames.iter().enumerate() {
+        assert_ne!(frame.first(), Some(&0xFE), "mixed frame {i} is raw");
+    }
+
+    let (frames, received) = cop300_transfer(cop300_engine(true), cop300_engine(true), &data);
+    assert_eq!(received, data, "the matching pair delivers the text intact");
+    assert!(
+        frames.iter().any(|f| f.first() == Some(&0xFE)),
+        "a matching compressing pair still sends the envelope"
+    );
+}
