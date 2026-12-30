@@ -1,11 +1,12 @@
 //! VARA TCP server orchestrating command and data ports.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, Semaphore};
+use tokio::time::Instant;
 
 use super::command::{response_channel, VaraCommandPort};
 use super::data::{data_channel, VaraDataPort};
@@ -20,54 +21,27 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 /// read yet when the next connection arrives.
 const DATA_SLOT_WAIT: Duration = Duration::from_secs(1);
 
-/// Ids of the data-port clients whose host has closed its sending side
-/// (a full close or a half-close), oldest first: data client ids only grow.
-type FinishedSending = std::sync::Mutex<BTreeSet<u32>>;
+/// Admission and eviction decisions share one lock. A selected victim stays
+/// selected until its handler releases its permit under this lock.
+struct DataAdmission {
+    permits: Arc<Semaphore>,
+    finished: BTreeMap<u32, oneshot::Sender<Instant>>,
+    closing: Option<u32>,
+}
 
-/// Take a data-port slot for a new connection, or `None` if none frees up
-/// within [`DATA_SLOT_WAIT`].
-///
-/// COP-337: on a full port this closes the oldest connection whose host has
-/// finished sending, by removing its data sender, and waits for its slot. A
-/// clean close and a half-close look the same to the server, so such a
-/// connection keeps its slot, and keeps receiving data, until a new
-/// connection needs it. One new connection closes at most one finished
-/// connection.
-async fn acquire_data_slot(
-    semaphore: &Arc<Semaphore>,
-    finished: &FinishedSending,
-    finished_notify: &Notify,
-    data_senders: &Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>,
-) -> Option<OwnedSemaphorePermit> {
-    if let Ok(permit) = semaphore.clone().try_acquire_owned() {
-        return Some(permit);
-    }
-    let deadline = tokio::time::Instant::now() + DATA_SLOT_WAIT;
-    let mut closing = false;
-    loop {
-        if !closing {
-            let oldest = finished
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_first();
-            if let Some(client_id) = oldest {
-                tracing::info!(
-                    client_id,
-                    "Data port full; closing its oldest connection whose host has finished sending"
-                );
-                // Dropping the sender ends the writer once its queue is
-                // written, so the handler returns and frees the slot.
-                data_senders.lock().await.remove(&client_id);
-                closing = true;
-            }
-        }
-        tokio::select! {
-            permit = semaphore.clone().acquire_owned() => return permit.ok(),
-            () = finished_notify.notified(), if !closing => {}
-            () = tokio::time::sleep_until(deadline) => return None,
+impl DataAdmission {
+    fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            finished: BTreeMap::new(),
+            closing: None,
         }
     }
 }
+
+const DATA_PENDING_LIMIT: usize = 32;
+const DATA_DRAIN: Duration = Duration::from_millis(50);
+const DATA_CLEANUP_MARGIN: Duration = Duration::from_millis(100);
 
 /// VARA-style TCP control server (not RF/waveform-compatible with VARA) with
 /// command (8300) and data (8301) ports.
@@ -186,6 +160,17 @@ impl VaraServer {
         cmd_listener: TcpListener,
         data_listener: TcpListener,
     ) -> Result<(), crate::HostError> {
+        let admission = Arc::new(std::sync::Mutex::new(DataAdmission::new()));
+        self.run_with_listeners_and_admission(cmd_listener, data_listener, admission)
+            .await
+    }
+
+    async fn run_with_listeners_and_admission(
+        &self,
+        cmd_listener: TcpListener,
+        data_listener: TcpListener,
+        admission: Arc<std::sync::Mutex<DataAdmission>>,
+    ) -> Result<(), crate::HostError> {
         let event_tx = self.event_tx.clone();
         let next_cmd_id = &self.next_cmd_client_id;
         let next_data_id = &self.next_data_client_id;
@@ -239,70 +224,130 @@ impl VaraServer {
         // Accept loop for data port
         let data_event_tx = event_tx.clone();
         let data_senders = self.data_senders.clone();
-        let data_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
-        let finished: Arc<FinishedSending> = Arc::default();
-        let finished_notify = Arc::new(Notify::new());
+        let changed = Arc::new(Notify::new());
         let data_task = async {
+            let mut pending: VecDeque<(TcpStream, Instant)> = VecDeque::new();
             loop {
-                match data_listener.accept().await {
-                    Ok((stream, _addr)) => {
-                        // Cap concurrent connections. A full port makes room
-                        // from a connection whose host has finished sending,
-                        // or drops the new client (COP-337).
-                        let Some(permit) = acquire_data_slot(
-                            &data_semaphore,
-                            &finished,
-                            &finished_notify,
-                            &data_senders,
-                        )
-                        .await
-                        else {
-                            tracing::warn!("Data port connection limit reached, dropping client");
-                            drop(stream);
-                            continue;
-                        };
-                        // E2: Use data-port namespace
-                        let client_id = next_data_id.fetch_add(1, Ordering::Relaxed);
-                        let ev_tx = data_event_tx.clone();
-                        let (data_tx, data_rx) = data_channel();
-                        let ds = data_senders.clone();
+                // Prepare the notice before inspecting state, so a change between
+                // inspection and select cannot be lost.
+                let notice = changed.notified();
+                tokio::pin!(notice);
+                notice.as_mut().enable();
+                let now = Instant::now();
+                while pending
+                    .front()
+                    .is_some_and(|(_, deadline)| *deadline <= now)
+                {
+                    pending.pop_front();
+                    tracing::warn!("Data port connection limit reached, dropping client");
+                }
+                while let Some((_, deadline)) = pending.front() {
+                    if *deadline <= Instant::now() {
+                        break;
+                    }
+                    let permit = {
+                        let state = admission
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.permits.clone().try_acquire_owned().ok()
+                    };
+                    let Some(permit) = permit else { break };
+                    let (stream, _) = pending.pop_front().expect("front exists");
+                    let client_id = next_data_id.fetch_add(1, Ordering::Relaxed);
+                    let (data_tx, data_rx) = data_channel();
+                    let (evict_tx, evict_rx) = oneshot::channel();
+                    let ds = data_senders.clone();
+                    let ev_tx = data_event_tx.clone();
+                    let admission_for_eof = admission.clone();
+                    let admission_for_cleanup = admission.clone();
+                    let changed_on_eof = changed.clone();
+                    let changed_on_cleanup = changed.clone();
+                    tokio::spawn(async move {
                         ds.lock().await.insert(client_id, data_tx);
-                        let ds_cleanup = ds.clone();
-                        let finished_on_eof = finished.clone();
-                        let notify_on_eof = finished_notify.clone();
                         let finished_sending = move || {
-                            finished_on_eof
+                            admission_for_eof
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(client_id);
-                            // notify_one keeps the notice if the accept loop
-                            // is not waiting yet, so it is not lost.
-                            notify_on_eof.notify_one();
+                                .finished
+                                .insert(client_id, evict_tx);
+                            changed_on_eof.notify_one();
                         };
-                        let finished_cleanup = finished.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = VaraDataPort::serve(
+                        {
+                            let serve = VaraDataPort::serve(
                                 stream,
                                 client_id,
                                 ev_tx,
                                 data_rx,
                                 finished_sending,
-                            )
-                            .await
-                            {
-                                tracing::warn!(client_id, error = %e, "Data client error");
+                            );
+                            tokio::pin!(serve);
+                            tokio::select! {
+                                result = &mut serve => {
+                                    if let Err(e) = result {
+                                        tracing::warn!(client_id, error = %e, "Data client error");
+                                    }
+                                }
+                                Ok(deadline) = evict_rx => {
+                                    // Stop daemon fan-out, then give a responsive peer a
+                                    // short chance to drain. The absolute deadline includes
+                                    // time spent waiting for the sender map.
+                                    ds.lock().await.remove(&client_id);
+                                    let drain_until = deadline.saturating_duration_since(Instant::now())
+                                        .saturating_sub(DATA_CLEANUP_MARGIN)
+                                        .min(DATA_DRAIN);
+                                    if !drain_until.is_zero() {
+                                        let _ = tokio::time::timeout(drain_until, &mut serve).await;
+                                    }
+                                }
                             }
-                            ds_cleanup.lock().await.remove(&client_id);
-                            finished_cleanup
+                        } // Drop serve and both socket halves before releasing the slot.
+                        ds.lock().await.remove(&client_id);
+                        {
+                            let mut state = admission_for_cleanup
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&client_id);
-                        });
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.finished.remove(&client_id);
+                            if state.closing == Some(client_id) {
+                                state.closing = None;
+                            }
+                            drop(permit);
+                        }
+                        changed_on_cleanup.notify_one();
+                    });
+                }
+                if let Some((_, deadline)) = pending.front() {
+                    let mut state = admission
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *deadline > Instant::now()
+                        && state.permits.available_permits() == 0
+                        && state.closing.is_none()
+                    {
+                        if let Some((client_id, signal)) = state.finished.pop_first() {
+                            tracing::info!(client_id, "Data port full; closing its oldest connection whose host has finished sending");
+                            state.closing = Some(client_id);
+                            let _ = signal.send(*deadline);
+                        }
                     }
-                    Err(e) => {
-                        tracing::error!(error = %e, "Data port accept error");
-                    }
+                }
+                let next_deadline = pending.front().map(|(_, deadline)| *deadline);
+                tokio::select! {
+                    accepted = data_listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            if pending.len() < DATA_PENDING_LIMIT {
+                                pending.push_back((stream, Instant::now() + DATA_SLOT_WAIT));
+                            } else {
+                                tracing::warn!("Data port connection limit reached, dropping client");
+                            }
+                        }
+                        Err(e) => tracing::error!(error = %e, "Data port accept error"),
+                    },
+                    () = &mut notice => {},
+                    () = async {
+                        if let Some(deadline) = next_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if next_deadline.is_some() => {},
                 }
             }
         };
@@ -384,7 +429,7 @@ mod tests {
     // COP-337: a data connection whose host has finished sending gives its
     // slot back when a new connection needs it.
 
-    use super::super::data::{queue_data, DataQueued};
+    use super::super::data::{queue_data, DataQueued, DATA_QUEUE_DEPTH};
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -407,6 +452,27 @@ mod tests {
             let _ = server.run_with_listeners(cmd_listener, data_listener).await;
         });
         (data_addr, data_senders, task)
+    }
+
+    async fn start_server_with_admission() -> (
+        SocketAddr,
+        DataSenders,
+        Arc<std::sync::Mutex<DataAdmission>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let cmd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        let server = VaraServer::new(0, 0);
+        let data_senders = server.data_senders();
+        let admission = Arc::new(std::sync::Mutex::new(DataAdmission::new()));
+        let state = admission.clone();
+        let task = tokio::spawn(async move {
+            let _ = server
+                .run_with_listeners_and_admission(cmd_listener, data_listener, state)
+                .await;
+        });
+        (data_addr, data_senders, admission, task)
     }
 
     /// Wait until the data port registers a client whose id is above `above`,
@@ -538,6 +604,179 @@ mod tests {
         }
         assert_eq!(data_senders.lock().await.len(), MAX_CONCURRENT_CONNECTIONS);
 
+        server.abort();
+    }
+
+    /// A stopped reader cannot keep a finished sender's slot through a
+    /// blocked TCP write, even when another copy of its sender survives.
+    #[tokio::test]
+    async fn stalled_finished_data_client_releases_its_slot() {
+        use tokio::net::TcpSocket;
+        let (addr, senders, server) = start_server().await;
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut victim = socket.connect(addr).await.unwrap();
+        let mut id = registered_above(&senders, FIRST_DATA_ID - 1).await;
+        let victim_id = id;
+        let mut live = Vec::new();
+        for _ in 1..MAX_CONCURRENT_CONNECTIONS {
+            live.push(TcpStream::connect(addr).await.unwrap());
+            id = registered_above(&senders, id).await;
+        }
+        victim.shutdown().await.unwrap();
+        let tx = senders.lock().await.get(&victim_id).unwrap().clone();
+        let retained = tx.clone();
+        assert_eq!(queue_data(&tx, vec![7; 8 * 1024 * 1024]), DataQueued::Sent);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tx.capacity() != DATA_QUEUE_DEPTH {
+            assert!(Instant::now() < deadline, "writer did not dequeue payload");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Linux stalls inside the payload. Windows can accept a whole write
+        // while its send buffer has room, so the writer may stall on a later
+        // write instead. Queue more until one stays queued for 100 ms.
+        let mut stalled = false;
+        for _ in 0..16 {
+            assert_eq!(queue_data(&tx, vec![8; 1024 * 1024]), DataQueued::Sent);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if tx.capacity() < DATA_QUEUE_DEPTH {
+                stalled = true;
+                break;
+            }
+        }
+        assert!(stalled, "TCP writer did not stall");
+
+        let start = Instant::now();
+        let mut newcomer = TcpStream::connect(addr).await.unwrap();
+        let admit = async {
+            loop {
+                let new_id = senders
+                    .lock()
+                    .await
+                    .keys()
+                    .copied()
+                    .max()
+                    .filter(|&x| x > id);
+                if let Some(new_id) = new_id {
+                    send_to(&senders, new_id, b"ready").await;
+                    read_payload(&mut newcomer, b"ready").await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout_at(start + Duration::from_millis(1500), admit)
+            .await
+            .expect("newcomer did not take the stalled client's slot");
+        assert!(
+            retained.is_closed(),
+            "eviction must close a retained sender clone"
+        );
+        let mut discarded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), victim.read_to_end(&mut discarded))
+            .await
+            .expect("evicted socket did not close")
+            .ok();
+        for (i, stream) in live.iter_mut().enumerate() {
+            let payload = [i as u8];
+            send_to(&senders, victim_id + 1 + i as u32, &payload).await;
+            read_payload(stream, &payload).await;
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn full_data_port_refuses_a_burst_within_one_slot_wait() {
+        let (addr, senders, server) = start_server().await;
+        let mut live = Vec::new();
+        let mut id = FIRST_DATA_ID - 1;
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            live.push(TcpStream::connect(addr).await.unwrap());
+            id = registered_above(&senders, id).await;
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(11));
+        let mut arrivals = Vec::new();
+        for _ in 0..10 {
+            let barrier = barrier.clone();
+            arrivals.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let start = Instant::now();
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                let mut byte = [0u8; 1];
+                let result = tokio::time::timeout_at(
+                    start + Duration::from_millis(1500),
+                    stream.read(&mut byte),
+                )
+                .await
+                .expect("burst client waited behind another deadline");
+                assert!(
+                    matches!(result, Ok(0) | Err(_)),
+                    "burst client received application data"
+                );
+            }));
+        }
+        barrier.wait().await;
+        for arrival in arrivals {
+            arrival.await.unwrap();
+        }
+        for (i, stream) in live.iter_mut().enumerate() {
+            let payload = [i as u8];
+            send_to(&senders, FIRST_DATA_ID + i as u32, &payload).await;
+            read_payload(stream, &payload).await;
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn data_port_burst_evicts_only_the_oldest_needed_clients() {
+        let (addr, senders, admission, server) = start_server_with_admission().await;
+        let mut live = Vec::new();
+        let mut id = FIRST_DATA_ID - 1;
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            live.push(TcpStream::connect(addr).await.unwrap());
+            id = registered_above(&senders, id).await;
+        }
+        for stream in live.iter_mut().take(3) {
+            stream.shutdown().await.unwrap();
+        }
+        // Observe all three EOF callbacks before asking for slots.
+        let eof_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if admission.lock().unwrap().finished.len() == 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < eof_deadline,
+                "finished senders not observed"
+            );
+            tokio::task::yield_now().await;
+        }
+        let (first, second) = tokio::join!(TcpStream::connect(addr), TcpStream::connect(addr));
+        let mut newcomers = [first.unwrap(), second.unwrap()];
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            let ids = senders.lock().await.keys().copied().collect::<Vec<_>>();
+            if ids.len() == MAX_CONCURRENT_CONNECTIONS
+                && ids.iter().filter(|&&x| x > id).count() == 2
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both newcomers were not admitted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_closes(&mut live[0]).await;
+        assert_closes(&mut live[1]).await;
+        for (i, stream) in live.iter_mut().enumerate().skip(2) {
+            send_to(&senders, FIRST_DATA_ID + i as u32, b"live").await;
+            read_payload(stream, b"live").await;
+        }
+        for (i, stream) in newcomers.iter_mut().enumerate() {
+            send_to(&senders, id + 1 + i as u32, b"new").await;
+            read_payload(stream, b"new").await;
+        }
         server.abort();
     }
 }

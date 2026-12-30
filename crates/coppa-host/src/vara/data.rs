@@ -84,15 +84,11 @@ impl VaraDataPort {
         // COP-269: a connection that starts like a web request is refused.
         let mut reader = WebGuard::new(reader, "VARA data", peer);
 
-        let event_tx_clone = event_tx.clone();
         // A read error, a refused web request among them, stops the writer
         // too, so the socket closes. A clean end of stream does not: a host
         // that half-closes still receives data, as before. It calls
         // `finished_sending` instead (COP-337).
-        let (read_failed_tx, mut read_failed_rx) = mpsc::channel::<()>(1);
-
-        // Read data from client
-        let read_task = tokio::spawn(async move {
+        let reader_future = async move {
             let mut buf = vec![0u8; 4096];
             loop {
                 match reader.read(&mut buf).await {
@@ -105,39 +101,38 @@ impl VaraDataPort {
                             client_id,
                             data: buf[..n].to_vec(),
                         };
-                        if event_tx_clone.send(event).await.is_err() {
+                        if event_tx.send(event).await.is_err() {
                             break;
                         }
                     }
                     Err(_) => {
-                        let _ = read_failed_tx.try_send(());
-                        break;
+                        return true;
                     }
                 }
             }
-        });
-        let read_abort = read_task.abort_handle();
+            false
+        };
 
-        // Write data to client
-        let write_task = tokio::spawn(async move {
+        let writer_future = async move {
             loop {
-                let data = tokio::select! {
-                    data = data_rx.recv() => match data {
-                        Some(data) => data,
-                        None => break,
-                    },
-                    Some(()) = read_failed_rx.recv() => break,
+                let data = match data_rx.recv().await {
+                    Some(data) => data,
+                    None => break,
                 };
                 if writer.write_all(&data).await.is_err() {
                     break;
                 }
             }
-            // Writing has stopped, so stop reading too: the socket closes and
-            // the client's writes stop reaching the daemon.
-            read_abort.abort();
-        });
-
-        let _ = tokio::join!(read_task, write_task);
+        };
+        tokio::pin!(reader_future, writer_future);
+        tokio::select! {
+            failed = &mut reader_future => {
+                if !failed {
+                    writer_future.await;
+                }
+            }
+            () = &mut writer_future => {}
+        }
 
         Ok(())
     }

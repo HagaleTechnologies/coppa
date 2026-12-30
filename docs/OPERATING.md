@@ -2178,7 +2178,8 @@ not reading; disconnecting it`. A host never misses a state line while its
 connection stays open. Find out why the host stopped reading, then reconnect
 it.
 
-The data port keeps every received payload; nothing on it is dropped. A host
+The data port queues each received payload for each connected host. If a full port needs a
+half-closed host's slot, coppad can close that connection with bytes still queued. A host
 that reads again before 1024 payloads are waiting gets all of them, in order.
 If 1024 payloads are waiting, coppad writes what is queued, closes the data
 connection and logs `VARA data-port client is not reading; disconnecting it`.
