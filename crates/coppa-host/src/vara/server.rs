@@ -632,13 +632,19 @@ mod tests {
             assert!(Instant::now() < deadline, "writer did not dequeue payload");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(queue_data(&tx, b"sentinel".to_vec()), DataQueued::Sent);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            tx.capacity(),
-            DATA_QUEUE_DEPTH - 1,
-            "TCP writer did not stall"
-        );
+        // Linux stalls inside the payload. Windows can accept a whole write
+        // while its send buffer has room, so the writer may stall on a later
+        // write instead. Queue more until one stays queued for 100 ms.
+        let mut stalled = false;
+        for _ in 0..16 {
+            assert_eq!(queue_data(&tx, vec![8; 1024 * 1024]), DataQueued::Sent);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if tx.capacity() < DATA_QUEUE_DEPTH {
+                stalled = true;
+                break;
+            }
+        }
+        assert!(stalled, "TCP writer did not stall");
 
         let start = Instant::now();
         let mut newcomer = TcpStream::connect(addr).await.unwrap();
