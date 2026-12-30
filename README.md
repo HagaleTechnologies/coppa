@@ -192,7 +192,7 @@ Build with `kiss-tnc`, enable `[host] kiss_enabled = true`, and follow
 `coppa tnc` runs a 1200-baud AFSK (Bell 202) AX.25 TNC behind a KISS TCP port. Use it for
 KISS bring-up and testing: checking that a KISS client, your audio routing and your PTT reach
 coppa. It is not a Direwolf replacement. Digipeating is opt-in with
-`--digipeat CALL[-SSID]`; a spectral busy check gates automatic repeats. KISS and AGWPE
+`--digipeat CALL[-SSID]`; a busy check (carrier detect and spectral detector) gates automatic repeats. KISS and AGWPE
 transmissions wait for a clear channel and follow the KISS TXDELAY, persistence, slot time and
 full-duplex commands; see [Channel access](docs/TNC.md#channel-access).
 AGWPE is connectionless only. It has no beaconing. It runs at 1200 baud (AFSK) or 9600 baud (G3RUH). Remaining parity work

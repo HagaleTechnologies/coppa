@@ -10,13 +10,13 @@
 //! parallel slicers (one on the level-normalised tones, five on fixed
 //! mark-to-space gains) each recover their own symbol clock at 12 kHz and run
 //! their own HDLC and FX.25 receiver. A merge step delivers each reception
-//! once.
+//! once. The receiver also reports carrier from consecutive HDLC flags (COP-299).
 use std::{collections::VecDeque, f32::consts::PI};
 
 pub use crate::hdlc::append_fcs;
 // The AFSK receiver keeps its own HDLC parser: FX.25 needs bit positions
 // and reception spans that the shared HdlcDecoder does not expose.
-use crate::hdlc::{bit_stuff, bits_to_byte_lsb, byte_to_bits_lsb, nrzi_encode};
+use crate::hdlc::{bit_stuff, bits_to_byte_lsb, byte_to_bits_lsb, nrzi_encode, FlagCarrier};
 #[cfg(test)]
 use crate::hdlc::{bit_unstuff, nrzi_decode};
 use crc::{Crc, CRC_16_IBM_SDLC};
@@ -697,6 +697,14 @@ impl Demodulator {
         }
     }
 
+    /// True while a slicer hears an AX.25 or FX.25 transmission. Four
+    /// consecutive HDLC flags start detection; it lasts through the frame,
+    /// with 64 bits of grace after an abort and a 10,000-bit frame limit.
+    /// A pending FX.25 block also holds detection. Reading does not decode.
+    pub fn carrier_detected(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.rx.carrier_detected())
+    }
+
     /// Feed audio samples into the demodulator.
     pub fn process(&mut self, samples: &[f32]) {
         for &x in samples {
@@ -775,6 +783,7 @@ struct BitReceiver {
     in_frame: bool,      // currently receiving frame data
     bit_buffer: Vec<u8>, // accumulated data bits for current frame
     ones_count: u32,     // consecutive 1-bits for flag/stuffing detection
+    carrier: FlagCarrier,
 
     fx_tag: u64,
     fx_tag_bits: usize,
@@ -800,6 +809,7 @@ impl BitReceiver {
             in_frame: false,
             bit_buffer: Vec::new(),
             ones_count: 0,
+            carrier: FlagCarrier::default(),
             frames: Vec::new(),
             bit_position: 0,
             hdlc_start: 0,
@@ -933,9 +943,11 @@ impl BitReceiver {
     ///   - 0-bit after ones_count == 6: flag! Remove last 5 pushed 1s from buffer
     ///   - ones_count reaches 7+: abort
     fn hdlc_process_bit(&mut self, bit: u8) {
+        self.carrier.bit();
         if bit == 1 {
             self.ones_count += 1;
             if self.ones_count >= 7 {
+                self.carrier.abort();
                 // Abort: 7+ consecutive 1s
                 self.in_frame = false;
                 self.bit_buffer.clear();
@@ -956,6 +968,7 @@ impl BitReceiver {
             }
 
             if self.ones_count == 6 {
+                self.carrier.flag();
                 // Flag detected (01111110).
                 // We pushed 7 bits into bit_buffer as data: the leading 0 of the
                 // flag plus the 6 ones. Remove all 7.
@@ -987,6 +1000,10 @@ impl BitReceiver {
                 self.bit_buffer.push(0);
             }
         }
+    }
+
+    fn carrier_detected(&self) -> bool {
+        self.carrier.detected() || !self.fx.is_empty()
     }
 
     /// Attempt to extract a frame from the accumulated bit buffer.
@@ -1044,6 +1061,80 @@ impl BitReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn carrier_frame(n: usize) -> Vec<u8> {
+        let mut f = vec![
+            0x82, 0xa0, 0xa4, 0xa6, 0x40, 0x40, 0x60, 0xae, 0x62, 0x82, 0xae, 0x40, 0x40, 0x61,
+            0x03, 0xf0,
+        ];
+        f.extend(vec![b'x'; n]);
+        append_fcs(&f)
+    }
+    fn carrier_trace(audio: &[f32]) -> (Vec<bool>, Vec<Vec<u8>>) {
+        let mut d = Demodulator::new();
+        let mut states = Vec::new();
+        let mut frames = Vec::new();
+        for block in audio.chunks(48) {
+            d.process(block);
+            states.push(d.carrier_detected());
+            frames.extend(d.take_frames());
+        }
+        (states, frames)
+    }
+    #[test]
+    fn carrier_detected_through_an_ax25_packet() {
+        let f = carrier_frame(64);
+        let packet = modulate(&f);
+        assert!((packet.len() as f64 / 48.0 - 800.8).abs() < 1.0);
+        let mut audio = vec![0.0; 48_000];
+        audio.extend(&packet);
+        audio.extend(vec![0.0; 48_000]);
+        let (trace, frames) = carrier_trace(&audio);
+        assert!(trace[..1000].iter().all(|&b| !b));
+        let first = trace.iter().position(|&b| b).unwrap();
+        assert!(first < 1035);
+        assert!(trace[first..(48_000 + packet.len()) / 48]
+            .iter()
+            .all(|&b| b));
+        assert!(trace[(48_000 + packet.len()) / 48 + 80..]
+            .iter()
+            .all(|&b| !b));
+        assert!(frames.contains(&f));
+    }
+    #[test]
+    fn carrier_detected_through_an_fx25_block() {
+        let f = carrier_frame(64);
+        let packet = modulate_fx25(&f).unwrap();
+        let mut audio = vec![0.0; 48_000];
+        audio.extend(&packet);
+        audio.extend(vec![0.0; 48_000]);
+        let (trace, frames) = carrier_trace(&audio);
+        let first = trace.iter().position(|&b| b).unwrap();
+        assert!(first < 1035);
+        assert!(trace[first..(48_000 + packet.len()) / 48 - 14]
+            .iter()
+            .all(|&b| b));
+        assert!(frames.contains(&f));
+    }
+    #[test]
+    fn carrier_needs_a_lead_in_of_five_flags() {
+        let f = carrier_frame(64);
+        for i in 0..8 {
+            for (flags, expected) in [(3, false), (5, true)] {
+                let mut audio = vec![0.0; 48_000 + 5 * i];
+                audio.extend(modulate_with_preamble(&f, flags));
+                let (trace, _) = carrier_trace(&audio);
+                assert_eq!(
+                    trace.iter().any(|&b| b),
+                    expected,
+                    "flags={flags}, offset={i}"
+                );
+                if expected {
+                    assert!(trace.iter().position(|&b| b).unwrap() * 48 < 48_000 + 5 * i + 1920);
+                }
+            }
+        }
+    }
+
     use crc::{Crc, CRC_16_IBM_SDLC};
 
     #[test]

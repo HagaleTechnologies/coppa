@@ -275,13 +275,36 @@ struct Candidate {
     inverted: bool,
     expected: Option<usize>,
 }
+/// Four alternating lead-in bytes reject random noise.
+const CARRIER_LEAD_IN_BITS: u32 = 32;
+/// Covers the sync word and header while the packet length is decoded.
+const CARRIER_LEAD_IN_HOLD_BITS: u32 = 192;
+
 #[derive(Debug, Default)]
 struct Slicer {
     sync: u32,
     candidates: Vec<Candidate>,
+    previous: u8,
+    alternating: u32,
+    lead_in_hold: u32,
+    body_hold: u32,
 }
 impl Slicer {
     fn bit(&mut self, bit: u8) -> Vec<Vec<u8>> {
+        self.alternating = if bit != self.previous {
+            self.alternating.saturating_add(1)
+        } else {
+            1
+        };
+        self.previous = bit;
+        self.lead_in_hold = if self.alternating >= CARRIER_LEAD_IN_BITS {
+            CARRIER_LEAD_IN_HOLD_BITS
+        } else {
+            self.lead_in_hold.saturating_sub(1)
+        };
+        self.body_hold = self.body_hold.saturating_sub(1);
+        let after_lead_in = self.lead_in_hold > 0;
+        let mut body = 0u32;
         let mut frames = Vec::new();
         self.candidates.retain_mut(|c| {
             c.byte = (c.byte << 1) | (bit ^ u8::from(c.inverted));
@@ -296,12 +319,15 @@ impl Slicer {
                 let Some(h) = read_header(&c.bytes) else {
                     return false;
                 };
-                c.expected = Some(
-                    15 + blocks(field(&h, 7, 11, 10), field(&h, 7, 0, 1) != 0)
+                let expected = 15
+                    + blocks(field(&h, 7, 11, 10), field(&h, 7, 0, 1) != 0)
                         .iter()
                         .map(|(n, p)| n + p)
-                        .sum::<usize>(),
-                );
+                        .sum::<usize>();
+                c.expected = Some(expected);
+                if after_lead_in {
+                    body = body.max(((expected - 15) * 8) as u32);
+                }
             }
             if c.expected == Some(c.bytes.len()) {
                 if let Some(f) = decode(&c.bytes) {
@@ -311,6 +337,7 @@ impl Slicer {
             }
             c.bytes.len() < 1118
         });
+        self.body_hold = self.body_hold.max(body);
         self.sync = ((self.sync << 1) | bit as u32) & 0xffffff;
         let distance = (self.sync ^ 0xf15e48).count_ones();
         if distance <= 1 || distance >= 23 {
@@ -331,6 +358,9 @@ impl Slicer {
             });
         }
         frames
+    }
+    fn carrier_detected(&self) -> bool {
+        self.lead_in_hold > 0 || self.body_hold > 0
     }
 }
 
@@ -450,6 +480,12 @@ impl Demodulator {
             }
         }
     }
+    /// True after 32 alternating lead-in bits, through a 192-bit sync/header
+    /// hold and then through the decoded packet body.
+    pub fn carrier_detected(&self) -> bool {
+        self.slicers.iter().any(Slicer::carrier_detected)
+    }
+
     /// Drain complete FCS-free frames.
     pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.frames)
@@ -463,6 +499,80 @@ impl Demodulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn carrier_ui(info: usize) -> Vec<u8> {
+        let mut f = vec![
+            0x82, 0xa0, 0xa4, 0xa6, 0x40, 0x40, 0x60, 0xae, 0x62, 0x82, 0xae, 0x40, 0x40, 0x61,
+            0x03, 0xf0,
+        ];
+        f.extend(vec![b'x'; info]);
+        f
+    }
+    fn carrier_trace(audio: &[f32]) -> (Vec<bool>, Vec<Vec<u8>>) {
+        let mut d = Demodulator::new();
+        let mut states = Vec::new();
+        let mut frames = Vec::new();
+        for block in audio.chunks(48) {
+            d.process(block);
+            states.push(d.carrier_detected());
+            frames.extend(d.take_frames());
+        }
+        (states, frames)
+    }
+    #[test]
+    fn carrier_detected_from_the_lead_in_to_the_end_of_the_packet() {
+        let f = carrier_ui(64);
+        let packet = modulate(&f).unwrap();
+        let mut audio = vec![0.0; 48_000];
+        audio.extend(&packet);
+        audio.extend(vec![0.0; 48_000]);
+        let (trace, frames) = carrier_trace(&audio);
+        assert!(trace[..1000].iter().all(|&b| !b));
+        let first = trace.iter().position(|&b| b).unwrap();
+        assert!(first < 1030);
+        assert!(trace[first..(48_000 + packet.len() - 4800) / 48 - 5]
+            .iter()
+            .all(|&b| b));
+        assert!(trace[(48_000 + packet.len() - 4800) / 48 + 10..]
+            .iter()
+            .all(|&b| !b));
+        assert!(frames.contains(&f));
+    }
+    #[test]
+    fn carrier_needs_three_lead_in_bytes() {
+        let f = carrier_ui(64);
+        for i in 0..8 {
+            for (bytes, expected) in [(2, false), (3, true)] {
+                let mut audio = vec![0.0; 48_000 + 5 * i];
+                audio.extend(modulate_with_lead_in(&f, bytes).unwrap());
+                let (trace, _) = carrier_trace(&audio);
+                assert_eq!(
+                    trace.iter().any(|&b| b),
+                    expected,
+                    "bytes={bytes}, offset={i}"
+                );
+                if expected {
+                    assert!(trace.iter().position(|&b| b).unwrap() * 48 < 48_000 + 5 * i + 1440);
+                }
+            }
+        }
+    }
+    #[test]
+    fn carrier_ends_after_a_lead_in_with_no_packet() {
+        let mut bytes = vec![0x55; 29];
+        let mut state = 0x9e37u32;
+        for _ in 0..150 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            bytes.push((state >> 8) as u8);
+        }
+        let audio = audio(&bytes, false, 0);
+        let (trace, frames) = carrier_trace(&audio);
+        assert!(trace[29 * 8 * 40 / 48 - 1]);
+        assert!(trace[(29 * 8 * 40 / 48) + 170..].iter().all(|&b| !b));
+        assert!(frames.is_empty());
+    }
+
     fn frame(n: usize) -> Vec<u8> {
         let mut f: Vec<u8> = b"APRS  ".iter().map(|c| c << 1).collect();
         f.push(0xe0);
