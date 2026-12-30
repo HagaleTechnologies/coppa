@@ -144,9 +144,6 @@ like any inbound handshake, so every CANCELPENDING decision goes through
 [LIMITATIONS](../../docs/LIMITATIONS.md#cop-169-robust-low-rate-floor)
 for the stagger's cost.
 
-COP-222, COP-293: coppad and Link recover an oversized in-flight slot with floor fragments (`floor_fragments`);
-only the session ACK retires it. In a floor session (bit 6), Link cuts floor-sized segments only on the
-floor or probing, or always without bit 7. [Wire rules](../../docs/SPEC.md#negotiated-low-rate-floor-session-policy).
-
-COP-305: the floor outranks the session speed-level controller; see
-[session speed adaptation](session-speed-adaptation.md).
+COP-222, COP-293: coppad and Link recover an oversized in-flight slot with floor fragments (`floor_fragments`); only the session ACK retires it.
+In a floor session (bit 6), Link cuts floor-sized segments only on the floor or probing, or always without bit 7. [Wire rules](../../docs/SPEC.md#negotiated-low-rate-floor-session-policy).
+COP-305: the floor outranks the session speed-level controller ([session speed adaptation](session-speed-adaptation.md)).
