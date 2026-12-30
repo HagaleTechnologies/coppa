@@ -935,13 +935,7 @@ treat these as a spot check, not a qualification.
 
 ## COP-305: connected-session speed-level adaptation
 
-Status: partial. The paired-daemon measurement below exists. The planned
-bench session arm (`crates/coppa-bench/src/session_rate.rs`, the
-`COPPA_CL_SESSION=1` arm of `closed_loop_arq`) and its fading-channel table
-were not built in this change. They move to a follow-up. Without them,
-Decision D8's rule cannot be applied, so `[session] adaptive_speed_level`
-ships `false` (`docs/LIMITATIONS.md`, "COP-305 connected-session speed
-level").
+COP-368 measured the session controller on the bench (below). Decision D8 failed, so `[session] adaptive_speed_level` ships `false`.
 
 Paired daemons, AWGN only. Two `EventLoop`s run on the virtual clock through
 the `floor_connect` harness (`PersistentChannel`, SNR relative to the clean
@@ -951,15 +945,288 @@ host holding the last byte.
 
 ```text
 cargo test -p coppa-daemon --lib cop305_session_climbs_on_a_clean_channel -- --nocapture
-COP-305 AC1: 20000 B at 30 dB; adaptive 88.18 s (16 key-ups, levels [2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]); fixed level 2 258.48 s (22 key-ups); connected at 7.86 s / 7.86 s
+COP-305 AC1: 20000 B at 30 dB; adaptive 88.16 s (16 key-ups, levels [Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(7), Some(7), Some(7), Some(7), Some(7), Some(7), Some(7), Some(7), Some(7), Some(7)]); fixed level 2 258.48 s (22 key-ups); connected at 7.86 s / 7.86 s
 ```
 
 | Arm, 30 dB AWGN | Data key-ups | Elapsed | Goodput |
 |---|---:|---:|---:|
-| Adaptive from level 2 | 16 | 88.18 s | 227 B/s |
+| Adaptive from level 2 | 16 | 88.16 s | 227 B/s |
 | Fixed level 2 (today's default) | 22 | 258.48 s | 77 B/s |
+
+Re-run on COP-368's base commit `2ca31c3`. The 88.18 s recorded here before
+(and quoted in the COP-368 ticket) came from an earlier state of the COP-305
+branch.
 
 One seed on a constant channel, so this shows the controller climbs as
 designed (one level per ACK, settling at 7 where the receiver's
-recommendation settles). It does not show adaptation helps on fading
-channels.
+recommendation settles). The bench arm below measures fading channels.
+
+### Bench session arm (COP-368)
+
+`crates/coppa-bench/src/session_rate.rs` simulates one stop-and-wait
+connected session on a simulated clock: a real `ArqTx` at station A and
+`ArqRx` at station B, coppad's session timers (segment floor, five-try retry
+budget, COP-68 fade hold with its 180 s no-evidence bound and re-grant, B's
+30 s keepalives) and, for the adaptive arm, the shared
+`coppa_ml::SessionRateControl`. Every frame is encoded by a real `CoppaCore`
+(HF_STANDARD), passed through a `PersistentChannel` for its direction on
+absolute session time (0.35 s lead-in, 0.25 s tail) and decoded by one
+persistent `CoppaCore` per station, so every arm of a (channel, seed) pair
+meets the same fading and noise at the same session time. B keys its ACKs and
+keepalives at level 2, its engine level; "fixed level L" is A pinned at L
+talking to a default B. SNR refers to the clean floor waveform's power, as in
+the paired daemon test above.
+
+Fidelity: on a fake link where every frame decodes and the receiver
+recommends 8 for levels 1 to 4 and 7 above, the simulator gives fixed level 2
+259.09 s (22 key-ups) and adaptive 88.48 s (16 key-ups, levels 2, 3, 4, 5, 6,
+then 7), against the paired daemons' 258.48 s and 88.16 s (+0.24 % and
++0.36 %; `cop305_sim_matches_the_paired_daemon_on_a_clean_channel`).
+
+```text
+COPPA_CL_SESSION=1 cargo run -p coppa-bench --release --example closed_loop_arq
+```
+
+- Seeds: `0x3050_0000` to `0x3050_0009`, run once on the COP-368 tree.
+- Channels: AWGN 30, 20 and 15 dB; AWGN 30 dB stepping to 15 dB at session
+  time 60 s; Watterson Good, Moderate and Poor at 24 dB.
+- Arms: adaptive from level 2, and fixed levels 1 to 8.
+- Transfer: 20,000 incompressible bytes; cap 1,800 s of session time.
+- Run: wall time 1629.7 s on 6 threads (the container's `available_parallelism`; the host reports 32
+  CPUs).
+
+Definitions:
+
+- **Transfer.** Station A sends 20,000 incompressible bytes to station B in
+  one stop-and-wait session on HF_STANDARD, data A to B and ACKs B to A,
+  through a real `ArqTx` with coppad's session timers. A run ends when B holds
+  the last byte, when COP-68 fade hold fails the link, or at 1,800 s of
+  session time.
+- **Elapsed.** Session seconds from A's first data key-up to the end of that
+  run.
+- **Pooled goodput (B/s).** Sum of bytes B received over the ten seeds,
+  divided by the sum of their elapsed seconds.
+- **Completed.** Runs, of ten, in which B held all 20,000 bytes.
+- **Fade-hold entries.** Times a segment spent its five-retransmission
+  budget, summed over the ten seeds.
+- **Best fixed.** The fixed level with the highest pooled goodput on that
+  channel, chosen with hindsight. "Adaptive / best" and "Adaptive / L2"
+  divide pooled goodputs.
+- **Decision D8 (pre-registered in the COP-305 plan).** PASS when pooled
+  adaptive goodput is at least pooled fixed-level-2 goodput on each of
+  Watterson Good, Moderate and Poor, and adaptive completes at least as many
+  transfers as fixed level 2 on every one of the seven channels. Best fixed is
+  recorded but does not gate. A Watterson channel where adaptive and fixed
+  level 2 both deliver 0 bytes passes the goodput clause and is printed as
+  `vacuous`.
+
+Pooled goodput (B/s):
+
+| Channel | Adaptive | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 | Best fixed | Adaptive / best | Adaptive / L2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| AWGN 30 dB | 226.0 | 35.9 | 77.2 | 127.0 | 192.2 | 216.2 | 187.1 | 282.2 | 296.1 | L8 | 0.764 | 2.928 |
+| AWGN 20 dB | 174.6 | 35.9 | 77.2 | 127.0 | 192.2 | 216.2 | 187.1 | 3.9 | 3.5 | L5 | 0.808 | 2.262 |
+| AWGN 15 dB | 25.1 | 35.9 | 77.2 | 127.0 | 192.2 | 4.4 | 2.5 | 3.9 | 3.5 | L4 | 0.131 | 0.326 |
+| AWGN 30 to 15 dB at 60 s | 43.3 | 35.9 | 77.2 | 127.0 | 189.0 | 14.0 | 8.6 | 20.0 | 20.3 | L4 | 0.229 | 0.561 |
+| Watterson Good 24 dB | 6.6 | 8.1 | 6.4 | 10.4 | 4.3 | 5.5 | 8.6 | 3.3 | 2.3 | L3 | 0.633 | 1.033 |
+| Watterson Moderate 24 dB | 0.3 | 0.8 | 0.5 | 0.3 | 0.0 | 0.1 | 0.3 | 0.0 | 0.0 | L1 | 0.402 | 0.667 |
+| Watterson Poor 24 dB | 0.7 | 0.8 | 0.8 | 0.3 | 0.0 | 0.0 | 0.4 | 0.0 | 0.0 | L2 | 0.812 | 0.812 |
+
+Completed transfers:
+
+| Channel | Adaptive | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AWGN 30 dB | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 |
+| AWGN 20 dB | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 | 0/10 |
+| AWGN 15 dB | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 | 0/10 | 0/10 | 0/10 |
+| AWGN 30 to 15 dB at 60 s | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 9/10 | 0/10 | 10/10 | 10/10 |
+| Watterson Good 24 dB | 0/10 | 0/10 | 0/10 | 5/10 | 0/10 | 0/10 | 3/10 | 0/10 | 0/10 |
+| Watterson Moderate 24 dB | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 |
+| Watterson Poor 24 dB | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 |
+
+Fade-hold entries:
+
+| Channel | Adaptive | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AWGN 30 dB | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| AWGN 20 dB | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 50 | 50 |
+| AWGN 15 dB | 0 | 0 | 0 | 0 | 0 | 45 | 50 | 50 | 50 |
+| AWGN 30 to 15 dB at 60 s | 0 | 0 | 0 | 0 | 0 | 38 | 50 | 30 | 30 |
+| Watterson Good 24 dB | 24 | 8 | 22 | 20 | 26 | 29 | 13 | 29 | 37 |
+| Watterson Moderate 24 dB | 13 | 21 | 14 | 14 | 10 | 10 | 13 | 10 | 10 |
+| Watterson Poor 24 dB | 14 | 21 | 15 | 12 | 10 | 10 | 15 | 10 | 10 |
+
+D8 goodput  Watterson Good 24 dB: adaptive 6.6 B/s, fixed L2 6.4 B/s -> ok
+D8 goodput  Watterson Moderate 24 dB: adaptive 0.3 B/s, fixed L2 0.5 B/s -> FAIL
+D8 goodput  Watterson Poor 24 dB: adaptive 0.7 B/s, fixed L2 0.8 B/s -> FAIL
+D8 complete AWGN 30 dB: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete AWGN 20 dB: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete AWGN 15 dB: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete AWGN 30 to 15 dB at 60 s: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete Watterson Good 24 dB: adaptive 0/10, fixed L2 0/10 -> ok
+D8 complete Watterson Moderate 24 dB: adaptive 0/10, fixed L2 0/10 -> ok
+D8 complete Watterson Poor 24 dB: adaptive 0/10, fixed L2 0/10 -> ok
+D8 verdict: FAIL -> [session] adaptive_speed_level default false
+
+Full output:
+
+```text
+COP-368 connected-session arm (closed_loop_arq, COPPA_CL_SESSION=1)
+command: COPPA_CL_SESSION=1 cargo run -p coppa-bench --release --example closed_loop_arq
+seeds: 0x30500000, 0x30500001, 0x30500002, 0x30500003, 0x30500004, 0x30500005, 0x30500006, 0x30500007, 0x30500008, 0x30500009
+channels: AWGN 30 dB; AWGN 20 dB; AWGN 15 dB; AWGN 30 to 15 dB at 60 s; Watterson Good 24 dB; Watterson Moderate 24 dB; Watterson Poor 24 dB
+arms: Adaptive, L1, L2, L3, L4, L5, L6, L7, L8
+transfer: 20000 bytes, HF_STANDARD, stop-and-wait; cap 1800 s; switch gap 0.55 s; threads 6
+decisional: ten acceptance seeds at 20,000 bytes
+
+== AWGN 30 dB ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive     200000     884.77     226.0     10/10      0     0     160       0      0      0     0
+L1           200000    5576.19      35.9     10/10      0     0     470       0      0      0     0
+L2           200000    2590.88      77.2     10/10      0     0     220       0      0      0     0
+L3           200000    1574.48     127.0     10/10      0     0     220       0      0      0     0
+L4           200000    1040.72     192.2     10/10      0     0     150       0      0      0     0
+L5           200000     925.17     216.2     10/10      0     0     170       0      0      0     0
+L6           200000    1069.16     187.1     10/10      0     0     220       0      0      0     0
+L7           200000     708.66     282.2     10/10      0     0     150       0      0      0     0
+L8           200000     675.54     296.1     10/10      0     0     170       0      0      0     0
+
+== AWGN 20 dB ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive     200000    1145.15     174.6     10/10      0     0     210       0      0      0     0
+L1           200000    5576.19      35.9     10/10      0     0     470       0      0      0     0
+L2           200000    2590.88      77.2     10/10      0     0     220       0      0      0     0
+L3           200000    1574.48     127.0     10/10      0     0     220       0      0      0     0
+L4           200000    1040.72     192.2     10/10      0     0     150       0      0      0     0
+L5           200000     925.17     216.2     10/10      0     0     170       0      0      0     0
+L6           200000    1069.16     187.1     10/10      0     0     220       0      0      0     0
+L7            70150   18000.00       3.9      0/10      0    50     370     310    530      0     0
+L8            62150   18000.00       3.5      0/10      0    50     380     320    540      0     0
+
+== AWGN 15 dB ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive     200000    7953.72      25.1     10/10      0     0     294     124    112      0     0
+L1           200000    5576.19      35.9     10/10      0     0     470       0      0      0     0
+L2           200000    2590.88      77.2     10/10      0     0     220       0      0      0     0
+L3           200000    1574.48     127.0     10/10      0     0     220       0      0      0     0
+L4           200000    1040.72     192.2     10/10      0     0     150       0      0      0     0
+L5            78309   18000.00       4.4      0/10      0    45     384     311    524      0     0
+L6            45750   18000.00       2.5      0/10      0    50     370     310    530      0     0
+L7            70150   18000.00       3.9      0/10      0    50     370     310    530      0     0
+L8            62150   18000.00       3.5      0/10      0    50     380     320    540      0     0
+
+== AWGN 30 to 15 dB at 60 s ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive     200000    4621.91      43.3     10/10      0     0     230      70     79      0     0
+L1           200000    5576.19      35.9     10/10      0     0     470       0      0      0     0
+L2           200000    2590.88      77.2     10/10      0     0     220       0      0      0     0
+L3           200000    1574.48     127.0     10/10      0     0     220       0      0      0     0
+L4           200000    1058.00     189.0     10/10      0     0     152       2      0      0     0
+L5           199888   14322.73      14.0      9/10      0    38     420     250    393      0     0
+L6           155550   18000.00       8.6      0/10      0    50     480     300    510      0     0
+L7           200000   10009.42      20.0     10/10      0    30     330     180    280      0     0
+L8           200000    9852.88      20.3     10/10      0    30     350     180    280      0     0
+
+== Watterson Good 24 dB ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive     118119   18000.00       6.6      0/10      0    24     435     300    462      3     0
+L1           146034   18000.00       8.1      0/10      0     8     677     327    333     16     0
+L2           114375   18000.00       6.4      0/10      0    22     431     298    461      2     0
+L3           171370   16534.56      10.4      5/10      0    20     518     325    397      9     0
+L4            77165   18000.00       4.3      0/10      0    26     379     314    519      2     0
+L5            99440   18000.00       5.5      0/10      0    29     418     329    516      2     0
+L6           146010   16937.18       8.6      3/10      0    13     508     342    441      6     0
+L7            58926   18000.00       3.3      0/10      0    29     377     325    542      0     0
+L8            42262   18000.00       2.3      0/10      0    37     364     320    549      0     0
+
+== Watterson Moderate 24 dB ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive       5490   18000.00       0.3      0/10      0    13     324     310    554      2     0
+L1            13664   18000.00       0.8      0/10      0    21     345     305    527      7     0
+L2             8235   18000.00       0.5      0/10      0    14     326     309    551      2     0
+L3             5490   18000.00       0.3      0/10      0    14     331     316    557      1     0
+L4                0   18000.00       0.0      0/10      0    10     330     320    570      0     0
+L5             2486   18000.00       0.1      0/10      0    10     332     320    560      0     0
+L6             4575   18000.00       0.3      0/10      0    13     334     320    558      1     0
+L7                0   18000.00       0.0      0/10      0    10     330     320    570      0     0
+L8                0   18000.00       0.0      0/10      0    10     330     320    560      0     0
+
+== Watterson Poor 24 dB ==
+arm           bytes  elapsed_s       B/s completed failed  fade  keyups    retx kalive acklost  late
+Adaptive      11895   18000.00       0.7      0/10      0    14     329     309    548      4     0
+L1            14091   18000.00       0.8      0/10      0    21     345     306    529     10     0
+L2            14640   18000.00       0.8      0/10      0    15     332     309    546      4     0
+L3             5490   18000.00       0.3      0/10      0    12     330     318    555      4     0
+L4                0   18000.00       0.0      0/10      0    10     330     320    570      0     0
+L5                0   18000.00       0.0      0/10      0    10     330     320    560      0     0
+L6             6405   18000.00       0.4      0/10      0    15     336     320    557      2     0
+L7                0   18000.00       0.0      0/10      0    10     330     320    570      0     0
+L8                0   18000.00       0.0      0/10      0    10     330     320    560      0     0
+
+Pooled goodput (B/s):
+
+| Channel | Adaptive | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 | Best fixed | Adaptive / best | Adaptive / L2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| AWGN 30 dB | 226.0 | 35.9 | 77.2 | 127.0 | 192.2 | 216.2 | 187.1 | 282.2 | 296.1 | L8 | 0.764 | 2.928 |
+| AWGN 20 dB | 174.6 | 35.9 | 77.2 | 127.0 | 192.2 | 216.2 | 187.1 | 3.9 | 3.5 | L5 | 0.808 | 2.262 |
+| AWGN 15 dB | 25.1 | 35.9 | 77.2 | 127.0 | 192.2 | 4.4 | 2.5 | 3.9 | 3.5 | L4 | 0.131 | 0.326 |
+| AWGN 30 to 15 dB at 60 s | 43.3 | 35.9 | 77.2 | 127.0 | 189.0 | 14.0 | 8.6 | 20.0 | 20.3 | L4 | 0.229 | 0.561 |
+| Watterson Good 24 dB | 6.6 | 8.1 | 6.4 | 10.4 | 4.3 | 5.5 | 8.6 | 3.3 | 2.3 | L3 | 0.633 | 1.033 |
+| Watterson Moderate 24 dB | 0.3 | 0.8 | 0.5 | 0.3 | 0.0 | 0.1 | 0.3 | 0.0 | 0.0 | L1 | 0.402 | 0.667 |
+| Watterson Poor 24 dB | 0.7 | 0.8 | 0.8 | 0.3 | 0.0 | 0.0 | 0.4 | 0.0 | 0.0 | L2 | 0.812 | 0.812 |
+
+Completed transfers:
+
+| Channel | Adaptive | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AWGN 30 dB | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 |
+| AWGN 20 dB | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 | 0/10 |
+| AWGN 15 dB | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 | 0/10 | 0/10 | 0/10 |
+| AWGN 30 to 15 dB at 60 s | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 9/10 | 0/10 | 10/10 | 10/10 |
+| Watterson Good 24 dB | 0/10 | 0/10 | 0/10 | 5/10 | 0/10 | 0/10 | 3/10 | 0/10 | 0/10 |
+| Watterson Moderate 24 dB | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 |
+| Watterson Poor 24 dB | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 | 0/10 |
+
+Fade-hold entries:
+
+| Channel | Adaptive | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AWGN 30 dB | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| AWGN 20 dB | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 50 | 50 |
+| AWGN 15 dB | 0 | 0 | 0 | 0 | 0 | 45 | 50 | 50 | 50 |
+| AWGN 30 to 15 dB at 60 s | 0 | 0 | 0 | 0 | 0 | 38 | 50 | 30 | 30 |
+| Watterson Good 24 dB | 24 | 8 | 22 | 20 | 26 | 29 | 13 | 29 | 37 |
+| Watterson Moderate 24 dB | 13 | 21 | 14 | 14 | 10 | 10 | 13 | 10 | 10 |
+| Watterson Poor 24 dB | 14 | 21 | 15 | 12 | 10 | 10 | 15 | 10 | 10 |
+
+D8 goodput  Watterson Good 24 dB: adaptive 6.6 B/s, fixed L2 6.4 B/s -> ok
+D8 goodput  Watterson Moderate 24 dB: adaptive 0.3 B/s, fixed L2 0.5 B/s -> FAIL
+D8 goodput  Watterson Poor 24 dB: adaptive 0.7 B/s, fixed L2 0.8 B/s -> FAIL
+D8 complete AWGN 30 dB: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete AWGN 20 dB: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete AWGN 15 dB: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete AWGN 30 to 15 dB at 60 s: adaptive 10/10, fixed L2 10/10 -> ok
+D8 complete Watterson Good 24 dB: adaptive 0/10, fixed L2 0/10 -> ok
+D8 complete Watterson Moderate 24 dB: adaptive 0/10, fixed L2 0/10 -> ok
+D8 complete Watterson Poor 24 dB: adaptive 0/10, fixed L2 0/10 -> ok
+D8 verdict: FAIL -> [session] adaptive_speed_level default false
+wall time 1629.7 s on 6 threads
+```
+
+### Decision D8
+
+FAIL: on Watterson Moderate 24 dB, adaptive moved 0.3 B/s against fixed level 2's 0.5 B/s; on Watterson Poor 24 dB, adaptive moved 0.7 B/s against fixed level 2's 0.8 B/s. `[session] adaptive_speed_level` therefore stays `false`.
+
+Adaptive against the best fixed level, per channel:
+
+- AWGN 30 dB: adaptive 226.0 B/s, best fixed L8 296.1 B/s (adaptive / best 0.764), fixed L2 77.2 B/s.
+- AWGN 20 dB: adaptive 174.6 B/s, best fixed L5 216.2 B/s (adaptive / best 0.808), fixed L2 77.2 B/s.
+- AWGN 15 dB: adaptive 25.1 B/s, best fixed L4 192.2 B/s (adaptive / best 0.131), fixed L2 77.2 B/s.
+- AWGN 30 to 15 dB at 60 s: adaptive 43.3 B/s, best fixed L4 189.0 B/s (adaptive / best 0.229), fixed L2 77.2 B/s.
+- Watterson Good 24 dB: adaptive 6.6 B/s, best fixed L3 10.4 B/s (adaptive / best 0.633), fixed L2 6.4 B/s.
+- Watterson Moderate 24 dB: adaptive 0.3 B/s, best fixed L1 0.8 B/s (adaptive / best 0.402), fixed L2 0.5 B/s.
+- Watterson Poor 24 dB: adaptive 0.7 B/s, best fixed L2 0.8 B/s (adaptive / best 0.812), fixed L2 0.8 B/s.
+
+The bench's modelling limits are in `docs/LIMITATIONS.md`, "COP-305
+connected-session speed level".
+

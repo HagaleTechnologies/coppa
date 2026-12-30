@@ -258,10 +258,10 @@ update. **UPDATE (2026-11-16, COP-183): re-measured on main; one controller cand
   **COP-305 update (2026-12-29):** connected sessions now have an opt-in
   controller of their own, `coppa_ml::SessionRateControl` (`RateLoop` with
   raise dwell 1 and no probing), behind `[session] adaptive_speed_level`
-  (default `false`). It acts on the same `recommend_speed_level` output, which
+  (default `false`, kept by COP-368). It acts on the same `recommend_speed_level` output, which
   the receiver now carries on each session ACK, so the recommendation limits
-  above apply to it too. It is not measured: the bench session arm and
-  BENCHMARKS.md section planned for COP-305 are deferred to a follow-up. See
+  above apply to it too. COP-368 measured it on the bench (BENCHMARKS.md, "COP-305: connected-session
+  speed-level adaptation"): Decision D8 failed, so the key stays `false`. See
   "COP-305 connected-session speed level" below.
 - **Connected-session data is ARQ-protected stop-and-wait from COP-38 (0.3.0).** Every session `Data` frame carries a `TransportPdu::Reliable` header, the receiver ACKs each one with a MAC `Ack` frame, and `check_session_retransmits` (on `run()`'s 500 ms tick, whatever `arq_enabled` says) retransmits a lost frame byte-identically; `BUFFER` falls on the ACK, not at PTT release. The single session link means one session at a time: while a session exists, a CONNECT_REQ goes unanswered and a host `CONNECT` is answered `DISCONNECTED` to the dialling client only, except that since COP-271 (ADR-015) the session's own peer is answered 30 s or more after establishment and an idle session ends after 180 s with no frame from the peer; a session frame must match the session's `src`, `dest` and SSID. Costs: clean-link throughput is about 0.57-0.67x of the old fire-and-forget stream (simulated and analytic, `BENCHMARKS.md`'s COP-38 section); a dead link with data in flight is disconnected after the 5-retransmission budget (~3 minutes) plus, since COP-68, a fade hold that keeps retrying at the most robust level whose budget fits the segment and only gives up after 180 s with zero peer evidence (any decoded peer PDU, or a header that decodes while the payload fails, counts as evidence and re-grants the budget), so a completely dead link ends in ~3 + 3 minutes at the worst while a link whose peer stays decodable is held indefinitely; the session wire format broke (ADR-010), so both stations must run 0.3.0. Residuals: no RF or real-Pat test, no block-ACK/window >1, and a lost CONNECT_CFM is still unhandled. Two hosts that write at the same moment can stall a session completely. On a clean simulated cable, two coppad stations whose hosts each wrote 2,048 bytes at once delivered 0 bytes either way in 600 s of virtual time (COP-273; ADR-010 records the collision). Since COP-111 each session frame's timeout covers the audio it keyed, our own station ID included, but not a station ID the peer prepends to its ACK: the sender cannot see the peer's ID timer, and at level 2 with 8 codewords and coppad's default PTT timing the timeout then expires 0.615 s before that ACK can finish, about once per 540 s (the base RTO floor has the same gap for every frame). RTT samples from multi-codeword frames also feed the RFC 6298 estimator unnormalized, so they inflate the RTO of later short frames until about 40 of those have been ACKed (one 11.9 s sample then 3.6 s samples measured 8.63 s after 20, 4.95 s after 30 and 4.23 s after 40); this errs long, so it costs recovery time on a loss but never keys a duplicate. **Windowed session ARQ (COP-168) is only partly built.** `coppa-protocol` now defines the CONNECT capability flags bit 5 (`LinkCapabilities::windowed_arq`, negotiated as an AND and checked in CONNECT_CFM), `LinkCapabilities::windowed_window`, the PHY `seq_num` packing (`arq::windowed_phy_seq`), a per-level redundancy-version order (`arq::rv_for_session_attempt`, measured per HF level; see BENCHMARKS.md "COP-168 PHY HARQ schedule") and `ArqTx::unacked`. The receive and encode side of Phase 2 exists too: `modem::HarqPolicy` (`key_mask` keys the soft buffer on `seq_num & key_mask`, `rv0_starts_fresh` drops a key's buffer on an RV0 frame, `multi_codeword` enables per-codeword accumulation; the default is the old behaviour), a soft buffer that restarts when the payload length differs as well as the level, `harq_combined_successes`, `StreamingReceiver::take_failed_headers` (at most 16) and `CoppaCore::encode_bytes_tagged`, with `CoppaCore::set_harq_policy` surviving engine rebuilds. Nothing in coppad calls them yet. coppad does not advertise bit 5 and still runs stop-and-wait with RV0 on every attempt: the burst sender, the per-burst ACK, next-RV retransmissions, session throughput benches and SPEC §24 remain follow-up work under the COP-184 split. The PHY now supports opt-in multi-codeword soft combining via `HarqPolicy::multi_codeword`, bounded to 64 mother-codeword buffers with LRU eviction by frame key; every codeword must pass CRC in one attempt. The `session_harq` diagnostic measures the RV order separately from the deferred daemon integration. Two design points stay open for that work: an ACK carries HARQ key 0, the same key as data segments 0, 16, 32 and so on, so with data flowing both ways the receiver must keep ACK frames out of combining and out of the RV0 reset; and a retransmission never uses RV0, so a segment whose first RV0 frame was lost whole depends on RV1-RV3 frames combining with each other, which the `session_harq` measurement has to cover at levels where a lone RV1-RV3 frame does not decode.
 - **Nothing on the wire tells a MAC frame from a bare transport PDU, so some opt-in sessionless ARQ data is misclassified and dropped (COP-130).** The receiver tries the MAC parser first, then the transport parser, then raw delivery (`docs/SPEC.md` §16.2). A sessionless `Reliable` PDU of 14 bytes or more parses as a MAC frame when its first byte's low nibble is 0-8 and bytes 1-12 decode as two callsigns: `TransportPdu::new_reliable(0, 0, 0, b"ABCDEFGHIJ")` (`010000000000004142434445464748494a`, SPEC §21 vector N03) parses as a MAC `Ack` from `PTICQDUF` with SSID 7 and is dropped because no session matches. Every such PDU passes the MAC type check (its first byte `0x01` reads as MAC type `Ack`); its sequence number gives a valid MAC destination for 118 of the 256 values, and its first six payload bytes decide the rest, so the share lost depends on the traffic. Retransmissions are byte-identical, so an affected PDU fails every time until the retransmit budget runs out. It needs `arq_enabled` and sessionless host data, both off by default; connected-session traffic is always MAC-framed and is not affected. See SPEC §16.3.
@@ -1235,11 +1235,26 @@ of the station's wall window as audio. Method and results:
 receiver's recommendation carried on each session ACK (SPEC §18.3,
 `docs/OPERATING.md` "Session speed level").
 
-- **Off by default until measured.** No bench or on-air run has measured
-  adaptive sessions on fading channels. The bench session arm and the
-  BENCHMARKS.md section planned for COP-305 are deferred to a follow-up, and
-  the default stays `false` until that measurement shows adaptation at least
-  matches a fixed level.
+- **Off by default: measured and not adopted.** The COP-368 bench session
+  arm (BENCHMARKS.md, "COP-305: connected-session speed-level adaptation")
+  failed Decision D8 against fixed level 2: on Watterson Moderate 24 dB, adaptive moved 0.3 B/s against fixed level 2's 0.5 B/s; on Watterson Poor 24 dB, adaptive moved 0.7 B/s against fixed level 2's 0.8 B/s. The key
+  stays `false` until a change to the controller or the receiver's
+  recommendation passes the same rule.
+- **The bench session arm simplifies coppad.** `crates/coppa-bench/src/session_rate.rs`
+  models no low-rate floor (a default session moves to the floor after two
+  unanswered windows, so "fixed level 2" is not exactly today's default
+  session on bad channels), no station IDs, no keepalives from the sending
+  station and no air collisions (a key-up due while the other station is
+  keyed waits for it, which coppad does not). Each frame is decoded from a
+  capture with 0.35 s of lead-in and 0.25 s of tail, not continuous audio.
+  ACKs and keepalives always go at level 2. The receiver's keepalive goes
+  exactly 30 s after its last activity, not on coppad's 5 s cleanup tick, and
+  evidence from a keepalive that starts before a poll tick counts at that
+  tick even if it ends after it. A frame keyed before the 1,800 s cap that
+  ends after it still delivers its bytes, and a transfer it completes counts
+  as completed with elapsed past the cap. The five private daemon constants
+  and the fade-hold level rule are copied into that file with nothing tying
+  them to `event_loop.rs`. Each channel has ten realizations.
 - **A retransmission steps down only within its codeword count.** Each
   unanswered window lowers the controller one level, and the retry goes at
   the most robust level from the controller's level up to its first-send

@@ -989,7 +989,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:64bf409d265af929404de4e8afbfb3e3bde9aac4ac6c58a504e54a89241fc6d0",
+      "hash": "sha256:1d21efd2f42900eabc06d7637d2df7bbc620c658859c0835730ee8d45d816255",
       "id": "session-speed-adaptation",
       "kind": "gotcha",
       "links": [
@@ -1006,12 +1006,14 @@
         "docs/LIMITATIONS.md",
         "docs/adr/010-cop38-session-arq.md",
         "crates/coppa-ml/src/session_rate.rs",
-        "crates/coppa-daemon/src/event_loop.rs"
+        "crates/coppa-daemon/src/event_loop.rs",
+        "BENCHMARKS.md",
+        "crates/coppa-bench/src/session_rate.rs"
       ],
       "status": "current",
       "title": "What will bite you about connected-session speed adaptation?",
-      "verified_commit": "20dac8f6cb833c354a79039cd7929ce5a9809d8d",
-      "verified_date": "2026-12-29",
+      "verified_commit": "2ca31c366aeb70cf971cf38acc47866f59491d94",
+      "verified_date": "2026-12-30",
       "visibility": "public"
     },
     {

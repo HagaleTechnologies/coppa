@@ -770,8 +770,9 @@ pub struct SessionConfig {
     pub fade_protection: FadeProtection,
     /// COP-305: let a connected session change its speed level with the
     /// channel, from the recommendation the peer puts on every session ACK.
-    /// Off by default (fixed level, today's behaviour). A pinned level still
-    /// wins. Restart-only: not in [`RELOADABLE_KEYS`].
+    /// Off by default: the COP-368 bench run did not pass Decision D8
+    /// (BENCHMARKS.md). A pinned level still wins. Restart-only: not in
+    /// [`RELOADABLE_KEYS`].
     pub adaptive_speed_level: bool,
 }
 

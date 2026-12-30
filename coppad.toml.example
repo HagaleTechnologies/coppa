@@ -285,8 +285,10 @@ fade_protection = "accept"
 # recommendation, and steps a retransmission down before its retry budget
 # runs out. A pinned level (set_speed_level) still wins. Peers that send no
 # recommendation (library Link, coppad before 0.22.0) keep today's fixed
-# level. Off by default: not yet measured on fading channels. Restart to
-# change it. See docs/OPERATING.md, "Session speed level".
+# level. Off by default: the COP-368 bench run did not pass the COP-305 rule
+# against fixed level 2 (BENCHMARKS.md, "COP-305: connected-session
+# speed-level adaptation"). Restart to change it. See docs/OPERATING.md,
+# "Session speed level".
 adaptive_speed_level = false
 # ARQ window size (1-32, default 8) -- not yet a real key
 # arq_window = 8

@@ -221,6 +221,31 @@
 //! CI never runs this file, so these figures carry **no regression protection**. The
 //! `COPPA_CL_FRAMES` / `COPPA_CL_SEEDS` overrides exist so a wiring bug shows up in seconds instead
 //! of only at full scale -- a bench nobody will re-run is a bench that rots.
+//!
+//! # COP-368: the connected-session arm (`COPPA_CL_SESSION=1`)
+//!
+//! With `COPPA_CL_SESSION=1` this program runs the session arm instead of the frame arms above:
+//! 20,000-byte stop-and-wait transfers through a real `ArqTx` and `coppa_ml::SessionRateControl`
+//! (`coppa_bench::session_rate`), over a real `CoppaCore` per station and one `PersistentChannel`
+//! per direction, adaptive from level 2 against fixed levels 1 to 8, on AWGN 30, 20 and 15 dB, AWGN
+//! 30 to 15 dB at 60 s, and Watterson Good, Moderate and Poor at 24 dB, on the ten acceptance seeds
+//! `0x3050_0000..=0x3050_0009`. It prints the per-channel tables, the goodput, completions and
+//! fade-hold matrices, and Decision D8 of the COP-305 plan, which sets the default of
+//! `[session] adaptive_speed_level`. Results: BENCHMARKS.md, "COP-305: connected-session
+//! speed-level adaptation". The logic and its tests live in the lib module; `main` only reads the
+//! environment and prints.
+//!
+//! - `COPPA_CL_SESSION_DEV=1` runs the development seeds 0..=4 instead.
+//! - `COPPA_CL_SEEDS=n` takes the first n seeds of the chosen set.
+//! - `COPPA_CL_BYTES=n` shrinks the transfer (default 20,000).
+//!
+//! Anything other than the ten acceptance seeds at 20,000 bytes prints `screening only, not
+//! decisional`.
+//!
+//! ```text
+//! COPPA_CL_SESSION=1 cargo run -p coppa-bench --release --example closed_loop_arq
+//! COPPA_CL_SESSION=1 COPPA_CL_SESSION_DEV=1 COPPA_CL_SEEDS=2 COPPA_CL_BYTES=4000 cargo run -p coppa-bench --release --example closed_loop_arq
+//! ```
 use coppa_bench::adaptive_goodput::{
     adoption_gates, best_arm, best_arm_by_bits, delivered_bits, goodput_bps, legacy_rate_bars,
     oracle_bits, oracle_goodput_bps, standard_rate_bars, AdoptionInputs, FrameSlot,
@@ -988,7 +1013,90 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// COP-368: the connected-session arm. See the module docs.
+fn session_main() {
+    use coppa_bench::session_rate::{
+        arms, decision_d8, format_report, run_matrix, summarize, CableLink, SessionChannel,
+        SessionSimConfig, ACCEPTANCE_SEEDS, DEV_SEEDS,
+    };
+    let started = std::time::Instant::now();
+    let dev = std::env::var("COPPA_CL_SESSION_DEV").is_ok_and(|v| v == "1");
+    let set: &[u64] = if dev { &DEV_SEEDS } else { &ACCEPTANCE_SEEDS };
+    let n_seeds = env_usize("COPPA_CL_SEEDS", set.len()).clamp(1, set.len());
+    let seeds = &set[..n_seeds];
+    let defaults = SessionSimConfig::default();
+    let cfg = SessionSimConfig {
+        transfer_bytes: env_usize("COPPA_CL_BYTES", defaults.transfer_bytes).max(1),
+        ..defaults.clone()
+    };
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let arms = arms();
+    let decisional = !dev
+        && seeds == ACCEPTANCE_SEEDS.as_slice()
+        && cfg.transfer_bytes == defaults.transfer_bytes;
+    println!("COP-368 connected-session arm (closed_loop_arq, COPPA_CL_SESSION=1)");
+    println!(
+        "command: COPPA_CL_SESSION=1 cargo run -p coppa-bench --release --example closed_loop_arq"
+    );
+    println!(
+        "seeds: {}",
+        seeds
+            .iter()
+            .map(|s| format!("{s:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "channels: {}",
+        SessionChannel::ALL
+            .iter()
+            .map(|c| c.label())
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    println!(
+        "arms: {}",
+        arms.iter()
+            .map(|a| a.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "transfer: {} bytes, HF_STANDARD, stop-and-wait; cap {} s; switch gap {} s; threads {threads}",
+        cfg.transfer_bytes, cfg.cap_s, cfg.switch_gap_s
+    );
+    println!(
+        "{}",
+        if decisional {
+            "decisional: ten acceptance seeds at 20,000 bytes"
+        } else {
+            "screening only, not decisional"
+        }
+    );
+    println!();
+    let results = run_matrix(
+        &SessionChannel::ALL,
+        &arms,
+        seeds,
+        &cfg,
+        threads,
+        CableLink::new,
+    );
+    let summaries = summarize(&results);
+    let d8 = decision_d8(&summaries);
+    print!("{}", format_report(&summaries, &d8, decisional));
+    println!(
+        "wall time {:.1} s on {threads} threads",
+        started.elapsed().as_secs_f64()
+    );
+}
+
 fn main() {
+    // COP-368: the session arm runs before the frame arms' positional base and seed clamp.
+    if std::env::var("COPPA_CL_SESSION").is_ok_and(|v| v == "1") {
+        session_main();
+        return;
+    }
     let base = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "robust".to_string());

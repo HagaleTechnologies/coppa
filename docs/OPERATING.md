@@ -2249,5 +2249,7 @@ the sessionless level and the `speed_level` push reports it if it changed.
 `status.speed_level` and the `speed_level` push follow the controller;
 `speed_level_mode` still reports only whether a level is pinned.
 
-The switch ships off because adaptation has not been measured on fading
-channels yet ([LIMITATIONS.md](LIMITATIONS.md)).
+The switch ships off because the COP-368 bench run did not pass Decision D8:
+on Watterson Moderate 24 dB, adaptive moved 0.3 B/s against fixed level 2's 0.5 B/s; on Watterson Poor 24 dB, adaptive moved 0.7 B/s against fixed level 2's 0.8 B/s
+([BENCHMARKS.md](../BENCHMARKS.md#cop-305-connected-session-speed-level-adaptation),
+[LIMITATIONS.md](LIMITATIONS.md#cop-305-connected-session-speed-level)).

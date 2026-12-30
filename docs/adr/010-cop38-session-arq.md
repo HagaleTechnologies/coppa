@@ -56,6 +56,7 @@ by the CP-control pair.
    the session controller, then the engine level. The key ships `false`: the
    fading-channel benchmark that would decide the default is deferred to a
    follow-up, so adaptation is unmeasured (`docs/LIMITATIONS.md`).
+   **COP-368 update (2026-12-30):** the fading-channel benchmark ran (BENCHMARKS.md, COP-305 section); Decision D8 failed, so the key ships `false`.
 4. **Window 1, stop-and-wait (D4).** With one ACK per frame and a
    receive-side-only turnaround hold, a second in-flight frame would collide
    with the peer's ACK.
@@ -124,6 +125,7 @@ The MAC header `version` stays 1.
   timeout if it dials again. Session ACKs carry the receiver's
   recommendation; the sender acts on it only with
   `[session] adaptive_speed_level` (COP-305).
+  **COP-368 update (2026-12-30):** the fading-channel benchmark ran (BENCHMARKS.md, COP-305 section); Decision D8 failed, so the key ships `false`.
   **COP-271 update (2026-12-22):** a CONNECT_REQ from the current peer on the same SSID, 30 s or more after establishment, now ends the session without a frame and is answered, and an idle session ends after 180 s with no frame from the peer. See [ADR-015](015-cop271-session-restart-and-idle-liveness.md).
 - `DataOut` is still `try_send`: a full host channel drops bytes that were
   already ACKed (COP-39).
