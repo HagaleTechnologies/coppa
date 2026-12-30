@@ -15,6 +15,7 @@ verified:
 links:
   - coppa-protocol
   - overview
+  - session-speed-adaptation
 ---
 Two default `accept` stations do not enable fade protection. One must set
 `[session] fade_protection = "request"`; either station's `off` disables it.
@@ -40,3 +41,7 @@ one accumulator per codeword, with at most 64 slots across all frame keys.
 Changing any policy field clears the accumulators. A measured PHY RV schedule
 does not enable windowed sessions in coppad. See LIMITATIONS for the remaining
 session integration work.
+
+COP-305: the session speed-level controller is off in RS(12,6) sessions,
+and fade hold outranks it; see
+[session speed adaptation](session-speed-adaptation.md).

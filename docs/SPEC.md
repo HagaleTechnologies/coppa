@@ -1743,7 +1743,7 @@ The reference daemon emits the following payload shapes
 | Shape | Outer → inner | Default coppad | Spec |
 |---|---|---|---|
 | Session data | MAC `Data` + transport `Reliable` (`session_data_frame`, `:263`) | yes | §17, §18, §19 |
-| Session ACK | MAC `Ack` + transport `Ack`, 21 bytes (`session_ack_frame`, `:276`) | yes | §17, §18, §19 |
+| Session ACK | MAC `Ack` + transport `Ack`, 21 bytes; 22 with the suggested level that coppad 0.22.0 and later add when answering an OFDM frame (`session_ack_frame`, `:276`) | yes | §17, §18, §18.3, §19 |
 | Session application records | MAC `Data` + transport `Reliable` with `session_id` 1, only with `app_messages` negotiated | no (both stations need the WebSocket API on, §23.1) | §23 |
 | Handshake | MAC `ConnectReq`/`ConnectAck`/`ConnectCfm` + 7-byte capabilities | yes | §20.1 |
 | Teardown, liveness | MAC `Disconnect`/`Keepalive`, empty payload, 14 bytes | yes | §20.3 |
@@ -2007,11 +2007,16 @@ retransmission is byte-identical to its first transmission (§19.4).
 
 An `Ack` PDU MAY carry one payload byte: the receiver's recommended speed
 level for the peer's next transmissions (`new_ack_with_rate`,
-`transport.rs:124`). A receiver reads the first payload byte of any `Ack`
-PDU as that suggestion (`suggested_rate`, `transport.rs:229`), clamps it to
-a legal level (1–9) and treats it as advice (`RateLoop::on_ack`,
-`crates/coppa-ml/src/rate_loop.rs`). The reference daemon sends it only on
-sessionless ACKs; session ACKs carry no payload (`session_ack_frame`).
+`transport.rs:124`). coppad 0.22.0 and later put it on every session ACK
+that answers an OFDM frame, taken from that frame's
+`StreamFrame::recommended_level`, and send no byte when answering a floor
+frame (`session_ack_frame`). The sessionless ACK carries it as before. A
+receiver reads the first payload byte of any `Ack` as advice
+(`suggested_rate`, `transport.rs:229`), clamps it into its own speed-level
+ladder, and MUST NOT treat a missing byte as a recommendation. Receivers
+that ignore the byte (coppad before 0.22.0, the library `Link`) stay
+compatible because `TransportPdu::from_bytes` keeps trailing bytes as
+payload (§18.4).
 
 ### 18.4 Parse rules
 
@@ -2152,6 +2157,7 @@ MAY choose its own; the reference values are:
 | Retransmissions before giving up | 5 (`DEFAULT_MAX_RETRANSMIT`) | `arq.rs:78` |
 | Worst case, no ACK ever | retransmit at 5, 15, 35, 75 and 135 s (5 + 10 + 20 + 40 + 60), then fail | `cp_negotiator.rs:262-270` |
 | Connected-session fade hold | COP-68: falls back in level and keeps retrying instead of giving up | `event_loop.rs:151,159` |
+| Connected-session rate adaptation | COP-305: optional, `[session] adaptive_speed_level` (default off). New segments follow the peer's ACK suggestion (§18.3); one step down per unanswered window before the budget is spent, only to a level that holds the segment at its codeword count | `crates/coppa-ml/src/session_rate.rs` |
 
 ADR-010 D7's "one more RTO, then DISCONNECT" is superseded by the COP-68
 fade hold (`docs/LIMITATIONS.md`).
@@ -2235,7 +2241,8 @@ window, is sent as 0 until its rules are specified. `max_payload_size`, the FEC 
 and validated but not used. `compression` is not used: each station
 compresses by its own configuration (§15.5), and coppad advertises
 `compression = false` while it may still compress. There is no capability
-for speed levels, profiles or the CP mode.
+for speed levels, profiles or the CP mode; the session ACK's suggestion
+byte needs none (§18.3).
 
 **Responder admission.** The reference responder answers a `ConnectReq`
 only when it is listening, has a local callsign, and the request's `dest`
@@ -2413,6 +2420,7 @@ and `W1AW` (responder), `ssid = 0`, with coppad's capabilities.
 | P05 | `Ack`, ack 1 | W1AW → VK3ABC | 21 | `1158b7810830005dc0570000000002000100000000` |
 | P06 | `Data`, seq 1, `73` (its retransmission is identical) | VK3ABC → W1AW | 23 | `105dc05700000058b78108300000010100000000003733` |
 | P07 | `Ack`, ack 2 | W1AW → VK3ABC | 21 | `1158b7810830005dc0570000000002000200000000` |
+| P30 | `Ack`, ack 1, suggested level 4 (coppad 0.22.0 and later answering an OFDM frame, §18.3) | W1AW → VK3ABC | 22 | `1158b7810830005dc057000000000200010000000004` |
 | P08 | `Keepalive` | VK3ABC → W1AW | 14 | `175dc05700000058b78108300000` |
 | P09 | `Disconnect` | VK3ABC → W1AW | 14 | `155dc05700000058b78108300000` |
 | P10 | `Beacon`, grid `QF22`, level 1 | VK3ABC | 27 | `1658b78108300058b7810830000006564b33414243045146323201` |
@@ -2434,6 +2442,11 @@ Byte 13 `00`: `ssid` 0. The MAC payload is the transport PDU `01 00 00 00 00
 `src = W1AW`, `ssid` 0. Transport `02 00 01 00 00 00 00`: `type` 2 (`Ack`),
 `seq_num` 0, `ack_num` 1 (segment 0 delivered, 1 is next), bitmap 0, no
 payload. Length 14 + 7 = 21.
+
+**P30, session ACK with a suggestion.** P05 plus payload byte `04`:
+suggested speed level 4 for the peer's next transmissions (§18.3). A
+receiver that reads only `ack_num` and `ack_bitmap` sees P05. Length
+14 + 7 + 1 = 22.
 
 **P06/P07.** The second segment has `seq_num` 1 and payload `37 33` = `73`.
 A retransmission of it is the same 23 bytes (§19.4). The receiver answers

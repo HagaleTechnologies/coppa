@@ -532,3 +532,27 @@ async fn narrow_split_id_refusal_keeps_the_session_backlog() {
     );
     assert_eq!(link.tx.in_flight(), 0, "no ARQ segment for unsent bytes");
 }
+
+/// COP-305 AC10 (D9): on HF_NARROW the session controller stays inactive,
+/// even with the switch on and an engaged controller; frames keep the
+/// engine level and the narrow retry rule.
+#[tokio::test(start_paused = true)]
+async fn cop305_narrow_sessions_do_not_adapt() {
+    let mut event = station();
+    event.config.session.adaptive_speed_level = true;
+    let local = Callsign::new("N1CALL").unwrap();
+    let remote = Callsign::new("N0CALL").unwrap();
+    let caps = event.advertised_link_caps(false);
+    let id = event
+        .session_mgr
+        .create(local, remote, 0, caps, clock_now())
+        .unwrap();
+    event.ensure_session_link(id);
+    let level = event.engine.speed_level();
+    event.session_link.as_mut().unwrap().rate.on_ack(Some(4));
+    assert!(event.session_link.as_ref().unwrap().rate.is_engaged());
+    assert!(!event.session_rate_active());
+    assert_eq!(event.session_rate_level(), None);
+    event.apply_session_rate_level().await;
+    assert_eq!(event.engine.speed_level(), level);
+}

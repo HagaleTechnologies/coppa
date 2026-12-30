@@ -463,7 +463,7 @@ Restart-only: all of `[audio]`; all of `[recording]`; `[host]` ports, `bind_addr
 `websocket_allow_address_origin`, `mdns_enabled`, `listen_on_start`; `[radio] ptt_method`, `rigctld_address`, `ptt_guardian`,
 `frequency_hz`, `band`; `[engine] profile`, `arq_enabled`,
 `rate_loop_probe_interval`, `rate_loop_probe_offset`, `cp_gate_enabled`,
-`cp_negotiation_enabled`. A key added to the config later is restart-only
+`cp_negotiation_enabled`; `[session] adaptive_speed_level`. A key added to the config later is restart-only
 until it is added to the reload list (`RELOADABLE_KEYS` in
 `crates/coppa-daemon/src/config.rs`).
 
@@ -1169,7 +1169,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `busy` | Last `busy` push value (RX-band occupancy) |
 | `waiting_for_clear_channel` | True while a transmission is held by `[station_id] busy_hold_ms` for a clear channel |
 | `buffer` | Host bytes not yet sent or acknowledged (the VARA `BUFFER` count) |
-| `speed_level` | Speed level our next frame is encoded at |
+| `speed_level` | The engine's speed level, which our next new frame is encoded at. A retransmission can go out at another level (the low-rate floor, COP-68 fade hold, or an adaptive session's step-down retry); `phy_mode.tx` reports the level each frame was keyed at. With `[session] adaptive_speed_level = true` it moves during a session (see [Session speed level](#session-speed-level)) |
 | `speed_level_mode` | `auto` (no manual speed-level pin) or `manual` (pinned by `set_speed_level`) |
 | `speed_levels` | Levels `set_speed_level` accepts on this engine (HF 1-8, VHF 1-9) |
 | `phy_mode` | `{"tx":..,"rx":..}`: the waveform of the last session frame keyed (`tx`) and of the last session frame a session handler accepted (`rx`), each `null`, `"floor"` or `"ofdm:<level>"`. Both are `null` before session activity and after the session ends. Frames for other stations, stale ACKs and replayed handshakes do not change `rx` (0.17.0) |
@@ -1229,16 +1229,21 @@ without `level` is an error, so a typo cannot silently mean `auto`:
 ```
 
 `set_speed_level` pins the level every new frame uses, sessionless or in a
-session, until `{"level":"auto"}` or a restart. Setting `level` to `auto`
-clears the pin and applies the current rate-loop level. Sessionless ARQ
-acknowledgments can feed rate recommendations to the loop.
-[Connected-session acknowledgments do not feed the rate loop](adr/010-cop38-session-arq.md#limits).
-While pinned, sessionless feedback can still update the rate loop. The pin
-blocks rate-loop level changes and new probes. COP-68
-fade-hold retransmissions still use the fade-hold level. `level` (push and
-`status`) is the peer's level as decoded; `speed_level` is ours. The
-`speed_level` push is sent whenever the level our next frame uses or the mode
-changes, including the rate loop's own changes.
+session, until `{"level":"auto"}` or a restart. In a session a pin also
+turns off the low-rate floor and the session speed-level controller. Setting
+`level` to `auto` clears the pin and applies the session controller's level
+when a session is up and its controller has engaged, otherwise the current
+rate-loop level. Sessionless ARQ acknowledgments feed rate recommendations
+to the rate loop. Connected-session acknowledgments feed the session
+controller instead, and only with `[session] adaptive_speed_level = true`
+(see [Session speed level](#session-speed-level)). While pinned, both keep
+learning from acknowledgments, but the pin blocks their level changes and
+the rate loop's probes. COP-68 fade-hold retransmissions still use the fade-hold level.
+`level` (push and `status`) is the peer's level as decoded; `speed_level` is
+ours. The `speed_level` push is sent whenever the level our next frame uses
+or the mode changes, including the rate loop's and the session controller's
+own changes, and when a session ends and the engine returns to the
+sessionless level.
 
 Spectrum, audio levels, logs and decode-failure aggregates are disposable
 telemetry on a separate lossy channel. Lag can skip these messages without
@@ -2190,3 +2195,53 @@ This trades clean-channel throughput and latency for fade tolerance. When
 the daemon sends the segment as a plain frame and warns once. This is a
 session config setting; there is no VARA or ARDOP command to request it.
 See SPEC §22 and ADR-012 for the protocol and BENCHMARKS for measurements.
+
+## Session speed level
+
+By default a connected session sends each segment at the engine's level when
+the segment is cut: the configured level, a pinned level, or the sessionless
+rate loop's level. It does not climb, and it steps down only through the
+low-rate floor (after two unanswered windows) or COP-68 fade hold (after the
+retry budget is spent).
+
+With `[session] adaptive_speed_level = true` (default `false`,
+restart-only), the session follows the other station's recommendation.
+coppad 0.22.0 and later put the receiver's recommended level on every
+session ACK that answers an OFDM frame (SPEC §18.3), whatever the
+receiver's own setting. The sender's controller engages on the first ACK
+that newly acknowledges its segment and carries a recommendation. It then
+climbs one level per ACK that recommends more, drops at once to a lower
+recommendation, and drops one level per unanswered window. The controller
+changes the engine level between segments. A `set_speed_level` call (a pin,
+or an unpin that hands control back to an engaged controller) can change it
+while a segment is in flight. Before the retry budget is spent, a retransmission
+goes at the most robust level from the controller's level up to, but not
+including, the segment's first-send level whose budget still holds the
+segment at the codeword count it was first sent with. When no such level
+exists it repeats at its first-send level. A level whose budget is too small
+is skipped, so one retry can move down more than one level. A peer that sends no
+recommendation (the library `Link`, coppad before 0.22.0) never engages the
+controller, so the session keeps its starting level.
+
+A session frame's level comes from the first of these that applies:
+
+1. A level pinned with `set_speed_level`. A pin also turns off the low-rate
+   floor and the controller; fade-hold retransmissions still use the
+   fade-hold level.
+2. The low-rate floor, once it has taken over.
+3. COP-68 fade hold, once a segment has spent its retry budget.
+4. The session controller, with `adaptive_speed_level = true`, once engaged.
+5. The engine level.
+
+The controller is off on HF_NARROW and while the session uses RS(12,6) fade
+protection ([Session fade protection](#session-fade-protection)); those
+sessions keep a fixed level. While it is engaged, the retransmit timeout
+allows for the other station's ACK at level 1, because that station picks
+its own ACK level. Clearing a pin during a session hands control to the
+controller if it has engaged. When the session ends, the engine returns to
+the sessionless level and the `speed_level` push reports it if it changed.
+`status.speed_level` and the `speed_level` push follow the controller;
+`speed_level_mode` still reports only whether a level is pinned.
+
+The switch ships off because adaptation has not been measured on fading
+channels yet ([LIMITATIONS.md](LIMITATIONS.md)).

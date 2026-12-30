@@ -768,6 +768,11 @@ pub struct SessionConfig {
     /// Request, accept, or disable the negotiated RS(12,6) session mode.
     #[serde(deserialize_with = "deserialize_fade_protection")]
     pub fade_protection: FadeProtection,
+    /// COP-305: let a connected session change its speed level with the
+    /// channel, from the recommendation the peer puts on every session ACK.
+    /// Off by default (fixed level, today's behaviour). A pinned level still
+    /// wins. Restart-only: not in [`RELOADABLE_KEYS`].
+    pub adaptive_speed_level: bool,
 }
 
 fn deserialize_fade_protection<'de, D: serde::Deserializer<'de>>(
@@ -789,6 +794,7 @@ impl Default for SessionConfig {
         Self {
             max_codewords_per_frame: 8,
             fade_protection: FadeProtection::Accept,
+            adaptive_speed_level: false,
         }
     }
 }
@@ -4357,6 +4363,42 @@ mod fade_protection_tests {
             .to_string();
         assert!(error.contains("fade_protection"), "{error}");
         toml::from_str::<DaemonConfig>(include_str!("../../../coppad.toml.example")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cop305_adaptive_speed_level_tests {
+    use super::*;
+
+    #[test]
+    fn cop305_adaptive_speed_level_parses_and_defaults() {
+        assert!(!SessionConfig::default().adaptive_speed_level);
+        assert!(!DaemonConfig::default().session.adaptive_speed_level);
+        let on: DaemonConfig = toml::from_str("[session]\nadaptive_speed_level = true").unwrap();
+        assert!(on.session.adaptive_speed_level);
+        let off: DaemonConfig = toml::from_str("[session]\nadaptive_speed_level = false").unwrap();
+        assert!(!off.session.adaptive_speed_level);
+        let error = toml::from_str::<DaemonConfig>("[session]\nadaptive_speed_level = \"yes\"")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected a boolean"), "{error}");
+        let printed = toml::to_string_pretty(&DaemonConfig::default()).unwrap();
+        assert!(
+            printed.contains("adaptive_speed_level = false"),
+            "--print-default-config must list the key: {printed}"
+        );
+        let example: DaemonConfig =
+            toml::from_str(include_str!("../../../coppad.toml.example")).unwrap();
+        assert_eq!(
+            example.session.adaptive_speed_level,
+            SessionConfig::default().adaptive_speed_level,
+            "coppad.toml.example must show the shipped default"
+        );
+    }
+
+    #[test]
+    fn cop305_adaptive_speed_level_is_restart_only() {
+        assert!(!RELOADABLE_KEYS.contains(&("session", "adaptive_speed_level")));
     }
 }
 
