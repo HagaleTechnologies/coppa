@@ -13,6 +13,7 @@ import unittest
 from array import array
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -126,6 +127,30 @@ class LinkTests(unittest.TestCase):
                     coppa.Link("N0AAA", busy_wait_ms=value)
         with self.assertRaises(TypeError):
             coppa.Link("N0AAA", None, 0, 0, 200)  # keyword-only
+
+    def test_speed_level_outside_a_byte_is_refused_before_allocating(self):
+        # COP-363: the C field is a uint8_t; ctypes would keep the low 8 bits,
+        # so 260 would open as level 4.
+        for value in (-1, 256, 260, 512, 2**31):
+            with self.subTest(value=value):
+                with mock.patch.object(
+                    _ffi.lib, "coppa_link_new", side_effect=AssertionError("coppa_link_new called")
+                ) as link_new:
+                    with self.assertRaises(ValueError) as cm:
+                        coppa.Link("N0AAA", speed_level=value)
+                self.assertEqual(str(cm.exception), f"speed_level {value} outside 0..255")
+                link_new.assert_not_called()
+
+    def test_library_still_judges_speed_levels_that_fit(self):
+        for value in (0, 1, 9):
+            with self.subTest(value=value):
+                coppa.Link("N0AAA", speed_level=value).close()
+        for value in (10, 255):
+            with self.subTest(value=value):
+                with self.assertRaises(coppa.CoppaError) as cm:
+                    coppa.Link("N0AAA", speed_level=value)
+                self.assertEqual(cm.exception.code, coppa.ERR_INVALID_PARAM)
+                self.assertIn(f"Invalid speed level: {value}", str(cm.exception))
 
     def test_busy_wait_ms_accepts_range_ends(self):
         for value in (0, 1, 4294967295):

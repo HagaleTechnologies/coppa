@@ -202,6 +202,11 @@ class Link:
     last call and get back the samples to play plus the signal length.
     Key the transmitter while that length is above zero.
 
+    ``speed_level`` is the speed level to start at; ``0``, the default, uses
+    the profile's. A value outside 0..255 raises ValueError before the link
+    is made. The library judges the rest: an unknown level such as 10 raises
+    CoppaError.
+
     ``busy_wait_ms`` (COP-309) is how long a call waits for a clear channel,
     an int from 0 to 4294967295. ``0``, the default, turns the wait off: a
     CONNECT request keys as soon as the receive-to-transmit turnaround allows,
@@ -223,11 +228,16 @@ class Link:
             raise TypeError("busy_wait_ms must be an int, not %s" % type(busy_wait_ms).__name__)
         if not 0 <= busy_wait_ms <= _ffi.BUSY_WAIT_MS_MAX:
             raise ValueError("busy_wait_ms must be between 0 and 4294967295")
+        # COP-363: the C field is a uint8_t, and ctypes keeps only the low 8
+        # bits, so 260 would open as level 4. Levels that fit go to the library.
+        level = int(speed_level)
+        if not 0 <= level <= 255:
+            raise ValueError("speed_level %d outside 0..255" % level)
         cfg = _ffi.LinkConfigStruct()
         cfg.struct_size = ctypes.sizeof(_ffi.LinkConfigStruct)
         cfg.callsign = callsign.encode("utf-8")
         cfg.profile = None if profile is None else profile.encode("utf-8")
-        cfg.speed_level = int(speed_level)
+        cfg.speed_level = level
         cfg.turnaround_ms = int(turnaround_ms)
         handle = _ffi.lib.coppa_link_new(ctypes.byref(cfg))
         if not handle:
