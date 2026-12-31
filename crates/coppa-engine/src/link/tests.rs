@@ -2773,38 +2773,6 @@ fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
 }
 
 #[test]
-fn cop298_v1_session_does_not_hold() {
-    let mut link = cop298_link("N0AAA", "N0BBB", LinkCapabilities::default());
-    let t0 = Instant::now();
-    cop298_in_flight(&mut link, t0);
-    let rto = link.arq.as_ref().unwrap().tx.rto();
-    let heard = t0 + rto + Duration::from_secs(1);
-    link.last_peer_data = Some(heard);
-    assert!(!link.peer_data_hold(heard));
-    assert_eq!(link.yield_hold(), Duration::ZERO);
-    let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
-    link.queue.push_back(QueuedFrame {
-        kind: FrameKind::Data,
-        mode: None,
-        bytes: data,
-        retransmit: true,
-    });
-    link.queue_ack();
-    link.key_up(heard + Duration::from_secs(1));
-    assert_eq!(link.frames_tx, 1);
-    assert_eq!(
-        cop298_queued(&link, FrameKind::Data),
-        0,
-        "a v1 session keys its queue in order"
-    );
-    assert_eq!(cop298_queued(&link, FrameKind::Ack), 1);
-    link.queue.clear();
-    let before = cop298_transmits(&link);
-    link.run_retransmits(heard + Duration::from_secs(1));
-    assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
-}
-
-#[test]
 fn cop298_yielding_station_waits_on_every_rung_and_the_other_does_not() {
     let ms = Duration::from_millis(1);
     let yielding = cop298_link("N0BBB", "N0AAA", floor_caps(true));
@@ -2818,11 +2786,6 @@ fn cop298_yielding_station_waits_on_every_rung_and_the_other_does_not() {
     assert_eq!(
         cop298_link("N0AAA", "N0BBB", floor_caps(true)).yield_hold(),
         Duration::ZERO
-    );
-    assert_eq!(
-        cop298_link("N0BBB", "N0AAA", LinkCapabilities::default()).yield_hold(),
-        Duration::ZERO,
-        "a v1 session never yields"
     );
 
     for (local, remote, extra) in [("N0BBB", "N0AAA", hold), ("N0AAA", "N0BBB", Duration::ZERO)] {
@@ -3080,5 +3043,537 @@ fn cop298_peer_data_hold_does_not_expire_a_short_session_timeout() {
                 "{kind:?} with a {timeout} s session timeout"
             );
         }
+    }
+}
+
+// ── COP-384: two-way v1 (OFDM-only) sessions serialize their directions ──
+
+/// A v1 (robust_floor off) pair at `level` on the noiseless cable. With
+/// `swap`, N0BBB (which sorts after its peer) calls N0AAA; otherwise N0AAA
+/// calls N0BBB. The caller is `a`, the listener `b`.
+fn cop384_pair(level: u8, swap: bool) -> Cable {
+    let mut c = floor_pair(level, false);
+    if swap {
+        std::mem::swap(&mut c.a, &mut c.b);
+    }
+    c.a.set_listening(false);
+    c.b.set_listening(true);
+    c
+}
+
+/// Fail on any floor transmit or receive mode.
+fn cop384_assert_ofdm(link: &Link, at: &str) {
+    let (tx, rx) = link.phy_mode();
+    assert!(
+        tx != Some(LinkPhyMode::Floor) && rx != Some(LinkPhyMode::Floor),
+        "{at}: {} used the floor ({tx:?}, {rx:?})",
+        link.config().callsign
+    );
+}
+
+/// What one [`cop384_two_way`] run measured, from the first tick both links
+/// were connected.
+struct Cop384Run {
+    /// The last byte of either direction was received.
+    last_byte: Duration,
+    /// Both transmit buffers drained: the final acknowledgment.
+    final_ack: Duration,
+}
+
+/// Connect `c` (caller `a`) and run `len` distinct bytes each way: `a`
+/// writes on the first connected tick, `b` (the called side) `b_delay`
+/// later. Fails at once on an extra or wrong byte, an event after
+/// `Connected`, a state other than `Connected` or any floor mode. Both
+/// payloads must arrive and both transmit buffers drain within `limit` of
+/// connection; the run then continues `quiet` past that final ACK.
+fn cop384_two_way(
+    c: &mut Cable,
+    len: usize,
+    b_delay: Duration,
+    limit: Duration,
+    quiet: Duration,
+) -> Cop384Run {
+    let a_data = xorshift_bytes(len);
+    let b_data: Vec<u8> = a_data.iter().map(|b| b ^ 0x3C).collect();
+    let a_call = c.a.config().callsign.clone();
+    let b_call = c.b.config().callsign.clone();
+    let level = c.a.config().engine.speed_level;
+    let tag = format!("level {level}, {a_call} calls {b_call}, {len} B, B writes at {b_delay:?}");
+    let now = c.now();
+    c.a.connect(&b_call, now).expect("connect");
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| {
+            a.state() == LinkState::Connected && b.state() == LinkState::Connected
+        }),
+        "{tag}: handshake did not complete"
+    );
+    assert_eq!(events(&mut c.a), [connected(&b_call)], "{tag}");
+    assert_eq!(events(&mut c.b), [connected(&a_call)], "{tag}");
+    for link in [&c.a, &c.b] {
+        assert!(!link.floor_negotiated(), "{tag}: the floor was negotiated");
+        assert!(
+            link.arq.as_ref().unwrap().hold_window < Duration::from_secs(8),
+            "{tag}: not the v1 hold window"
+        );
+        cop384_assert_ofdm(link, &tag);
+    }
+    let start = c.t;
+    c.a.send(&a_data).unwrap();
+    let mut b_sent = false;
+    if b_delay.is_zero() {
+        c.b.send(&b_data).unwrap();
+        b_sent = true;
+    }
+    let mut at_a = Vec::new();
+    let mut at_b = Vec::new();
+    let mut last_byte = None;
+    let mut final_ack = None;
+    loop {
+        let elapsed = c.t - start;
+        let secs = elapsed.as_secs_f64();
+        if final_ack.is_none() {
+            assert!(
+                elapsed < limit,
+                "{tag}: not delivered and drained in {limit:?}: B holds {} of {len}, \
+                 A holds {} of {len}, pending A {} B {}",
+                at_b.len(),
+                at_a.len(),
+                c.a.pending_tx_bytes(),
+                c.b.pending_tx_bytes()
+            );
+        }
+        if !b_sent && elapsed >= b_delay {
+            c.b.send(&b_data).unwrap();
+            b_sent = true;
+        }
+        c.tick();
+        let ea = events(&mut c.a);
+        assert!(ea.is_empty(), "{tag}: A at {secs:.2}s: {ea:?}");
+        let eb = events(&mut c.b);
+        assert!(eb.is_empty(), "{tag}: B at {secs:.2}s: {eb:?}");
+        for link in [&c.a, &c.b] {
+            assert_eq!(link.state(), LinkState::Connected, "{tag} at {secs:.2}s");
+            cop384_assert_ofdm(link, &tag);
+        }
+        let got_a = Cable::recv_all(&mut c.a);
+        let got_b = Cable::recv_all(&mut c.b);
+        if !got_a.is_empty() || !got_b.is_empty() {
+            at_a.extend(got_a);
+            at_b.extend(got_b);
+            assert!(
+                b_data.starts_with(&at_a) && a_data.starts_with(&at_b),
+                "{tag} at {secs:.2}s: a byte arrived twice, out of order or wrong \
+                 (A holds {}, B holds {})",
+                at_a.len(),
+                at_b.len()
+            );
+            if at_a.len() == len && at_b.len() == len {
+                last_byte = Some(c.t - start);
+            }
+        }
+        if final_ack.is_none()
+            && b_sent
+            && at_a.len() == len
+            && at_b.len() == len
+            && c.a.pending_tx_bytes() == 0
+            && c.b.pending_tx_bytes() == 0
+        {
+            final_ack = Some(c.t - start);
+        }
+        if final_ack.is_some_and(|d| c.t - start >= d + quiet) {
+            break;
+        }
+    }
+    assert_eq!(at_b, a_data, "{tag}: B must hold A's bytes, in order, once");
+    assert_eq!(at_a, b_data, "{tag}: A must hold B's bytes, in order, once");
+    assert_eq!(c.a.pending_tx_bytes(), 0, "{tag}");
+    assert_eq!(c.b.pending_tx_bytes(), 0, "{tag}");
+    let run = Cop384Run {
+        last_byte: last_byte.unwrap(),
+        final_ack: final_ack.unwrap(),
+    };
+    eprintln!(
+        "{tag}: last byte at {:.2} s, final ACK at {:.2} s after connection",
+        run.last_byte.as_secs_f64(),
+        run.final_ack.as_secs_f64()
+    );
+    run
+}
+
+#[test]
+fn cop384_v1_two_way_30_bytes() {
+    // The ticket's scenario: before COP-384 both links ended with
+    // RetriesExhausted about 137 s after connection with nothing delivered.
+    for level in [1, 4] {
+        for swap in [false, true] {
+            let mut c = cop384_pair(level, swap);
+            cop384_two_way(
+                &mut c,
+                30,
+                Duration::ZERO,
+                Duration::from_secs(150),
+                Duration::from_secs(120),
+            );
+        }
+    }
+}
+
+#[test]
+fn cop384_v1_two_way_multichunk() {
+    for level in [1, 4] {
+        for swap in [false, true] {
+            for b_delay in [Duration::ZERO, Duration::from_secs(15)] {
+                let mut c = cop384_pair(level, swap);
+                let run = cop384_two_way(
+                    &mut c,
+                    600,
+                    b_delay,
+                    Duration::from_secs(180),
+                    Duration::from_secs(35),
+                );
+                assert!(run.final_ack < Duration::from_secs(180));
+            }
+        }
+    }
+}
+
+#[test]
+fn cop384_v1_clean_one_way_timing() {
+    let data = xorshift_bytes(600);
+    for (level, bound) in [(1, 66), (4, 9)] {
+        for swap in [false, true] {
+            let mut c = cop384_pair(level, swap);
+            let b_call = c.b.config().callsign.clone();
+            let tag = format!("level {level}, {} calls {b_call}", c.a.config().callsign);
+            let now = c.now();
+            c.a.connect(&b_call, now).expect("connect");
+            assert!(
+                c.run_until(Duration::from_secs(60), |a, b| {
+                    a.state() == LinkState::Connected && b.state() == LinkState::Connected
+                }),
+                "{tag}: handshake did not complete"
+            );
+            let start = c.t;
+            c.a.send(&data).unwrap();
+            let mut got = Vec::new();
+            while got.len() < data.len() {
+                assert!(
+                    c.t - start < Duration::from_secs(bound),
+                    "{tag}: B holds {} of 600 after {bound} s",
+                    got.len()
+                );
+                c.tick();
+                got.extend(Cable::recv_all(&mut c.b));
+            }
+            let delivered = c.t - start;
+            assert_eq!(got, data, "{tag}");
+            assert!(
+                c.run_until(Duration::from_secs(30), |a, _| a.pending_tx_bytes() == 0),
+                "{tag}: the final ACK never drained the sender"
+            );
+            eprintln!(
+                "{tag}: one-way 600 B last byte at {:.2} s, final ACK at {:.2} s",
+                delivered.as_secs_f64(),
+                (c.t - start).as_secs_f64()
+            );
+            assert_eq!(c.a.state(), LinkState::Connected, "{tag}");
+            assert_eq!(c.b.state(), LinkState::Connected, "{tag}");
+        }
+    }
+}
+
+/// A v1 link at `level` named `local` with an established session to
+/// `remote`, its turnaround set to `turnaround`.
+fn cop384_link(local: &str, remote: &str, level: u8, turnaround: Duration) -> Link {
+    let mut config = LinkConfig::new(local);
+    config.engine.speed_level = level;
+    config.engine.compression_enabled = false;
+    config.turnaround = turnaround;
+    let mut link = Link::new(config).unwrap();
+    let mut session = link.new_session(Callsign::new(remote).unwrap(), 0, Instant::now());
+    session.negotiated = Some(LinkCapabilities::default());
+    session.state = session::SessionState::Established;
+    link.session = Some(session);
+    link.established();
+    let _ = events(&mut link);
+    assert!(!link.floor_negotiated());
+    link
+}
+
+/// The v1 hold window from first principles: two single-codeword frame
+/// airtimes, two turnarounds and 1 s.
+fn cop384_expected_window(link: &Link) -> Duration {
+    let level = link.core.speed_level();
+    let profile =
+        CoppaCore::select_ofdm_profile(level, link.core.cp_mode(), link.core.config().ofdm_band);
+    let airtime = coppa_protocol::modem::frame_airtime_s(level, &profile).unwrap();
+    Duration::from_secs_f64(2.0 * airtime + 2.0 * link.config.turnaround.as_secs_f64())
+        + Duration::from_secs(1)
+}
+
+fn cop384_assert_close(got: Duration, want: Duration, what: &str) {
+    let diff = got.abs_diff(want);
+    assert!(
+        diff <= Duration::from_millis(1),
+        "{what}: {got:?} is not {want:?}"
+    );
+}
+
+#[test]
+fn cop384_v1_peer_data_holds_own_data() {
+    let ta = Duration::from_millis(500);
+    for (level, approx) in [(1u8, 4.73f64), (4, 3.58)] {
+        let mut link = cop384_link("N0AAA", "N0BBB", level, ta);
+        let window = link.hold_window();
+        cop384_assert_close(window, cop384_expected_window(&link), "hold window");
+        assert!(
+            (window.as_secs_f64() - approx).abs() < 0.05,
+            "level {level}: hold window {window:?}, expected about {approx} s"
+        );
+        // A non-default turnaround moves the window by two turnarounds.
+        let slow = cop384_link("N0AAA", "N0BBB", level, Duration::from_millis(800));
+        cop384_assert_close(
+            slow.hold_window(),
+            window + Duration::from_millis(600),
+            "800 ms turnaround",
+        );
+        cop384_assert_close(slow.hold_window(), cop384_expected_window(&slow), "slow");
+
+        // An overdue retry slot: the peer's data is decoded after our RTO.
+        let t0 = Instant::now();
+        cop298_in_flight(&mut link, t0);
+        let rto = link.arq.as_ref().unwrap().tx.rto();
+        let heard = t0 + rto + Duration::from_secs(1);
+        link.last_peer_data = Some(heard);
+        link.last_decode = Some(heard);
+        link.backlog.extend(xorshift_bytes(100));
+        let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
+        link.queue.push_back(QueuedFrame {
+            kind: FrameKind::Data,
+            mode: None,
+            bytes: data,
+            retransmit: true,
+        });
+        link.queue_ack();
+        assert!(link.peer_data_hold(heard), "level {level}: no hold");
+
+        // AC4: the ACK keys at the normal turnaround, ahead of local data.
+        link.key_up(heard + ta - Duration::from_millis(1));
+        assert_eq!(link.frames_tx, 0, "level {level}: keyed inside the turnaround");
+        link.key_up(heard + ta);
+        assert_eq!(link.frames_tx, 1, "level {level}: the ACK keys");
+        assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+        assert_eq!(cop298_queued(&link, FrameKind::Data), 1, "data stays queued");
+        link.tx_samples.clear();
+        link.tx_pos = 0;
+        let late_in_hold = heard + window - Duration::from_millis(1);
+        link.key_up(late_in_hold);
+        assert_eq!(link.frames_tx, 1, "level {level}: data keyed during the hold");
+        assert_eq!(link.backlog.len(), 100);
+        // A link with only backlog cuts no new segment during the hold.
+        let mut idle = cop384_link("N0AAA", "N0BBB", level, ta);
+        idle.last_peer_data = Some(heard);
+        idle.backlog.extend(xorshift_bytes(100));
+        idle.key_up(heard + ta);
+        idle.key_up(late_in_hold);
+        assert_eq!(idle.frames_tx, 0, "level {level}: a new chunk was cut");
+        assert_eq!(idle.backlog.len(), 100);
+        assert_eq!(idle.arq.as_ref().unwrap().tx.in_flight(), 0);
+
+        // AC5: the overdue slot neither fires, backs off nor counts a
+        // transmission until the hold ends.
+        link.queue.clear();
+        let before = cop298_transmits(&link);
+        for at in [heard, heard + ta, late_in_hold] {
+            link.run_retransmits(at);
+            assert_eq!(cop298_transmits(&link), before, "level {level}");
+            assert_eq!(link.arq.as_ref().unwrap().tx.rto(), rto, "level {level}");
+            assert!(link.queue.is_empty(), "level {level}: a retry was queued");
+        }
+        let end = heard + window;
+        assert!(!link.peer_data_hold(end));
+        link.run_retransmits(end);
+        assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
+        assert_eq!(cop298_queued(&link, FrameKind::Data), 1);
+        assert!(link.arq.as_ref().unwrap().tx.rto() > rto, "the retry backs off");
+        assert_eq!(link.state(), LinkState::Connected);
+
+        // A hold that ends before the retry deadline: the retry still waits
+        // for its own RTO.
+        let mut early = cop384_link("N0AAA", "N0BBB", level, ta);
+        cop298_in_flight(&mut early, t0);
+        let rto = early.arq.as_ref().unwrap().tx.rto();
+        let heard = t0 + Duration::from_millis(100);
+        early.last_peer_data = Some(heard);
+        assert!(heard + window < t0 + rto, "level {level}: hold outlasts the RTO");
+        early.run_retransmits(heard + window);
+        assert_eq!(cop298_transmits(&early), Some(1), "retry before its RTO");
+        early.run_retransmits(t0 + rto - Duration::from_millis(1));
+        assert_eq!(cop298_transmits(&early), Some(1), "retry before its RTO");
+        early.run_retransmits(t0 + rto);
+        assert_eq!(cop298_transmits(&early), Some(2), "retry at its RTO");
+    }
+}
+
+#[test]
+fn cop384_v1_retry_yield_checks_every_deadline() {
+    let ta = Duration::from_millis(500);
+    for level in [1u8, 4] {
+        for (local, remote, yields) in [("N0BBB", "N0AAA", true), ("N0AAA", "N0BBB", false)] {
+            let tag = format!("level {level}, {local}");
+            let mut link = cop384_link(local, remote, level, ta);
+            let window = link.hold_window();
+            let extra = if yields { window } else { Duration::ZERO };
+            assert_eq!(link.yield_hold(), extra, "{tag}: yield");
+            assert!(link.last_peer_data.is_none(), "no peer-data hold");
+            let t0 = Instant::now();
+            cop298_in_flight(&mut link, t0);
+            // First rung.
+            let rto = link.arq.as_ref().unwrap().tx.rto();
+            let due = t0 + rto + extra;
+            link.run_retransmits(due - TICK);
+            assert_eq!(cop298_transmits(&link), Some(1), "{tag}: early retry");
+            link.run_retransmits(due);
+            assert_eq!(
+                cop298_transmits(&link),
+                Some(2),
+                "{tag}: retry at RTO + {extra:?}"
+            );
+            // A capped rung: a forced 60 s RTO.
+            link.queue.clear();
+            link.data_keyed_at = Some(due);
+            link.arq
+                .as_mut()
+                .unwrap()
+                .tx
+                .set_segment_floor(Duration::from_secs(60));
+            let rto = link.arq.as_ref().unwrap().tx.rto();
+            assert_eq!(rto, Duration::from_secs(60));
+            let capped = due + rto + extra;
+            link.run_retransmits(capped - TICK);
+            assert_eq!(cop298_transmits(&link), Some(2), "{tag}: early capped retry");
+            link.run_retransmits(capped);
+            assert_eq!(cop298_transmits(&link), Some(3), "{tag}: capped retry");
+            // Give-up: the last allowed transmission waits the same extra time.
+            link.queue.clear();
+            link.data_keyed_at = Some(capped);
+            link.arq.as_mut().unwrap().tx.set_max_retransmit(2);
+            let rto = link.arq.as_ref().unwrap().tx.rto();
+            let give_up = capped + rto + extra;
+            link.run_retransmits(give_up - TICK);
+            assert_eq!(link.state(), LinkState::Connected, "{tag}: early give-up");
+            link.run_retransmits(give_up);
+            assert_eq!(
+                link.phase,
+                Phase::Closing,
+                "{tag}: give-up at RTO + {extra:?}"
+            );
+            assert_eq!(
+                events(&mut link),
+                [],
+                "{tag}: the event waits for the DISCONNECT to play"
+            );
+            // The DISCONNECT plays out, then the event is reported.
+            let silence = vec![0.0f32; BLOCK];
+            let mut out = vec![0.0f32; BLOCK];
+            let mut now = give_up;
+            let mut seen = Vec::new();
+            for _ in 0..1_000 {
+                link.process(now, &silence, &mut out);
+                seen = events(&mut link);
+                if !seen.is_empty() {
+                    break;
+                }
+                now += TICK;
+            }
+            assert!(link.frames_tx >= 1, "{tag}: the DISCONNECT keyed");
+            assert_eq!(
+                seen,
+                [disconnected(remote, DisconnectReason::RetriesExhausted)],
+                "{tag}"
+            );
+            assert_eq!(link.state(), LinkState::Idle, "{tag}");
+        }
+    }
+}
+
+#[test]
+fn cop384_v1_hold_allows_keepalive_before_short_timeout() {
+    let ta = Duration::from_millis(500);
+    for level in [1u8, 4] {
+        let window = cop384_link("N0AAA", "N0BBB", level, ta).hold_window();
+        let heard = Instant::now();
+        let now = heard + Duration::from_secs(1);
+        // The session expires exactly one turnaround after the hold ends, or
+        // 1 ms later.
+        let boundary = window + ta;
+        for (timeout, keys) in [
+            (boundary, true),
+            (boundary + Duration::from_millis(1), false),
+        ] {
+            let mut link = cop384_link("N0AAA", "N0BBB", level, ta);
+            let session = link.session.as_mut().unwrap();
+            session.session_timeout = timeout;
+            let data = session_data_frame(session, 0, &[0x5A; 20]);
+            let keepalive = session.keepalive(heard).unwrap().to_bytes();
+            session.touch(heard);
+            link.last_peer_data = Some(heard);
+            for (kind, bytes) in [(FrameKind::Data, data), (FrameKind::Control, keepalive)] {
+                link.queue.push_back(QueuedFrame {
+                    kind,
+                    mode: None,
+                    bytes,
+                    retransmit: false,
+                });
+            }
+            assert!(link.peer_data_hold(now));
+            link.key_up(now);
+            assert_eq!(
+                link.frames_tx,
+                u64::from(keys),
+                "level {level}: keepalive with a {timeout:?} session timeout"
+            );
+            assert_eq!(
+                cop298_queued(&link, FrameKind::Control),
+                usize::from(!keys),
+                "level {level}, {timeout:?}"
+            );
+            assert_eq!(
+                cop298_queued(&link, FrameKind::Data),
+                1,
+                "level {level}, {timeout:?}: local data still waits"
+            );
+        }
+    }
+}
+
+#[test]
+fn cop384_v1_finished_drain_keys_disconnect() {
+    let ta = Duration::from_millis(500);
+    for level in [1u8, 4] {
+        let t0 = Instant::now();
+        // Backlog still queued: the drain's data is held.
+        let mut link = cop384_link("N0AAA", "N0BBB", level, ta);
+        link.backlog.extend(xorshift_bytes(100));
+        link.last_peer_data = Some(t0);
+        link.last_decode = Some(t0);
+        link.disconnect(t0).expect("disconnect");
+        assert_eq!(link.state(), LinkState::Disconnecting);
+        link.key_up(t0 + ta);
+        assert!(link.peer_data_hold(t0 + ta));
+        assert_eq!(link.frames_tx, 0, "level {level}: the drain's data waits");
+        assert_eq!(link.backlog.len(), 100);
+
+        // Drain done: the DISCONNECT keys at the turnaround during the hold.
+        let mut link = cop384_link("N0AAA", "N0BBB", level, ta);
+        link.last_peer_data = Some(t0);
+        link.last_decode = Some(t0);
+        link.disconnect(t0).expect("disconnect");
+        link.key_up(t0 + ta - Duration::from_millis(1));
+        assert_eq!(link.frames_tx, 0, "level {level}: keyed inside the turnaround");
+        assert!(link.peer_data_hold(t0 + ta));
+        link.key_up(t0 + ta);
+        assert_eq!(link.frames_tx, 1, "level {level}: the DISCONNECT keys");
+        assert_eq!(link.phase, Phase::Closing);
     }
 }
