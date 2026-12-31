@@ -70,7 +70,17 @@ twice. Five traps from that work will bite the next change in this area.
   "fix" either side to match the other.
 - Running the analytic signal at a 5-smooth size instead of the exact
   window length moves two pinned VHF scores by 3.5e-4 (`confirm_matches_pre_cop294_pins_when_choices_agree`).
-  That is a re-record, so the 3120-point pass stays.
+  That is a re-record, so the 3120-point pass stays. The fast path computes
+  that same exact-length signal from two 1560-point transforms (real-FFT
+  packing, COP-301 Phase 5). Its real part is the input exactly, but its
+  imaginary part matches `analytic_signal` only to `f32` rounding (up to
+  9.5e-7 at unit-RMS peaks on x86-64), so a bit-equality test against the
+  oracle's analytic window fails by design.
+- The paired energy pass forms `z T_j` and `z conj(T_j)` from four shared
+  products and is bit-identical to the per-hypothesis kernel
+  (`paired_energies_match_unpaired`). That holds only because IEEE negation
+  is exact and Rust never fuses a multiply-add. Reordering either product
+  breaks the bit equality.
 - `Complex32::norm()` is `hypot`, several times slower than
   `norm_sqr().sqrt()`; the fast path's magnitude score uses the latter.
 - Batch decode builds a fresh `SyncDetector` per decode, so anything a

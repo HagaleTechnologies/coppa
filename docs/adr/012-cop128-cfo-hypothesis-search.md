@@ -105,8 +105,11 @@ COP-294 scores, the agreement rule, the threshold and the timing rule are
 unchanged, and no decision changed: the debug comparator, every pin,
 `rx_golden` and the waterfall brackets pass unchanged. The analytic signal
 stays at the exact window length, because a 5-smooth size moved two pinned
-VHF scores by 3.5e-4. Measurements: BENCHMARKS.md, "COP-301 sync
-confirmation cost on current main".
+VHF scores by 3.5e-4. For an even window the fast path computes it from two
+half-length transforms (real-FFT packing): the real part is the input
+exactly and the imaginary part matches the oracle's to `f32` rounding. The
+oracle keeps its full-length transform. Measurements: BENCHMARKS.md,
+"COP-301 sync confirmation cost on current main".
 
 ## Rejected alternative
 

@@ -745,8 +745,8 @@ recorded (5.1%), measured separately in release on this host:
   comparator checks every confirmation against the reference either way.
   COP-295 removed the 1024 rad bound: the recurrence now starts from an
   exact `f64` phase at every stream position, so the per-sample `sin`/`cos`
-  fallback is gone. COP-301 then removed the per-hypothesis derotation
-  altogether (next section).
+  fallback is gone. COP-301 then replaced the per-hypothesis phasor
+  recurrence with precomputed rotation tables (next section).
 
 VHF level 9 sits at 7.2%: that profile has no RX band-pass filter and a
 shorter frame (smaller decode denominator), so its share stays higher; the
@@ -793,8 +793,9 @@ so each hypothesis costs one 1280-point inverse transform against
 precomputed rotated-reference partition spectra, instead of a 3200-point
 forward and inverse pair. One output phasor per position restores the
 absolute phase origin. The rotation tables and spectra live in the shared
-plan, the working buffers come from a one-slot per-thread pool, and the
-per-hypothesis loops no longer allocate. The time-domain oracle, the debug
+plan, and the working buffers come from a one-slot per-thread pool. Each
+confirmation still allocates one real and one magnitude score buffer,
+because the winning hypothesis keeps the buffer it was scored into. The time-domain oracle, the debug
 comparator, `CONFIRM_SCORE_TOLERANCE`, the energy floor, the threshold, the
 COP-294 pins, `rx_golden` and every `waterfall_bracket` anchor are
 unchanged; nothing was re-recorded.
@@ -842,6 +843,49 @@ exact-length 3120-point analytic pass (a factor of 13 makes it about twice
 as slow as 3200 points, and a 5-smooth size moves two pinned VHF scores),
 and the per-hypothesis real-part energies. The unmet bar is recorded in
 `docs/LIMITATIONS.md`.
+
+### Phase 5: real-input analytic pass and paired energies
+
+The plan's Phase 5 then ran, because the median above was 4.5% or more.
+Two changes, both inside the FFT fast path:
+
+- The analytic-signal pass of an even window (every shipped profile) uses
+  two 1560-point complex transforms instead of two 3120-point ones
+  (textbook real-FFT packing). The real part is the input exactly. The
+  imaginary part matches the oracle's `analytic_signal` to `f32` rounding,
+  not bit for bit (`real_input_analytic_matches_analytic_signal` bounds it
+  at 4e-6 on unit-RMS windows; the largest difference measured on x86-64
+  was 9.5e-7). The analytic window keeps its exact
+  length, so the oracle and every pin are unchanged.
+- The real-part energies of `j` and `-j` come from one pass that shares the
+  four products of `base * T_j` and `base * conj(T_j)`. They equal the
+  per-hypothesis kernel's bit for bit (`paired_energies_match_unpaired`).
+
+The debug comparator, every pin, `rx_golden` and the waterfall brackets
+pass unchanged. Measured on the same host on 2026-12-31 (11:42-11:44Z),
+three consecutive runs at load 46.4:
+
+```
+HF  level 8 : decode   2.70 ms/frame, confirmation 0.201 ms =  7.5% (target < 5%)
+HF  level 8 : decode   2.77 ms/frame, confirmation 0.240 ms =  8.7% (target < 5%)
+HF  level 8 : decode   2.63 ms/frame, confirmation 0.198 ms =  7.5% (target < 5%)
+streamed  HF level 4 :   6.05 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 1
+```
+
+The share moves with host load, so the Phase 5 binary and a binary built
+from the pre-Phase-5 head (`78e611c`, separate target directory) then ran
+interleaved, nine passes each at load 27-29:
+
+| HF level 8 | Shares | Median share | Median confirmation |
+| -- | -- | -- | -- |
+| Pre-Phase-5 (`78e611c`) | 7.3, 7.6, 6.9, 6.3, 5.8, 6.2, 6.7, 6.1, 5.9% | 6.3% | 0.145 ms |
+| Phase 5 | 5.5, 6.4, 6.9, 5.5, 5.9, 5.1, 5.2, 5.9, 5.9% | 5.9% | 0.135 ms |
+
+**The bar is still not met** on this host: Phase 5 saves about 10 us (7%)
+of the confirmation at this load. The best Phase 5 run read 5.1%. What
+remains is the per-hypothesis correlation and scoring work, and the plan
+forbids the two levers left (fewer hypotheses, D5; a 5-smooth analytic
+size, which re-records two VHF pins, D4).
 
 ## COP-287 engine construction and level change cost
 

@@ -253,6 +253,101 @@ pub(crate) fn analytic_signal_into(
     fft.inverse_into(spectrum, buf, scratch);
 }
 
+/// The FFT-Hilbert analytic signal of a real window of even length `N`
+/// from two `N/2`-point complex transforms instead of two `N`-point ones
+/// (COP-301 Phase 5, textbook real-FFT packing). It keeps the same spectrum
+/// mask as [`analytic_signal_with`]: DC and Nyquist kept, positive bins
+/// doubled, negative bins zeroed. Its imaginary part is therefore the
+/// real-valued Hilbert transform, with spectrum `-i sgn(k) X[k]`, and its
+/// real part is the input itself.
+///
+/// The packed transform of `y[m] = x[2m] + i x[2m+1]` gives `X`, and the
+/// Hilbert transform comes back through one packed inverse whose output is
+/// `h[2m] + i h[2m+1]`. The real part of the result is the input exactly.
+/// The imaginary part agrees with [`analytic_signal`]'s to `f32` rounding,
+/// not bit for bit. Only the FFT confirmation's fast path uses it; the
+/// reference oracle keeps [`analytic_signal`].
+#[derive(Debug)]
+pub(crate) struct RealAnalytic {
+    /// The `N/2`-point transform.
+    half: FftProcessor,
+    /// `W^k = e^{-i 2 pi k / N}` for `k < N/2`, rounded from `f64`.
+    twiddles: Vec<Complex32>,
+}
+
+impl RealAnalytic {
+    /// The plan for windows of `n` samples, or `None` when `n` is odd or
+    /// below 2 (callers then use [`analytic_signal_into`]).
+    pub(crate) fn new(n: usize) -> Option<Self> {
+        use std::f64::consts::TAU;
+        if n < 2 || n % 2 != 0 {
+            return None;
+        }
+        let m = n / 2;
+        let twiddles = (0..m)
+            .map(|k| {
+                let ph = -TAU * k as f64 / n as f64;
+                Complex32::new(ph.cos() as f32, ph.sin() as f32)
+            })
+            .collect();
+        Some(Self {
+            half: FftProcessor::new(m),
+            twiddles,
+        })
+    }
+
+    /// The window length `N` this plan serves.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> usize {
+        2 * self.half.size()
+    }
+
+    /// rustfft scratch, in `Complex32` elements, that [`Self::analytic_into`] needs.
+    pub(crate) fn scratch_len(&self) -> usize {
+        self.half.scratch_len()
+    }
+
+    /// In place, like [`analytic_signal_into`]: `buf` holds the real input
+    /// in its real parts on entry (imaginary parts ignored). On return the
+    /// real parts are unchanged and the imaginary parts hold the Hilbert
+    /// transform. `work` must be at least `N` long and `scratch` at least
+    /// [`Self::scratch_len`]. Panics if `buf.len()` is not `N`.
+    pub(crate) fn analytic_into(
+        &self,
+        buf: &mut [Complex32],
+        work: &mut [Complex32],
+        scratch: &mut [Complex32],
+    ) {
+        let m = self.half.size();
+        assert_eq!(buf.len(), 2 * m, "RealAnalytic: window length mismatch");
+        let (packed, spec) = work[..2 * m].split_at_mut(m);
+        for (p, pair) in packed.iter_mut().zip(buf.chunks_exact(2)) {
+            *p = Complex32::new(pair[0].re, pair[1].re);
+        }
+        self.half.forward_into(packed, spec, scratch);
+        // With `a = Y[k]` and `b = conj(Y[M-k])`, the even and odd sample
+        // spectra are `(a + b)/2` and `-i (a - b)/2`. The Hilbert spectrum
+        // `G[k] = -i X[k]` (`0 < k < M`) folds into the packed inverse's
+        // input `G[k] + conj(G[M-k]) + i w^k (G[k] - conj(G[M-k]))`, with
+        // `w = conj(W)`. That simplifies to `(a + b) conj(W^k) - W^k (a - b)`.
+        // The extra 1/2 is the inverse's `1/M` against the `1/N` the
+        // full-length inverse would apply. `G` has no DC or Nyquist term,
+        // so bin 0 is zero.
+        packed[0] = Complex32::new(0.0, 0.0);
+        for k in 1..m {
+            let a = spec[k];
+            let b = spec[m - k].conj();
+            let w = self.twiddles[k];
+            packed[k] = ((a + b) * w.conj() - w * (a - b)) * 0.5;
+        }
+        self.half.inverse_into(packed, spec, scratch);
+        for (pair, h) in buf.chunks_exact_mut(2).zip(spec.iter()) {
+            pair[0].im = h.re;
+            pair[1].im = h.im;
+        }
+    }
+}
+
 /// Single-lag Moose CFO estimate: `arg(Sum_m z*[start+m]*z[start+m+lag]) * fs / (2*pi*lag)`,
 /// summed over `m in 0..len`. This is the one Moose correlation shared by both the
 /// legacy single-lag `estimate_cfo_hz` (lag = symbol_len, unambiguous within
@@ -402,6 +497,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// COP-301 Phase 5: the real-input analytic signal agrees with
+    /// `analytic_signal` within 4e-6 per sample and part on unit-RMS windows
+    /// of the three confirm window lengths (noise-like and tonal inputs),
+    /// and its real part is the input exactly.
+    #[test]
+    fn real_input_analytic_matches_analytic_signal() {
+        for n in [3120usize, 2496, 2160] {
+            let mut state = 0x301u64 + n as u64;
+            let noise: Vec<f32> = (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+                })
+                .collect();
+            let tones: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.173).sin() + 0.3 * ((i as f32) * 1.91).cos() + 0.05)
+                .collect();
+            for raw in [noise, tones] {
+                let rms = (raw.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt();
+                let x: Vec<f32> = raw.iter().map(|v| v / rms).collect();
+                let expected = analytic_signal(&x);
+                let plan = RealAnalytic::new(n).expect("even length");
+                assert_eq!(plan.size(), n);
+                let mut buf: Vec<Complex32> = x.iter().map(|&v| Complex32::new(v, 7.0)).collect();
+                let mut work = vec![Complex32::new(0.0, 0.0); n];
+                let mut scratch = vec![Complex32::new(0.0, 0.0); plan.scratch_len()];
+                plan.analytic_into(&mut buf, &mut work, &mut scratch);
+                for (i, ((a, b), &v)) in buf.iter().zip(&expected).zip(&x).enumerate() {
+                    assert_eq!(a.re.to_bits(), v.to_bits(), "length {n}, sample {i}");
+                    // Per component: the reference's own real part carries
+                    // `N`-point rounding (this one is exact). Both sides'
+                    // `f32` transform rounding scales with the window's RMS
+                    // and depends on rustfft's CPU kernels (measured on
+                    // x86-64: up to 9.5e-7), so the bound leaves 4x margin
+                    // for other CI targets. A packing error would be O(1).
+                    let tol = 4e-6;
+                    assert!(
+                        (a.re - b.re).abs() <= tol && (a.im - b.im).abs() <= tol,
+                        "length {n}, sample {i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+        assert!(RealAnalytic::new(1001).is_none());
     }
 
     #[test]
