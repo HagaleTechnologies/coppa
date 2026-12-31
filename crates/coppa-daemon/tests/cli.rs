@@ -1953,6 +1953,132 @@ fn a_degraded_daemon_reports_degraded_health() {
     kill_without_leaking_the_token(&mut daemon);
 }
 
+/// A running daemon updates health when its PTT backend refuses key-down and
+/// restores the startup verdict once key-down works again.
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+#[test]
+fn cop322_health_reports_keying_fault_and_recovers() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let rig_addr = listener.local_addr().unwrap();
+    let refusing = Arc::new(AtomicBool::new(true));
+    let stop = Arc::new(AtomicBool::new(false));
+    let refusal = Arc::clone(&refusing);
+    let shutdown = Arc::clone(&stop);
+    let fake = std::thread::spawn(move || {
+        while !shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .unwrap();
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let answer =
+                                    if line.trim() == "T 1" && refusal.load(Ordering::Relaxed) {
+                                        "RPRT -1"
+                                    } else {
+                                        "RPRT 0"
+                                    };
+                                if writeln!(writer, "{answer}").is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                if shutdown.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("fake rigctld accept: {e}"),
+            }
+        }
+    });
+    let dir = TempDir::new("cop322-health");
+    dir.write("station.toml", &format!(
+        "{}[engine]\ncallsign = \"N0CALL\"\n[radio]\nptt_method = \"rigctld\"\nrigctld_address = \"{rig_addr}\"\nptt_guardian = false\n",
+        ws_host_toml("vara_enabled = true\nvara_command_port = 0\nvara_data_port = 0\n")
+    ));
+    let (mut daemon, _) = start_until(
+        dir.path(),
+        &["--config", "station.toml"],
+        &[],
+        "Daemon ready",
+    );
+    let stdout = daemon.stdout();
+    let health_port = websocket_port(&stdout);
+    let command_addr = stdout
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("command_addr="))
+        .unwrap();
+    let command = std::net::TcpStream::connect(command_addr).unwrap();
+    command.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut command = BufReader::new(command);
+    let mut greeting = Vec::new();
+    command.read_until(b'\r', &mut greeting).unwrap();
+    let health = || {
+        raw_http(
+            ("127.0.0.1", health_port),
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{health_port}\r\n\r\n"),
+        )
+        .1
+    };
+    assert_eq!(health(), "{\"status\":\"ok\"}\n");
+    for attempt in 1..=4 {
+        if attempt == 4 {
+            refusing.store(false, Ordering::Relaxed);
+        }
+        command.get_mut().write_all(b"TUNE 0.2\rVERSION\r").unwrap();
+        let mut lines = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            command.read_until(b'\r', &mut line).unwrap();
+            assert!(!line.is_empty(), "command port closed");
+            let line = String::from_utf8_lossy(&line).trim().to_string();
+            let is_version = line.starts_with("VERSION ");
+            lines.push(line);
+            if is_version {
+                break;
+            }
+        }
+        assert!(lines.iter().any(|line| line == "OK"), "{lines:?}");
+        if attempt < 4 {
+            assert!(!lines.iter().any(|line| line == "PTT ON"), "{lines:?}");
+        } else {
+            assert!(lines.iter().any(|line| line == "PTT ON"), "{lines:?}");
+        }
+        assert_eq!(
+            health(),
+            if attempt == 3 {
+                "{\"status\":\"degraded\",\"fault\":\"ptt\"}\n"
+            } else {
+                "{\"status\":\"ok\"}\n"
+            }
+        );
+    }
+    kill_without_leaking_the_token(&mut daemon);
+    stop.store(true, Ordering::Relaxed);
+    fake.join().unwrap();
+}
+
 /// The value of `key=` in a startup summary line, up to the next space.
 #[cfg(not(feature = "cpal-backend"))]
 fn summary_field<'a>(line: &'a str, key: &str) -> &'a str {

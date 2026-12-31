@@ -156,7 +156,7 @@ on a fixed delay.
 | `DISCONNECT` | `OK`, then `DISCONNECTED` once queued data is acknowledged | ends the session; with no session, `OK` and nothing else |
 | `ABORT` | `OK`, then `DISCONNECTED` at once | ends the session or a pending dial, drops queued data, sends no DISCONNECT frame; with no session, `OK` and nothing else |
 | `BW500`, `BW2300`, `BW2750`, `COMPRESSION <anything>` | `OK` | none; `[engine] profile` sets the waveform |
-| `TUNE [seconds]` | `OK`, then `PTT ON`, `PTT OFF` | coppa extension: two-tone calibration, default 10 s; still `OK` when coppad cannot transmit (it logs why) |
+| `TUNE [seconds]` | `OK`, then `PTT ON`, `PTT OFF` | coppa extension: two-tone calibration, default 10 s; still `OK` when coppad cannot transmit; a failed key-down logs ERROR and sends no `PTT ON` or audio |
 | `CWID ON` / `CWID OFF` | `OK`; `WRONG` when `[station_id] cwid` locks the state (`"always"` refuses `OFF`, `"never"` refuses `ON`), or for any other argument | turns the closing Morse ID on or off for the whole daemon; the ID follows the DISCONNECT frame of a session this station ends; [OPERATING.md](OPERATING.md#morse-cw-id-at-session-end) has the exceptions |
 | `FREQ` / `FREQ <hz>` | `FREQ <hz>`, a fresh reading from the rig; `WRONG` with no rigctld or TCI frequency source, no clean answer, or a refused set | coppa extension, needs `[radio] ptt_method = "rigctld"` or `"tci"` for reads; `<hz>` (decimal Hz) sets it first. Sets require rigctld and are off unless `[radio] host_rig_control = true`; [OPERATING.md](OPERATING.md#rig-frequency-and-mode-from-a-host-freq-mode) lists every refusal |
 | `MODE` / `MODE <name>` | `MODE <token>`, the rig's own token (`USB`, `PKTLSB`, `CW`, ...); `WRONG` as for `FREQ` | coppa extension: reads the rig's mode; `<name>` is `USB`, `LSB`, `PKTUSB` or `PKTLSB` (any case) and sets it first under the same rules as `FREQ <hz>`; any other name gets `WRONG` |
@@ -227,7 +227,7 @@ unavailable", not as a version. The WebSocket `hello` carries the same three fie
 | `CANCELPENDING` | that inbound attempt ended without `CONNECTED` |
 | `CONNECTED <caller> <callee> <bw>` | a session is up, on both stations; the caller is always first; `<bw>` is the profile's occupied bandwidth in Hz (2400 for `HF_STANDARD`) |
 | `DISCONNECTED` | the session ended, or a dial failed or was refused |
-| `PTT ON` / `PTT OFF` | at each PTT edge, for every transmission, ACKs included |
+| `PTT ON` / `PTT OFF` | after accepted key-down and on release, for every transmission, ACKs included; a failed key-down sends no `PTT ON` and no frame audio (see [Health check](OPERATING.md#health-check)) |
 | `BUFFER <n>` | bytes the other station has not yet acknowledged; falls on the peer's ACK, not on PTT release ([OPERATING.md](OPERATING.md#connected-sessions-delivery-and-buffer)) |
 | `BUSY ON` / `BUSY OFF` | channel occupancy changed and held for 250 ms ([OPERATING.md](OPERATING.md#busy-lines-on-the-command-port)) |
 | `SNR <n>` | after each decoded frame |

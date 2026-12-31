@@ -897,7 +897,8 @@ async fn run_daemon(
         )
         .with_auth(auth)
         .with_index_html(web::INDEX_HTML)
-        .with_health(health);
+        .with_health(health)
+        .with_ptt_fault(event_loop.ptt_fault());
 
         // Pipe WebSocket events into the daemon event loop
         if let Some(mut ws_rx) = ws_server.take_event_rx() {

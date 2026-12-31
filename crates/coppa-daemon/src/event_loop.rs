@@ -1169,7 +1169,7 @@ pub struct EventLoop {
     /// COP-40: set when `try_drain_tx_queue` left the queue intact because
     /// the wideband gate refused; `run()`'s 500 ms poll retries the drain
     /// while it is set, so held payloads go out once the rig is back on a
-    /// legal frequency instead of waiting for the next host enqueue.
+    /// legal frequency or a failed key-down recovers, without another enqueue.
     tx_held_by_frequency_gate: bool,
     /// COP-41: `tx_held_by_frequency_gate`'s counterpart for the session
     /// link's backlog (COP-38), set by `drain_session_link` and retried by
@@ -1201,6 +1201,8 @@ pub struct EventLoop {
     /// new key-down keeps it, but no retry runs while that transmission is
     /// keyed (its own release resolves or reschedules it).
     ptt_release_retry_at: Option<tokio::time::Instant>,
+    ptt_key_failures: u8,
+    ptt_fault: Arc<AtomicBool>,
     /// Playback-progress record for the current continuous keyed interval,
     /// shared by every transmission queued in it so the no-progress bound is
     /// not restarted by each newer job. Cleared whenever PTT is released.
@@ -1714,6 +1716,8 @@ impl EventLoop {
             skip_id_prepend: false,
             tx_keyed_since: None,
             ptt_release_retry_at: None,
+            ptt_key_failures: 0,
+            ptt_fault: Arc::new(AtomicBool::new(false)),
             tx_stall_clock: None,
             #[cfg(test)]
             panic_in_completion_task: false,
@@ -2687,6 +2691,11 @@ impl EventLoop {
         &self.ptt_startup
     }
 
+    /// Live PTT key-down fault for the HTTP health probe.
+    pub fn ptt_fault(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ptt_fault)
+    }
+
     /// Get a sender for injecting events into the loop.
     pub fn event_sender(&self) -> mpsc::Sender<DaemonEvent> {
         self.event_tx.clone()
@@ -3552,8 +3561,8 @@ impl EventLoop {
     }
 
     /// COP-40: retry a TX-queue (or, COP-41, session-queue) drain the
-    /// wideband gate held back. A no-op unless the last drain attempt was
-    /// refused, so it never changes when an ordinary queue drains.
+    /// wideband gate or a failed key-down held back. A no-op unless the last
+    /// drain attempt was refused, so an ordinary drain does not change it.
     async fn retry_held_tx_drain(&mut self) {
         if self.tx_held_by_frequency_gate {
             self.try_drain_tx_queue().await;
@@ -8862,6 +8871,7 @@ impl EventLoop {
         // needs to identify, so "no activity -> no ID" falls out of this
         // placement for free rather than needing separate bookkeeping.
         let combined;
+        let id_time_before = self.last_id_time;
         let mut id_frame = None;
         let samples: &[f32] = if !skip_id_prepend && self.id_due() {
             match self.encode_id_beacon_frame().await {
@@ -8977,14 +8987,23 @@ impl EventLoop {
             samples
         };
 
-        // COP-65: the complete waveform about to play, after the gate (a
-        // refused transmission returned above and reports nothing).
+        // Confirm physical key-down before publishing TX or submitting audio.
+        if !self.handle_ptt_change(true).await {
+            if id_frame.is_some() {
+                // The ID was prepared speculatively; it is still owed.
+                self.last_id_time = id_time_before;
+            }
+            self.tx_on_air_bytes = 0;
+            self.report_buffer().await;
+            self.tx_held_by_frequency_gate = !self.tx_queue.is_empty();
+            self.session_tx_held_by_frequency_gate = self
+                .session_link
+                .as_ref()
+                .is_some_and(SessionLink::has_backlog);
+            return 0;
+        }
         self.report_tx_level(samples);
-        // COP-275: same rule for the channel monitor.
         self.monitor_report_tx(id_frame, frames);
-
-        // Assert PTT before transmitting
-        self.handle_ptt_change(true).await;
         let keyed_since = *self
             .tx_keyed_since
             .get_or_insert_with(tokio::time::Instant::now);
@@ -11110,8 +11129,21 @@ impl EventLoop {
         }
     }
 
-    async fn handle_ptt_change(&mut self, tx: bool) {
-        self.set_ptt(tx).await;
+    async fn handle_ptt_change(&mut self, tx: bool) -> bool {
+        if !self.set_ptt(tx).await {
+            if self.is_transmitting {
+                let submitted = self.force_release_ptt().await;
+                if let Some(feedback) = self.output_feedback.clone() {
+                    if !wait_for_discard(&feedback, submitted).await {
+                        tracing::warn!("Cancelled TX audio not yet dropped by the output");
+                    }
+                }
+            } else {
+                // A lost key-down reply may mean the radio did key.
+                self.release_ptt_backend();
+            }
+            return false;
+        }
         if !tx {
             // PTT just released: continue draining the TX queues if more is
             // queued (one frame per keyed interval). COP-38: the session link
@@ -11122,6 +11154,7 @@ impl EventLoop {
             self.drain_session_link().await;
             self.finish_drained_disconnect().await;
         }
+        true
     }
 
     /// Change physical PTT and the keyed-interval bookkeeping, without
@@ -11140,8 +11173,8 @@ impl EventLoop {
     /// `PTT_RELEASE_RETRY` (`retry_pending_ptt_release`). The software side
     /// (`PTT OFF`, keyed-interval bookkeeping) still ends here, at the first
     /// attempt.
-    async fn set_ptt(&mut self, tx: bool) {
-        self.set_ptt_keeping_payload(tx, false).await;
+    async fn set_ptt(&mut self, tx: bool) -> bool {
+        self.set_ptt_keeping_payload(tx, false).await
     }
 
     /// [`Self::set_ptt`], except that a release with `keep_on_air_bytes`
@@ -11149,8 +11182,22 @@ impl EventLoop {
     /// release of a station ID keyed alone from idle passes `true`, because
     /// the raw payload counted before the ID has not been handed over yet
     /// (`transmit_frames_keyed`). Keying ignores the flag.
-    async fn set_ptt_keeping_payload(&mut self, tx: bool, keep_on_air_bytes: bool) {
-        let state = if tx { PttState::Tx } else { PttState::Rx };
+    async fn set_ptt_keeping_payload(&mut self, tx: bool, keep_on_air_bytes: bool) -> bool {
+        if tx {
+            if let Some(guardian) = self.ptt_guardian.as_mut() {
+                guardian.report(true);
+            }
+            if let Err(e) = self.ptt.set_ptt(PttState::Tx) {
+                self.ptt_key_failures = self.ptt_key_failures.saturating_add(1).min(3);
+                self.ptt_fault
+                    .store(self.ptt_key_failures == 3, Ordering::Relaxed);
+                tracing::error!(error = %e, "PTT key-down failed. Frame dropped without playback");
+                return false;
+            }
+            self.ptt_key_failures = 0;
+            self.ptt_fault.store(false, Ordering::Relaxed);
+        }
+
         // COP-278: transmit spans are marked in the recording, not muted.
         if tx != self.is_transmitting {
             if let Some(recorder) = self.recording.as_mut() {
@@ -11162,14 +11209,7 @@ impl EventLoop {
                 });
             }
         }
-        if tx {
-            if let Some(guardian) = self.ptt_guardian.as_mut() {
-                guardian.report(true);
-            }
-            if let Err(e) = self.ptt.set_ptt(state) {
-                tracing::warn!(error = %e, "PTT control error");
-            }
-        } else {
+        if !tx {
             self.release_ptt_backend();
         }
         tracing::info!(state = if tx { "TX" } else { "RX" }, "PTT state change");
@@ -11200,6 +11240,7 @@ impl EventLoop {
                 self.report_buffer().await;
             }
         }
+        true
     }
 
     /// COP-316: drive the PTT backend to RX, the one release path shared by
@@ -28168,14 +28209,23 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_stated_vhf_source_backs_a_rigctld_that_dies() {
+        async fn a_stated_vhf_source_allows_frequency_but_cannot_key_a_dead_rigctld() {
             let rig = fake_rigctld("144500000");
             let mut config = rigctld_config(&rig);
             config.radio.band = Some("2m".into());
             let mut event_loop = EventLoop::new(config).unwrap();
             rig.alive.store(false, Ordering::SeqCst);
+            assert!(
+                event_loop.wideband_frequency_check().is_ok(),
+                "stated band is the fallback"
+            );
             event_loop.transmit_samples(&SAMPLES).await;
-            assert_eq!(event_loop.tx_generation, 1, "stated band is the fallback");
+            assert_eq!(
+                event_loop.tx_generation, 0,
+                "failed key-down drops the frame"
+            );
+            assert!(!event_loop.is_transmitting);
+            assert_eq!(event_loop.ptt_key_failures, 1);
         }
 
         #[tokio::test]
@@ -28932,6 +28982,299 @@ mod tests {
                 .dispatch_event(Some(DaemonEvent::Reload(Box::new(file))))
                 .await;
             assert_eq!(event_loop.config.radio.ptt_tail_delay_ms, 345);
+        }
+    }
+
+    mod cop322_key_failure {
+        use super::*;
+        use crate::ptt_guardian::PttGuardian;
+        use std::io::Write;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct Script(Arc<StdMutex<ScriptState>>);
+        #[derive(Default)]
+        struct ScriptState {
+            fail_key: bool,
+            fail_release: bool,
+            calls: Vec<PttState>,
+            order: Vec<String>,
+        }
+        struct GuardianLog(Arc<StdMutex<ScriptState>>);
+        impl Write for GuardianLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                for byte in buf {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .order
+                        .push(format!("guardian:{}", *byte as char));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl PttControl for Script {
+            fn set_ptt(&mut self, state: PttState) -> Result<()> {
+                let mut script = self.0.lock().unwrap();
+                script.calls.push(state);
+                script.order.push(format!("ptt:{state:?}"));
+                if (state == PttState::Tx && script.fail_key)
+                    || (state == PttState::Rx && script.fail_release)
+                {
+                    anyhow::bail!("scripted PTT failure");
+                }
+                Ok(())
+            }
+            fn get_ptt(&mut self) -> Result<PttState> {
+                Ok(PttState::Rx)
+            }
+        }
+        fn rig() -> (TxRig, Script) {
+            let mut rig = TxRig::new(DaemonConfig::default());
+            let script = Script::default();
+            rig.event_loop.ptt = PttBackend::Other(Box::new(script.clone()));
+            (rig, script)
+        }
+
+        #[tokio::test]
+        async fn cop322_refused_session_key_drops_audio_and_reports_error() {
+            let (mut rig, script) = rig();
+            telemetry::seed_established(&mut rig.event_loop);
+            script.0.lock().unwrap().fail_key = true;
+            #[cfg(feature = "websocket")]
+            let (ws_tx, mut ws_rx) = tokio::sync::broadcast::channel::<String>(64);
+            #[cfg(feature = "websocket")]
+            rig.event_loop.set_ws_broadcast(ws_tx);
+            let (response_tx, mut responses) = mpsc::channel(256);
+            rig.event_loop
+                .set_vara_responses(Arc::new(Mutex::new(HashMap::from([(1, response_tx)]))));
+            #[cfg(feature = "ardop")]
+            let (ardop_tx, mut ardop_rx) = mpsc::channel(256);
+            #[cfg(feature = "ardop")]
+            rig.event_loop
+                .set_ardop_responses(Arc::new(Mutex::new(HashMap::from([(1u32, ardop_tx)]))));
+            let logs = LogCapture::default();
+            let _capture = logs.install();
+            rig.event_loop
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: b"hello".to_vec(),
+                })
+                .await;
+            assert_eq!(rig.event_loop.tx_generation, 0);
+            let reports: Vec<_> = std::iter::from_fn(|| responses.try_recv().ok()).collect();
+            assert!(
+                !reports
+                    .iter()
+                    .any(|report| matches!(report, VaraResponse::Ptt(true))),
+                "{reports:?}"
+            );
+            #[cfg(feature = "ardop")]
+            assert!(!std::iter::from_fn(|| ardop_rx.try_recv().ok())
+                .any(|report| matches!(report, ArdopResponse::Ptt(true))));
+            assert!(!logs.contents().contains("TX audio level"));
+            #[cfg(feature = "websocket")]
+            while let Ok(json) = ws_rx.try_recv() {
+                assert!(!json.contains(r#""type":"monitor""#), "{json}");
+                assert!(!json.contains(r#""direction":"tx""#), "{json}");
+            }
+            assert_eq!(rig.event_loop.tx_output().submitted(), 0);
+            assert!(rig.sink.captured.is_empty());
+            assert!(!rig.event_loop.is_transmitting);
+            assert_eq!(
+                rig.event_loop.session_link.as_ref().unwrap().backlog.len(),
+                5
+            );
+            assert_eq!(rig.event_loop.buffered_tx_bytes(), 5);
+            assert_eq!(
+                rig.event_loop.session_link.as_ref().unwrap().tx.in_flight(),
+                0
+            );
+            assert_eq!(script.0.lock().unwrap().calls, [PttState::Tx, PttState::Rx]);
+            assert_eq!(
+                logs.contents()
+                    .matches("PTT key-down failed. Frame dropped without playback")
+                    .count(),
+                1
+            );
+            assert!(logs.contents().contains("scripted PTT failure"));
+            assert!(logs
+                .contents()
+                .lines()
+                .any(|line| line.contains("ERROR") && line.contains("PTT key-down failed")));
+            script.0.lock().unwrap().fail_key = false;
+            rig.event_loop.retry_held_tx_drain().await;
+            assert_eq!(
+                rig.event_loop.session_link.as_ref().unwrap().backlog.len(),
+                0
+            );
+            assert_eq!(
+                rig.event_loop.session_link.as_ref().unwrap().tx.in_flight(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn cop322_failed_key_releases_once_then_uses_existing_retry() {
+            let (mut accepted, accepted_script) = rig();
+            accepted
+                .event_loop
+                .set_ptt_guardian(PttGuardian::from_writer(Box::new(GuardianLog(Arc::clone(
+                    &accepted_script.0,
+                )))));
+            accepted_script.0.lock().unwrap().fail_key = true;
+            assert_eq!(
+                accepted
+                    .event_loop
+                    .transmit_samples_keyed(&[0.25; 480])
+                    .await,
+                0
+            );
+            assert_eq!(
+                accepted_script.0.lock().unwrap().order,
+                ["guardian:K", "ptt:Tx", "ptt:Rx", "guardian:R"]
+            );
+            let (mut rig, script) = rig();
+            rig.event_loop
+                .set_ptt_guardian(PttGuardian::from_writer(Box::new(GuardianLog(Arc::clone(
+                    &script.0,
+                )))));
+            {
+                let mut state = script.0.lock().unwrap();
+                state.fail_key = true;
+                state.fail_release = true;
+            }
+            assert_eq!(rig.event_loop.transmit_samples_keyed(&[0.25; 480]).await, 0);
+            assert_eq!(
+                script.0.lock().unwrap().order,
+                ["guardian:K", "ptt:Tx", "ptt:Rx"]
+            );
+            assert!(rig.event_loop.ptt_release_retry_at.is_some());
+            script.0.lock().unwrap().fail_release = false;
+            rig.event_loop.ptt_release_retry_at = Some(tokio::time::Instant::now());
+            rig.event_loop.retry_pending_ptt_release();
+            assert_eq!(
+                script.0.lock().unwrap().order,
+                ["guardian:K", "ptt:Tx", "ptt:Rx", "ptt:Rx", "guardian:R"]
+            );
+            assert!(rig.event_loop.ptt_release_retry_at.is_none());
+        }
+
+        #[tokio::test]
+        async fn cop322_health_counts_only_key_down_results() {
+            let (mut rig, script) = rig();
+            script.0.lock().unwrap().fail_key = true;
+            for count in 1..=3 {
+                assert_eq!(rig.event_loop.transmit_samples_keyed(&[0.25; 480]).await, 0);
+                assert_eq!(rig.event_loop.ptt_key_failures, count);
+                assert_eq!(rig.event_loop.ptt_fault.load(Ordering::Relaxed), count == 3);
+            }
+            rig.event_loop.release_ptt_backend();
+            assert!(rig.event_loop.ptt_fault.load(Ordering::Relaxed));
+            script.0.lock().unwrap().fail_key = false;
+            assert_eq!(
+                rig.event_loop.transmit_samples_keyed(&[0.25; 480]).await,
+                480
+            );
+            assert_eq!(rig.event_loop.ptt_key_failures, 0);
+            assert!(!rig.event_loop.ptt_fault.load(Ordering::Relaxed));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn cop322_refused_retransmissions_spend_the_session_retry_budget() {
+            let (mut rig, script) = rig();
+            telemetry::seed_established(&mut rig.event_loop);
+            rig.event_loop
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: b"retry me".to_vec(),
+                })
+                .await;
+            assert_eq!(
+                rig.event_loop.session_link.as_ref().unwrap().tx.in_flight(),
+                1
+            );
+            rig.event_loop.handle_ptt_change(false).await;
+            let submitted_before = rig.event_loop.tx_output().submitted();
+            script.0.lock().unwrap().fail_key = true;
+            let mut reached_hold = false;
+            for _ in 0..20 {
+                advance_past_session_rto(&rig.event_loop).await;
+                rig.event_loop.check_session_retransmits().await;
+                if rig
+                    .event_loop
+                    .session_link
+                    .as_ref()
+                    .is_some_and(|link| link.fallback.is_some())
+                {
+                    reached_hold = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_hold,
+                "refused retransmits must spend the ordinary budget"
+            );
+            assert_eq!(rig.event_loop.tx_output().submitted(), submitted_before);
+            rig.event_loop
+                .session_link
+                .as_mut()
+                .unwrap()
+                .fallback
+                .as_mut()
+                .unwrap()
+                .no_evidence = Duration::from_millis(100);
+            for _ in 0..10 {
+                if rig.event_loop.session_link.is_none() {
+                    break;
+                }
+                advance_past_session_rto(&rig.event_loop).await;
+                rig.event_loop.check_session_retransmits().await;
+            }
+            assert!(
+                rig.event_loop.session_link.is_none(),
+                "the no-evidence bound ends the session"
+            );
+        }
+
+        #[tokio::test]
+        async fn cop322_failed_key_cancels_an_active_interval() {
+            let (mut rig, script) = rig();
+            assert_eq!(
+                rig.event_loop.transmit_samples_keyed(&[0.25; 480]).await,
+                480
+            );
+            let prior_generation = rig.event_loop.tx_generation;
+            script.0.lock().unwrap().fail_key = true;
+            assert_eq!(rig.event_loop.transmit_samples_keyed(&[0.25; 480]).await, 0);
+            assert!(!rig.event_loop.is_transmitting);
+            assert!(rig.event_loop.tx_generation > prior_generation);
+            assert_eq!(
+                script.0.lock().unwrap().calls,
+                [PttState::Tx, PttState::Tx, PttState::Rx]
+            );
+            let submitted = rig.event_loop.tx_output().submitted();
+            rig.event_loop
+                .handle_tx_complete(prior_generation, true)
+                .await;
+            assert_eq!(rig.event_loop.tx_output().submitted(), submitted);
+            assert_eq!(
+                script.0.lock().unwrap().calls.len(),
+                3,
+                "stale completion does not release twice"
+            );
+        }
+
+        #[tokio::test]
+        async fn cop322_refused_key_leaves_station_id_due() {
+            let (mut rig, script) = rig();
+            rig.event_loop.last_id_time = None;
+            script.0.lock().unwrap().fail_key = true;
+            assert_eq!(rig.event_loop.transmit_samples_keyed(&[0.25; 480]).await, 0);
+            assert!(rig.event_loop.id_due());
         }
     }
 

@@ -381,7 +381,9 @@ fn a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect
 /// COP-356: a server that confirms 24 kHz and refuses transmit
 /// (`TX_ENABLE:0,false`) must not stop coppad. Before the fix the refused key
 /// left the TCI queue full and pushing back, so the resampled tail flush of a
-/// 2 s `TUNE` stalled for 5 s and coppad exited with status 1.
+/// 2 s `TUNE` stalled for 5 s and coppad exited with status 1. Since COP-322
+/// the refused key-down drops the tone before any audio is played, so the
+/// test waits for that refusal instead of a cancelled playout.
 #[test]
 fn a_refused_tci_key_on_a_24_khz_stream_does_not_stop_coppad() {
     let fake = FakeTci::start();
@@ -392,7 +394,7 @@ fn a_refused_tci_key_on_a_24_khz_stream_does_not_stop_coppad() {
     cmd.write_all(b"TUNE 2\r").unwrap();
     daemon.wait_for_log("TX_ENABLE:0,false", Duration::from_secs(5));
     daemon.wait_for_log(
-        "Transmission cancelled before it finished playing",
+        "PTT key-down failed. Frame dropped without playback",
         Duration::from_secs(10),
     );
     std::thread::sleep(Duration::from_secs(1));
