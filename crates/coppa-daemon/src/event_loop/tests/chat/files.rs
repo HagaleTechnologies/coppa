@@ -47,6 +47,37 @@ fn sha_hex(bytes: &[u8]) -> String {
     app_file::sha256_hex(&app_file::sha256(bytes))
 }
 
+/// COP-383: a chat pair whose session negotiated no floor (both speed
+/// levels pinned before the handshake, as `connected_ofdm_pair` does). On a
+/// floor-negotiated session the R1 peer-data hold (SPEC §23) delays each
+/// answer to the peer's data by about 20 s, and these tests run the file
+/// protocol's turns on the real clock with 5 s waits. The hold itself is
+/// tested by the `cop383_*` tests in `event_loop.rs`.
+async fn connected_ofdm_chat_pair() -> ChatPair {
+    let (mut a, mut b, mut a_out, mut b_out) = unconnected_pair(
+        0,
+        |c| c.host.websocket_enabled = true,
+        |c| c.host.websocket_enabled = true,
+    );
+    for station in [&mut a, &mut b] {
+        station.manual_speed_level = Some(station.engine.speed_level());
+    }
+    let a_dash = attach_dashboard(&mut a).await;
+    let b_dash = attach_dashboard(&mut b).await;
+    handshake_pair(&mut a, &mut b, &mut a_out, &mut b_out).await;
+    assert!(!a.session_floor_negotiated() && !b.session_floor_negotiated());
+    ChatPair {
+        a,
+        b,
+        a_out,
+        b_out,
+        a_dash,
+        b_dash,
+        to_a: VecDeque::new(),
+        to_b: VecDeque::new(),
+    }
+}
+
 /// Offer `data` as `name` from `dash`'s client to `station`'s peer.
 async fn offer(
     dash: &mut Dashboard,
@@ -144,7 +175,7 @@ async fn offered(p: &mut ChatPair, data: &[u8]) -> (u64, u64) {
 /// Gherkin scenario 1: a file is accepted and arrives whole.
 #[tokio::test]
 async fn a_file_is_accepted_and_arrives_whole() {
-    let mut p = connected_chat_pair().await;
+    let mut p = connected_ofdm_chat_pair().await;
     let mut observer = open_client(p.a_dash.port).await;
     let data = noise(3_000, 0xC0_28_00_01);
     let reply = offer(&mut p.a_dash, &mut p.a, "report.txt", &data, 20).await;
@@ -222,7 +253,7 @@ async fn a_file_is_accepted_and_arrives_whole() {
 /// Gherkin scenario 2: a declined file sends no data.
 #[tokio::test]
 async fn a_declined_file_sends_no_data() {
-    let mut p = connected_chat_pair().await;
+    let mut p = connected_ofdm_chat_pair().await;
     let data = noise(3_000, 2);
     let (_, b_id) = offered(&mut p, &data).await;
     let reply = answer(&mut p.b_dash, &mut p.b, "file_decline", b_id, 6).await;
@@ -260,7 +291,7 @@ async fn a_declined_file_sends_no_data() {
 /// on real TCP, which would fire `next_of`'s 5 s timeout early.
 #[tokio::test]
 async fn an_older_peer_that_does_not_answer_times_out() {
-    let mut p = connected_chat_pair().await;
+    let mut p = connected_ofdm_chat_pair().await;
     p.b.legacy_app_records = true;
     let reply = offer(&mut p.a_dash, &mut p.a, "report.txt", &noise(100, 3), 20).await;
     assert_eq!(reply["type"], "ack", "{reply}");
@@ -347,7 +378,7 @@ fn file_transfer_code_has_no_filesystem_calls() {
 /// same reason.
 #[tokio::test]
 async fn a_session_that_ends_mid_transfer_fails_on_both_stations() {
-    let mut p = connected_chat_pair().await;
+    let mut p = connected_ofdm_chat_pair().await;
     let data = noise(3_000, 5);
     let (_, b_id) = offered(&mut p, &data).await;
     let reply = answer(&mut p.b_dash, &mut p.b, "file_accept", b_id, 5).await;
@@ -775,7 +806,7 @@ async fn chat_limit_counts_only_chat_messages() {
 /// AC9: one transfer each way completes together.
 #[tokio::test]
 async fn one_transfer_each_way_completes_together() {
-    let mut p = connected_chat_pair().await;
+    let mut p = connected_ofdm_chat_pair().await;
     let a_file = noise(600, 12);
     let b_file = noise(600, 13);
     let reply = offer(&mut p.a_dash, &mut p.a, "a.bin", &a_file, 1).await;
