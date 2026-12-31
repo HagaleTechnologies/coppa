@@ -107,7 +107,6 @@ a real bug — breaking them will reintroduce that bug.
   request is dropped the line's level is up to the driver, so the release
   before drop matters. Details: `crates/coppa-radio/src/ptt_gpio.rs` module
   docs and `docs/tutorials/raspberry-pi-install.md` step 7.
-
 - PTT config uses extended syntax: `serial:/dev/ttyUSB0:dtr`,
   `gpio:pinctrl-bcm2711:17`, `cm108:/dev/hidraw0[:3]` (COP-52), or the flat
   `none`/`vox`/`rigctld`. Unrecognized values hard-error at startup —
@@ -115,9 +114,10 @@ a real bug — breaking them will reintroduce that bug.
   for gpio and cm108. With serial PTT it is a startup error (COP-144):
   closing the port deasserts DTR/RTS, which an active-low rig reads as TX.
   `rigctld` unreachable at startup still falls back to NullPtt, but since
-  COP-32 it logs at ERROR and the daemon logs `Daemon running degraded`
-  instead of `Daemon ready`. There is still no
-  reconnect, so PTT stays lost for that run.
+  COP-32 it logs at ERROR and the daemon logs `Daemon running degraded` instead
+  of `Daemon ready`. With no reconnect, PTT stays lost for that run. A backend
+  live at startup that later refuses key-down drops the frame, and three in a
+  row fault `/health` (COP-322: `docs/OPERATING.md`, `docs/LIMITATIONS.md`).
 - **The guardian must know the line polarity (COP-52).** It reopens the
   device and writes RX, so it needs `ptt_invert` too, or it "releases" an
   active-low rig to its keyed level. A CM108 latches its pin until something
@@ -138,5 +138,3 @@ CI's Clippy job runs `cargo clippy --workspace --all-targets -- -D warnings`
 with NO feature flags; feature-gated code referenced only from gated call
 sites will fail it as dead code. Verify clippy both bare and with
 `--features cpal-backend,websocket` before pushing.
-
-- **Runtime key-down faults (COP-322).** See `docs/OPERATING.md` "Health check" for the three-attempt PTT fault and recovery response, and `docs/LIMITATIONS.md` for the remaining synchronous rigctld stalls and lack of idle polling.
