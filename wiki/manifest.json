@@ -1017,7 +1017,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:2ebb1450deae10c9e19f88aa593c3a460dde1bba7f0e341cfa97460bd6dddd34",
+      "hash": "sha256:05944d79c79df3ad8e14282974ac4fb562e0092d4535f45f466c1831c1f69032",
       "id": "sync-confirmation-fft-and-reuse",
       "kind": "gotcha",
       "links": [
@@ -1034,8 +1034,8 @@
       ],
       "status": "current",
       "title": "What will bite you changing SyncDetector's confirmation or streaming candidate reuse?",
-      "verified_commit": "86272870a91fff84545f0d3d7fc6363e5d9eb999",
-      "verified_date": "2026-12-30",
+      "verified_commit": "c82428a4afc5b23273df3f3171770af74f5f8d76",
+      "verified_date": "2026-12-31",
       "visibility": "public"
     },
     {
