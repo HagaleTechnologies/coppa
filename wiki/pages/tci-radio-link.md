@@ -35,14 +35,26 @@ These are the traps in the code behind it.
   not reconnect, returns `Err`. Test: `tx_write_drops_instead_of_blocking_while_down_or_starved`.
 - **Accepted audio is either sent or counted through `discard_buffered`.**
   `TxQueue::discard` returns the queued samples plus the samples already
-  accepted and dropped, and `TciSink::discard_buffered` hands that number to
-  the output worker, which adds it to cumulative progress. Without it, a
-  cancelled transmission never reaches its sample target. COP-356 rule:
-  `write` drops when the link is down, or when a full queue has no accepted
-  key from coppad or has sent no real sample for over 1 s. A full queue that
-  is keyed and draining answers with a short write instead, which is
+  accepted and dropped. Which number the output worker credits depends on
+  the link. When the negotiated rate is the engine rate, the worker's
+  discard call reaches `TciSink::discard_buffered` and gets the queue's
+  count. On a resampled 8, 12 or 24 kHz link it reaches
+  `ResamplingSink::discard_buffered` instead, which drops the resampler's
+  not-yet-converted input and the queue's buffer together and answers in
+  engine samples, matching what `write` accepted: every accepted engine
+  sample that has not yet earned playback progress, including input the
+  resampler still holds, converted audio the queue has not consumed, and
+  conversion blocks only partly consumed. The queue's own hardware-rate
+  count is folded into that mapping, not reported. Either way the worker
+  adds the returned count to cumulative progress. Without it, a cancelled
+  transmission never reaches its sample target. COP-356 rule: `write` drops
+  when the link is down, or when a full queue has no accepted key from
+  coppad or has sent no real sample for over 1 s. A full queue that is
+  keyed and draining answers with a short write instead, which is
   backpressure, not loss. Tests: `tx_queue_accounts_every_sample_as_consumed_or_discarded`,
-  `a_keyed_full_tx_queue_pushes_back_then_drops_once_starved_for_1_s`.
+  `a_keyed_full_tx_queue_pushes_back_then_drops_once_starved_for_1_s`,
+  `discard_drops_blocked_converted_audio_before_next_transmission`,
+  `partial_block_discard_and_inner_write_errors_are_visible`.
 - **`ResamplingSink::finish_input` has a 5 s deadline.** When the server
   confirms 8, 12 or 24 kHz, coppad resamples, and `finish_input` waits up
   to 5 s for the converted tail to be accepted. If writes keep coming back
