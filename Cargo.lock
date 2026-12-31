@@ -520,6 +520,7 @@ dependencies = [
  "coppa-dsp",
  "coppa-engine",
  "coppa-protocol",
+ "coppa-radio",
  "criterion",
  "num-complex",
  "proptest",

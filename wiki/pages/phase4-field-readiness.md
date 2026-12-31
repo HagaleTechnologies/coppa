@@ -18,6 +18,7 @@ links:
   - coppa-engine
   - coppa-protocol
   - cpal-feature-gate
+  - tci-radio-link
 ---
 Phase 4 made the daemon field-ready: real serial (DTR/RTS) and Linux GPIO PTT,
 a busy-channel gate, station-ID timer and beacon mode, a two-tone TUNE command,
@@ -44,11 +45,10 @@ a real bug — breaking them will reintroduce that bug.
   interval's `max_tx_duration_s` deadline, like the tail; it stays a draining
   wait (rule: `docs/OPERATING.md`, "PTT safety when coppad stops"). See
   `docs/OPERATING.md` and `docs/testing/cable-loop-turnaround.md`.
-- **The first transmission after startup identifies (COP-61).**
-  `last_id_time` is `None` until the first ID, and `id_due` treats `None` as
-  due. Seeding it with `Instant::now()` sent every transmission in the first
-  `id_interval_secs` without an ID. Tests about something else call
-  `mark_identified`.
+- **The first transmission after startup identifies (COP-61).** `last_id_time`
+  is `None` until the first ID, and `id_due` treats `None` as due. Seeding it
+  with `Instant::now()` sent every transmission in the first `id_interval_secs`
+  without an ID. Tests about something else call `mark_identified`.
 - **Every transmission goes through `transmit_samples`** — it is the single
   chokepoint applying PTT lead/tail, busy-defer, and station-ID accounting.
   ARQ retransmits and session keepalives once bypassed it via a direct
@@ -118,6 +118,7 @@ a real bug — breaking them will reintroduce that bug.
   of `Daemon ready`. With no reconnect, PTT stays lost for that run. A backend
   live at startup that later refuses key-down drops the frame, and three in a
   row fault `/health` (COP-322: `docs/OPERATING.md`, `docs/LIMITATIONS.md`).
+- TCI output can accept and discard samples while the radio link is down; see [[tci-radio-link]] for the queue and reconnect rules.
 - **The guardian must know the line polarity (COP-52).** It reopens the
   device and writes RX, so it needs `ptt_invert` too, or it "releases" an
   active-low rig to its keyed level. A CM108 latches its pin until something

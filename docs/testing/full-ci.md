@@ -282,7 +282,7 @@ The final default-profile workspace gate is reported by the phase.
 
 ## COP-310 fuzz smoke
 
-`bash tools/ci/run-fuzz.sh install` installs pinned nightly and cargo-fuzz after checksum checks. `FUZZ_OUT=$(mktemp -d) bash tools/ci/run-fuzz.sh smoke` runs all eleven targets; `cargo run --example write_fuzz_seeds -- --check` verifies the committed corpus. Each target gets `-seed=1 -entropic=0`, a fixed run count, and `-max_total_time=30`; the job has a 10-minute timeout. Planning measured a 76-second cold fuzz build and a 45-51-second run phase.
+`bash tools/ci/run-fuzz.sh install` installs pinned nightly and cargo-fuzz after checksum checks. `FUZZ_OUT=$(mktemp -d) bash tools/ci/run-fuzz.sh smoke` runs all twelve targets; `cargo run --example write_fuzz_seeds -- --check` verifies the committed corpus. Each target gets `-seed=1 -entropic=0`, a fixed run count, and `-max_total_time=30`; the job has a 10-minute timeout. Planning measured a 76-second cold fuzz build and a 45-51-second run phase.
 
 To verify crash propagation, temporarily change the `MacPdu::decode` length guard in `crates/coppa-protocol/src/mac.rs` to `bytes.len() < 2`, then run `FUZZ_TARGETS=fuzz_mac_stack FUZZ_OUT=$(mktemp -d) bash tools/ci/run-fuzz.sh smoke`. The runner must print `exit=77`, exit nonzero, and retain a `crash-*` input and `fuzz.log`. Restore the guard immediately afterward.
 

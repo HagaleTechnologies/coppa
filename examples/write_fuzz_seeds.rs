@@ -3,6 +3,7 @@ use coppa_protocol::app::AppPdu;
 use coppa_protocol::mac::{Callsign, MacPdu};
 use coppa_protocol::outer_code::OuterPacket;
 use coppa_protocol::transport::TransportPdu;
+use coppa_radio::tci_protocol::{self, SampleFormat, StreamHeader, StreamType};
 use std::path::Path;
 
 fn main() {
@@ -157,6 +158,34 @@ fn main() {
     let compressed = coppa_protocol::compression::lz4_compress(&huffman);
     assert!(coppa_protocol::compression::lz4_decompress(&compressed).is_ok());
     seeds.push(("fuzz_decompress", "compressed.bin".into(), compressed));
+    // COP-354: one valid 48 kHz float32 mono RX block for `fuzz_tci`. The
+    // samples are exact binary fractions, so the bytes match on every platform.
+    // `encode_tx_block` writes stream type 2, which the RX parser refuses.
+    let header = StreamHeader {
+        receiver: 0,
+        sample_rate: 48_000,
+        format: SampleFormat::Float32 as u32,
+        codec: 0,
+        crc: 0,
+        length: 512,
+        stream_type: StreamType::RxAudio as u32,
+        channels: 1,
+        count: 0,
+    };
+    let mut head = [0u8; tci_protocol::HEADER_LEN];
+    header.write_to(&mut head);
+    let mut rx_block = head.to_vec();
+    for i in 0..512 {
+        rx_block.extend_from_slice(&(((i % 32) as f32 - 16.0) / 32.0).to_le_bytes());
+    }
+    assert_eq!(
+        tci_protocol::parse_rx_block(&rx_block, 48_000)
+            .unwrap()
+            .samples()
+            .count(),
+        512
+    );
+    seeds.push(("fuzz_tci", "rx_block.bin".into(), rx_block));
     // COP-335: the WebSocket and dashboard port. `fuzz_websocket` reads
     // `<selector><step><rest>`; the token and origin match its harness.
     let upgrade = |path: &str, origin: &str, auth: &str| {
@@ -292,6 +321,7 @@ fn main() {
         ("fuzz_agw", "record.bin"),
         ("fuzz_host_ports", "vara.bin"),
         ("fuzz_decompress", "compressed.bin"),
+        ("fuzz_tci", "rx_block.bin"),
         ("fuzz_websocket", "short-head.bin"),
         ("fuzz_websocket", "malformed-head.bin"),
         ("fuzz_websocket", "health.bin"),
