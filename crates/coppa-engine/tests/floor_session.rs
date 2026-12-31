@@ -838,3 +838,188 @@ fn floor_restart_is_answered_on_the_floor() {
     let n = b.recv(&mut received);
     assert_eq!(&received[..n], payload);
 }
+
+// ── COP-298: two-way floor sessions keep the session when OFDM is lost ──
+
+/// One COP-298 two-way case: a floor-enabled pair at level 4 (compression
+/// off), 600 distinct bytes each way, OFDM erased from 6 s after connect.
+/// `swap` makes N0BBB (which sorts after its peer) the caller. `a_delay` and
+/// `b_delay` stagger each station's send after connect. `b_turnaround`
+/// sets the called station's turnaround. Returns the seconds from connect
+/// until both directions were delivered, or why the case failed.
+fn cop298_case(
+    swap: bool,
+    a_delay: Duration,
+    b_delay: Duration,
+    b_turnaround: Option<Duration>,
+) -> Result<f64, String> {
+    use coppa_engine::LinkEvent;
+    let config = |call: &str, turnaround: Option<Duration>| {
+        let mut config = LinkConfig::new(call);
+        config.engine.speed_level = 4;
+        config.engine.compression_enabled = false;
+        if let Some(t) = turnaround {
+            config.turnaround = t;
+        }
+        config
+    };
+    let (a_call, b_call) = if swap {
+        ("N0BBB", "N0AAA")
+    } else {
+        ("N0AAA", "N0BBB")
+    };
+    let mut a = Link::new(config(a_call, None)).unwrap();
+    let mut b = Link::new(config(b_call, b_turnaround)).unwrap();
+    b.set_listening(true);
+    let base = test_epoch();
+    a.connect(b_call, base).unwrap();
+    let mut tick = 0;
+    pump_until(&mut a, &mut b, base, &mut tick, 90, false, both_connected)
+        .ok_or("the pair did not connect")?;
+    while a.poll_event().is_some() {}
+    while b.poll_event().is_some() {}
+    let start = tick;
+    let a_data: Vec<u8> = (0..600u32).map(|i| (i * 37 + 11) as u8).collect();
+    let b_data: Vec<u8> = (0..600u32).map(|i| (i * 53 + 7) as u8 ^ 0xA5).collect();
+    let (mut a_sent, mut b_sent) = (false, false);
+    let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
+    let (mut a_out, mut b_out) = (vec![0.0; 9600], vec![0.0; 9600]);
+    let limit = 3000 * 5;
+    loop {
+        let elapsed = Duration::from_millis((tick - start) * 200);
+        let secs = elapsed.as_secs_f64();
+        if tick - start > limit {
+            return Err(format!(
+                "not delivered after {secs:.1} s: at A {} of 600, at B {} of 600",
+                at_a.len(),
+                at_b.len()
+            ));
+        }
+        if !a_sent && elapsed >= a_delay {
+            a.send(&a_data).unwrap();
+            a_sent = true;
+        }
+        if !b_sent && elapsed >= b_delay {
+            b.send(&b_data).unwrap();
+            b_sent = true;
+        }
+        let now = base + Duration::from_millis(tick * 200);
+        tick += 1;
+        let (a_in, b_in) = (b_out.clone(), a_out.clone());
+        a.process(now, &a_in, &mut a_out);
+        b.process(now, &b_in, &mut b_out);
+        if elapsed >= Duration::from_secs(6) {
+            if a.phy_mode().0 != Some(LinkPhyMode::Floor) {
+                a_out.fill(0.0);
+            }
+            if b.phy_mode().0 != Some(LinkPhyMode::Floor) {
+                b_out.fill(0.0);
+            }
+        }
+        for (name, link) in [(a_call, &mut a), (b_call, &mut b)] {
+            if let Some(e) = link.poll_event() {
+                if matches!(e, LinkEvent::Disconnected { .. }) {
+                    return Err(format!("{name} at {secs:.1} s: {e:?}"));
+                }
+                return Err(format!("{name} at {secs:.1} s: unexpected {e:?}"));
+            }
+        }
+        for (link, got) in [(&mut a, &mut at_a), (&mut b, &mut at_b)] {
+            let mut buf = vec![0; link.received_len()];
+            let n = link.recv(&mut buf);
+            got.extend_from_slice(&buf[..n]);
+        }
+        if at_a.len() > 600 || at_b.len() > 600 {
+            return Err(format!("a byte arrived twice by {secs:.1} s"));
+        }
+        if at_a.len() == 600 && at_b.len() == 600 {
+            if at_b != a_data || at_a != b_data {
+                return Err("delivered bytes differ from those sent".into());
+            }
+            if a.state() != LinkState::Connected || b.state() != LinkState::Connected {
+                return Err(format!("not Connected at {secs:.1} s"));
+            }
+            return Ok(secs);
+        }
+    }
+}
+
+/// Run `cases` (label, swap, A delay, B delay, B turnaround) in parallel and
+/// assert every one delivers both ways exactly once.
+fn cop298_run(cases: Vec<(String, bool, Duration, Duration, Option<Duration>)>) {
+    let results: Vec<(String, Result<f64, String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(label, swap, a_delay, b_delay, turnaround)| {
+                s.spawn(move || (label, cop298_case(swap, a_delay, b_delay, turnaround)))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut failed = Vec::new();
+    for (label, result) in &results {
+        match result {
+            Ok(secs) => eprintln!("COP-298 {label}: both ways delivered at {secs:.1} s"),
+            Err(why) => {
+                eprintln!("COP-298 {label}: FAILED: {why}");
+                failed.push(label.clone());
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed cases: {failed:?}");
+}
+
+fn cop298_label(swap: bool, a_delay: Duration, b_delay: Duration, t: Option<Duration>) -> String {
+    format!(
+        "{} A+{:.1}s B+{:.1}s B turnaround {}",
+        if swap { "N0BBB->N0AAA" } else { "N0AAA->N0BBB" },
+        a_delay.as_secs_f64(),
+        b_delay.as_secs_f64(),
+        t.map_or("default".to_string(), |t| format!("{} ms", t.as_millis()))
+    )
+}
+
+#[test]
+fn cop298_two_way_floor_key_cases() {
+    let ms = Duration::from_millis;
+    let mut cases = Vec::new();
+    for swap in [false, true] {
+        for (a_delay, b_delay, turnaround) in [
+            (ms(0), ms(0), None),
+            (ms(0), ms(1000), None),
+            (ms(0), ms(4000), None),
+            (ms(1000), ms(0), None),
+            (ms(0), ms(0), Some(ms(250))),
+        ] {
+            let label = cop298_label(swap, a_delay, b_delay, turnaround);
+            cases.push((label, swap, a_delay, b_delay, turnaround));
+        }
+    }
+    cop298_run(cases);
+}
+
+#[test]
+#[ignore = "expensive release sweep; run with cargo test --release -p coppa-engine --test floor_session -- --ignored"]
+fn cop298_two_way_floor_stagger_sweep() {
+    let ms = Duration::from_millis;
+    let mut cases = Vec::new();
+    for swap in [false, true] {
+        for turnaround in [None, Some(ms(250)), Some(ms(1500))] {
+            let mut staggers: Vec<(Duration, Duration)> =
+                [0, 500, 1000, 2000, 4000, 8000, 15_000, 30_000]
+                    .into_iter()
+                    .map(|b| (ms(0), ms(b)))
+                    .collect();
+            staggers.extend(
+                [500, 1000, 2000, 4000, 8000]
+                    .into_iter()
+                    .map(|a| (ms(a), ms(0))),
+            );
+            for (a_delay, b_delay) in staggers {
+                let label = cop298_label(swap, a_delay, b_delay, turnaround);
+                cases.push((label, swap, a_delay, b_delay, turnaround));
+            }
+        }
+    }
+    cop298_run(cases);
+}
