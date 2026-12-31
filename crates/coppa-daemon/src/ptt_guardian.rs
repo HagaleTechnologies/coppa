@@ -5,7 +5,7 @@
 //! stdin reaches EOF (the daemon exited, however it died) and the last report
 //! was `K`, the guardian releases PTT through its own rigctld connection, GPIO
 //! pin or CM108 hidraw node. Serial PTT is excluded: `serialport` opens
-//! exclusively and Linux asserts DTR on open, so a reopen would briefly key
+//! exclusively and Linux asserts DTR and RTS on open, so a reopen would briefly key
 //! the rig it means to release.
 //!
 //! COP-52: the guardian is told `[radio] ptt_invert` (`--guardian-ptt-invert`),

@@ -313,7 +313,7 @@ and restart.
 | coppad keeps running, but the task that ends a transmission has died | A check that runs every 500 ms. Once PTT has been keyed for `max_tx_duration_s` plus 2 s, it forces PTT off and logs `PTT backstop: keyed past max_tx_duration_s plus grace with no release; forcing PTT off`. |
 | coppad keeps running after the PTT backend fails to release | coppad logs `PTT release failed. Transmitter may still be keyed` at ERROR and schedules another attempt after 500 ms. It keeps trying until the backend accepts a release. It then logs `PTT release succeeded` and reports the release to the guardian if enabled. Hosts see `PTT OFF` at the first attempt. |
 | `kill -9`, an out-of-memory kill or a crash, with rigctld, GPIO or CM108 PTT | The PTT guardian (below). |
-| The same, with serial PTT | The operating system, which drops DTR/RTS when it closes the port. This has not been checked on real hardware. |
+| The same, with serial PTT | The operating system, which drops DTR/RTS when it closes the port. While coppad runs, the line that is not the PTT line is held low from startup (COP-318), so an interface keyed by either line is not held in transmit. This has not been checked on real hardware. |
 | Restart after any of the above | coppad releases PTT at startup (rigctld `T 0`, the serial/GPIO line set to its RX level, or the CM108 report written). If that fails, it logs `Could not release PTT at startup; ...`, keeps running, and logs `Daemon running degraded` with `PTT release at startup failed: ...` in place of `Daemon ready`. |
 
 coppad refuses to start, and refuses a reload, if `[radio] max_tx_duration_s`

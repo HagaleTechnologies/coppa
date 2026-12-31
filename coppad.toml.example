@@ -55,6 +55,8 @@ output_channel = 0
 ptt_method = "none"
 # Example serial PTT via DTR: ptt_method = "serial:/dev/ttyUSB0:dtr"
 # Example serial PTT via RTS: ptt_method = "serial:/dev/ttyUSB0:rts"
+# coppad drives the line that is not the PTT line low from startup (COP-318),
+# so an interface keyed by either line is not held in transmit.
 # Example GPIO PTT (Linux, GPIO character device): ptt_method = "gpio:pinctrl-bcm2711:17"
 # The chip is a label (pinctrl-bcm2711 on a Pi 4), a name (gpiochip0) or a
 # path (/dev/gpiochip0); the line is the offset on that chip, which on a Pi's
