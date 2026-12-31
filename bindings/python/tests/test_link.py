@@ -1,6 +1,7 @@
 """The Python Link: version, ABI check, an in-process pair, and scenario 1
 (two OS processes hold a link over a socketpair)."""
 
+import ctypes
 import json
 import os
 import random
@@ -151,6 +152,34 @@ class LinkTests(unittest.TestCase):
                     coppa.Link("N0AAA", speed_level=value)
                 self.assertEqual(cm.exception.code, coppa.ERR_INVALID_PARAM)
                 self.assertIn(f"Invalid speed level: {value}", str(cm.exception))
+
+    def test_turnaround_ms_outside_32_bits_is_refused_before_allocating(self):
+        # COP-379: the C field is a uint32_t; ctypes would keep the low 32
+        # bits, so 4294967296 would open as 0 and -1 as 4294967295.
+        for value in (-1, 4294967296, 2**64):
+            with self.subTest(value=value):
+                with mock.patch.object(
+                    _ffi.lib, "coppa_link_new", side_effect=AssertionError("coppa_link_new called")
+                ) as link_new:
+                    with self.assertRaises(ValueError) as cm:
+                        coppa.Link("N0AAA", turnaround_ms=value)
+                self.assertEqual(str(cm.exception), f"turnaround_ms {value} outside 0..4294967295")
+                link_new.assert_not_called()
+
+    def test_turnaround_ms_that_fits_reaches_the_library_unchanged(self):
+        real_link_new = _ffi.lib.coppa_link_new
+        for value in (0, 1, 4294967295):
+            with self.subTest(value=value):
+                seen = []
+
+                def spy(cfg_ref, value_seen=seen):
+                    cfg = ctypes.cast(cfg_ref, ctypes.POINTER(_ffi.LinkConfigStruct)).contents
+                    value_seen.append(cfg.turnaround_ms)
+                    return real_link_new(cfg_ref)
+
+                with mock.patch.object(_ffi.lib, "coppa_link_new", side_effect=spy):
+                    coppa.Link("N0AAA", turnaround_ms=value).close()
+                self.assertEqual(seen, [value])
 
     def test_busy_wait_ms_accepts_range_ends(self):
         for value in (0, 1, 4294967295):
