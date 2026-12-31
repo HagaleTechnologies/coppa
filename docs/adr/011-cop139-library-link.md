@@ -190,11 +190,16 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   session now applies R1 and R2 as well (SPEC §23, "Reference library
   two-way timing"), sized from its own frames rather than the 8 s floor
   frame: the hold window and the yield are both
-  `arq::rto_floor(1, level, level, turnaround, profile) + 1 s`, two
-  single-codeword frame airtimes plus two turnarounds plus 1 s (about
-  4.73 s at level 1 and 3.58 s at level 4 at the default turnaround). That
-  covers the peer's data and ACK cycle for the hold, and the other
-  station's CONNECT_CFM replay plus data frame for the yield. The window is
+  `arq::rto_floor(1, level, level, turnaround, profile)
+  + max(0, 1.5 s − turnaround) + 1 s`: two single-codeword frame airtimes,
+  the local turnaround, the larger of that turnaround and 1.5 s, and 1 s
+  (about 5.73 s at level 1 and 4.58 s at level 4 at the default
+  turnaround). That covers the peer's data and ACK cycle for the hold, and
+  the other station's CONNECT_CFM replay plus data frame for the yield. The
+  1.5 s allowance is for a slower peer, whose turnaround the link cannot
+  learn: sized from the local turnaround alone, a 1.5 s caller against a
+  250 ms called station lost a level 1 session at 248.84 s
+  (`cop384_v1_two_way_asymmetric_turnarounds`). The window is
   fixed when the session starts, and the floor or v1 terms follow the
   negotiated capability, not the current waveform. R3 stays floor-only, so a
   v1 session keeps its keepalive schedule outside the hold. Before this,

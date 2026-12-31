@@ -82,9 +82,10 @@
 //! with data queued both ways do not keep keying over each other (COP-298
 //! on a floor-negotiated session, COP-384 on a v1 OFDM-only one). The hold
 //! window is fixed when the session starts: the floor RTO floor (20 s at the
-//! default turnaround) on a floor session, and on a v1 session one
-//! single-codeword frame airtime twice plus two turnarounds plus 1 s at the
-//! session's level (about 4.7 s at level 1 and 3.6 s at level 4 by default).
+//! default turnaround) on a floor session, and on a v1 session two
+//! single-codeword frame airtimes at the session's level, this station's
+//! turnaround, the larger of that turnaround and 1.5 s (for a slower peer),
+//! and 1 s (about 5.7 s at level 1 and 4.6 s at level 4 by default).
 //!
 //! - R1 (both): while the peer's last data frame or floor fragment was
 //!   decoded less than the hold window ago, the link keys only replies (and
@@ -422,19 +423,30 @@ struct Arq {
 }
 
 /// COP-384: the v1 (OFDM-only) session's rule R1 hold window and rule R2
-/// yield, `arq::rto_floor(1, level, level, turnaround, profile) + 1 s`: one
-/// single-codeword frame, both direction switches and the answering frame
-/// (every frame at one level and profile has the same airtime), plus a 1 s
-/// margin. About 4.73 s at level 1 and 3.58 s at level 4 with the default
-/// 500 ms turnaround. It covers the peer's data/ACK cycle for the hold and a
-/// CONNECT_CFM replay plus data burst for the yield.
+/// yield: `arq::rto_floor(1, level, level, turnaround, profile)` (one
+/// single-codeword frame, both direction switches at this station's
+/// turnaround and the answering frame; every frame at one level and profile
+/// has the same airtime), plus whatever a peer turnaround of up to
+/// [`V1_PEER_TURNAROUND`] adds over this station's, plus a 1 s margin. About
+/// 5.73 s at level 1 and 4.58 s at level 4 with the default 500 ms
+/// turnaround. It covers the peer's data/ACK cycle for the hold and a
+/// CONNECT_CFM replay plus data burst for the yield. The link cannot learn
+/// the peer's turnaround, and with this station's alone a 1.5 s peer
+/// against a 250 ms local turnaround let the hold end before the peer's
+/// next data frame.
 fn ofdm_hold_window(
     level: u8,
     turnaround: Duration,
     profile: &coppa_codec::ofdm::CoppaProfile,
 ) -> Duration {
-    arq::rto_floor(1, level, level, turnaround, profile) + Duration::from_secs(1)
+    arq::rto_floor(1, level, level, turnaround, profile)
+        + V1_PEER_TURNAROUND.saturating_sub(turnaround)
+        + Duration::from_secs(1)
 }
+
+/// The slowest peer turnaround [`ofdm_hold_window`] allows for (the top of
+/// the turnaround range the COP-298 sweep tested).
+const V1_PEER_TURNAROUND: Duration = Duration::from_millis(1500);
 
 /// One station's end of a connected, reliable session over audio samples.
 /// See the [module docs](self).
@@ -754,7 +766,7 @@ impl Link {
     /// frame or floor fragment was decoded less than the session's hold
     /// window ago: one floor RTO floor (`floor_rto_floor`, 20 s at the
     /// default turnaround) on a floor-negotiated session, and
-    /// [`ofdm_hold_window`] (about 4.7 s at level 1, 3.6 s at level 4) on a
+    /// [`ofdm_hold_window`] (about 5.7 s at level 1, 4.6 s at level 4) on a
     /// v1 one. The link then keys only replies and pauses its own
     /// retransmission slot, so two stations with data queued serialize their
     /// directions instead of keying over each other on the half-duplex

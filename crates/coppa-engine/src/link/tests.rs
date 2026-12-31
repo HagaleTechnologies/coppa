@@ -3301,14 +3301,15 @@ fn cop384_link(local: &str, remote: &str, level: u8, turnaround: Duration) -> Li
 }
 
 /// The v1 hold window from first principles: two single-codeword frame
-/// airtimes, two turnarounds and 1 s.
+/// airtimes, this station's turnaround, a peer turnaround of at least
+/// 1.5 s, and 1 s.
 fn cop384_expected_window(link: &Link) -> Duration {
     let level = link.core.speed_level();
     let profile =
         CoppaCore::select_ofdm_profile(level, link.core.cp_mode(), link.core.config().ofdm_band);
     let airtime = coppa_protocol::modem::frame_airtime_s(level, &profile).unwrap();
-    Duration::from_secs_f64(2.0 * airtime + 2.0 * link.config.turnaround.as_secs_f64())
-        + Duration::from_secs(1)
+    let ta = link.config.turnaround.as_secs_f64();
+    Duration::from_secs_f64(2.0 * airtime + ta + ta.max(1.5)) + Duration::from_secs(1)
 }
 
 fn cop384_assert_close(got: Duration, want: Duration, what: &str) {
@@ -3322,7 +3323,7 @@ fn cop384_assert_close(got: Duration, want: Duration, what: &str) {
 #[test]
 fn cop384_v1_peer_data_holds_own_data() {
     let ta = Duration::from_millis(500);
-    for (level, approx) in [(1u8, 4.73f64), (4, 3.58)] {
+    for (level, approx) in [(1u8, 5.73f64), (4, 4.58)] {
         let mut link = cop384_link("N0AAA", "N0BBB", level, ta);
         let window = link.hold_window();
         cop384_assert_close(window, cop384_expected_window(&link), "hold window");
@@ -3330,14 +3331,18 @@ fn cop384_v1_peer_data_holds_own_data() {
             (window.as_secs_f64() - approx).abs() < 0.05,
             "level {level}: hold window {window:?}, expected about {approx} s"
         );
-        // A non-default turnaround moves the window by two turnarounds.
-        let slow = cop384_link("N0AAA", "N0BBB", level, Duration::from_millis(800));
-        cop384_assert_close(
-            slow.hold_window(),
-            window + Duration::from_millis(600),
-            "800 ms turnaround",
-        );
-        cop384_assert_close(slow.hold_window(), cop384_expected_window(&slow), "slow");
+        // A non-default turnaround moves the window: by the turnaround
+        // change while the 1.5 s peer allowance covers it, by twice the
+        // change beyond it.
+        for (ms, shift) in [(800u64, 300u64), (2000, 2000)] {
+            let slow = cop384_link("N0AAA", "N0BBB", level, Duration::from_millis(ms));
+            cop384_assert_close(
+                slow.hold_window(),
+                window + Duration::from_millis(shift),
+                "non-default turnaround",
+            );
+            cop384_assert_close(slow.hold_window(), cop384_expected_window(&slow), "slow");
+        }
 
         // An overdue retry slot: the peer's data is decoded after our RTO.
         let t0 = Instant::now();
@@ -3415,6 +3420,12 @@ fn cop384_v1_peer_data_holds_own_data() {
         // for its own RTO.
         let mut early = cop384_link("N0AAA", "N0BBB", level, ta);
         cop298_in_flight(&mut early, t0);
+        early
+            .arq
+            .as_mut()
+            .unwrap()
+            .tx
+            .set_segment_floor(Duration::from_secs(10));
         let rto = early.arq.as_ref().unwrap().tx.rto();
         let heard = t0 + Duration::from_millis(100);
         early.last_peer_data = Some(heard);
@@ -3598,5 +3609,34 @@ fn cop384_v1_finished_drain_keys_disconnect() {
         link.key_up(t0 + ta);
         assert_eq!(link.frames_tx, 1, "level {level}: the DISCONNECT keys");
         assert_eq!(link.phase, Phase::Closing);
+    }
+}
+
+#[test]
+fn cop384_v1_two_way_asymmetric_turnarounds() {
+    // With the window sized from this station's turnaround alone, a 1.5 s
+    // caller turnaround against a 250 ms called station dropped the level 1
+    // session at 248.84 s: the called station's hold ended before the
+    // caller's next data frame arrived.
+    for level in [1u8, 4] {
+        for swap in [false, true] {
+            for (ta_a, ta_b) in [(1500u64, 250u64), (250, 1500)] {
+                let mut c = cop384_pair(level, swap);
+                for (link, ta) in [(&mut c.a, ta_a), (&mut c.b, ta_b)] {
+                    let mut config = link.config().clone();
+                    config.turnaround = Duration::from_millis(ta);
+                    *link = Link::new(config).unwrap();
+                }
+                c.b.set_listening(true);
+                eprintln!("turnaround: caller {ta_a} ms, called {ta_b} ms");
+                cop384_two_way(
+                    &mut c,
+                    600,
+                    Duration::from_secs(15),
+                    Duration::from_secs(240),
+                    Duration::from_secs(35),
+                );
+            }
+        }
     }
 }
