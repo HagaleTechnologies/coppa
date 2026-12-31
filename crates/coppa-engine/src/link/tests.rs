@@ -2549,3 +2549,536 @@ fn cop300_mixed_compression_links_deliver_intact() {
         "a matching compressing pair still sends the envelope"
     );
 }
+
+// ── COP-298: two-way floor sessions serialize their directions ──
+
+/// A link at level 4 (compression off) named `local` with an established
+/// session to `remote` that negotiated `caps`.
+fn cop298_link(local: &str, remote: &str, caps: LinkCapabilities) -> Link {
+    let mut config = LinkConfig::new(local);
+    config.engine.speed_level = 4;
+    config.engine.compression_enabled = false;
+    let mut link = Link::new(config).unwrap();
+    let mut session = link.new_session(Callsign::new(remote).unwrap(), 0, Instant::now());
+    session.negotiated = Some(caps);
+    session.state = session::SessionState::Established;
+    link.session = Some(session);
+    link.established();
+    let _ = events(&mut link);
+    link
+}
+
+/// Put one 20-byte segment in flight, keyed at `t0`.
+fn cop298_in_flight(link: &mut Link, t0: Instant) {
+    link.arq
+        .as_mut()
+        .unwrap()
+        .tx
+        .send(vec![0x5A; 20], t0)
+        .unwrap();
+    link.data_keyed_at = Some(t0);
+}
+
+fn cop298_transmits(link: &Link) -> Option<u8> {
+    let tx = &link.arq.as_ref().unwrap().tx;
+    tx.transmit_count(tx.send_base())
+}
+
+fn cop298_queued(link: &Link, kind: FrameKind) -> usize {
+    link.queue.iter().filter(|f| f.kind == kind).count()
+}
+
+/// Run two links with 600 distinct bytes queued each way, erasing OFDM from
+/// `erase_after` past connect (never when `None`), until both directions are
+/// delivered and 120 s more have passed. Asserts no event after `Connected`.
+/// Returns the virtual time from connect to the last byte delivered.
+fn cop298_two_way(c: &mut Cable, erase_after: Option<Duration>, limit: Duration) -> Duration {
+    let a_data = xorshift_bytes(600);
+    let b_data: Vec<u8> = xorshift_bytes(600).iter().map(|b| b ^ 0xA5).collect();
+    let a_call = c.a.config().callsign.clone();
+    let b_call = c.b.config().callsign.clone();
+    let now = c.now();
+    c.a.connect(&b_call, now).expect("connect");
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| {
+            a.state() == LinkState::Connected && b.state() == LinkState::Connected
+        }),
+        "handshake did not complete"
+    );
+    assert_eq!(events(&mut c.a), [connected(&b_call)]);
+    assert_eq!(events(&mut c.b), [connected(&a_call)]);
+    let start = c.t;
+    c.a.send(&a_data).unwrap();
+    c.b.send(&b_data).unwrap();
+    let mut at_a = Vec::new();
+    let mut at_b = Vec::new();
+    let mut done_at = None;
+    loop {
+        assert!(
+            c.t - start < limit,
+            "two-way transfer did not finish: B holds {} of 600, A holds {} of 600",
+            at_b.len(),
+            at_a.len()
+        );
+        if erase_after.is_some_and(|e| c.t - start >= e) {
+            tick_erasing_ofdm(c);
+        } else {
+            c.tick();
+        }
+        let secs = (c.t - start).as_secs_f64();
+        let ea = events(&mut c.a);
+        assert!(ea.is_empty(), "A at {secs:.2}s: {ea:?}");
+        let eb = events(&mut c.b);
+        assert!(eb.is_empty(), "B at {secs:.2}s: {eb:?}");
+        at_a.extend(Cable::recv_all(&mut c.a));
+        at_b.extend(Cable::recv_all(&mut c.b));
+        assert!(
+            at_a.len() <= 600 && at_b.len() <= 600,
+            "a byte arrived twice"
+        );
+        if done_at.is_none() && at_a.len() == 600 && at_b.len() == 600 {
+            done_at = Some(c.t - start);
+        }
+        if done_at.is_some_and(|d| c.t - start >= d + Duration::from_secs(120)) {
+            break;
+        }
+    }
+    assert_eq!(at_b, a_data, "B must hold A's bytes, in order, once");
+    assert_eq!(at_a, b_data, "A must hold B's bytes, in order, once");
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+    assert_eq!(c.a.received_len(), 0);
+    assert_eq!(c.b.received_len(), 0);
+    let done = done_at.unwrap();
+    eprintln!(
+        "{a_call}->{b_call} two-way 600 B, erase {erase_after:?}: both delivered at {:.1} s",
+        done.as_secs_f64()
+    );
+    done
+}
+
+#[test]
+fn cop298_two_way_floor_fallback_keeps_the_session() {
+    // The ticket's scenario: without the COP-298 rules B ended with
+    // RetriesExhausted at 267.34 s and nothing was delivered either way.
+    let mut c = floor_pair(4, true);
+    cop298_two_way(
+        &mut c,
+        Some(Duration::from_secs(6)),
+        Duration::from_secs(2400),
+    );
+}
+
+#[test]
+fn cop298_two_way_clean_floor_pair_delivers_in_both_callsign_orders() {
+    let mut c = floor_pair(4, true);
+    cop298_two_way(&mut c, None, Duration::from_secs(300));
+    // Swapped: N0BBB (which sorts after its peer) calls N0AAA.
+    let mut c = floor_pair(4, true);
+    std::mem::swap(&mut c.a, &mut c.b);
+    c.a.set_listening(false);
+    c.b.set_listening(true);
+    cop298_two_way(&mut c, None, Duration::from_secs(300));
+}
+
+#[test]
+fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    let t0 = Instant::now();
+    cop298_in_flight(&mut link, t0);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    // The peer's data is decoded after our RTO is already overdue.
+    let heard = t0 + rto + Duration::from_secs(1);
+    link.last_peer_data = Some(heard);
+    let hold = floor_policy::floor_rto_floor(link.config.turnaround);
+    assert_eq!(hold, Duration::from_secs(20));
+    link.backlog.extend(xorshift_bytes(100));
+    let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
+    link.queue.push_back(QueuedFrame {
+        kind: FrameKind::Data,
+        mode: None,
+        bytes: data,
+        retransmit: true,
+    });
+    let keepalive = link.session.as_mut().unwrap().keepalive(heard).unwrap();
+    link.queue.push_back(QueuedFrame {
+        kind: FrameKind::Control,
+        mode: None,
+        bytes: keepalive.to_bytes(),
+        retransmit: false,
+    });
+    link.queue_ack();
+    assert!(link.peer_data_hold(heard));
+
+    // Only the reply keys, though it is queued behind data and a keepalive.
+    let now = heard + Duration::from_secs(1);
+    link.key_up(now);
+    assert_eq!(link.frames_tx, 1, "the ACK keys");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 1);
+    assert_eq!(cop298_queued(&link, FrameKind::Control), 1);
+    link.tx_samples.clear();
+    link.key_up(now);
+    assert_eq!(
+        link.frames_tx, 1,
+        "no data or keepalive keys during the hold"
+    );
+    // A queued fragment progress reply or CONNECT_CFM keys too.
+    for kind in [FrameKind::FragmentAck, FrameKind::Cfm] {
+        link.queue.push_back(QueuedFrame {
+            kind,
+            mode: None,
+            bytes: keepalive.to_bytes(),
+            retransmit: false,
+        });
+        link.tx_samples.clear();
+        link.key_up(now);
+        assert_eq!(
+            cop298_queued(&link, kind),
+            0,
+            "{kind:?} keys during the hold"
+        );
+    }
+    assert_eq!(link.frames_tx, 3);
+    // No new chunk is cut, even with nothing in flight.
+    link.queue.clear();
+    link.tx_samples.clear();
+    let mut idle = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    idle.last_peer_data = Some(heard);
+    idle.backlog.extend(xorshift_bytes(100));
+    idle.key_up(now);
+    assert_eq!(idle.frames_tx, 0, "no new chunk is cut during the hold");
+    assert_eq!(idle.backlog.len(), 100);
+
+    // The overdue slot neither fires, backs off nor counts a transmission.
+    let before = cop298_transmits(&link);
+    for dt in [0, 5, 19] {
+        link.run_retransmits(heard + Duration::from_secs(dt));
+        assert_eq!(cop298_transmits(&link), before);
+        assert_eq!(link.arq.as_ref().unwrap().tx.rto(), rto);
+        assert!(link.queue.is_empty(), "a retry was queued during the hold");
+    }
+    assert_eq!(link.state(), LinkState::Connected);
+
+    // From 20 s after the decode, the overdue retry is queued.
+    let end = heard + hold;
+    assert!(!link.peer_data_hold(end));
+    link.run_retransmits(end);
+    assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 1);
+    assert!(
+        link.arq.as_ref().unwrap().tx.rto() > rto,
+        "the retry backs off"
+    );
+}
+
+#[test]
+fn cop298_v1_session_does_not_hold() {
+    let mut link = cop298_link("N0AAA", "N0BBB", LinkCapabilities::default());
+    let t0 = Instant::now();
+    cop298_in_flight(&mut link, t0);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    let heard = t0 + rto + Duration::from_secs(1);
+    link.last_peer_data = Some(heard);
+    assert!(!link.peer_data_hold(heard));
+    assert_eq!(link.yield_hold(), Duration::ZERO);
+    let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
+    link.queue.push_back(QueuedFrame {
+        kind: FrameKind::Data,
+        mode: None,
+        bytes: data,
+        retransmit: true,
+    });
+    link.queue_ack();
+    link.key_up(heard + Duration::from_secs(1));
+    assert_eq!(link.frames_tx, 1);
+    assert_eq!(
+        cop298_queued(&link, FrameKind::Data),
+        0,
+        "a v1 session keys its queue in order"
+    );
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 1);
+    link.queue.clear();
+    let before = cop298_transmits(&link);
+    link.run_retransmits(heard + Duration::from_secs(1));
+    assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
+}
+
+#[test]
+fn cop298_yielding_station_waits_on_every_rung_and_the_other_does_not() {
+    let ms = Duration::from_millis(1);
+    let yielding = cop298_link("N0BBB", "N0AAA", floor_caps(true));
+    let hold = Duration::from_secs(8) + yielding.config.turnaround * 2 + Duration::from_secs(1);
+    assert_eq!(yielding.yield_hold(), hold);
+    assert_eq!(
+        hold,
+        Duration::from_secs(10),
+        "10 s at the default turnaround"
+    );
+    assert_eq!(
+        cop298_link("N0AAA", "N0BBB", floor_caps(true)).yield_hold(),
+        Duration::ZERO
+    );
+    assert_eq!(
+        cop298_link("N0BBB", "N0AAA", LinkCapabilities::default()).yield_hold(),
+        Duration::ZERO,
+        "a v1 session never yields"
+    );
+
+    for (local, remote, extra) in [("N0BBB", "N0AAA", hold), ("N0AAA", "N0BBB", Duration::ZERO)] {
+        let mut link = cop298_link(local, remote, floor_caps(true));
+        let t0 = Instant::now();
+        cop298_in_flight(&mut link, t0);
+        // First rung: the retry fires `extra` after the RTO.
+        let rto = link.arq.as_ref().unwrap().tx.rto();
+        let due = t0 + rto + extra;
+        link.run_retransmits(due - ms);
+        assert_eq!(cop298_transmits(&link), Some(1), "{local}: early retry");
+        link.run_retransmits(due);
+        assert_eq!(
+            cop298_transmits(&link),
+            Some(2),
+            "{local}: retry at RTO + {extra:?}"
+        );
+        // A capped rung: a forced 60 s RTO.
+        link.queue.clear();
+        link.data_keyed_at = Some(due);
+        link.arq
+            .as_mut()
+            .unwrap()
+            .tx
+            .set_segment_floor(Duration::from_secs(60));
+        let rto = link.arq.as_ref().unwrap().tx.rto();
+        assert_eq!(rto, Duration::from_secs(60));
+        let capped = due + rto + extra;
+        link.run_retransmits(capped - ms);
+        assert_eq!(
+            cop298_transmits(&link),
+            Some(2),
+            "{local}: early capped retry"
+        );
+        link.run_retransmits(capped);
+        assert_eq!(cop298_transmits(&link), Some(3), "{local}: capped retry");
+        // Give-up: the last allowed transmission waits the same extra time.
+        link.queue.clear();
+        link.data_keyed_at = Some(capped);
+        link.arq.as_mut().unwrap().tx.set_max_retransmit(2);
+        let rto = link.arq.as_ref().unwrap().tx.rto();
+        let give_up = capped + rto + extra;
+        link.run_retransmits(give_up - ms);
+        assert_eq!(link.state(), LinkState::Connected, "{local}: early give-up");
+        link.run_retransmits(give_up);
+        assert_eq!(
+            link.phase,
+            Phase::Closing,
+            "{local}: give-up at RTO + {extra:?}"
+        );
+        assert_eq!(
+            events(&mut link),
+            [],
+            "{local}: the event waits for the DISCONNECT to play"
+        );
+
+        // Fragment exchange: the re-key waits `extra` past the deadline.
+        let mut link = cop298_link(local, remote, floor_caps(true));
+        link.floor.received(LinkPhyMode::Floor);
+        link.arq
+            .as_mut()
+            .unwrap()
+            .tx
+            .send(vec![0x5A; 60], t0)
+            .unwrap();
+        let frame = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 60]);
+        assert!(link.start_fragments(&frame, t0).is_some());
+        let deadline = t0 + Duration::from_secs(20);
+        let tx = link.fragment_tx.as_mut().unwrap();
+        tx.keyed = true;
+        tx.deadline = deadline;
+        link.run_retransmits(deadline + extra - ms);
+        assert_eq!(
+            cop298_queued(&link, FrameKind::Fragment),
+            0,
+            "{local}: early re-key"
+        );
+        link.run_retransmits(deadline + extra);
+        assert_eq!(
+            cop298_queued(&link, FrameKind::Fragment),
+            1,
+            "{local}: fragment re-key at deadline + {extra:?}"
+        );
+    }
+}
+
+#[test]
+fn cop298_no_keepalive_while_data_is_in_flight_on_a_floor_session() {
+    for (caps, floor) in [
+        (floor_caps(true), true),
+        (LinkCapabilities::default(), false),
+    ] {
+        // A segment in flight.
+        let mut link = cop298_link("N0AAA", "N0BBB", caps.clone());
+        let t0 = Instant::now();
+        cop298_in_flight(&mut link, t0);
+        link.arq
+            .as_mut()
+            .unwrap()
+            .tx
+            .set_segment_floor(Duration::from_secs(60));
+        link.session.as_mut().unwrap().touch(t0);
+        let interval = link.session.as_ref().unwrap().keepalive_interval;
+        let late = t0 + interval + Duration::from_secs(1);
+        assert!(link.session.as_ref().unwrap().needs_keepalive(late));
+        link.run_timers(late);
+        assert_eq!(
+            cop298_queued(&link, FrameKind::Control),
+            usize::from(!floor),
+            "floor {floor}: keepalive with a segment in flight"
+        );
+        if floor {
+            // A session timeout no longer than the next retry keeps keepalives.
+            let session = link.session.as_mut().unwrap();
+            session.session_timeout = Duration::from_secs(60);
+            session.keepalive_interval = Duration::from_secs(20);
+            link.run_timers(late);
+            assert_eq!(
+                cop298_queued(&link, FrameKind::Control),
+                1,
+                "a 60 s session timeout must keep the keepalive"
+            );
+        }
+        // A non-empty backlog with nothing in flight.
+        let mut link = cop298_link("N0AAA", "N0BBB", caps);
+        link.session.as_mut().unwrap().touch(t0);
+        link.backlog.extend(xorshift_bytes(10));
+        link.run_timers(late);
+        assert_eq!(
+            cop298_queued(&link, FrameKind::Control),
+            usize::from(!floor),
+            "floor {floor}: keepalive with a backlog"
+        );
+    }
+}
+
+#[test]
+fn cop298_one_way_fade_is_not_slowed_for_the_precedence_station() {
+    let data = xorshift_bytes(600);
+    let mut c = floor_pair(4, true);
+    c.connect();
+    let start = c.t;
+    c.a.send(&data).unwrap();
+    let mut got = Vec::new();
+    while got.len() < data.len() {
+        assert!(
+            c.t - start < Duration::from_secs(260),
+            "B holds {} of 600 after 260 s",
+            got.len()
+        );
+        if c.t - start >= Duration::from_secs(6) {
+            tick_erasing_ofdm(&mut c);
+        } else {
+            c.tick();
+        }
+        got.extend(Cable::recv_all(&mut c.b));
+    }
+    eprintln!(
+        "one-way 600 B N0AAA->N0BBB in the fade: {:.1} s",
+        (c.t - start).as_secs_f64()
+    );
+    assert_eq!(got, data);
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+}
+
+#[test]
+fn cop298_finished_drain_is_not_held_by_peer_data() {
+    // R1 holds own data, but a local `disconnect()` whose drain is done keys
+    // its DISCONNECT at once instead of waiting out the peer's backlog.
+    let t0 = Instant::now();
+    let now = t0 + Duration::from_secs(1);
+
+    // Backlog still queued: the drain's data is held.
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    link.backlog.extend(xorshift_bytes(100));
+    link.last_peer_data = Some(t0);
+    link.disconnect(t0).expect("disconnect");
+    assert_eq!(link.state(), LinkState::Disconnecting);
+    assert!(link.peer_data_hold(now));
+    link.key_up(now);
+    assert_eq!(link.frames_tx, 0, "the drain's data waits for the peer");
+    assert_eq!(link.backlog.len(), 100);
+
+    // Drain done: the DISCONNECT keys during the hold.
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    link.last_peer_data = Some(t0);
+    link.disconnect(t0).expect("disconnect");
+    assert!(link.peer_data_hold(now));
+    link.key_up(now);
+    assert_eq!(link.frames_tx, 1, "the DISCONNECT keys");
+    assert_eq!(link.phase, Phase::Closing);
+}
+
+#[test]
+fn cop298_peer_data_hold_does_not_expire_a_short_session_timeout() {
+    // A 10 s session timeout is shorter than the 20 s R1 hold one decoded
+    // DATA frame starts. The receiver keys nothing but its ACK in the hold,
+    // so its keepalive must still key before the session times out.
+    let mut c = floor_pair(4, true);
+    for link in [&mut c.a, &mut c.b] {
+        let mut config = link.config().clone();
+        config.session_timeout = Duration::from_secs(10);
+        *link = Link::new(config).unwrap();
+    }
+    c.b.set_listening(true);
+    c.connect();
+    assert_eq!(events(&mut c.a), [connected("N0BBB")]);
+    assert_eq!(events(&mut c.b), [connected("N0AAA")]);
+    let data = xorshift_bytes(20);
+    c.a.send(&data).unwrap();
+    let start = c.t;
+    let mut got = Vec::new();
+    while c.t - start < Duration::from_secs(60) {
+        c.tick();
+        let secs = (c.t - start).as_secs_f64();
+        let ea = events(&mut c.a);
+        assert!(ea.is_empty(), "A at {secs:.2}s: {ea:?}");
+        let eb = events(&mut c.b);
+        assert!(eb.is_empty(), "B at {secs:.2}s: {eb:?}");
+        got.extend(Cable::recv_all(&mut c.b));
+    }
+    assert_eq!(got, data);
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+
+    // The boundary: one second into the hold, with nothing keyed since the
+    // peer's data, a queued keepalive keys only while the session would time
+    // out within a turnaround of the hold's end (a timeout of 20.5 s or less
+    // at the defaults). Own data queued before the hold stays held.
+    let heard = Instant::now();
+    let now = heard + Duration::from_secs(1);
+    for (timeout, keys) in [(10, true), (20, true), (21, false), (120, false)] {
+        for kind in [FrameKind::Control, FrameKind::Data] {
+            let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+            let session = link.session.as_mut().unwrap();
+            session.session_timeout = Duration::from_secs(timeout);
+            let bytes = match kind {
+                FrameKind::Control => session.keepalive(heard).unwrap().to_bytes(),
+                _ => session_data_frame(session, 0, &[0x5A; 20]),
+            };
+            session.touch(heard);
+            link.last_peer_data = Some(heard);
+            link.queue.push_back(QueuedFrame {
+                kind,
+                mode: None,
+                bytes,
+                retransmit: false,
+            });
+            assert!(link.peer_data_hold(now));
+            link.key_up(now);
+            assert_eq!(
+                link.frames_tx,
+                u64::from(keys && kind == FrameKind::Control),
+                "{kind:?} with a {timeout} s session timeout"
+            );
+        }
+    }
+}

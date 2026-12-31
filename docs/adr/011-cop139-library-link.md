@@ -172,3 +172,16 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   bounds are constants, not `LinkConfig` fields, so their tests run the real
   30 s and 180 s in virtual time. Timed on a prototype, the new link tests
   add about 35 s of CPU under `cargo test`, the longest about 9 s.
+- **COP-298 update (2026-12-31):** on a floor-negotiated session the link
+  serializes the two data directions (SPEC §23, "Reference library two-way
+  timing"). While the peer's data or fragment arrived less than 20 s ago it
+  keys only replies and pauses its retransmission timer (R1); the station
+  whose callsign sorts after its peer's waits `8 s + 2 × turnaround + 1 s`
+  past every retransmission timeout, fragment deadline and give-up (R2); and
+  no keepalive keys while data is in flight (R3). Before this, two floor links
+  with data queued both ways collided every round on identical,
+  jitter-free retry ladders and one ended with `RetriesExhausted` at about
+  260 s. A startup hold (wait one RTO after establishment) was measured and
+  rejected: it added 18.7 s to every clean one-way send and did not break the
+  opening tie. v1 sessions and coppad are unchanged; the v1 pair's two-way
+  failure and the coppad side are follow-up work.

@@ -75,8 +75,27 @@
 //! delay. The bound counts from the dial time; if it ends while the first
 //! request is still held, the call ends with [`DisconnectReason::ChannelBusy`]
 //! and nothing keyed. Replies inside an exchange (CONNECT_ACK, CONNECT_CFM,
-//! ACKs) and established-session traffic never wait. The wait is off by
-//! default; the caller still owns push-to-talk.
+//! ACKs) never wait on the busy reading, and neither does established-session
+//! traffic. The wait is off by default; the caller still owns push-to-talk.
+//!
+//! On a floor-negotiated session, established traffic does follow three
+//! half-duplex timing rules (COP-298) so two stations with data queued both
+//! ways do not keep keying over each other:
+//!
+//! - R1: while the peer's last data frame or floor fragment was decoded less
+//!   than the floor RTO floor ago (20 s at the default turnaround), the link
+//!   keys only replies (and a finished local drain's DISCONNECT) and pauses
+//!   its own retransmission slot. A hold that would outlast a short
+//!   `session_timeout` (20.5 s or less at the defaults) lets a queued
+//!   keepalive key.
+//! - R2: the station whose callsign sorts after its peer's waits an extra
+//!   `8 s + 2 × turnaround + 1 s` (10 s by default) past every data RTO,
+//!   fragment-exchange deadline and give-up check.
+//! - R3: no keepalive keys while a segment is in flight or the backlog
+//!   holds data, unless the next data retry could come after the session
+//!   timeout.
+//!
+//! A v1 (OFDM-only) session applies none of them.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -157,7 +176,10 @@ pub struct LinkConfig {
     /// coppad since COP-271). Keep it at 60 s or less: an idle link ends after
     /// 180 s with nothing heard from the peer. A floor-negotiated session raises
     /// it to at least 60 s and caps it at a third of `session_timeout` (40 s at
-    /// the defaults). Default [`session::DEFAULT_KEEPALIVE_SECS`] (30 s).
+    /// the defaults), and keys none while a segment is in flight or the
+    /// backlog holds data, unless the next data retry could come after
+    /// `session_timeout` (COP-298). Default
+    /// [`session::DEFAULT_KEEPALIVE_SECS`] (30 s).
     pub keepalive_interval: Duration,
     /// Time on an established link with nothing keyed or heard before it ends
     /// with [`DisconnectReason::Timeout`]. The link's own keepalives refresh it,
@@ -693,6 +715,63 @@ impl Link {
             .as_ref()
             .and_then(|s| s.negotiated.as_ref())
             .is_some_and(|caps| caps.robust_floor && caps.floor_fragments)
+    }
+
+    /// COP-298 rule R1: on an established floor-negotiated session, the
+    /// peer's stop-and-wait direction owns the channel while its last data
+    /// frame or floor fragment was decoded less than one floor RTO floor
+    /// (`floor_rto_floor`, 20 s at the default turnaround) ago. The link then
+    /// keys only replies and pauses its own retransmission slot, so two
+    /// stations with data queued serialize their directions instead of keying
+    /// over each other on the half-duplex channel. v1 sessions never hold.
+    fn peer_data_hold(&self, now: Instant) -> bool {
+        self.floor_negotiated()
+            && matches!(self.phase, Phase::Connected | Phase::Draining)
+            && self.last_peer_data.is_some_and(|t| {
+                now.saturating_duration_since(t)
+                    < floor_policy::floor_rto_floor(self.config.turnaround)
+            })
+    }
+
+    /// Whether the R1 hold would outlast the session: with nothing more
+    /// keyed, the session reaches `session_timeout` no later than one
+    /// turnaround after the hold ends (once the hold lapses, a held frame
+    /// still waits out the turnaround after the last decode). The peer data
+    /// that starts the hold also refreshes the session, so during the hold
+    /// only a `session_timeout` no longer than the hold window plus one
+    /// turnaround (20.5 s at the defaults) can make this true.
+    fn hold_outlasts_session(&self, now: Instant) -> bool {
+        let (Some(heard), Some(s)) = (self.last_peer_data, self.session.as_ref()) else {
+            return false;
+        };
+        let hold_left = floor_policy::floor_rto_floor(self.config.turnaround)
+            .saturating_sub(now.saturating_duration_since(heard));
+        let session_left = s
+            .session_timeout
+            .saturating_sub(now.saturating_duration_since(s.last_activity));
+        session_left <= hold_left.saturating_add(self.config.turnaround)
+    }
+
+    /// COP-298 rule R2: the extra wait the station whose callsign sorts after
+    /// its peer's (the one [`floor_policy::answers_simultaneous_call`] makes
+    /// the answerer) adds past every data RTO, every fragment-exchange
+    /// deadline and the matching give-up checks: `8 s + 2 × turnaround + 1 s`
+    /// (10 s at the default 500 ms turnaround). After a mutual collision one
+    /// floor frame (about 8 s) plus a turnaround must pass before this
+    /// station re-keys, so the other station's retry lands on a listening
+    /// peer. It applies on every rung because the 60 s cap would otherwise
+    /// equalize the two ladders. Zero on a v1 session and for the other
+    /// station, whose timing is unchanged.
+    fn yield_hold(&self) -> Duration {
+        let yields = self.floor_negotiated()
+            && self.remote().is_some_and(|peer| {
+                floor_policy::answers_simultaneous_call(self.local.as_str(), peer)
+            });
+        if yields {
+            Duration::from_secs(8) + self.config.turnaround * 2 + Duration::from_secs(1)
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// The peer's callsign while a session exists.
@@ -1591,9 +1670,24 @@ impl Link {
             return;
         }
         self.replay_cfm(now);
+        // COP-298 rule R3: on a floor-negotiated session no keepalive keys
+        // while a segment is in flight or the backlog holds data. A data retry
+        // already proves liveness; a keepalive would only spend floor airtime
+        // and leave this station deaf to the peer's frames. A session timeout
+        // too short for the next retry (RTO plus any yield) keeps keepalives.
+        let retry_gap =
+            self.arq.as_ref().map_or(Duration::ZERO, |a| a.tx.rto()) + self.yield_hold();
+        let data_pending = self.floor_negotiated()
+            && (self.arq.as_ref().is_some_and(|a| a.tx.in_flight() > 0)
+                || !self.backlog.is_empty())
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| retry_gap < s.session_timeout);
         if self.phase == Phase::Connected
             && self.queue.is_empty()
             && self.fragment_tx.is_none()
+            && !data_pending
             && self
                 .session
                 .as_ref()
@@ -1697,6 +1791,14 @@ impl Link {
     }
 
     fn run_retransmits(&mut self, now: Instant) {
+        // COP-298 rule R1: while the peer's direction owns the channel this
+        // station's slot (and any fragment exchange) neither fires nor backs
+        // off, as an active fragment exchange already owns the slot below.
+        if self.peer_data_hold(now) {
+            return;
+        }
+        // COP-298 rule R2: zero except on the yielding station.
+        let hold = self.yield_hold();
         if let Some(tx) = self.fragment_tx.as_ref() {
             if self.floor.mode(self.core.speed_level()) != LinkPhyMode::Floor {
                 // The controller left the floor: the slot's next retry
@@ -1707,7 +1809,7 @@ impl Link {
                 // The exchange owns the slot: its RTO neither fires nor backs
                 // off until the exchange ends.
                 let queued = self.queue.iter().any(|f| f.kind == FrameKind::Fragment);
-                if tx.keyed && now >= tx.deadline && !queued {
+                if tx.keyed && now >= tx.deadline + hold && !queued {
                     let seq = tx.id.seq;
                     if self.arq.as_ref().is_some_and(|a| a.tx.is_failed(seq)) {
                         self.end_session(DisconnectReason::RetriesExhausted, now, true);
@@ -1736,13 +1838,23 @@ impl Link {
         let Some(arq) = self.arq.as_mut() else {
             return;
         };
+        let rto = arq.tx.rto();
+        if hold > Duration::ZERO
+            && self
+                .data_keyed_at
+                .is_some_and(|t| now.saturating_duration_since(t) < rto + hold)
+        {
+            // The yielding station's retry (and give-up) waits `hold` past
+            // the RTO counted from the last key-up.
+            return;
+        }
         // The last allowed transmission went unanswered for a full RTO.
         let base = arq.tx.send_base();
         let failed = arq.tx.in_flight() > 0
             && arq.tx.is_failed(base)
             && self
                 .data_keyed_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= arq.tx.rto());
+                .is_some_and(|t| now.saturating_duration_since(t) >= rto + hold);
         if failed {
             self.end_session(DisconnectReason::RetriesExhausted, now, true);
             return;
@@ -1800,6 +1912,46 @@ impl Link {
             return;
         }
         if self.busy_wait_holds(now) {
+            return;
+        }
+        if self.peer_data_hold(now) {
+            // COP-298 rule R1: the peer's direction owns the channel. Key a
+            // reply (ACK, fragment progress reply, CONNECT_CFM) and hold own
+            // data, fragments and keepalives; cut no new chunk.
+            // A hold that would outlast the session timeout lets a queued
+            // keepalive (the only Control frame an established session
+            // queues) key instead of holding it until the session times out.
+            let reply = self.queue.iter().position(|f| {
+                matches!(
+                    f.kind,
+                    FrameKind::Ack | FrameKind::FragmentAck | FrameKind::Cfm
+                )
+            });
+            let next = reply.or_else(|| {
+                self.queue
+                    .iter()
+                    .position(|f| f.kind == FrameKind::Control)
+                    .filter(|_| self.hold_outlasts_session(now))
+            });
+            if let Some(idx) = next {
+                if let Some(frame) = self.queue.remove(idx) {
+                    self.key(frame, now);
+                }
+                return;
+            }
+            // A finished local drain still ends the session at once: its
+            // DISCONNECT keys at the turnaround, as an ACK would, so the
+            // caller's `disconnect()` does not wait out the peer's backlog.
+            let drained = self.phase == Phase::Draining
+                && self.backlog.is_empty()
+                && self.arq.as_ref().map_or(0, |a| a.tx.in_flight()) == 0;
+            if !drained {
+                return;
+            }
+            self.end_session(DisconnectReason::Local, now, true);
+            if let Some(frame) = self.queue.pop_front() {
+                self.key(frame, now);
+            }
             return;
         }
         if let Some(frame) = self.queue.pop_front() {
