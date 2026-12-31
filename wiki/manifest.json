@@ -888,14 +888,15 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:ef5e2a5a01eba62d3d26875d8c05b2d3f6125b5d8dfdf6bcda84de462dcb403e",
+      "hash": "sha256:f51c5900519cec7fbfd7763e17f94e89c1e998f706d22d32ce5ea6add51fc37f",
       "id": "phase4-field-readiness",
       "kind": "gotcha",
       "links": [
         "overview",
         "coppa-engine",
         "coppa-protocol",
-        "cpal-feature-gate"
+        "cpal-feature-gate",
+        "tci-radio-link"
       ],
       "locked": false,
       "maintainer": "agent",
@@ -1035,6 +1036,34 @@
       "status": "current",
       "title": "What will bite you changing SyncDetector's confirmation or streaming candidate reuse?",
       "verified_commit": "c82428a4afc5b23273df3f3171770af74f5f8d76",
+      "verified_date": "2026-12-31",
+      "visibility": "public"
+    },
+    {
+      "hash": "sha256:9447a9c2c71e864f2b2150548767c5daa8a858f7630e483c7402aaab81a025f5",
+      "id": "tci-radio-link",
+      "kind": "gotcha",
+      "links": [
+        "audio-device-loss",
+        "phase4-field-readiness",
+        "daemon-test-ports"
+      ],
+      "locked": false,
+      "maintainer": "agent",
+      "path": "pages/tci-radio-link.md",
+      "sources": [
+        "crates/coppa-radio/src/tci/client.rs",
+        "crates/coppa-radio/src/tci/queue.rs",
+        "crates/coppa-radio/src/tci_protocol.rs",
+        "crates/coppa-daemon/src/tci_audio.rs",
+        "crates/coppa-daemon/src/audio_output.rs",
+        "crates/coppa-audio/src/resampler.rs",
+        "crates/coppa-daemon/tests/support/fake_tci.rs",
+        "docs/OPERATING.md"
+      ],
+      "status": "current",
+      "title": "What will bite you when changing coppad's TCI radio link?",
+      "verified_commit": "43ac4db",
       "verified_date": "2026-12-31",
       "visibility": "public"
     },

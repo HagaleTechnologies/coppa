@@ -89,6 +89,7 @@ serde_json = { workspace = true }
 coppa-bench = { path = "crates/coppa-bench" }
 coppa-channel = { path = "crates/coppa-channel" }
 coppa-audio = { path = "crates/coppa-audio" }
+coppa-radio = { path = "crates/coppa-radio" }
 num-complex = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }

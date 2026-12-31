@@ -40,3 +40,4 @@ To replay a CI crash, download the `fuzz-crashes` artifact and run `fuzz/target/
 | WebSocket/dashboard request head: `read_head`, `classify`, `static_answer`, `HeadError::response` (`coppa-host/src/http_route.rs:118`, `:156`, `:182`, `:95`) | `fuzz_websocket` (real `WebSocketServer` over loopback TCP) |
 | WebSocket handshake gate: `authorize_handshake`, `presented_tokens`, `token_eq` (`websocket.rs:1544`, `:1611`, `:1634`) | `fuzz_websocket` |
 | WebSocket text requests: `WsRequest` decoding and every `WsClientMessage` arm with its `WsStatus` and `FileBoard` check (`websocket.rs:2076-2163`) | `fuzz_websocket` |
+| TCI 2.1 wire parsers: `StreamHeader::parse`, `parse_tx_chrono`, `parse_rx_block` at 8, 12, 24 and 48 kHz, `parse_text` (`coppa-radio/src/tci_protocol.rs:60`, `:143`, `:111`, `:189`) | `fuzz_tci` |

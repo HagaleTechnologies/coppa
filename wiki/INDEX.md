@@ -51,3 +51,4 @@
 - [What will bite you when testing the library Link against coppad?](pages/library-link-against-coppad.md) — Floor watch, one direction at a time, matching compression and the 180 s idle end.
 - [What will bite you when changing how coppad handles a lost sound card?](pages/audio-device-loss.md) — Shared xrun classifier, placeholder ring, report before stop, the exit backstop and the COP-292 wake rule.
 - [What will bite you when running HF_NARROW sessions?](pages/hf-narrow-sessions.md) — Width, level cap, floor policy, airtime, and station ID timing.
+- [What will bite you when changing coppad's TCI radio link?](pages/tci-radio-link.md) — Audio drop accounting, reconnect and unkey rules, and the fake server's wire-format assumptions.

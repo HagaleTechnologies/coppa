@@ -18,6 +18,7 @@ links:
   - coppa-engine
   - coppa-protocol
   - cpal-feature-gate
+  - tci-radio-link
 ---
 Phase 4 made the daemon field-ready: real serial (DTR/RTS) and Linux GPIO PTT,
 a busy-channel gate, station-ID timer and beacon mode, a two-tone TUNE command,
@@ -118,6 +119,8 @@ a real bug — breaking them will reintroduce that bug.
   of `Daemon ready`. With no reconnect, PTT stays lost for that run. A backend
   live at startup that later refuses key-down drops the frame, and three in a
   row fault `/health` (COP-322: `docs/OPERATING.md`, `docs/LIMITATIONS.md`).
+- TCI output can accept and discard samples while the radio link is down.
+  See [[tci-radio-link]] for the queue and reconnect rules.
 - **The guardian must know the line polarity (COP-52).** It reopens the
   device and writes RX, so it needs `ptt_invert` too, or it "releases" an
   active-low rig to its keyed level. A CM108 latches its pin until something

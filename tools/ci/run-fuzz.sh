@@ -25,7 +25,7 @@ mode=${1:-}
 # (docs/testing/full-ci.md, COP-310 fuzz smoke). A new target needs a line here.
 smoke_runs() {
   case "$1" in
-    fuzz_callsign|fuzz_outer_packet|fuzz_mac_stack|fuzz_floor_broadcast|fuzz_kiss) echo 200000 ;;
+    fuzz_callsign|fuzz_outer_packet|fuzz_mac_stack|fuzz_floor_broadcast|fuzz_kiss|fuzz_tci) echo 200000 ;;
     fuzz_decompress) echo 100000 ;;
     fuzz_ofdm_header) echo 50000 ;;
     fuzz_agw|fuzz_host_ports) echo 20000 ;;
