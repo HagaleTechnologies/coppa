@@ -721,7 +721,8 @@ COP-284** (owner decision on COP-296, option B). On this container class
 that decode took about 10.8 ms for a clean HF level 8 frame, so the 0.36 ms
 confirmation is about 3.3% of it: under the bar. The printed share is
 against current main's decode, which COP-284 made about 3.5x faster; there
-the confirmation is 11.5%, and a follow-up ticket owns that share.
+the confirmation is 11.5%. COP-301 owns that share; see "COP-301 sync
+confirmation cost on current main" below.
 
 What moved the confirmation from the 0.57 ms this section previously
 recorded (5.1%), measured separately in release on this host:
@@ -743,7 +744,9 @@ recorded (5.1%), measured separately in release on this host:
   beyond that it uses the reference's own `derotate_window`. The debug
   comparator checks every confirmation against the reference either way.
   COP-295 removed the 1024 rad bound: the recurrence now starts from an
-  exact `f64` phase at every stream position.
+  exact `f64` phase at every stream position, so the per-sample `sin`/`cos`
+  fallback is gone. COP-301 then removed the per-hypothesis derotation
+  altogether (next section).
 
 VHF level 9 sits at 7.2%: that profile has no RX band-pass filter and a
 shorter frame (smaller decode denominator), so its share stays higher; the
@@ -773,6 +776,72 @@ argument is that the ticket's Pi 4 confirmation cost is about 2.5x this
 host's, so a 3.3% share here corresponds to a share in the same band there.
 The 601-tap RX band-pass's share of the shortened decode (56-63% on the
 research host) is COP-284's, not this change's.
+
+## COP-301 sync confirmation cost on current main
+
+Ticket: on current main (COP-284's overlap-save band-pass and COP-294's
+dual-score confirmation both in), timing and frequency confirmation should
+take under 5% of a clean HF level 8 decode. Before this change it took
+11.5% to 13.3% on the host below.
+
+The change keeps every decision and pin and rebuilds only how the FFT
+confirmation computes them. The window is derotated once, by the fine CFO
+estimate, and transformed once, in four overlapping partitions of 1280
+points on `hf_standard`. Each hypothesis's frequency offset now rotates the
+reference instead of the window (the modulation property of correlation),
+so each hypothesis costs one 1280-point inverse transform against
+precomputed rotated-reference partition spectra, instead of a 3200-point
+forward and inverse pair. One output phasor per position restores the
+absolute phase origin. The rotation tables and spectra live in the shared
+plan, the working buffers come from a one-slot per-thread pool, and the
+per-hypothesis loops no longer allocate. The time-domain oracle, the debug
+comparator, `CONFIRM_SCORE_TOLERANCE`, the energy floor, the threshold, the
+COP-294 pins, `rx_golden` and every `waterfall_bracket` anchor are
+unchanged; nothing was re-recorded.
+
+Reproduce with `cargo run --release -p coppa-protocol --example
+confirm_perf --features perf-instrument`. `FRAMES` went from 30 to 101 in
+this change to steady each row's median on a shared host.
+
+Host: AMD Ryzen 9 5950X (32 threads), shared container, 2026-12-31,
+release profile. Load moved during the session, so compare ratios inside one
+run. Before (pristine main `c82428a`, the plan phase's runs at load 20-22):
+level 8 at 13.3%, 12.5%, 11.5% and 11.8%.
+
+After, three consecutive runs (`/proc/loadavg` before each: 12.97, 12.73,
+12.73):
+
+```
+HF  level 8 : decode   2.06 ms/frame, confirmation 0.109 ms =  5.3% (target < 5%)
+HF  level 4 : decode   2.31 ms/frame, confirmation 0.113 ms =  4.9%
+VHF level 9 : decode   1.96 ms/frame, confirmation 0.052 ms =  2.6%
+streamed  HF level 4 :   4.71 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 1
+
+HF  level 8 : decode   2.10 ms/frame, confirmation 0.113 ms =  5.4% (target < 5%)
+HF  level 4 : decode   2.30 ms/frame, confirmation 0.111 ms =  4.8%
+VHF level 9 : decode   1.96 ms/frame, confirmation 0.051 ms =  2.6%
+streamed  HF level 4 :   4.65 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 1
+
+HF  level 8 : decode   2.31 ms/frame, confirmation 0.150 ms =  6.5% (target < 5%)
+HF  level 4 : decode   2.74 ms/frame, confirmation 0.172 ms =  6.3%
+VHF level 9 : decode   2.07 ms/frame, confirmation 0.058 ms =  2.8%
+streamed  HF level 4 :   4.98 ms/frame, second preamble searches per frame: 0 (expected 0), streaming confirmations: 1
+```
+
+**The bar is not met.** The median HF level 8 share is 5.4%, down from about
+12%: the confirmation fell from about 0.29 ms to 0.11 ms. Earlier runs of the
+same change under heavier load (load 13-30) read 5.3% to 7.8%.
+
+Stage split, warm cache, release, one `hf_standard` window at +37 Hz and
+30 dB, 3000 repetitions (a temporary `#[ignore]` test, deleted), before the
+last two loop changes: analytic-signal pass 21.9 us; base derotation plus
+four 1280-point forwards 9.8 us; nine hypotheses' spectral products, inverse
+transforms and real-part energies 65.8 us; the shared half-energy pass,
+scoring and winner tracking about 35 us. The remaining levers are the
+exact-length 3120-point analytic pass (a factor of 13 makes it about twice
+as slow as 3200 points, and a 5-smooth size moves two pinned VHF scores),
+and the per-hypothesis real-part energies. The unmet bar is recorded in
+`docs/LIMITATIONS.md`.
 
 ## COP-287 engine construction and level change cost
 

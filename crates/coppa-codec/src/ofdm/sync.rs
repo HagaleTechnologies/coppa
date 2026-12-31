@@ -217,6 +217,42 @@ pub(crate) fn analytic_signal_with(fft: &FftProcessor, x: &[f32]) -> Vec<Complex
     fft.inverse(&xf)
 }
 
+/// [`analytic_signal_with`] without allocating (COP-301), in place: `buf`
+/// holds the real input in its real parts on entry (imaginary parts ignored)
+/// and the analytic signal on return. `spectrum` is working space of the
+/// same length and `scratch` at least `fft.scratch_len()` long. Uses
+/// `forward_into`/`inverse_into`, which are bit-identical to
+/// `forward`/`inverse`, so the result equals [`analytic_signal_with`]'s bit
+/// for bit. Panics if a length disagrees with `fft.size()`.
+pub(crate) fn analytic_signal_into(
+    fft: &FftProcessor,
+    buf: &mut [Complex32],
+    spectrum: &mut [Complex32],
+    scratch: &mut [Complex32],
+) {
+    let n = buf.len();
+    assert_eq!(
+        fft.size(),
+        n,
+        "analytic_signal_into: transform size mismatch"
+    );
+    for z in buf.iter_mut() {
+        z.im = 0.0;
+    }
+    fft.forward_into(buf, spectrum, scratch);
+    let half = n / 2;
+    for s in spectrum.iter_mut().take(n).skip(half + 1) {
+        *s = Complex32::new(0.0, 0.0);
+    }
+    for s in spectrum.iter_mut().take(half).skip(1) {
+        *s *= 2.0;
+    }
+    if n % 2 == 1 && half >= 1 {
+        spectrum[half] *= 2.0;
+    }
+    fft.inverse_into(spectrum, buf, scratch);
+}
+
 /// Single-lag Moose CFO estimate: `arg(Sum_m z*[start+m]*z[start+m+lag]) * fs / (2*pi*lag)`,
 /// summed over `m in 0..len`. This is the one Moose correlation shared by both the
 /// legacy single-lag `estimate_cfo_hz` (lag = symbol_len, unambiguous within
@@ -343,6 +379,30 @@ pub fn remove_cfo(samples: &[f32], cfo_hz: f32, sample_rate: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// COP-301: the allocation-free analytic signal equals
+    /// `analytic_signal` bit for bit (even lengths of the three confirm
+    /// windows and one odd length).
+    #[test]
+    fn analytic_signal_into_matches_analytic_signal() {
+        for n in [3120usize, 2496, 2160, 1001] {
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.173).sin() + 0.3 * ((i as f32) * 1.91).cos())
+                .collect();
+            let expected = analytic_signal(&x);
+            let fft = FftProcessor::new(n);
+            let mut buf: Vec<Complex32> = x.iter().map(|&v| Complex32::new(v, 7.0)).collect();
+            let mut spectrum = vec![Complex32::new(0.0, 0.0); n];
+            let mut scratch = vec![Complex32::new(0.0, 0.0); fft.scratch_len()];
+            analytic_signal_into(&fft, &mut buf, &mut spectrum, &mut scratch);
+            for (i, (a, b)) in buf.iter().zip(&expected).enumerate() {
+                assert!(
+                    a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits(),
+                    "length {n}, sample {i}: {a} != {b}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn estimate_cfo_recovers_injected_offset() {

@@ -9,8 +9,8 @@ sources:
   - crates/coppa-protocol/src/modem/streaming.rs
   - BENCHMARKS.md
 verified:
-  commit: 86272870a91fff84545f0d3d7fc6363e5d9eb999
-  date: 2026-12-30
+  commit: c82428a4afc5b23273df3f3171770af74f5f8d76
+  date: 2026-12-31
 links:
   - adr-004-strongest-path-timing
   - adr-011-decimated-sync-prefilter
@@ -56,6 +56,27 @@ twice. Five traps from that work will bite the next change in this area.
   major break and turns the required CI check red. The confirmation
   scratch wraps it in `AssertUnwindSafe`, and
   `sync_detector_keeps_its_auto_traits` pins the traits.
+
+- COP-301 rotates the reference, not the window: the window is derotated
+  once by the fine estimate and transformed once, and each hypothesis
+  correlates against rotated-reference partition spectra held in the shared
+  plan. The stored spectrum is `conj(FFT(conj(r * T_j)))`. Using
+  `r * conj(T_j)` picks the mirror hypothesis, and the comparator reports
+  it as "FFT confirmation CFO 154.77 != reference -149.99".
+- The hypotheses stay `f32` (`fine + j as f32 * delta`), but the rotation
+  tables use `f64(j as f32 * delta)` and the per-confirmation origin phasor
+  uses `f64(h_j) - f64(fine)`. The two differ by up to about 1.5e-5 Hz,
+  about 6e-6 rad over a window: inside the comparator's tolerance, so do not
+  "fix" either side to match the other.
+- Running the analytic signal at a 5-smooth size instead of the exact
+  window length moves two pinned VHF scores by 3.5e-4 (`confirm_matches_pre_cop294_pins_when_choices_agree`).
+  That is a re-record, so the 3120-point pass stays.
+- `Complex32::norm()` is `hypot`, several times slower than
+  `norm_sqr().sqrt()`; the fast path's magnitude score uses the latter.
+- Batch decode builds a fresh `SyncDetector` per decode, so anything a
+  detector allocates is a per-decode cost. The confirmation's working
+  buffers come from a one-slot per-thread pool; the pooled type must not
+  implement `Drop` itself, or returning it to a full slot recurses.
 
 ## When this bites
 

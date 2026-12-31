@@ -1065,6 +1065,18 @@ method: `docs/benchmarks/2026-12-23-cop-284-hf-band-pass-cpu.md`.
   CPU target that COP-126's pre-filtered detector measured at 0.00557x. That
   is an x86-64 measurement; the Pi was not measured.
 
+## COP-301 sync confirmation share
+
+- **Confirmation is 5.4% of a clean HF level 8 decode, not under 5%.** On an
+  x86-64 host (Ryzen 9 5950X, shared), the median of three `confirm_perf`
+  runs reads 5.3%, 5.4% and 6.5% (about 0.11 ms of a 2.1 ms decode), down
+  from 11.5-13.3% before COP-301. The largest remaining stages are the
+  exact-length 3120-point analytic-signal pass (about 22 us warm) and the
+  nine hypotheses' real-part energies. The real-input analytic transform and
+  paired-energy steps the COP-301 plan held in reserve were not built.
+  Measurements: BENCHMARKS.md, "COP-301 sync confirmation cost on current
+  main".
+
 ## COP-277 C library packaging
 
 - **C library packaging covers Linux, plus iOS and Android as mobile
