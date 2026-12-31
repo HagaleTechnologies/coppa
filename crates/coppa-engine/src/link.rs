@@ -101,6 +101,57 @@ use crate::error::EngineError;
 #[cfg(test)]
 mod tests;
 
+/// COP-298 research aid: per-frame stderr tracing, active only when the
+/// `COPPA_LINK_TRACE` environment variable is set. Inert otherwise.
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COPPA_LINK_TRACE").is_some())
+}
+
+/// COP-298 research aid: direction-serialization prototype switch.
+fn serialize_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COPPA_LINK_SERIALIZE").is_some())
+}
+
+/// COP-298 research aid: deterministic RTO offset, applied only to the
+/// station whose callsign sorts after its peer's (mirrors
+/// `answers_simultaneous_call`). Active when COPPA_LINK_RTO_OFFSET_MS is set.
+fn rto_offset_amount() -> Duration {
+    static MS: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("COPPA_LINK_RTO_OFFSET_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::ZERO)
+    })
+}
+
+/// COP-298 research aid: carrier-sense hold prototype switch.
+fn cs_hold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COPPA_LINK_CS_HOLD").is_some())
+}
+
+/// COP-298 research aid: process-wide trace time origin, taken from the
+/// first traced call's `now` (the link itself never reads a clock).
+fn trace_base(first: Instant) -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| first)
+}
+
+/// COP-298 research aid: emit one trace line prefixed with the caller's
+/// virtual time (seconds since the process-global trace base) and the tag.
+fn trace(tag: &str, now: Instant, msg: fmt::Arguments<'_>) {
+    if trace_on() {
+        eprintln!(
+            "[{:>8.3}] {tag:>5} {msg}",
+            now.saturating_duration_since(trace_base(now)).as_secs_f64()
+        );
+    }
+}
+
 /// coppad's session ARQ window (`SESSION_ARQ_WINDOW`): stop-and-wait.
 const SESSION_ARQ_WINDOW: u8 = 1;
 
@@ -749,6 +800,44 @@ impl Link {
         self.busy_gate.current()
     }
 
+    /// COP-298 research aid: whether the peer's stop-and-wait direction may
+    /// still have a frame in flight: it sent data or a fragment recently, or
+    /// it has not yet sent anything since establishment. The guard is the
+    /// session RTO (20 s on a floor-negotiated session), so a peer that lost
+    /// our reply re-keys within the guard and keeps it closed.
+    fn peer_may_be_sending(&self, now: Instant) -> bool {
+        let guard = self.arq.as_ref().map_or(
+            FloorController::response_window(
+                self.tx_mode.unwrap_or(LinkPhyMode::Ofdm {
+                    level: self.core.speed_level(),
+                }),
+                Duration::ZERO,
+                self.config.turnaround,
+            ),
+            |a| a.tx.rto(),
+        );
+        if let Some(t) = self.last_peer_data {
+            now.saturating_duration_since(t) < guard
+        } else {
+            self.established_at
+                .is_some_and(|t0| now.saturating_duration_since(t0) < guard)
+        }
+    }
+
+    /// COP-298 research aid: this station yields (keys later) when its
+    /// callsign sorts after the peer's, mirroring the simultaneous-call rule.
+    fn peer_yield_offset(&self) -> Duration {
+        let yields = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.local.as_str() > s.remote.as_str());
+        if yields {
+            rto_offset_amount()
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Set [`LinkConfig::busy_wait`] for the next successful [`Self::connect`].
     /// A call already in progress keeps the bound it started with.
     /// [`Duration::ZERO`] turns the wait off.
@@ -867,9 +956,10 @@ impl Link {
             SESSION_ARQ_WINDOW,
             self.config.max_retransmit,
             if self.floor_negotiated() {
-                self.config
-                    .initial_rto
-                    .max(floor_policy::floor_rto_floor(self.config.turnaround))
+                self.config.initial_rto.max(
+                    floor_policy::floor_rto_floor(self.config.turnaround)
+                        + self.peer_yield_offset(),
+                )
             } else {
                 self.config.initial_rto
             },
@@ -893,6 +983,7 @@ impl Link {
     /// and hold the `Disconnected` event in [`Phase::Closing`] until
     /// `process` has returned that frame's last sample.
     fn end_session(&mut self, reason: DisconnectReason, now: Instant, send_disconnect: bool) {
+        trace(&self.config.callsign, now, format_args!("END {:?}", reason));
         let remote = self.remote_string();
         let frame = if send_disconnect {
             self.session
@@ -1015,6 +1106,11 @@ impl Link {
             if pdu.dest != self.local {
                 continue;
             }
+            trace(
+                &self.config.callsign,
+                now,
+                format_args!("RX  {:?} mode={mode:?}", pdu.frame_type),
+            );
             if mode == LinkPhyMode::Floor
                 && !floor_policy::admits_floor_pdu(
                     pdu.frame_type,
@@ -1189,14 +1285,14 @@ impl Link {
                         self.floor.received(mode);
                     }
                     self.last_peer_data = Some(now);
-                    self.deliver_segment(segment, &pdu.payload);
+                    self.deliver_segment(segment, &pdu.payload, now);
                 }
             }
             MacFrameType::FloorFragment
                 if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
             {
                 self.last_peer_data = Some(now);
-                self.on_floor_fragment(&pdu);
+                self.on_floor_fragment(&pdu, now);
             }
             MacFrameType::FloorFragmentAck
                 if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
@@ -1253,11 +1349,16 @@ impl Link {
     /// Deliver one reliable segment through ARQ and queue the ACK. `transport`
     /// is the segment's transport PDU as received (or reassembled), kept so a
     /// floor fragment of it from a peer that missed the ACK is re-ACKed.
-    fn deliver_segment(&mut self, segment: TransportPdu, transport: &[u8]) {
+    fn deliver_segment(&mut self, segment: TransportPdu, transport: &[u8], now: Instant) {
         let Some(arq) = self.arq.as_mut() else {
             return;
         };
         let seq = segment.seq_num;
+        trace(
+            &self.config.callsign,
+            now,
+            format_args!("DELIVER seq={seq} len={}", segment.payload.len()),
+        );
         let mut released = false;
         for (_seq, data) in arq.rx.receive(seq, segment.payload) {
             self.received.extend(data);
@@ -1273,7 +1374,7 @@ impl Link {
     }
 
     /// A peer's floor fragment (COP-222), as coppad's `handle_floor_fragment`.
-    fn on_floor_fragment(&mut self, pdu: &MacPdu) {
+    fn on_floor_fragment(&mut self, pdu: &MacPdu, now: Instant) {
         let Some((id, index, bytes)) = Identity::parse(&pdu.payload) else {
             return;
         };
@@ -1291,13 +1392,29 @@ impl Link {
                     *last == id && data.get(start..start + bytes.len()) == Some(bytes)
                 });
         if delivered {
+            trace(
+                &self.config.callsign,
+                now,
+                format_args!("FRAGRX repeat seq={} idx={index}", id.seq),
+            );
             self.floor.received(LinkPhyMode::Floor);
             self.queue_ack();
             return;
         }
         match self.fragment_rx.push(id, index, bytes, expected) {
-            Receive::Ignore => {}
+            Receive::Ignore => {
+                trace(
+                    &self.config.callsign,
+                    now,
+                    format_args!("FRAGRX ignore seq={} idx={index}", id.seq),
+                );
+            }
             Receive::Progress(next) => {
+                trace(
+                    &self.config.callsign,
+                    now,
+                    format_args!("FRAGRX progress seq={} next={next}/{}", id.seq, id.count()),
+                );
                 self.floor.received(LinkPhyMode::Floor);
                 let Some(session) = self.session.as_ref() else {
                     return;
@@ -1321,7 +1438,7 @@ impl Link {
             Receive::Complete(segment) => {
                 self.floor.received(LinkPhyMode::Floor);
                 let transport = segment.to_bytes();
-                self.deliver_segment(segment, &transport);
+                self.deliver_segment(segment, &transport, now);
             }
         }
     }
@@ -1344,6 +1461,11 @@ impl Link {
         tx.index = next;
         tx.keyed = false;
         tx.failed_exchanges = 0;
+        trace(
+            &self.config.callsign,
+            now,
+            format_args!("FRAGACK seq={} next={next}/{}", id.seq, id.count()),
+        );
         if restarts {
             if let Some(arq) = self.arq.as_mut() {
                 let _ = arq.tx.mark_retransmitted(id.seq, now);
@@ -1697,6 +1819,12 @@ impl Link {
     }
 
     fn run_retransmits(&mut self, now: Instant) {
+        // COP-298 prototype: the peer's direction owns the channel, so this
+        // station's slot (and any fragment exchange) neither fires nor backs
+        // off, as the fragment-exchange branch below already does.
+        if serialize_on() && self.peer_may_be_sending(now) {
+            return;
+        }
         if let Some(tx) = self.fragment_tx.as_ref() {
             if self.floor.mode(self.core.speed_level()) != LinkPhyMode::Floor {
                 // The controller left the floor: the slot's next retry
@@ -1709,6 +1837,14 @@ impl Link {
                 let queued = self.queue.iter().any(|f| f.kind == FrameKind::Fragment);
                 if tx.keyed && now >= tx.deadline && !queued {
                     let seq = tx.id.seq;
+                    trace(
+                        &self.config.callsign,
+                        now,
+                        format_args!(
+                            "FRAG-DEADLINE seq={seq} idx={} failed_ex={}",
+                            tx.index, tx.failed_exchanges
+                        ),
+                    );
                     if self.arq.as_ref().is_some_and(|a| a.tx.is_failed(seq)) {
                         self.end_session(DisconnectReason::RetriesExhausted, now, true);
                     } else {
@@ -1749,6 +1885,11 @@ impl Link {
         }
         let seqs = arq.tx.get_retransmits(now);
         if !seqs.is_empty() {
+            trace(
+                &self.config.callsign,
+                now,
+                format_args!("RTO due={seqs:?} rto={:?}", arq.tx.rto()),
+            );
             let enabled = self
                 .session
                 .as_ref()
@@ -1802,6 +1943,29 @@ impl Link {
         if self.busy_wait_holds(now) {
             return;
         }
+        // COP-298 prototype: hold any key-up while the channel reads busy, so
+        // a session frame never keys over a frame already on the air. Active
+        // only when COPPA_LINK_CS_HOLD is set.
+        if cs_hold_on() && self.channel_busy() {
+            trace(&self.config.callsign, now, format_args!("HOLD busy"));
+            return;
+        }
+        // COP-298 prototype: while the peer's direction may own the channel,
+        // key only replies (ACK, progress reply, CFM); hold own data,
+        // fragments and keepalives.
+        if serialize_on() && self.peer_may_be_sending(now) {
+            if let Some(idx) = self.queue.iter().position(|f| {
+                matches!(
+                    f.kind,
+                    FrameKind::Ack | FrameKind::FragmentAck | FrameKind::Cfm
+                )
+            }) {
+                if let Some(frame) = self.queue.remove(idx) {
+                    self.key(frame, now);
+                }
+            }
+            return;
+        }
         if let Some(frame) = self.queue.pop_front() {
             self.key(frame, now);
             return;
@@ -1830,6 +1994,11 @@ impl Link {
         };
         self.floor.prepare_data(seq);
         let take = self.fit_chunk_len(seq);
+        trace(
+            &self.config.callsign,
+            now,
+            format_args!("NEW seq={seq} take={take} backlog={}", self.backlog.len()),
+        );
         let chunk: Vec<u8> = self.backlog.iter().take(take).copied().collect();
         let Some(session) = self.session.as_ref() else {
             return;
@@ -1907,6 +2076,17 @@ impl Link {
                 }
                 self.tx_samples.extend_from_slice(&samples);
                 self.frames_tx += 1;
+                trace(
+                    &self.config.callsign,
+                    now,
+                    format_args!(
+                        "KEY kind={:?} mode={:?} len={} ret={}",
+                        frame.kind,
+                        mode,
+                        frame.bytes.len(),
+                        frame.retransmit
+                    ),
+                );
                 if let Some(s) = self.session.as_mut() {
                     s.touch(now);
                 }
@@ -1919,14 +2099,16 @@ impl Link {
                     FrameKind::Data => {
                         self.data_keyed_at = Some(now);
                         if self.floor_negotiated() {
-                            let floor = floor_policy::floor_rto_floor(self.config.turnaround);
+                            let floor = floor_policy::floor_rto_floor(self.config.turnaround)
+                                + self.peer_yield_offset();
                             if let Some(arq) = self.arq.as_mut() {
                                 arq.tx.set_segment_floor(floor);
                             }
                         }
                     }
                     FrameKind::Fragment => {
-                        let window = floor_policy::floor_rto_floor(self.config.turnaround);
+                        let window = floor_policy::floor_rto_floor(self.config.turnaround)
+                            + self.peer_yield_offset();
                         if let Some(tx) = self.fragment_tx.as_mut() {
                             // The retransmission the first fragment replaces
                             // was already counted when it was queued.
