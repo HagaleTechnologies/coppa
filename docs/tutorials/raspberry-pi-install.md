@@ -331,6 +331,10 @@ example `serial:/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A1B2C3-if00-port0:rts
 the by-id path stays the same when USB devices are re-enumerated. The `coppa` user needs the `dialout` group, and coppad must be
 built with `serial-ptt`.
 
+While coppad runs, the line that is not the PTT line is held low: Linux
+asserts both DTR and RTS when the port is opened, and coppad clears the
+unused one immediately after opening (COP-318).
+
 There is no PTT guardian for serial PTT: if coppad crashes while keyed,
 release depends on the operating system dropping DTR/RTS when it closes the
 port, which has not been checked on real hardware (see
