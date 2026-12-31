@@ -93,6 +93,24 @@ every COP-285 and COP-294 pin, `rx_golden` and the waterfall brackets pass
 unchanged. Measurements:
 `docs/benchmarks/2026-12-29-cop-295-long-uptime-confirm.md`.
 
+**COP-301 update (2026-12-31):** "Compute the confirm window's analytic
+signal once. Each hypothesis needs only rotation and correlation" still
+holds; how the rotation is computed changed. The FFT confirmation now
+derotates the window once, by the fine CFO estimate, and transforms it once
+in four overlapping partitions. Each hypothesis's offset from the estimate
+rotates the reference instead (the modulation property of correlation), and
+a per-position phasor restores the absolute phase origin. The hypothesis set
+(`CFO_HYPOTHESIS_STEPS = 4`, the `f32` hypotheses `fine + j*delta`), both
+COP-294 scores, the agreement rule, the threshold and the timing rule are
+unchanged, and no decision changed: the debug comparator, every pin,
+`rx_golden` and the waterfall brackets pass unchanged. The analytic signal
+stays at the exact window length, because a 5-smooth size moved two pinned
+VHF scores by 3.5e-4. For an even window the fast path computes it from two
+half-length transforms (real-FFT packing): the real part is the input
+exactly and the imaginary part matches the oracle's to `f32` rounding. The
+oracle keeps its full-length transform. Measurements: BENCHMARKS.md,
+"COP-301 sync confirmation cost on current main".
+
 ## Rejected alternative
 
 A shorter coarse lag such as N/6 would need a different preamble comb

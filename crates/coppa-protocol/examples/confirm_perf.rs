@@ -6,8 +6,9 @@
 //! under 5% of a clean decode (level 8) — plus the rows that show where the
 //! rest of the cost went: level 4, VHF level 9, one streamed frame (sync
 //! searches per frame, expected 1), and 10 s of noise-only streaming (the
-//! realtime multiple `docs/LIMITATIONS.md` quotes). Medians over at least 30
-//! frames per row. This program reports, it does not gate: it always exits 0.
+//! realtime multiple `docs/LIMITATIONS.md` quotes). Medians over at least
+//! 101 frames per row (30 before COP-301; more frames steady the median on a
+//! shared host). This program reports, it does not gate: it always exits 0.
 //! The Pi 4 number itself is measured by the owner running the same command
 //! on a Pi 4 (see BENCHMARKS.md, "COP-285").
 
@@ -24,7 +25,7 @@ use coppa_protocol::modem::transceiver::CoppaTransceiver;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-const FRAMES: usize = 30;
+const FRAMES: usize = 101;
 
 /// Median of a slice of durations, in milliseconds.
 fn median_ms(times: &[std::time::Duration]) -> f64 {
@@ -35,8 +36,8 @@ fn median_ms(times: &[std::time::Duration]) -> f64 {
 
 /// Decode `FRAMES` clean frames at (profile, level) through the batch
 /// receive path, timing the whole decode and the whole confirmation (window
-/// copy, per-decode transform planning, analytic-signal pass, hypothesis
-/// search and candidate selection) via the `perf-instrument` counters,
+/// copy, scratch acquisition, analytic-signal pass, hypothesis search and
+/// candidate selection; transforms are planned once per process, COP-301) via the `perf-instrument` counters,
 /// snapshotted per frame.
 fn batch_row(name: &str, profile: &CoppaProfile, level: u8) {
     let tx = CoppaTransceiver::new(profile.clone(), 1);
