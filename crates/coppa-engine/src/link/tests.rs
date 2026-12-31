@@ -3016,3 +3016,69 @@ fn cop298_finished_drain_is_not_held_by_peer_data() {
     assert_eq!(link.frames_tx, 1, "the DISCONNECT keys");
     assert_eq!(link.phase, Phase::Closing);
 }
+
+#[test]
+fn cop298_peer_data_hold_does_not_expire_a_short_session_timeout() {
+    // A 10 s session timeout is shorter than the 20 s R1 hold one decoded
+    // DATA frame starts. The receiver keys nothing but its ACK in the hold,
+    // so its keepalive must still key before the session times out.
+    let mut c = floor_pair(4, true);
+    for link in [&mut c.a, &mut c.b] {
+        let mut config = link.config().clone();
+        config.session_timeout = Duration::from_secs(10);
+        *link = Link::new(config).unwrap();
+    }
+    c.b.set_listening(true);
+    c.connect();
+    assert_eq!(events(&mut c.a), [connected("N0BBB")]);
+    assert_eq!(events(&mut c.b), [connected("N0AAA")]);
+    let data = xorshift_bytes(20);
+    c.a.send(&data).unwrap();
+    let start = c.t;
+    let mut got = Vec::new();
+    while c.t - start < Duration::from_secs(60) {
+        c.tick();
+        let secs = (c.t - start).as_secs_f64();
+        let ea = events(&mut c.a);
+        assert!(ea.is_empty(), "A at {secs:.2}s: {ea:?}");
+        let eb = events(&mut c.b);
+        assert!(eb.is_empty(), "B at {secs:.2}s: {eb:?}");
+        got.extend(Cable::recv_all(&mut c.b));
+    }
+    assert_eq!(got, data);
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+
+    // The boundary: one second into the hold, with nothing keyed since the
+    // peer's data, a queued keepalive keys only while the session would time
+    // out within a turnaround of the hold's end (a timeout of 20.5 s or less
+    // at the defaults). Own data queued before the hold stays held.
+    let heard = Instant::now();
+    let now = heard + Duration::from_secs(1);
+    for (timeout, keys) in [(10, true), (20, true), (21, false), (120, false)] {
+        for kind in [FrameKind::Control, FrameKind::Data] {
+            let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+            let session = link.session.as_mut().unwrap();
+            session.session_timeout = Duration::from_secs(timeout);
+            let bytes = match kind {
+                FrameKind::Control => session.keepalive(heard).unwrap().to_bytes(),
+                _ => session_data_frame(session, 0, &[0x5A; 20]),
+            };
+            session.touch(heard);
+            link.last_peer_data = Some(heard);
+            link.queue.push_back(QueuedFrame {
+                kind,
+                mode: None,
+                bytes,
+                retransmit: false,
+            });
+            assert!(link.peer_data_hold(now));
+            link.key_up(now);
+            assert_eq!(
+                link.frames_tx,
+                u64::from(keys && kind == FrameKind::Control),
+                "{kind:?} with a {timeout} s session timeout"
+            );
+        }
+    }
+}

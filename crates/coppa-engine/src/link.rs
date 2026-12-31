@@ -85,7 +85,9 @@
 //! - R1: while the peer's last data frame or floor fragment was decoded less
 //!   than the floor RTO floor ago (20 s at the default turnaround), the link
 //!   keys only replies (and a finished local drain's DISCONNECT) and pauses
-//!   its own retransmission slot.
+//!   its own retransmission slot. A hold that would outlast a short
+//!   `session_timeout` (20.5 s or less at the defaults) lets a queued
+//!   keepalive key.
 //! - R2: the station whose callsign sorts after its peer's waits an extra
 //!   `8 s + 2 × turnaround + 1 s` (10 s by default) past every data RTO,
 //!   fragment-exchange deadline and give-up check.
@@ -729,6 +731,25 @@ impl Link {
                 now.saturating_duration_since(t)
                     < floor_policy::floor_rto_floor(self.config.turnaround)
             })
+    }
+
+    /// Whether the R1 hold would outlast the session: with nothing more
+    /// keyed, the session reaches `session_timeout` no later than one
+    /// turnaround after the hold ends (once the hold lapses, a held frame
+    /// still waits out the turnaround after the last decode). The peer data
+    /// that starts the hold also refreshes the session, so during the hold
+    /// only a `session_timeout` no longer than the hold window plus one
+    /// turnaround (20.5 s at the defaults) can make this true.
+    fn hold_outlasts_session(&self, now: Instant) -> bool {
+        let (Some(heard), Some(s)) = (self.last_peer_data, self.session.as_ref()) else {
+            return false;
+        };
+        let hold_left = floor_policy::floor_rto_floor(self.config.turnaround)
+            .saturating_sub(now.saturating_duration_since(heard));
+        let session_left = s
+            .session_timeout
+            .saturating_sub(now.saturating_duration_since(s.last_activity));
+        session_left <= hold_left.saturating_add(self.config.turnaround)
     }
 
     /// COP-298 rule R2: the extra wait the station whose callsign sorts after
@@ -1897,12 +1918,22 @@ impl Link {
             // COP-298 rule R1: the peer's direction owns the channel. Key a
             // reply (ACK, fragment progress reply, CONNECT_CFM) and hold own
             // data, fragments and keepalives; cut no new chunk.
-            if let Some(idx) = self.queue.iter().position(|f| {
+            // A hold that would outlast the session timeout lets a queued
+            // keepalive (the only Control frame an established session
+            // queues) key instead of holding it until the session times out.
+            let reply = self.queue.iter().position(|f| {
                 matches!(
                     f.kind,
                     FrameKind::Ack | FrameKind::FragmentAck | FrameKind::Cfm
                 )
-            }) {
+            });
+            let next = reply.or_else(|| {
+                self.queue
+                    .iter()
+                    .position(|f| f.kind == FrameKind::Control)
+                    .filter(|_| self.hold_outlasts_session(now))
+            });
+            if let Some(idx) = next {
                 if let Some(frame) = self.queue.remove(idx) {
                     self.key(frame, now);
                 }
