@@ -207,6 +207,10 @@ class Link:
     is made. The library judges the rest: an unknown level such as 10 raises
     CoppaError.
 
+    ``turnaround_ms`` is how long the link waits after it decodes a frame
+    before it keys again; ``0``, the default, means 500 ms. A value outside
+    0..4294967295 raises ValueError before the link is made.
+
     ``busy_wait_ms`` (COP-309) is how long a call waits for a clear channel,
     an int from 0 to 4294967295. ``0``, the default, turns the wait off: a
     CONNECT request keys as soon as the receive-to-transmit turnaround allows,
@@ -233,12 +237,18 @@ class Link:
         level = int(speed_level)
         if not 0 <= level <= 255:
             raise ValueError("speed_level %d outside 0..255" % level)
+        # COP-379: the C field is a uint32_t, and ctypes keeps only the low 32
+        # bits, so 4294967296 would open as 0 (the 500 ms default) and -1 as
+        # 4294967295. Values that fit go to the library unchanged.
+        turnaround = int(turnaround_ms)
+        if not 0 <= turnaround <= 0xFFFFFFFF:
+            raise ValueError("turnaround_ms %d outside 0..4294967295" % turnaround)
         cfg = _ffi.LinkConfigStruct()
         cfg.struct_size = ctypes.sizeof(_ffi.LinkConfigStruct)
         cfg.callsign = callsign.encode("utf-8")
         cfg.profile = None if profile is None else profile.encode("utf-8")
         cfg.speed_level = level
-        cfg.turnaround_ms = int(turnaround_ms)
+        cfg.turnaround_ms = turnaround
         handle = _ffi.lib.coppa_link_new(ctypes.byref(cfg))
         if not handle:
             raise CoppaError(ERR_INVALID_PARAM, last_error() or strerror(ERR_INVALID_PARAM))
