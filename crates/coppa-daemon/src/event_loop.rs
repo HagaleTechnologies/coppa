@@ -1585,9 +1585,10 @@ impl EventLoop {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut ptt = Self::create_ptt(&config, tci.as_ref())?;
         // COP-31: every backend assumes RX at construction; make the rig match, so
-        // a restart un-keys a transmitter an earlier run left keyed (and a Linux
-        // serial open's DTR assertion is undone). Before the frequency gate: even a
-        // refused start releases.
+        // a restart un-keys a transmitter an earlier run left keyed. The serial
+        // backend has already cleared the unused line at open (COP-318); this
+        // release drives the configured line to RX. Before the frequency gate:
+        // even a refused start releases.
         let release = ptt.set_ptt(PttState::Rx).map_err(|e| e.to_string());
         if let Err(e) = &release {
             tracing::warn!(

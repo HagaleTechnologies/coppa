@@ -54,6 +54,19 @@ pub struct SerialPtt<P: SerialLines = Box<dyn serialport::SerialPort>> {
 }
 
 impl<P: SerialLines> SerialPtt<P> {
+    /// Complete a real port open by clearing the line not used for PTT.
+    fn opened(port_name: &str, line: SerialPttLine, inverted: bool, mut port: P) -> Result<Self> {
+        match line {
+            SerialPttLine::Dtr => port.write_request_to_send(false).with_context(|| {
+                format!("failed to clear unused RTS line on serial port {port_name}")
+            })?,
+            SerialPttLine::Rts => port.write_data_terminal_ready(false).with_context(|| {
+                format!("failed to clear unused DTR line on serial port {port_name}")
+            })?,
+        }
+        Ok(Self::with_port(port_name, line, inverted, port))
+    }
+
     /// Construct from an already-open port (or a test mock). Does not touch
     /// hardware itself -- `port` is assumed already open/ready.
     ///
@@ -93,12 +106,15 @@ impl SerialPtt<Box<dyn serialport::SerialPort>> {
     ///
     /// The baud rate is irrelevant for DTR/RTS-only PTT (no data is ever
     /// written/read on the port), so a conservative default is used.
+    /// Linux asserts DTR and RTS when opening the port. Clear the non-PTT line
+    /// immediately so an interface keyed by either line does not stay keyed
+    /// (COP-318). The brief open-time pulse cannot be avoided here.
     pub fn open(port_name: &str, line: SerialPttLine, inverted: bool) -> Result<Self> {
         let port = serialport::new(port_name, 9600)
             .timeout(std::time::Duration::from_millis(100))
             .open()
             .with_context(|| format!("failed to open serial port {port_name}"))?;
-        Ok(Self::with_port(port_name, line, inverted, port))
+        Self::opened(port_name, line, inverted, port)
     }
 }
 
@@ -187,6 +203,50 @@ mod tests {
     }
 
     const LINES: [SerialPttLine; 2] = [SerialPttLine::Dtr, SerialPttLine::Rts];
+
+    #[test]
+    fn open_drives_the_unused_line_low_for_dtr_ptt() {
+        for inverted in [false, true] {
+            let mock = MockPort::default();
+            let _ptt =
+                SerialPtt::opened("/dev/ttyUSB0", SerialPttLine::Dtr, inverted, mock.clone())
+                    .unwrap();
+            assert_eq!(
+                line_writes(&mock, SerialPttLine::Dtr),
+                (vec![], vec![false])
+            );
+        }
+    }
+
+    #[test]
+    fn open_drives_the_unused_line_low_for_rts_ptt() {
+        for inverted in [false, true] {
+            let mock = MockPort::default();
+            let _ptt =
+                SerialPtt::opened("/dev/ttyUSB0", SerialPttLine::Rts, inverted, mock.clone())
+                    .unwrap();
+            assert_eq!(
+                line_writes(&mock, SerialPttLine::Rts),
+                (vec![], vec![false])
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_open_time_deassert_fails_the_open() {
+        for (line, unused) in [(SerialPttLine::Dtr, "RTS"), (SerialPttLine::Rts, "DTR")] {
+            let mock = MockPort::default();
+            mock.fail_next_write.store(true, Ordering::SeqCst);
+            let result = SerialPtt::opened("/dev/ttyUSB0", line, false, mock.clone());
+            let error = result
+                .err()
+                .expect("open must fail if unused line cannot be cleared");
+            let chain = format!("{error:#}");
+            assert!(chain.contains("/dev/ttyUSB0"), "{chain}");
+            assert!(chain.contains(unused), "{chain}");
+            assert_eq!(line_writes(&mock, line), (vec![], vec![]));
+        }
+    }
 
     #[test]
     fn test_serial_ptt_create() {
