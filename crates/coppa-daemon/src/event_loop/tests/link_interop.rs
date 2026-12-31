@@ -6,7 +6,9 @@
 //! direction that broke, `link to coppad:` or `coppad to link:`.
 
 use super::*;
-use coppa_engine::{DisconnectReason, EngineConfig, Link, LinkConfig, LinkEvent, HF_STANDARD};
+use coppa_engine::{
+    DisconnectReason, EngineConfig, Link, LinkConfig, LinkEvent, LinkState, HF_STANDARD,
+};
 
 /// One cable block: 20 ms at 48 kHz.
 const BLOCK: usize = 960;
@@ -28,6 +30,15 @@ struct Rig {
     floor: Option<(Option<LinkPhyMode>, Option<LinkPhyMode>)>,
     heard: Vec<f32>,
     played: Vec<f32>,
+    /// COP-383: from this instant on, a non-silent block whose sender's last
+    /// keyed frame is not a floor frame (coppad's `phy_tx`, the Link's
+    /// `phy_mode().0`) is replaced with silence. `None` keeps the cable clean.
+    erase_from: Option<tokio::time::Instant>,
+    /// COP-383: non-silent blocks the eraser silenced, per direction
+    /// (coppad to the Link, the Link to coppad).
+    erased_ofdm: [usize; 2],
+    /// COP-383: non-silent floor blocks the eraser passed, per direction.
+    passed_floor: [usize; 2],
     start: tokio::time::Instant,
     next_fast_poll: Duration,
     next_slow_poll: Duration,
@@ -35,8 +46,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_calls("N0GW", "N1LIB")
+    }
+
+    /// COP-383: the same cable with coppad on `coppad` and the Link on
+    /// `link`.
+    fn with_calls(coppad: &str, link: &str) -> Self {
         let mut config = DaemonConfig::default();
-        config.engine.callsign = "N0GW".into();
+        config.engine.callsign = coppad.into();
         config.engine.profile = "HF_STANDARD".into();
         config.radio.ptt_pre_delay_ms = 0;
         config.radio.ptt_tail_delay_ms = 0;
@@ -49,7 +66,7 @@ impl Rig {
         station.set_audio_in(in_consumer);
         let (tx, host_rx) = mpsc::unbounded_channel();
         station.set_response_tx(tx);
-        let mut link_config = LinkConfig::new("N1LIB");
+        let mut link_config = LinkConfig::new(link);
         link_config.engine = EngineConfig::from_profile(&HF_STANDARD);
         assert_eq!(link_config.turnaround, turnaround, "turnarounds must match");
         Rig {
@@ -65,6 +82,9 @@ impl Rig {
             floor: None,
             heard: vec![0.0; BLOCK],
             played: vec![0.0; BLOCK],
+            erase_from: None,
+            erased_ofdm: [0; 2],
+            passed_floor: [0; 2],
             start: tokio::time::Instant::now(),
             next_fast_poll: Duration::from_millis(500),
             next_slow_poll: Duration::from_secs(5),
@@ -97,8 +117,27 @@ impl Rig {
         st.flush_pending_audio_out();
         let n = self.air_out.read(&mut self.heard);
         self.heard[n..].fill(0.0);
+        let erasing = self
+            .erase_from
+            .is_some_and(|from| tokio::time::Instant::now() >= from);
+        if erasing && self.heard.iter().any(|&x| x != 0.0) {
+            if st.phy_tx == Some(LinkPhyMode::Floor) {
+                self.passed_floor[0] += 1;
+            } else {
+                self.erased_ofdm[0] += 1;
+                self.heard.fill(0.0);
+            }
+        }
         self.link
             .process(clock_now(), &self.heard, &mut self.played);
+        if erasing && self.played.iter().any(|&x| x != 0.0) {
+            if self.link.phy_mode().0 == Some(LinkPhyMode::Floor) {
+                self.passed_floor[1] += 1;
+            } else {
+                self.erased_ofdm[1] += 1;
+                self.played.fill(0.0);
+            }
+        }
         while let Some(event) = self.link.poll_event() {
             self.link_events.push(event);
         }
@@ -342,4 +381,228 @@ async fn cop305_adaptive_coppad_and_link_exchange_bytes() {
         "no error event: {:?}",
         rig.link_events
     );
+}
+
+/// COP-383 AC2 and AC3: coppad and a library Link on a noiseless cable, the
+/// Link dialing. On the tick both ends are established each side queues 600
+/// incompressible bytes for the other; from connection plus 6 s on, every
+/// non-floor block is silenced in both directions. Both sides must receive
+/// the other's bytes exactly once and in order within 2,400 s of the
+/// connection, both send queues must empty (the final ACKs arrived), and the
+/// original sessions must stay established, with no further event,
+/// notification or byte, for 120 s more with the eraser still on.
+async fn cop383_mixed_pair(coppad: &str, link: &str) {
+    let mut rig = Rig::with_calls(coppad, link);
+    let to_coppad = cop383_payload(0x0383_1111_2222_3333);
+    let to_link = cop383_payload(0x0383_4444_5555_6666);
+    assert_ne!(to_coppad, to_link);
+    let connected_line = format!("CONNECTED {link}");
+    rig.link.connect(coppad, clock_now()).unwrap();
+    let start = tokio::time::Instant::now();
+    let session = loop {
+        assert!(
+            start.elapsed() <= Duration::from_secs(60),
+            "not connected within 60 s; host statuses {:?}; link events {:?}",
+            rig.host_status,
+            rig.link_events
+        );
+        rig.tick().await;
+        let coppad_session = rig
+            .station
+            .session_link
+            .as_ref()
+            .filter(|l| l.remote.as_str() == link)
+            .map(|l| l.session_id)
+            .filter(|&id| {
+                rig.station
+                    .session_mgr
+                    .get(id)
+                    .is_some_and(|s| s.is_established())
+            });
+        if let Some(id) = coppad_session.filter(|_| {
+            rig.link.state() == LinkState::Connected
+                && rig.host_status.iter().any(|s| s == &connected_line)
+        }) {
+            break id;
+        }
+    };
+    let connected_at = start.elapsed();
+    let caps = rig
+        .station
+        .session_mgr
+        .get(session)
+        .and_then(|s| s.negotiated.clone())
+        .expect("negotiated capabilities");
+    assert!(
+        caps.robust_floor && caps.floor_fragments,
+        "both ends negotiated the floor and its fragments: {caps:?}"
+    );
+    // The same tick, before either direction moves more audio.
+    rig.link.send(&to_coppad).unwrap();
+    rig.station
+        .handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: to_link.clone(),
+        })
+        .await;
+    assert_eq!(
+        (rig.link.pending_tx_bytes(), rig.station.buffered_tx_bytes()),
+        (to_coppad.len(), to_link.len()),
+        "both writes are pending"
+    );
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(6);
+    rig.erase_from = Some(cutoff);
+    let mut at_cutoff = None;
+    let mut floor_rx = (false, false);
+    let mut acked_at: Option<Duration> = None;
+    loop {
+        let now = start.elapsed();
+        if at_cutoff.is_none() && tokio::time::Instant::now() >= cutoff {
+            at_cutoff = Some((rig.host_data.len(), rig.link_received.len()));
+        }
+        let (coppad_had, link_had) = (rig.host_data.len(), rig.link_received.len());
+        rig.tick().await;
+        if at_cutoff.is_some() {
+            floor_rx.0 |=
+                rig.host_data.len() > coppad_had && rig.station.phy_rx == Some(LinkPhyMode::Floor);
+            floor_rx.1 |= rig.link_received.len() > link_had
+                && rig.link.phy_mode().1 == Some(LinkPhyMode::Floor);
+        }
+        // Checked every tick, independent of host notices and Link events.
+        assert!(
+            rig.station
+                .session_link
+                .as_ref()
+                .is_some_and(|l| l.session_id == session && l.remote.as_str() == link)
+                && rig
+                    .station
+                    .session_mgr
+                    .get(session)
+                    .is_some_and(|s| s.is_established())
+                && rig.link.state() == LinkState::Connected
+                && rig.link.remote() == Some(coppad),
+            "the original sessions stay established at {:?}; coppad has {} B, the link {} B; \
+             host statuses {:?}; link events {:?}",
+            start.elapsed(),
+            rig.host_data.len(),
+            rig.link_received.len(),
+            rig.host_status,
+            rig.link_events
+        );
+        assert!(
+            now <= connected_at + Duration::from_secs(2_400),
+            "both writes not delivered within 2,400 s of connection at {connected_at:?}: \
+             coppad has {} / {} B, the link {} / {} B, pending (coppad {}, link {}); \
+             erased {:?}, passed floor {:?}; host statuses {:?}; link events {:?}",
+            rig.host_data.len(),
+            to_coppad.len(),
+            rig.link_received.len(),
+            to_link.len(),
+            rig.station.buffered_tx_bytes(),
+            rig.link.pending_tx_bytes(),
+            rig.erased_ofdm,
+            rig.passed_floor,
+            rig.host_status,
+            rig.link_events
+        );
+        if acked_at.is_none()
+            && rig.host_data.len() >= to_coppad.len()
+            && rig.link_received.len() >= to_link.len()
+            && rig.station.buffered_tx_bytes() == 0
+            && rig.link.pending_tx_bytes() == 0
+        {
+            acked_at = Some(now);
+        }
+        if acked_at.is_some_and(|t| now >= t + Duration::from_secs(120)) {
+            break;
+        }
+    }
+    let acked_at = acked_at.unwrap();
+    println!(
+        "COP-383 coppad {coppad} and link {link}: connected at {connected_at:?}, acked at \
+         {acked_at:?} ({:?} after connection), elapsed {:?}; coppad received {} B, the link \
+         {} B; bytes at cutoff {at_cutoff:?}; floor rx {floor_rx:?}; erased {:?}, passed \
+         floor {:?}",
+        acked_at - connected_at,
+        start.elapsed(),
+        rig.host_data.len(),
+        rig.link_received.len(),
+        rig.erased_ofdm,
+        rig.passed_floor
+    );
+    assert_eq!(
+        rig.host_data, to_coppad,
+        "link to coppad: the bytes arrived exactly once, in order"
+    );
+    assert_eq!(
+        rig.link_received, to_link,
+        "coppad to link: the bytes arrived exactly once, in order"
+    );
+    assert_eq!(
+        rig.host_status
+            .iter()
+            .filter(|s| s.starts_with("CONNECTED "))
+            .count(),
+        1,
+        "coppad: one CONNECTED and no reconnect: {:?}",
+        rig.host_status
+    );
+    assert!(
+        !rig.host_status
+            .iter()
+            .any(|s| s.starts_with("DISCONNECTED") || s == "CANCELPENDING"),
+        "coppad: no disconnect notice: {:?}",
+        rig.host_status
+    );
+    assert!(
+        matches!(rig.link_events.as_slice(), [LinkEvent::Connected { remote }] if remote == coppad),
+        "link: one Connected and nothing else: {:?}",
+        rig.link_events
+    );
+    let (coppad_cut, link_cut) = at_cutoff.expect("the eraser started");
+    assert!(
+        coppad_cut < to_coppad.len() && link_cut < to_link.len(),
+        "delivery finished after the cutoff: {at_cutoff:?}"
+    );
+    assert!(
+        rig.erased_ofdm.iter().all(|&n| n > 0),
+        "the eraser removed OFDM in both directions: {:?}",
+        rig.erased_ofdm
+    );
+    assert!(
+        rig.passed_floor.iter().all(|&n| n > 0),
+        "the eraser passed floor audio in both directions: {:?}",
+        rig.passed_floor
+    );
+    assert_eq!(
+        floor_rx,
+        (true, true),
+        "both ends took bytes off the floor after the cutoff"
+    );
+}
+
+/// COP-383: a deterministic, incompressible 600-byte write (an xorshift
+/// stream), different for each `seed`.
+fn cop383_payload(seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    (0..600)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// COP-383 AC2, coppad as the lower callsign.
+#[tokio::test(start_paused = true)]
+async fn cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_lower() {
+    cop383_mixed_pair("N0GW", "N1LIB").await;
+}
+
+/// COP-383 AC2, coppad as the higher callsign.
+#[tokio::test(start_paused = true)]
+async fn cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_higher() {
+    cop383_mixed_pair("W1AW", "N1LIB").await;
 }
