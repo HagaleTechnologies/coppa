@@ -185,3 +185,25 @@ frames, over a 960-sample-per-20-ms lockstep cable.
   rejected: it added 18.7 s to every clean one-way send and did not break the
   opening tie. v1 sessions and coppad are unchanged; the v1 pair's two-way
   failure and the coppad side are follow-up work.
+- **COP-384 update (2026-12-31):** this supersedes the COP-298 note's
+  "v1 sessions are unchanged" for the library link. A v1 (OFDM-only)
+  session now applies R1 and R2 as well (SPEC §23, "Reference library
+  two-way timing"), sized from its own frames rather than the 8 s floor
+  frame: the hold window and the yield are both
+  `arq::rto_floor(1, level, level, turnaround, profile) + 1 s`, two
+  single-codeword frame airtimes plus two turnarounds plus 1 s (about
+  4.73 s at level 1 and 3.58 s at level 4 at the default turnaround). That
+  covers the peer's data and ACK cycle for the hold, and the other
+  station's CONNECT_CFM replay plus data frame for the yield. The window is
+  fixed when the session starts, and the floor or v1 terms follow the
+  negotiated capability, not the current waveform. R3 stays floor-only, so a
+  v1 session keeps its keepalive schedule outside the hold. Before this,
+  two v1 links with 30 bytes queued each way collided on their opening data
+  frames and on every rung of their identical retry ladders, and both ended
+  with `RetriesExhausted` about 137 s after connection. Now both directions
+  arrive exactly once at levels 1 and 4 in both callsign orders
+  (`cop384_v1_two_way_30_bytes`, `cop384_v1_two_way_multichunk`), and a
+  clean one-way send keeps its timing (`cop384_v1_clean_one_way_timing`).
+  A fixed 3 s hold was too short for some level 1 multichunk runs, and a
+  yield without the hold failed a staggered level 1 run, so both rules are
+  kept. coppad's v1 path is unchanged.

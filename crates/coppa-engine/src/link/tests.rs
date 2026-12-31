@@ -3359,16 +3359,26 @@ fn cop384_v1_peer_data_holds_own_data() {
 
         // AC4: the ACK keys at the normal turnaround, ahead of local data.
         link.key_up(heard + ta - Duration::from_millis(1));
-        assert_eq!(link.frames_tx, 0, "level {level}: keyed inside the turnaround");
+        assert_eq!(
+            link.frames_tx, 0,
+            "level {level}: keyed inside the turnaround"
+        );
         link.key_up(heard + ta);
         assert_eq!(link.frames_tx, 1, "level {level}: the ACK keys");
         assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
-        assert_eq!(cop298_queued(&link, FrameKind::Data), 1, "data stays queued");
+        assert_eq!(
+            cop298_queued(&link, FrameKind::Data),
+            1,
+            "data stays queued"
+        );
         link.tx_samples.clear();
         link.tx_pos = 0;
         let late_in_hold = heard + window - Duration::from_millis(1);
         link.key_up(late_in_hold);
-        assert_eq!(link.frames_tx, 1, "level {level}: data keyed during the hold");
+        assert_eq!(
+            link.frames_tx, 1,
+            "level {level}: data keyed during the hold"
+        );
         assert_eq!(link.backlog.len(), 100);
         // A link with only backlog cuts no new segment during the hold.
         let mut idle = cop384_link("N0AAA", "N0BBB", level, ta);
@@ -3395,7 +3405,10 @@ fn cop384_v1_peer_data_holds_own_data() {
         link.run_retransmits(end);
         assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
         assert_eq!(cop298_queued(&link, FrameKind::Data), 1);
-        assert!(link.arq.as_ref().unwrap().tx.rto() > rto, "the retry backs off");
+        assert!(
+            link.arq.as_ref().unwrap().tx.rto() > rto,
+            "the retry backs off"
+        );
         assert_eq!(link.state(), LinkState::Connected);
 
         // A hold that ends before the retry deadline: the retry still waits
@@ -3405,7 +3418,10 @@ fn cop384_v1_peer_data_holds_own_data() {
         let rto = early.arq.as_ref().unwrap().tx.rto();
         let heard = t0 + Duration::from_millis(100);
         early.last_peer_data = Some(heard);
-        assert!(heard + window < t0 + rto, "level {level}: hold outlasts the RTO");
+        assert!(
+            heard + window < t0 + rto,
+            "level {level}: hold outlasts the RTO"
+        );
         early.run_retransmits(heard + window);
         assert_eq!(cop298_transmits(&early), Some(1), "retry before its RTO");
         early.run_retransmits(t0 + rto - Duration::from_millis(1));
@@ -3451,7 +3467,11 @@ fn cop384_v1_retry_yield_checks_every_deadline() {
             assert_eq!(rto, Duration::from_secs(60));
             let capped = due + rto + extra;
             link.run_retransmits(capped - TICK);
-            assert_eq!(cop298_transmits(&link), Some(2), "{tag}: early capped retry");
+            assert_eq!(
+                cop298_transmits(&link),
+                Some(2),
+                "{tag}: early capped retry"
+            );
             link.run_retransmits(capped);
             assert_eq!(cop298_transmits(&link), Some(3), "{tag}: capped retry");
             // Give-up: the last allowed transmission waits the same extra time.
@@ -3570,7 +3590,10 @@ fn cop384_v1_finished_drain_keys_disconnect() {
         link.last_decode = Some(t0);
         link.disconnect(t0).expect("disconnect");
         link.key_up(t0 + ta - Duration::from_millis(1));
-        assert_eq!(link.frames_tx, 0, "level {level}: keyed inside the turnaround");
+        assert_eq!(
+            link.frames_tx, 0,
+            "level {level}: keyed inside the turnaround"
+        );
         assert!(link.peer_data_hold(t0 + ta));
         link.key_up(t0 + ta);
         assert_eq!(link.frames_tx, 1, "level {level}: the DISCONNECT keys");
