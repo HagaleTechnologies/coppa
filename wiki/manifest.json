@@ -699,7 +699,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:a574e39a6b3fd7cc66d985dc7f610c3c4b97248995dcc7ce7ce3bc2c041e14e1",
+      "hash": "sha256:c56adf4e0261cbd946ddc03143f893898ca2e36bf4ad5567f4f890d0000e42fa",
       "id": "library-link-against-coppad",
       "kind": "gotcha",
       "links": [
@@ -718,8 +718,8 @@
       ],
       "status": "current",
       "title": "What will bite you when testing the library Link against coppad?",
-      "verified_commit": "f5acf4c",
-      "verified_date": "2026-12-25",
+      "verified_commit": "884468d",
+      "verified_date": "2026-12-31",
       "visibility": "public"
     },
     {

@@ -9,8 +9,8 @@ sources:
   - crates/coppa-daemon/src/event_loop/tests/link_interop.rs
   - docs/testing/link-interop.md
 verified:
-  commit: f5acf4c
-  date: 2026-12-25
+  commit: 884468d
+  date: 2026-12-31
 links:
   - paused-clock-timers
   - low-rate-floor
@@ -25,8 +25,15 @@ are the traps.
 - Watch the floor. Floor fragments carry no MAC frame type, so a session
   that falls back can still deliver after a bad data frame type. On a clean
   cable a fallback is itself the failure.
-- Move data one direction at a time. Two hosts that write at the same moment
-  stall the stop-and-wait session, even between two coppads.
+- Move data one direction at a time in the clean OFDM tests. Their floor
+  watch fails any fallback, and two hosts that write at the same moment can
+  still stall an OFDM-only (v1) session, even between two coppads.
+- Test both directions at once on a floor session instead. Since COP-383
+  coppad applies the Link's COP-298 two-way timing (SPEC §23), and the
+  `cop383_*` cable tests queue 600 bytes each way and erase OFDM 6 s after
+  connecting, for two coppads and for coppad with a Link, in both callsign
+  orders. Those runs take hundreds of virtual seconds because one direction
+  waits out the other's 20 s data hold. The interop record lists them.
 - Match the profile on both ends. `LinkConfig::new` uses level 1 with
   compression off, and coppad's `HF_STANDARD` compresses text frames.
 - `PatVara::open` sends `LISTEN OFF`. A test where the Link dials sends

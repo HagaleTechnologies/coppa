@@ -13,6 +13,8 @@ that broke. Every failure message starts with the direction whose transfer broke
 | `the_daemon_calls_the_library` | same | ci-full `daemon-integration` | A host tells coppad to dial a listening Link and writes 2,048 bytes; the Link returns them; coppad's `BUFFER` reaches 0; the host's `DISCONNECT` gives `Disconnected { Remote }`. |
 | `optional_features_negotiate_down` | same | ci-full `daemon-integration` | coppad with the WebSocket API, `fade_protection = "request"` and automatic speed dials a Link with `robust_floor = false`. The handshake on the cable shows coppad offering floor, fragments, multi-codeword frames, the outer code and (in a `websocket` build) app messages, and both the Link's CONNECT_ACK and coppad's CONNECT_CFM carry flags `0x00`. Then 1,024 bytes go each way, one direction after the other. |
 | `event_loop::tests::link_interop::link_and_coppad_exchange_bytes_both_ways` | `crates/coppa-daemon/src/event_loop/tests/link_interop.rs` | ci-full `daemon-unit`; ci.yml `test-features` and the three `platform` jobs | The Link dials coppad, 64 bytes go up and 48 bytes come down, coppad's buffered bytes reach 0, and the Link's disconnect is clean. It has no feature gate. |
+| `event_loop::tests::link_interop::cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_lower` and `_coppad_higher` | same | same | COP-383: on a floor-negotiated session each side queues 600 bytes on the tick the session comes up, and OFDM is erased in both directions from 6 s after connection while floor audio passes. Both byte streams arrive exactly once and in order, both send buffers drain, and the original sessions stay established, with no further event, for 120 s after the last ACK. coppad is the lower callsign in one case and the higher in the other. |
+| `event_loop::tests::floor_connect::cop383_two_daemons_deliver_once_through_ofdm_loss_lower_dials`, `_higher_dials` and `cop383_two_daemons_deliver_once_on_clean_cable` | `crates/coppa-daemon/src/event_loop.rs` | same | The same scenario between two coppads, with either callsign dialing, and the clean-cable control with the same two writes. |
 
 Both sides' builders are also pinned to the SPEC §21 vectors P04 to P07:
 `builders_emit_spec_21_vectors` in `crates/coppa-engine/src/link/tests.rs` for the Link, and
@@ -40,10 +42,18 @@ When an interop test goes red, the side whose vector test also fails disagrees w
 - **Fail early on an ended session.** A `Disconnected` event during a connect or delivery wait
   fails the test at once. Without it, a Link that gave up left the test waiting 300 s of
   virtual time.
-- **One direction at a time.** Simultaneous writes stall the stop-and-wait session: two coppad
-  stations whose hosts each wrote 2,048 bytes at the same moment delivered 0 bytes either way
-  in 600 s of virtual time (planning probe, `vara_loop`). That is the collision ADR-010 records,
-  not a Link and coppad mismatch, so `docs/LIMITATIONS.md` (COP-38 bullet) records it.
+- **One direction at a time.** The clean-cable tests above (all but the COP-383 rows)
+  send one direction at a time. Simultaneous writes stalled the stop-and-wait session before
+  COP-383: two coppad stations whose hosts each wrote 2,048 bytes at the same moment delivered
+  0 bytes either way in 600 s of virtual time (planning probe, `vara_loop`). That is the
+  collision ADR-010 records, not a Link and coppad mismatch, so `docs/LIMITATIONS.md` (COP-38
+  bullet) records it. It remains on an OFDM-only session.
+- **The COP-383 rows test both directions at once on purpose.** They drive the cable with
+  20 ms blocks and the production 500 ms and 5 s poll cadences, zero coppad PTT delays and the
+  default 500 ms turnaround. The eraser replaces a block with silence when its sender's last
+  keyed frame was not floor (coppad's `phy_tx`, the Link's `phy_mode().0`), and the tests check
+  that it removed OFDM and passed floor audio in both directions. They expect a floor
+  fallback, so they replace the floor watch with these checks.
 - **Send a compressible half.** The slow tests' payloads are half xorshift noise (several
   segments) and half repeated text, so both raw and compressed frames cross the cable. In a
   planning probe, the same coppad-to-Link transfer with the Link's compression off fell back
@@ -53,9 +63,36 @@ When an interop test goes red, the side whose vector test also fails disagrees w
 
 ## What they leave out
 
-A clean simulated cable only: no noise, no fading, no floor session between the two, no lost
-CONNECT_CFM, no restart CONNECT_REQ, and no simultaneous writes. The C and Python bindings are
-not run against coppad.
+A simulated cable only: no noise, no fading, no lost CONNECT_CFM and no restart CONNECT_REQ.
+Simultaneous writes and a floor session are tested only in the COP-383 rows, on a noiseless
+cable with OFDM erased, not under fading or on the air, and not on an OFDM-only session, where
+the collision remains. Fairness under continuous peer load is untested. The C and Python
+bindings are not run against coppad.
+
+## COP-383 results
+
+2026-12-31, `cargo test -p coppa-daemon --lib cop383 -- --nocapture` in the `test` profile with
+default features. Times are virtual and counted from the 20 ms tick both ends report connected.
+
+| Test | Connected | Both ACKed after connection |
+|---|---|---|
+| two coppads, lower callsign dials, OFDM erased | 7.86 s | 1,207.64 s |
+| two coppads, higher callsign dials, OFDM erased | 7.86 s | 1,181.14 s |
+| two coppads, clean cable | 7.86 s | 9.08 s |
+| coppad (N0GW, lower) and a Link (N1LIB), OFDM erased | 6.5 s | 1,167.48 s |
+| coppad (W1AW, higher) and a Link (N1LIB), OFDM erased | 6.5 s | 1,353.48 s |
+
+In every erased case both hosts received 600 bytes, both took bytes off the floor after the
+cutoff, and nothing was disconnected or reconnected in the 120 s that followed. A one-off run
+with coppad's default 50 ms PTT pre-delay and 200 ms tail (the two zero-delay lines removed
+from the test setup, then restored) passed all four erased cases too: 1,191.14 s after
+connection for two coppads with either callsign dialing, and 1,171.78 s and 1,219.78 s for
+coppad as the lower and the higher callsign against a Link. The ten
+`cop383` tests (these five and the five direct timing tests) took 48.3 s with the default test
+threads. Before the COP-383 rules, temporary planning probes of the same cable delivered too
+(647.5 s for two coppads, 1,206.5 s for the mixed pair, measured from the start of each trial),
+so the cable cases guard compatibility. The direct timing tests are the proof of each rule:
+each fails when its rule is switched off.
 
 ## How to run them
 

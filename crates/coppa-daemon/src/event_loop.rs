@@ -3406,6 +3406,17 @@ impl EventLoop {
                 .get(id)
                 .map(|s| s.needs_keepalive(now))
                 .unwrap_or(false);
+            if needs && self.floor_keepalive_deferred(id, now) {
+                // COP-383 (R3): the deferred keepalive keys nothing, but it
+                // still refreshes local activity as `Session::keepalive`
+                // does, so a gate or PTT refusal that keeps the data off the
+                // air cannot time the session out where a keepalive would
+                // have kept it. The COP-68 fade hold still bounds it.
+                if let Some(session) = self.session_mgr.get_mut(id) {
+                    session.touch(now);
+                }
+                continue;
+            }
             if needs {
                 let ka_bytes = self
                     .session_mgr
@@ -3427,6 +3438,40 @@ impl EventLoop {
                 }
             }
         }
+    }
+
+    /// COP-383 (COP-298 rule R3, SPEC §23): whether a due keepalive for
+    /// `session_id` waits. On a floor-negotiated session none keys during
+    /// the R1 peer-data hold, unless the session would time out no later
+    /// than one turnaround after the hold ends, and none keys while local
+    /// data is queued or in flight, unless the session timeout is no longer
+    /// than the next data retry (the RTO plus any R2 yield). With both
+    /// gates active, both exceptions must hold. Keyed retries touch the
+    /// session meanwhile. An OFDM-only session never defers.
+    fn floor_keepalive_deferred(&self, session_id: u8, now: Instant) -> bool {
+        let Some(link) = self
+            .session_link
+            .as_ref()
+            .filter(|l| l.session_id == session_id)
+        else {
+            return false;
+        };
+        let Some(session) = self.session_mgr.get(session_id) else {
+            return false;
+        };
+        if !session.negotiated.as_ref().is_some_and(|c| c.robust_floor) {
+            return false;
+        }
+        if let Some(hold_left) = self.session_peer_data_hold_left(now) {
+            let session_left = session
+                .session_timeout
+                .saturating_sub(now.saturating_duration_since(session.last_activity));
+            if session_left > hold_left.saturating_add(self.turnaround()) {
+                return true;
+            }
+        }
+        let data_pending = link.tx.in_flight() > 0 || link.has_backlog();
+        data_pending && session.session_timeout > link.tx.rto() + self.session_yield_hold()
     }
 
     async fn reap_timed_out_sessions(&mut self) {
@@ -4167,6 +4212,17 @@ impl EventLoop {
             .session_link
             .as_ref()
             .is_some_and(|l| l.has_backlog() && l.tx.can_send());
+        // COP-383 (R1): while the peer's data owns the channel, hold fresh
+        // data before a probe is prepared or bytes are cut. The held-drain
+        // poll resumes it once the hold ends, with no further host write,
+        // and a draining session stays alive through the bounded hold.
+        if ready && self.session_peer_data_hold(clock_now()) {
+            self.session_tx_held_by_frequency_gate = true;
+            if let Some(session_id) = self.session_link.as_ref().map(|l| l.session_id) {
+                self.touch_draining_session(session_id);
+            }
+            return;
+        }
         // COP-40, as in `try_drain_tx_queue`: hold the backlog (rather than
         // cut a frame and have `transmit_samples` refuse it) while the
         // wideband gate refuses; `retry_held_tx_drain` tries again on the
@@ -4921,6 +4977,59 @@ impl EventLoop {
             .is_some_and(|c| c.robust_floor)
     }
 
+    /// COP-383 (COP-298 rule R1, SPEC §23): the time left on the peer-data
+    /// hold. On a floor-negotiated session that is established, or draining
+    /// before a host DISCONNECT, the peer's stop-and-wait direction owns the
+    /// channel for one floor RTO floor (`floor_rto_floor`, 20 s at the
+    /// default turnaround) after its last valid data frame or floor fragment
+    /// was decoded. Meanwhile this station keys only replies (ACKs, block
+    /// ACKs, fragment progress replies, a drained DISCONNECT) and holds its
+    /// own new data, retries and fragment continuations, so two stations
+    /// with data queued serialize their directions. `None` without a hold;
+    /// an OFDM-only session never holds.
+    fn session_peer_data_hold_left(&self, now: Instant) -> Option<Duration> {
+        let link = self.session_link.as_ref()?;
+        let session = self.session_mgr.get(link.session_id)?;
+        if !session.negotiated.as_ref().is_some_and(|c| c.robust_floor) {
+            return None;
+        }
+        let draining = session.state == SessionState::Disconnecting
+            && self
+                .pending_disconnect
+                .as_ref()
+                .is_some_and(|p| p.session_id == session.id);
+        if !session.is_established() && !draining {
+            return None;
+        }
+        let heard = link.last_peer_data?;
+        let left = floor_policy::floor_rto_floor(self.turnaround())
+            .saturating_sub(now.saturating_duration_since(heard));
+        (left > Duration::ZERO).then_some(left)
+    }
+
+    /// COP-383: whether the R1 peer-data hold is active at `now`.
+    fn session_peer_data_hold(&self, now: Instant) -> bool {
+        self.session_peer_data_hold_left(now).is_some()
+    }
+
+    /// COP-383 (COP-298 rule R2, SPEC §23): the extra wait the station whose
+    /// callsign sorts after its peer's (the answerer
+    /// `floor_policy::answers_simultaneous_call` picks) adds past every data
+    /// retry, fragment response deadline and the COP-68 fade-hold bound:
+    /// `8 s + 2 × turnaround + 1 s`. Zero on an OFDM-only session and for
+    /// the other station.
+    fn session_yield_hold(&self) -> Duration {
+        let yields = self.session_floor_negotiated()
+            && self.session_link.as_ref().is_some_and(|l| {
+                floor_policy::answers_simultaneous_call(l.local.as_str(), l.remote.as_str())
+            });
+        if yields {
+            Duration::from_secs(8) + self.turnaround() * 2 + Duration::from_secs(1)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// COP-202: a session that negotiated the floor and established on it
     /// keys its keepalives on the shared floor interval, so a keepalive
     /// never keys across a failed probe's recovery window (as Link does). A
@@ -5175,6 +5284,8 @@ impl EventLoop {
             return;
         }
         let now = clock_now();
+        // COP-383 (R2): zero except on the yielding station.
+        let yield_hold = self.session_yield_hold();
         let Some(link) = self.session_link.as_ref() else {
             return;
         };
@@ -5189,11 +5300,28 @@ impl EventLoop {
         // the hold's robust-level retry outright.
         if let Some(fallback) = link.fallback.as_ref() {
             let bound_start = fallback.entered_at.max(link.last_peer_evidence);
-            if link.tx.in_flight() > 0 && now >= bound_start + fallback.no_evidence {
+            // COP-383 (R2): the yielding station's bound waits its yield
+            // too, as its retries do, so it still ends on a silent cable.
+            if link.tx.in_flight() > 0 && now >= bound_start + fallback.no_evidence + yield_hold {
                 let session_id = link.session_id;
                 self.fail_session_link(session_id).await;
                 return;
             }
+        }
+        // COP-383 (R1): while the peer's data owns the channel the slot
+        // neither fires nor backs off, and an active fragment exchange
+        // neither re-keys nor continues. A held drain stays alive through
+        // the bounded hold; its ordinary stall timeout resumes afterwards.
+        if self.session_peer_data_hold(now) {
+            if let Some(session_id) = self
+                .session_link
+                .as_ref()
+                .filter(|l| l.tx.in_flight() > 0 || l.has_backlog())
+                .map(|l| l.session_id)
+            {
+                self.touch_draining_session(session_id);
+            }
+            return;
         }
         // COP-40: `get_retransmits` backs the RTO off whenever it returns a
         // segment, so asking while the gate refuses would spend backoff and
@@ -5246,7 +5374,14 @@ impl EventLoop {
         let Some(link) = self.session_link.as_mut() else {
             return;
         };
-        let seqs = link.tx.get_retransmits(now);
+        // COP-383 (R2): the yielding station's slot becomes eligible `yield`
+        // after the RTO, counted from the same send timestamp, so both
+        // stations share one timeout and backoff ladder. Attempt timestamps
+        // stay on the real clock.
+        let seqs = now
+            .checked_sub(yield_hold)
+            .map(|eligible| link.tx.get_retransmits(eligible))
+            .unwrap_or_default();
         // COP-202, COP-211: one expired response window per retransmit
         // pass, fed to the shared controller before it picks the
         // retransmission's waveform. As in Link, two unanswered windows
@@ -5447,6 +5582,19 @@ impl EventLoop {
                     let keyed = Box::pin(self.transmit_frames_keyed(&samples, frames)).await;
                     if keyed > 0 {
                         self.phy_tx = Some(mode);
+                        // COP-383 (R3): a floor-negotiated session keys no
+                        // keepalive while data is pending, so a keyed retry
+                        // is its activity, as for a fragment key-up. The
+                        // peer-evidence clock is left alone.
+                        if floor_negotiated {
+                            if let Some(session) = self
+                                .session_link
+                                .as_ref()
+                                .and_then(|l| self.session_mgr.get_mut(l.session_id))
+                            {
+                                session.touch(clock_now());
+                            }
+                        }
                     }
                     self.set_session_segment_floor(keyed, samples.len(), codewords, mode)
                         .await;
@@ -5536,6 +5684,24 @@ impl EventLoop {
             }
             return;
         }
+        // COP-383 (R1): a validated progress ACK can call here directly.
+        // While the peer's data owns the channel the continuation keeps its
+        // accepted index, spends no attempt and starts no response clock;
+        // it is eligible on the first retransmit poll after the hold.
+        let now = clock_now();
+        if self.session_peer_data_hold(now) {
+            if let Some(tx) = self
+                .session_link
+                .as_mut()
+                .and_then(|l| l.fragment_tx.as_mut())
+                .filter(|tx| !tx.keyed)
+            {
+                tx.deadline = now;
+            }
+            return;
+        }
+        // COP-383 (R2): zero except on the yielding station.
+        let yield_hold = self.session_yield_hold();
         let Some((frame, seq)) = self.session_link.as_ref().and_then(|link| {
             let tx = link.fragment_tx.as_ref()?;
             Some((
@@ -5593,7 +5759,8 @@ impl EventLoop {
                     };
                     tx.keyed = true;
                     let backoff = interval.saturating_mul(1 << tx.failed_exchanges.min(2));
-                    tx.deadline = now + backoff.min(Duration::from_secs(60)).max(interval);
+                    tx.deadline =
+                        now + backoff.min(Duration::from_secs(60)).max(interval) + yield_hold;
                     self.phy_tx = Some(LinkPhyMode::Floor);
                     if retry {
                         let _ = link.tx.mark_retransmitted(seq, now);
@@ -10296,9 +10463,11 @@ impl EventLoop {
 
     /// COP-271 (ADR-015): the peer sent this station data, so it may sit in
     /// its own fade hold after this; the idle rule waits
-    /// `SESSION_PEER_HOLD_BOUND` after the last call. Every receive path for
-    /// peer data calls it: `Data` and `OuterData` through `handle_mac_pdu`,
-    /// over-the-air `OuterData` in `handle_session_outer_data`, and each
+    /// `SESSION_PEER_HOLD_BOUND` after the last call. COP-383: it also starts
+    /// the R1 peer-data hold on a floor-negotiated session. Every receive
+    /// path for valid peer data calls it once the session, address and
+    /// payload check out: `Data` in `handle_session_data` (a valid duplicate
+    /// included), `OuterData` in `handle_session_outer_data`, and each
     /// validated floor fragment in `handle_floor_fragment`.
     fn note_peer_data(&mut self) {
         if let Some(link) = self.session_link.as_mut() {
@@ -10318,9 +10487,11 @@ impl EventLoop {
             .is_some_and(|l| pdu.src == l.remote)
         {
             self.note_peer_evidence();
-            if matches!(pdu.frame_type, MacFrameType::Data | MacFrameType::OuterData) {
-                self.note_peer_data();
-            }
+            // COP-383: peer data (which also starts the R1 hold) is noted
+            // by `handle_session_data` and `handle_session_outer_data` once
+            // the frame's session, address and payload validate, so an ACK,
+            // a keepalive, a header-only decode or a frame for another SSID
+            // refreshes only the COP-68 evidence above.
         }
         match pdu.frame_type {
             MacFrameType::ConnectReq => self.handle_incoming_connect(pdu).await,
@@ -10821,6 +10992,8 @@ impl EventLoop {
             }
             return;
         };
+        // COP-271, COP-383: a valid data frame from this session's peer.
+        self.note_peer_data();
         // COP-202: the controller follows the waveform the data arrived on.
         // A level-1 OFDM segment heard while on the floor is the peer's
         // recovery probe, answered on level 1 so the reply is as robust as
@@ -15473,6 +15646,621 @@ mod tests {
         assert!(
             tx_deadline >= keyed_at + without_ptt + Duration::from_millis(2 * (400 + 300)),
             "the response window counts PTT pre-delay and tail for both key-ups"
+        );
+    }
+
+    /// COP-383: a valid peer data frame for `station`'s session, sequence
+    /// `seq` on the host stream.
+    fn cop383_peer_data(station: &EventLoop, seq: u8, data: &[u8]) -> MacPdu {
+        let link = station.session_link.as_ref().expect("a session link");
+        MacPdu::new_data(
+            link.local.clone(),
+            link.remote.clone(),
+            link.ssid,
+            TransportPdu::new_reliable(HOST_STREAM, seq, 0, data.to_vec()).to_bytes(),
+        )
+    }
+
+    /// COP-383: hand `station` its peer's valid data frame and take the ACK
+    /// it keys in reply.
+    async fn cop383_hear_peer_data(
+        station: &mut EventLoop,
+        audio: &mut coppa_audio::AudioRingConsumer,
+        seq: u8,
+    ) {
+        let pdu = cop383_peer_data(station, seq, b"peer data");
+        station.handle_mac_pdu(pdu).await;
+        take_leg(audio, "the ACK, keyed during the hold");
+        station.handle_ptt_change(false).await;
+    }
+
+    /// COP-383: the in-flight segment's transport PDU, for a fragment
+    /// exchange over it.
+    fn cop383_in_flight_fragments(station: &mut EventLoop, keyed: bool) -> Identity {
+        let link = station.session_link.as_mut().unwrap();
+        let seq = link.tx.send_base();
+        let data = TransportPdu::new_reliable(
+            link.tx_stream,
+            seq,
+            0,
+            link.tx.get_segment_data(seq).unwrap().to_vec(),
+        )
+        .to_bytes();
+        let id = Identity::new(&data, seq).unwrap();
+        assert!(id.count() > 2, "the segment needs several fragments");
+        link.fragment_tx = Some(session_fragments::Tx {
+            id,
+            data,
+            index: 0,
+            deadline: clock_now() + Duration::from_secs(60),
+            keyed,
+            failed_exchanges: 0,
+        });
+        id
+    }
+
+    /// COP-383: send one segment from `station` (with a fresh slot whose
+    /// RTO starts at `initial`, if given) and check its first retry keys
+    /// only once `RTO + yield_hold` has passed, at the same backoff state.
+    async fn cop383_retry_waits(
+        station: &mut EventLoop,
+        audio: &mut coppa_audio::AudioRingConsumer,
+        yield_hold: Duration,
+        initial: Option<Duration>,
+    ) {
+        let tick = Duration::from_millis(50);
+        if let Some(initial) = initial {
+            station.session_link.as_mut().unwrap().backlog.clear();
+            ack_in_flight(station).await;
+            assert!(read_all(audio).is_empty());
+            let link = station.session_link.as_mut().unwrap();
+            link.tx = ArqTx::new(ArqConfig::new(SESSION_ARQ_WINDOW, 5, initial).unwrap()).unwrap();
+        }
+        station
+            .handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: cop222_incompressible(252),
+            })
+            .await;
+        take_leg(audio, "the data frame");
+        station.handle_ptt_change(false).await;
+        let (seq, rto) = {
+            let link = station.session_link.as_ref().unwrap();
+            (link.tx.send_base(), link.tx.rto())
+        };
+        if initial.is_some() {
+            assert!(rto >= Duration::from_secs(60), "at the backoff cap");
+        }
+        tokio::time::advance(rto + yield_hold - tick).await;
+        station.check_session_retransmits().await;
+        assert!(read_all(audio).is_empty(), "no retry before RTO + yield");
+        assert_eq!(
+            station
+                .session_link
+                .as_ref()
+                .unwrap()
+                .tx
+                .transmit_count(seq),
+            Some(1)
+        );
+        assert_eq!(station.session_link.as_ref().unwrap().tx.rto(), rto);
+        tokio::time::advance(tick * 2).await;
+        station.check_session_retransmits().await;
+        take_leg(audio, "the retry after RTO + yield");
+        station.handle_ptt_change(false).await;
+        assert_eq!(
+            station
+                .session_link
+                .as_ref()
+                .unwrap()
+                .tx
+                .transmit_count(seq),
+            Some(2)
+        );
+    }
+
+    /// COP-383 (R1, SPEC §23): on a floor-negotiated session a valid peer
+    /// data frame holds fresh local data, the retry slot and a fragment
+    /// continuation for one floor RTO floor. The slot keeps its RTO and
+    /// attempt count and the continuation its index, and the first poll at
+    /// the boundary resumes each. A frame for another SSID or destination
+    /// starts no hold, and a valid duplicate refreshes it.
+    #[tokio::test(start_paused = true)]
+    async fn cop383_peer_data_holds_local_sends_until_floor_window_ends() {
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        assert!(a.session_floor_negotiated());
+        let hold = floor_policy::floor_rto_floor(a.turnaround());
+        let tick = Duration::from_millis(1);
+
+        let mut wrong_ssid = cop383_peer_data(&a, 0, b"not ours");
+        wrong_ssid.ssid = wrong_ssid.ssid.wrapping_add(1);
+        a.handle_mac_pdu(wrong_ssid).await;
+        let mut wrong_dest = cop383_peer_data(&a, 0, b"not ours");
+        wrong_dest.dest = Callsign::new("N0CALL").unwrap();
+        a.handle_mac_pdu(wrong_dest).await;
+        assert!(a.session_link.as_ref().unwrap().last_peer_data.is_none());
+        assert!(!a.session_peer_data_hold(clock_now()));
+        assert!(read_all(&mut audio).is_empty());
+
+        // Accepted Data starts the hold; its ACK still keys.
+        cop383_hear_peer_data(&mut a, &mut audio, 0).await;
+        assert!(a.session_peer_data_hold(clock_now()));
+
+        // Fresh local data is held before any bytes are cut.
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: cop222_incompressible(252),
+        })
+        .await;
+        assert!(read_all(&mut audio).is_empty(), "no data keys in the hold");
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 0);
+        assert!(a.session_link.as_ref().unwrap().has_backlog());
+        assert!(
+            a.session_tx_held_by_frequency_gate,
+            "the held poll is armed"
+        );
+        tokio::time::advance(hold - tick).await;
+        a.retry_held_tx_drain().await;
+        assert!(
+            read_all(&mut audio).is_empty(),
+            "still held before the boundary"
+        );
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 0);
+        tokio::time::advance(tick).await;
+        a.retry_held_tx_drain().await;
+        take_leg(&mut audio, "the held data, resumed at the boundary");
+        a.handle_ptt_change(false).await;
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 1);
+
+        // A valid duplicate refreshes the hold and holds the retry slot
+        // past its RTO, without backoff or a spent attempt.
+        cop383_hear_peer_data(&mut a, &mut audio, 0).await;
+        let refreshed = clock_now();
+        assert_eq!(
+            a.session_link.as_ref().unwrap().last_peer_data,
+            Some(refreshed)
+        );
+        let (seq, rto) = {
+            let link = a.session_link.as_ref().unwrap();
+            (link.tx.send_base(), link.tx.rto())
+        };
+        assert!(rto + tick < hold, "the RTO falls inside the hold");
+        tokio::time::advance(hold - tick).await;
+        a.check_session_retransmits().await;
+        assert!(read_all(&mut audio).is_empty(), "no retry in the hold");
+        {
+            let link = a.session_link.as_ref().unwrap();
+            assert_eq!(link.tx.transmit_count(seq), Some(1));
+            assert_eq!(link.tx.rto(), rto, "the held slot does not back off");
+        }
+        tokio::time::advance(tick).await;
+        a.check_session_retransmits().await;
+        take_leg(&mut audio, "the retry at the boundary");
+        a.handle_ptt_change(false).await;
+        assert_eq!(
+            a.session_link.as_ref().unwrap().tx.transmit_count(seq),
+            Some(2)
+        );
+
+        // A progress ACK in the hold keeps the next index and starts no
+        // response clock; the continuation keys at the boundary.
+        let id = cop383_in_flight_fragments(&mut a, true);
+        cop383_hear_peer_data(&mut a, &mut audio, 1).await;
+        a.floor.received(LinkPhyMode::Floor);
+        let link = a.session_link.as_ref().unwrap();
+        let progress = MacPdu::new(
+            MacFrameType::FloorFragmentAck,
+            link.local.clone(),
+            link.remote.clone(),
+            link.ssid,
+            id.header(1),
+        );
+        a.handle_floor_fragment_ack(progress).await;
+        assert!(
+            read_all(&mut audio).is_empty(),
+            "no continuation in the hold"
+        );
+        {
+            let link = a.session_link.as_ref().unwrap();
+            let tx = link.fragment_tx.as_ref().unwrap();
+            assert!(tx.index == 1 && !tx.keyed);
+            assert!(tx.deadline <= clock_now(), "eligible on the next poll");
+            assert_eq!(link.tx.transmit_count(seq), Some(2));
+        }
+        tokio::time::advance(hold - tick).await;
+        a.check_session_retransmits().await;
+        assert!(read_all(&mut audio).is_empty());
+        tokio::time::advance(tick).await;
+        a.check_session_retransmits().await;
+        take_leg(&mut audio, "fragment 1 at the boundary");
+        let link = a.session_link.as_ref().unwrap();
+        let tx = link.fragment_tx.as_ref().unwrap();
+        assert!(tx.index == 1 && tx.keyed);
+        assert_eq!(
+            link.tx.transmit_count(seq),
+            Some(2),
+            "a continuation is not an attempt"
+        );
+    }
+
+    /// COP-383 (R1 exceptions): during the hold coppad still keys ordinary
+    /// and block ACKs, floor fragment progress replies and a drained
+    /// DISCONNECT, and a host DISCONNECT whose data the hold keeps is not
+    /// reaped before the hold ends.
+    #[tokio::test(start_paused = true)]
+    async fn cop383_peer_data_hold_allows_replies_and_drained_disconnect() {
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        let session_id = a.session_link.as_ref().unwrap().session_id;
+        let hold = floor_policy::floor_rto_floor(a.turnaround());
+        cop383_hear_peer_data(&mut a, &mut audio, 0).await;
+        assert!(a.session_peer_data_hold(clock_now()));
+
+        // A due block ACK flushes ahead of the hold.
+        {
+            let link = a.session_link.as_mut().unwrap();
+            link.block_ack_at = Some(clock_now());
+            link.block_ack_ready = true;
+        }
+        a.check_session_retransmits().await;
+        take_leg(&mut audio, "the block ACK");
+        a.handle_ptt_change(false).await;
+
+        // Held data, then a host DISCONNECT: the drain waits for the hold.
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: cop222_incompressible(20),
+        })
+        .await;
+        a.handle_host_event(HostEvent::DisconnectRequest { client_id: 1 })
+            .await;
+        assert!(read_all(&mut audio).is_empty(), "nothing keys in the hold");
+        assert_eq!(
+            a.session_mgr.get(session_id).unwrap().state,
+            SessionState::Disconnecting
+        );
+        let disconnect_timeout = a.session_mgr.get(session_id).unwrap().disconnect_timeout;
+        assert!(disconnect_timeout < hold);
+
+        // A floor fragment progress reply keys during the drain's hold.
+        let data =
+            TransportPdu::new_reliable(HOST_STREAM, 1, 0, cop222_incompressible(200)).to_bytes();
+        let id = Identity::new(&data, 1).unwrap();
+        let mut payload = id.header(0);
+        payload.extend_from_slice(&data[..session_fragments::CHUNK]);
+        let link = a.session_link.as_ref().unwrap();
+        let fragment = MacPdu::new(
+            MacFrameType::FloorFragment,
+            link.local.clone(),
+            link.remote.clone(),
+            link.ssid,
+            payload,
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        a.handle_floor_fragment(fragment).await;
+        assert_eq!(
+            a.session_link.as_ref().unwrap().last_peer_data,
+            Some(clock_now()),
+            "a validated floor fragment refreshes the hold"
+        );
+        take_leg(&mut audio, "the fragment progress reply");
+        a.handle_ptt_change(false).await;
+        let held_from = clock_now();
+
+        // The reaper keeps the held drain through the whole hold.
+        while clock_now() + Duration::from_millis(500) < held_from + hold {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            a.reap_timed_out_sessions().await;
+            a.retry_held_tx_drain().await;
+            a.check_session_retransmits().await;
+            assert!(read_all(&mut audio).is_empty(), "held until the boundary");
+            assert!(a.session_mgr.get(session_id).is_some(), "drain not reaped");
+            assert!(a.pending_disconnect.is_some());
+        }
+        tokio::time::advance((held_from + hold).saturating_duration_since(clock_now())).await;
+        a.reap_timed_out_sessions().await;
+        a.retry_held_tx_drain().await;
+        take_leg(&mut audio, "the held data after the hold");
+        a.handle_ptt_change(false).await;
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 1);
+        // The floor is active after the fragment, so the write may span
+        // several floor segments; send the rest outside any hold.
+        while a.session_link.as_ref().unwrap().has_backlog() {
+            ack_in_flight(&mut a).await;
+            take_leg(&mut audio, "the next segment of the drain");
+            a.handle_ptt_change(false).await;
+        }
+
+        // A completed drain's DISCONNECT keys inside a fresh hold.
+        cop383_hear_peer_data(&mut a, &mut audio, 1).await;
+        assert!(a.session_peer_data_hold(clock_now()));
+        ack_in_flight(&mut a).await;
+        a.finish_drained_disconnect().await;
+        take_leg(&mut audio, "the drained DISCONNECT");
+        assert!(a.session_mgr.get(session_id).is_none());
+        assert!(a.pending_disconnect.is_none());
+    }
+
+    /// COP-383 (R2, SPEC §23): the station whose callsign sorts after its
+    /// peer's (W1AW here) waits `8 s + 2 × turnaround + 1 s` past each
+    /// data RTO, the backoff cap included, past each fragment response
+    /// window and past the COP-68 no-evidence bound. VK3ABC is the
+    /// zero-offset control. A progress ACK still advances at once.
+    #[tokio::test(start_paused = true)]
+    async fn cop383_callsign_yield_offsets_data_fragment_and_fade_deadlines() {
+        let (mut a, mut b, mut audio_a, mut audio_b) = connected_pair(0).await;
+        assert_eq!(a.session_yield_hold(), Duration::ZERO);
+        assert_eq!(b.session_yield_hold(), Duration::from_secs(9));
+        b.config.radio.turnaround_ms = 500;
+        assert_eq!(b.session_yield_hold(), Duration::from_secs(10));
+        b.config.radio.turnaround_ms = 0;
+        let tick = Duration::from_millis(50);
+
+        cop383_retry_waits(&mut a, &mut audio_a, Duration::ZERO, None).await;
+        cop383_retry_waits(&mut b, &mut audio_b, Duration::from_secs(9), None).await;
+        cop383_retry_waits(
+            &mut b,
+            &mut audio_b,
+            Duration::from_secs(9),
+            Some(Duration::from_secs(60)),
+        )
+        .await;
+
+        // Fragments: the deadline recorded at key-up carries the yield, and
+        // a validated progress ACK advances without waiting for it.
+        for (station, audio, yield_hold) in [
+            (&mut a, &mut audio_a, Duration::ZERO),
+            (&mut b, &mut audio_b, Duration::from_secs(9)),
+        ] {
+            let id = cop383_in_flight_fragments(station, false);
+            station.floor.received(LinkPhyMode::Floor);
+            station.send_session_fragment().await;
+            take_leg(audio, "fragment 0");
+            let keyed_at = clock_now();
+            let window = station.fragment_response_window(Duration::ZERO).await;
+            let deadline = station
+                .session_link
+                .as_ref()
+                .unwrap()
+                .fragment_tx
+                .as_ref()
+                .unwrap()
+                .deadline;
+            assert_eq!(deadline, keyed_at + window + yield_hold);
+            station.handle_ptt_change(false).await;
+            let link = station.session_link.as_ref().unwrap();
+            let progress = MacPdu::new(
+                MacFrameType::FloorFragmentAck,
+                link.local.clone(),
+                link.remote.clone(),
+                link.ssid,
+                id.header(1),
+            );
+            station.handle_floor_fragment_ack(progress).await;
+            take_leg(audio, "fragment 1 at once after progress");
+            station.handle_ptt_change(false).await;
+            let deadline = station
+                .session_link
+                .as_ref()
+                .unwrap()
+                .fragment_tx
+                .as_ref()
+                .unwrap()
+                .deadline;
+            tokio::time::advance(deadline.saturating_duration_since(clock_now()) - tick).await;
+            station.check_session_retransmits().await;
+            assert!(read_all(audio).is_empty(), "no re-key before the deadline");
+            tokio::time::advance(tick).await;
+            station.check_session_retransmits().await;
+            take_leg(audio, "the fragment re-key at the deadline");
+            station.handle_ptt_change(false).await;
+            station.session_link.as_mut().unwrap().fragment_tx = None;
+        }
+
+        // COP-68: the fade-hold bound carries the same yield, before and at
+        // expiry, and newly decoded peer evidence still moves it.
+        let no_evidence = Duration::from_millis(100);
+        for (station, audio, yield_hold, evidence) in [
+            (&mut a, &mut audio_a, Duration::ZERO, false),
+            (&mut b, &mut audio_b, Duration::from_secs(9), true),
+        ] {
+            let entered = clock_now();
+            {
+                let link = station.session_link.as_mut().unwrap();
+                link.fallback = Some(SessionFallback {
+                    level: 1,
+                    no_evidence,
+                    entered_at: entered,
+                });
+                link.last_peer_evidence = entered - Duration::from_secs(1);
+            }
+            let mut bound = entered + no_evidence + yield_hold;
+            if evidence {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                station.note_peer_evidence();
+                bound = clock_now() + no_evidence + yield_hold;
+            }
+            tokio::time::advance(bound.saturating_duration_since(clock_now()) - tick).await;
+            station.check_session_retransmits().await;
+            let _ = read_all(audio);
+            station.handle_ptt_change(false).await;
+            assert!(
+                station.session_link.is_some(),
+                "alive just before the bound"
+            );
+            tokio::time::advance(bound.saturating_duration_since(clock_now())).await;
+            station.check_session_retransmits().await;
+            assert!(station.session_link.is_none(), "the fade hold still ends");
+            let _ = read_all(audio);
+            station.handle_ptt_change(false).await;
+        }
+    }
+
+    /// COP-383 (R3, SPEC §23): on a floor-negotiated session a due keepalive
+    /// waits while data is queued or in flight or the peer's data holds
+    /// the channel, unless the session timeout is that short; an idle
+    /// session keeps its keepalives. Keyed retries keep a 120 s floor
+    /// exchange alive with no keepalive.
+    #[tokio::test(start_paused = true)]
+    async fn cop383_keepalives_respect_floor_hold_and_session_timeout() {
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        let session_id = a.session_link.as_ref().unwrap().session_id;
+        let default_timeout = a.session_mgr.get(session_id).unwrap().session_timeout;
+        a.session_mgr
+            .get_mut(session_id)
+            .unwrap()
+            .keepalive_interval = Duration::from_secs(1);
+        let second = Duration::from_secs(1);
+
+        // Idle: a due keepalive keys.
+        tokio::time::advance(second).await;
+        a.send_due_keepalives().await;
+        take_leg(&mut audio, "the idle keepalive");
+        a.handle_ptt_change(false).await;
+
+        // Backlog only: none, unless the session timeout is no longer than
+        // the next data retry.
+        a.session_link.as_mut().unwrap().backlog.extend([5u8; 10]);
+        tokio::time::advance(second).await;
+        a.send_due_keepalives().await;
+        assert!(
+            read_all(&mut audio).is_empty(),
+            "no keepalive with a backlog"
+        );
+        assert_eq!(
+            a.session_mgr.get(session_id).unwrap().last_activity,
+            clock_now(),
+            "a deferred keepalive still refreshes local activity"
+        );
+        let rto = a.session_link.as_ref().unwrap().tx.rto();
+        a.session_mgr.get_mut(session_id).unwrap().session_timeout = rto;
+        tokio::time::advance(second).await;
+        a.send_due_keepalives().await;
+        take_leg(&mut audio, "the keepalive of a short session timeout");
+        a.session_mgr.get_mut(session_id).unwrap().session_timeout = default_timeout;
+        a.session_link.as_mut().unwrap().backlog.clear();
+        a.handle_ptt_change(false).await;
+
+        // In flight only: none.
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"in flight".to_vec(),
+        })
+        .await;
+        take_leg(&mut audio, "the data frame");
+        a.handle_ptt_change(false).await;
+        assert!(!a.session_link.as_ref().unwrap().has_backlog());
+        tokio::time::advance(second).await;
+        a.send_due_keepalives().await;
+        assert!(read_all(&mut audio).is_empty(), "no keepalive in flight");
+        ack_in_flight(&mut a).await;
+        let _ = read_all(&mut audio);
+        a.handle_ptt_change(false).await;
+
+        // Peer-data hold with nothing pending: none, unless the session
+        // would time out within one turnaround of the hold's end.
+        cop383_hear_peer_data(&mut a, &mut audio, 0).await;
+        tokio::time::advance(second).await;
+        a.send_due_keepalives().await;
+        assert!(read_all(&mut audio).is_empty(), "no keepalive in the hold");
+        a.session_mgr.get_mut(session_id).unwrap().session_timeout = Duration::from_secs(2);
+        tokio::time::advance(second).await;
+        a.send_due_keepalives().await;
+        take_leg(
+            &mut audio,
+            "the keepalive of a session timing out in the hold",
+        );
+        a.handle_ptt_change(false).await;
+        a.session_mgr.get_mut(session_id).unwrap().session_timeout = default_timeout;
+
+        // The existing exclusions stand: an active fragment exchange and a
+        // block ACK window.
+        let hold = floor_policy::floor_rto_floor(a.turnaround());
+        tokio::time::advance(hold).await;
+        assert!(!a.session_peer_data_hold(clock_now()));
+        a.session_link.as_mut().unwrap().block_ack_at = Some(clock_now() + hold);
+        a.send_due_keepalives().await;
+        assert!(
+            read_all(&mut audio).is_empty(),
+            "no keepalive in a block window"
+        );
+        a.session_link.as_mut().unwrap().block_ack_at = None;
+
+        // A live floor exchange: 120 s of keyed retries, no keepalive, and
+        // the session stays up. A deferral refreshes local activity, as a
+        // keyed retry does, so no gate refusal can time it out either.
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"unanswered".to_vec(),
+        })
+        .await;
+        take_leg(&mut audio, "the data frame");
+        a.handle_ptt_change(false).await;
+        a.floor.received(LinkPhyMode::Floor);
+        let started = clock_now();
+        let mut retries = 0;
+        while clock_now() < started + Duration::from_secs(120) {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            a.send_due_keepalives().await;
+            assert!(
+                read_all(&mut audio).is_empty(),
+                "no keepalive while in flight"
+            );
+            a.check_session_retransmits().await;
+            if !read_all(&mut audio).is_empty() {
+                retries += 1;
+            }
+            a.handle_ptt_change(false).await;
+            a.reap_timed_out_sessions().await;
+            assert!(
+                a.session_mgr.get(session_id).is_some(),
+                "the session stays up"
+            );
+        }
+        assert!(retries >= 3, "retries keyed throughout: {retries}");
+    }
+
+    /// COP-383: an OFDM-only session keeps today's timing: same-peer data
+    /// starts no hold, no retry yields, and a due keepalive keys with data
+    /// pending.
+    #[tokio::test(start_paused = true)]
+    async fn cop383_ofdm_only_session_keeps_existing_timing() {
+        let (mut a, mut b, mut audio_a, mut audio_b) = connected_ofdm_pair(0).await;
+        assert_eq!(b.session_yield_hold(), Duration::ZERO);
+        cop383_hear_peer_data(&mut a, &mut audio_a, 0).await;
+        assert!(a.session_link.as_ref().unwrap().last_peer_data.is_some());
+        assert!(!a.session_peer_data_hold(clock_now()));
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"at once".to_vec(),
+        })
+        .await;
+        take_leg(&mut audio_a, "the data frame, keyed at once");
+        a.handle_ptt_change(false).await;
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 1);
+        let session_id = a.session_link.as_ref().unwrap().session_id;
+        a.session_mgr
+            .get_mut(session_id)
+            .unwrap()
+            .keepalive_interval = Duration::from_secs(1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        a.send_due_keepalives().await;
+        take_leg(&mut audio_a, "the keepalive with data in flight");
+        a.handle_ptt_change(false).await;
+
+        b.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"no yield".to_vec(),
+        })
+        .await;
+        take_leg(&mut audio_b, "b's data frame");
+        b.handle_ptt_change(false).await;
+        let seq = b.session_link.as_ref().unwrap().tx.send_base();
+        advance_past_session_rto(&b).await;
+        b.check_session_retransmits().await;
+        take_leg(&mut audio_b, "b's retry at its RTO");
+        assert_eq!(
+            b.session_link.as_ref().unwrap().tx.transmit_count(seq),
+            Some(2)
         );
     }
 
@@ -35788,6 +36576,329 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn cop222_oversized_segment_delivered_on_floor() {
             cop222_probe_then_fade(300, 900).await;
+        }
+
+        /// COP-383: a deterministic, incompressible 600-byte write (an
+        /// xorshift stream), different for each `seed`.
+        fn cop383_payload(seed: u64) -> Vec<u8> {
+            let mut x = seed;
+            (0..600)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect()
+        }
+
+        /// COP-383: what one two-way daemon cable run saw.
+        #[derive(Debug, Default)]
+        struct Cop383Air {
+            /// Non-silent blocks the eraser replaced with silence, per
+            /// direction (VK3ABC to W1AW, W1AW to VK3ABC).
+            erased_ofdm: [usize; 2],
+            /// Non-silent floor blocks the eraser passed after the cutoff.
+            passed_floor: [usize; 2],
+        }
+
+        /// COP-383: one 20 ms block through both noiseless channels. From
+        /// `erase` on, a station's non-silent block is replaced with silence
+        /// while its last keyed session frame (`phy_tx`) is not a floor frame
+        /// (`move_block`'s `erase_ofdm`), and the eraser's work is counted.
+        fn cop383_move_block(
+            a: &mut FloorStation,
+            b: &mut FloorStation,
+            tx_a: &mut [f32],
+            tx_b: &mut [f32],
+            erase: bool,
+            air: &mut Cop383Air,
+        ) {
+            let n_a = a.air_out.read(tx_a);
+            let n_b = b.air_out.read(tx_b);
+            tx_a[n_a..].fill(0.0);
+            tx_b[n_b..].fill(0.0);
+            for (dir, (station, tx)) in [(&*a, &mut *tx_a), (&*b, &mut *tx_b)]
+                .into_iter()
+                .enumerate()
+            {
+                if erase && tx.iter().any(|&x| x != 0.0) {
+                    if station.station.phy_tx == Some(LinkPhyMode::Floor) {
+                        air.passed_floor[dir] += 1;
+                    } else {
+                        air.erased_ofdm[dir] += 1;
+                        tx.fill(0.0);
+                    }
+                }
+            }
+            let heard_by_b = a.channel.process(tx_a);
+            let heard_by_a = b.channel.process(tx_b);
+            let mut written = 0;
+            while written < heard_by_b.len() {
+                written += b.air_in.write(&heard_by_b[written..]);
+            }
+            let mut written = 0;
+            while written < heard_by_a.len() {
+                written += a.air_in.write(&heard_by_a[written..]);
+            }
+        }
+
+        /// COP-383: an `HF_STANDARD` daemon on a noiseless cable (zero PTT
+        /// delays, default 500 ms turnaround), its host output captured.
+        fn cop383_station(
+            callsign: &str,
+            direction: u8,
+        ) -> (FloorStation, mpsc::UnboundedReceiver<HostResponse>) {
+            let mut config = DaemonConfig::default();
+            config.engine.callsign = callsign.to_string();
+            config.engine.profile = "HF_STANDARD".into();
+            config.radio.ptt_pre_delay_ms = 0;
+            config.radio.ptt_tail_delay_ms = 0;
+            assert_eq!(config.radio.turnaround_ms, 500, "the default turnaround");
+            let mut station = FloorStation::from_config(config, SEED_BASE, direction, 1.0, None);
+            let (tx, rx) = mpsc::unbounded_channel();
+            station.station.set_response_tx(tx);
+            (station, rx)
+        }
+
+        /// COP-383: the session id of `station`'s link while its session is
+        /// established with `peer`.
+        fn cop383_established(station: &EventLoop, peer: &str) -> Option<u8> {
+            let link = station.session_link.as_ref()?;
+            (link.remote.as_str() == peer
+                && station
+                    .session_mgr
+                    .get(link.session_id)
+                    .is_some_and(|s| s.is_established()))
+            .then_some(link.session_id)
+        }
+
+        /// COP-383 (AC1, AC3, AC9): VK3ABC (the lower callsign) and W1AW on a
+        /// noiseless cable. `lower_dials` picks who dials. On the tick both
+        /// ends confirm, each host queues 600 bytes for the other. With
+        /// `erase`, every non-floor block is silenced from connection plus
+        /// 6 s on, in both directions. Both hosts must receive the other's
+        /// bytes exactly once and in order within `delivery_limit` of the
+        /// connection, both buffers must drain (the final ACKs arrived), and
+        /// the original sessions must stay established, with no further
+        /// notification or byte, for 120 s more with the eraser still on.
+        async fn cop383_daemon_pair(lower_dials: bool, erase: bool, delivery_limit: Duration) {
+            const LOWER: &str = "VK3ABC";
+            const HIGHER: &str = "W1AW";
+            let (mut a, mut a_host) = cop383_station(LOWER, 0);
+            let (mut b, mut b_host) = cop383_station(HIGHER, 1);
+            let to_b = cop383_payload(0x0383_a5a5_1234_5678);
+            let to_a = cop383_payload(0x0383_5a5a_8765_4321);
+            assert_ne!(to_a, to_b);
+            let (dialer, source, destination) = if lower_dials {
+                (&mut a.station, LOWER, HIGHER)
+            } else {
+                (&mut b.station, HIGHER, LOWER)
+            };
+            dialer
+                .handle_host_event(HostEvent::ConnectRequest {
+                    client_id: 1,
+                    source: source.into(),
+                    destination: destination.into(),
+                })
+                .await;
+            let drain = |rx: &mut mpsc::UnboundedReceiver<HostResponse>,
+                         data: &mut Vec<u8>,
+                         lines: &mut Vec<String>| {
+                while let Ok(resp) = rx.try_recv() {
+                    match resp {
+                        HostResponse::DataOut { data: d, .. } => data.extend_from_slice(&d),
+                        HostResponse::StatusUpdate { status, .. } => lines.push(status),
+                    }
+                }
+            };
+            let (mut a_data, mut a_lines) = (Vec::new(), Vec::new());
+            let (mut b_data, mut b_lines) = (Vec::new(), Vec::new());
+            let start = tokio::time::Instant::now();
+            let mut clock = PairClock::new(start);
+            let (mut tx_a, mut tx_b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            let mut air = Cop383Air::default();
+            let mut connected_at: Option<Duration> = None;
+            let mut sessions: Option<(u8, u8)> = None;
+            // Bytes each host had when the eraser started, and whether each
+            // host took bytes off a validated floor frame afterwards.
+            let mut at_cutoff: Option<(usize, usize)> = None;
+            let mut floor_rx = (false, false);
+            let mut acked_at: Option<Duration> = None;
+            loop {
+                let now = start.elapsed();
+                let erasing =
+                    erase && connected_at.is_some_and(|c| now >= c + Duration::from_secs(6));
+                if erasing && at_cutoff.is_none() {
+                    at_cutoff = Some((a_data.len(), b_data.len()));
+                }
+                step_stations(&mut a, &mut b, &mut clock).await;
+                if connected_at.is_none() && both_confirmed(&a.station, &b.station, HIGHER, LOWER) {
+                    connected_at = Some(now);
+                    sessions = Some((
+                        cop383_established(&a.station, HIGHER).unwrap(),
+                        cop383_established(&b.station, LOWER).unwrap(),
+                    ));
+                    for station in [&a.station, &b.station] {
+                        let caps = station
+                            .session_link
+                            .as_ref()
+                            .and_then(|l| station.session_mgr.get(l.session_id))
+                            .and_then(|s| s.negotiated.clone())
+                            .expect("negotiated capabilities");
+                        assert!(
+                            caps.robust_floor && caps.floor_fragments,
+                            "both stations negotiated the floor and its fragments: {caps:?}"
+                        );
+                    }
+                    // Same tick, before either direction moves more audio.
+                    a.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: to_b.clone(),
+                        })
+                        .await;
+                    b.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: to_a.clone(),
+                        })
+                        .await;
+                    assert_eq!(
+                        (a.station.buffered_tx_bytes(), b.station.buffered_tx_bytes()),
+                        (to_b.len(), to_a.len()),
+                        "both writes are pending"
+                    );
+                }
+                cop383_move_block(&mut a, &mut b, &mut tx_a, &mut tx_b, erasing, &mut air);
+                let (a_had, b_had) = (a_data.len(), b_data.len());
+                drain(&mut a_host, &mut a_data, &mut a_lines);
+                drain(&mut b_host, &mut b_data, &mut b_lines);
+                if erasing {
+                    floor_rx.0 |=
+                        a_data.len() > a_had && a.station.phy_rx == Some(LinkPhyMode::Floor);
+                    floor_rx.1 |=
+                        b_data.len() > b_had && b.station.phy_rx == Some(LinkPhyMode::Floor);
+                }
+                match (connected_at, sessions) {
+                    (Some(c), Some((a_id, b_id))) => {
+                        // Checked every tick, independent of host notices.
+                        assert_eq!(
+                            (
+                                cop383_established(&a.station, HIGHER),
+                                cop383_established(&b.station, LOWER)
+                            ),
+                            (Some(a_id), Some(b_id)),
+                            "the original sessions stay established at {:?}; \
+                             a {} B, b {} B; a_lines={a_lines:?} b_lines={b_lines:?}",
+                            start.elapsed(),
+                            a_data.len(),
+                            b_data.len()
+                        );
+                        assert!(
+                            now <= c + delivery_limit,
+                            "both writes not delivered within {delivery_limit:?} of \
+                             connection at {c:?}: VK3ABC has {} / {} B, W1AW {} / {} B, \
+                             buffers ({}, {}); air {air:?}; a_lines={a_lines:?} \
+                             b_lines={b_lines:?}",
+                            a_data.len(),
+                            to_a.len(),
+                            b_data.len(),
+                            to_b.len(),
+                            a.station.buffered_tx_bytes(),
+                            b.station.buffered_tx_bytes()
+                        );
+                    }
+                    _ => assert!(
+                        now <= Duration::from_secs(60),
+                        "not connected within 60 s: a_lines={a_lines:?} b_lines={b_lines:?}"
+                    ),
+                }
+                if acked_at.is_none()
+                    && a_data.len() >= to_a.len()
+                    && b_data.len() >= to_b.len()
+                    && a.station.buffered_tx_bytes() == 0
+                    && b.station.buffered_tx_bytes() == 0
+                {
+                    acked_at = Some(now);
+                }
+                if acked_at.is_some_and(|t| now >= t + Duration::from_secs(120)) {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            let connected_at = connected_at.unwrap();
+            let acked_at = acked_at.unwrap();
+            println!(
+                "COP-383 daemons (lower dials {lower_dials}, erase {erase}): connected at \
+                 {connected_at:?}, acked at {acked_at:?} ({:?} after connection), elapsed \
+                 {:?}; VK3ABC received {} B, W1AW {} B; bytes at cutoff {at_cutoff:?}; \
+                 floor rx {floor_rx:?}; air {air:?}",
+                acked_at - connected_at,
+                start.elapsed(),
+                a_data.len(),
+                b_data.len()
+            );
+            assert_eq!(
+                a_data, to_a,
+                "VK3ABC's host got W1AW's bytes exactly once, in order"
+            );
+            assert_eq!(
+                b_data, to_b,
+                "W1AW's host got VK3ABC's bytes exactly once, in order"
+            );
+            for (call, lines) in [(LOWER, &a_lines), (HIGHER, &b_lines)] {
+                assert_eq!(
+                    lines.iter().filter(|l| l.starts_with("CONNECTED ")).count(),
+                    1,
+                    "{call}: one CONNECTED and no reconnect: {lines:?}"
+                );
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|l| l.starts_with("DISCONNECTED") || l == "CANCELPENDING"),
+                    "{call}: no disconnect notice: {lines:?}"
+                );
+            }
+            if erase {
+                let (a_cut, b_cut) = at_cutoff.expect("the eraser started");
+                assert!(
+                    a_cut < to_a.len() && b_cut < to_b.len(),
+                    "delivery finished after the cutoff: {at_cutoff:?}"
+                );
+                assert!(
+                    air.erased_ofdm.iter().all(|&n| n > 0),
+                    "the eraser removed OFDM in both directions: {air:?}"
+                );
+                assert!(
+                    air.passed_floor.iter().all(|&n| n > 0),
+                    "the eraser passed floor audio in both directions: {air:?}"
+                );
+                assert_eq!(
+                    floor_rx,
+                    (true, true),
+                    "both hosts took bytes off the floor after the cutoff"
+                );
+            }
+        }
+
+        /// COP-383 AC1 and AC3, the lower callsign dialing.
+        #[tokio::test(start_paused = true)]
+        async fn cop383_two_daemons_deliver_once_through_ofdm_loss_lower_dials() {
+            cop383_daemon_pair(true, true, Duration::from_secs(2_400)).await;
+        }
+
+        /// COP-383 AC1 and AC3, the higher callsign dialing.
+        #[tokio::test(start_paused = true)]
+        async fn cop383_two_daemons_deliver_once_through_ofdm_loss_higher_dials() {
+            cop383_daemon_pair(false, true, Duration::from_secs(2_400)).await;
+        }
+
+        /// COP-383 AC9: the same two concurrent writes on a clean cable.
+        #[tokio::test(start_paused = true)]
+        async fn cop383_two_daemons_deliver_once_on_clean_cable() {
+            cop383_daemon_pair(true, false, Duration::from_secs(300)).await;
         }
 
         /// COP-202 AC7: two daemons at -6 dB connect over the floor, then a
