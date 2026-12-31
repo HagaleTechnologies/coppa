@@ -46,6 +46,7 @@ INFO coppad: PTT method="rigctld 127.0.0.1:4532" active=rigctld state="released"
 | | `active` | The backend actually in control: `none`, `vox`, `rigctld`, `serial`, `gpio`, `cm108` or `tci`. An unreachable rigctld shows `active=none`. |
 | | `state` | `released` (the startup release succeeded), `release failed: <error>`, or `not controlled` (none, VOX, or an unreachable rigctld, where coppad drives no PTT line). |
 | | `guardian` | `running, pid <n>`, `failed to start: <error>`, `off ([radio] ptt_guardian = false)`, or `not used`. See [The PTT guardian](#the-ptt-guardian). |
+| `PTT key-down failed. Frame dropped without playback` (ERROR) | `error` | The backend refused key-down after startup. The frame is not played, no `PTT ON` is sent, and coppad tries one immediate release. Three consecutive failures make `/health` report `fault: ptt`; see [Health check](#health-check). |
 | `Recording received audio` | `directory`, `file`, `max_total_mb`, `max_file_minutes` | Only with `[recording] enabled = true`. The recording directory, the name of the first WAV file, and the two limits. Nothing is logged when recording is off. See [Recording received audio](#recording-received-audio). |
 
 The `PTT` line is a WARN when PTT keeps the daemon from calling itself ready.
@@ -911,12 +912,19 @@ with rigctld unreachable), the status line is the same and the body is:
   the `status` field, not the status code. `degraded` means startup found the
   problems that the `Daemon running degraded problems=...` log line lists;
   the body never repeats them.
-- The value is the startup verdict. A fault that starts later does not change
-  it, and a build without `cpal-backend` reports `ok`. `docs/LIMITATIONS.md`
-  has the details. A lost audio device is the exception: coppad exits (see
-  [When the sound card disappears](#when-the-sound-card-disappears)), so the
-  probe fails to connect.
-- The body carries only the status: no version, callsign, frequency, PTT state
+- After three consecutive failed PTT key-down attempts, the body becomes
+  `{"status":"degraded","fault":"ptt"}` (with a trailing newline), still
+  with HTTP 200. The first two failures leave the startup verdict in place.
+  Release retries do not change the count; the next successful key-down clears
+  the fault and restores the startup verdict, including startup `degraded`.
+  There is no idle PTT polling. A failed key-down logs ERROR, attempts one
+  immediate release, and drops the frame before audio playback or `PTT ON`.
+  Session retries and timeouts remain in charge of delivery.
+- A build without `cpal-backend` reports `ok` despite moving no audio.
+  A lost audio device makes coppad exit, so the probe fails to connect.
+  See [When the sound card disappears](#when-the-sound-card-disappears).
+- The body carries only the status and, during a PTT fault, the fixed `ptt`
+  token: no version, callsign, frequency, PTT state
   or session data. The query string is ignored, and the response has no
   `Access-Control-Allow-Origin` header, so a page on another site cannot read
   it.

@@ -1720,6 +1720,7 @@ pub struct WebSocketServer {
     /// COP-140: the status a plain `GET /health` reports. `None` answers such
     /// a request `404`.
     health: Option<Health>,
+    ptt_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// COP-140: how long a connection has to send its whole request head
     /// before it is closed, so idle sockets cannot hold every permit.
     head_read_timeout: std::time::Duration,
@@ -1748,6 +1749,7 @@ impl WebSocketServer {
             auth: None,
             index_html: None,
             health: None,
+            ptt_fault: None,
             head_read_timeout: http_route::HEAD_READ_TIMEOUT,
         }
     }
@@ -1779,6 +1781,13 @@ impl WebSocketServer {
     #[must_use]
     pub fn with_health(mut self, health: Health) -> Self {
         self.health = Some(health);
+        self
+    }
+
+    /// Read a shared runtime key-down fault when answering `/health`.
+    #[must_use]
+    pub fn with_ptt_fault(mut self, fault: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.ptt_fault = Some(fault);
         self
     }
 
@@ -1913,6 +1922,7 @@ impl WebSocketServer {
             let file_board = self.file_board.clone();
             let index_html = self.index_html.clone();
             let health = self.health;
+            let ptt_fault = self.ptt_fault.clone();
             let head_read_timeout = self.head_read_timeout;
             let clients = self.clients.clone();
 
@@ -1953,7 +1963,15 @@ impl WebSocketServer {
                             &method,
                             &path,
                             index_html.as_deref(),
-                            health,
+                            health.map(|verdict| {
+                                if ptt_fault.as_ref().is_some_and(|fault| {
+                                    fault.load(std::sync::atomic::Ordering::Relaxed)
+                                }) {
+                                    http_route::ResolvedHealth::PttFault
+                                } else {
+                                    verdict.into()
+                                }
+                            }),
                         );
                         http_route::respond_and_close(&mut stream, &response).await;
                         tracing::debug!(%peer, "Answered a plain HTTP request");
@@ -4056,6 +4074,41 @@ mod integration_tests {
             let (_, got) = response.split_once("\r\n\r\n").unwrap();
             assert_eq!(got, body);
             expect_no_event(&mut event_rx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn health_ptt_fault_preserves_both_startup_verdicts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (verdict, startup_body) in [
+            (Health::Ok, "{\"status\":\"ok\"}\n"),
+            (Health::Degraded, "{\"status\":\"degraded\"}\n"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let fault = Arc::new(AtomicBool::new(false));
+            let server = WebSocketServer::with_bind_addr(0, "127.0.0.1".to_string())
+                .with_health(verdict)
+                .with_ptt_fault(Arc::clone(&fault));
+            tokio::spawn(async move {
+                let _ = server.run_with_listener(listener).await;
+            });
+            for (failed, expected) in [
+                (false, startup_body),
+                (true, "{\"status\":\"degraded\",\"fault\":\"ptt\"}\n"),
+                (false, startup_body),
+            ] {
+                fault.store(failed, Ordering::Relaxed);
+                let get = raw_exchange(addr, &plain_get("/health")).await;
+                let (headers, body) = get.split_once("\r\n\r\n").unwrap();
+                assert_eq!(body, expected);
+                assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(headers.contains("Cache-Control: no-store"));
+                assert!(headers.contains(&format!("Content-Length: {}", expected.len())));
+                let head =
+                    raw_exchange(addr, b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+                assert_eq!(head, format!("{headers}\r\n\r\n"));
+            }
         }
     }
 

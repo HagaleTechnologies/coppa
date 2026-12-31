@@ -21,6 +21,22 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::websocket::Health;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ResolvedHealth {
+    Ok,
+    Degraded,
+    PttFault,
+}
+
+impl From<Health> for ResolvedHealth {
+    fn from(value: Health) -> Self {
+        match value {
+            Health::Ok => Self::Ok,
+            Health::Degraded => Self::Degraded,
+        }
+    }
+}
+
 /// Largest request head read before the connection is answered `431`.
 pub(crate) const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
 
@@ -43,6 +59,7 @@ const BAD_REQUEST_BODY: &[u8] = b"bad request\n";
 const HEAD_TOO_LARGE_BODY: &[u8] = b"request header fields too large\n";
 const HEALTH_OK_BODY: &[u8] = b"{\"status\":\"ok\"}\n";
 const HEALTH_DEGRADED_BODY: &[u8] = b"{\"status\":\"degraded\"}\n";
+const HEALTH_PTT_FAULT_BODY: &[u8] = b"{\"status\":\"degraded\",\"fault\":\"ptt\"}\n";
 
 const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
 const TEXT_HTML: &str = "text/html; charset=utf-8";
@@ -183,7 +200,7 @@ pub(crate) fn static_answer(
     method: &str,
     path: &str,
     index_html: Option<&str>,
-    health: Option<Health>,
+    health: Option<ResolvedHealth>,
 ) -> Vec<u8> {
     let head_only = match method {
         "GET" => false,
@@ -206,8 +223,9 @@ pub(crate) fn static_answer(
         ),
         ("/health", _, Some(health)) => {
             let body = match health {
-                Health::Ok => HEALTH_OK_BODY,
-                Health::Degraded => HEALTH_DEGRADED_BODY,
+                ResolvedHealth::Ok => HEALTH_OK_BODY,
+                ResolvedHealth::Degraded => HEALTH_DEGRADED_BODY,
+                ResolvedHealth::PttFault => HEALTH_PTT_FAULT_BODY,
             };
             (
                 static_response(StatusLine::OK, false, true, APPLICATION_JSON, body),
@@ -463,8 +481,13 @@ mod tests {
 
     #[test]
     fn health_answers_ok_and_degraded_as_uncached_json() {
-        let ok =
-            String::from_utf8(static_answer("GET", "/health", None, Some(Health::Ok))).unwrap();
+        let ok = String::from_utf8(static_answer(
+            "GET",
+            "/health",
+            None,
+            Some(ResolvedHealth::Ok),
+        ))
+        .unwrap();
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
         assert!(
             ok.contains("\r\nContent-Type: application/json\r\n"),
@@ -479,7 +502,7 @@ mod tests {
             "GET",
             "/health",
             None,
-            Some(Health::Degraded),
+            Some(ResolvedHealth::Degraded),
         ))
         .unwrap();
         assert!(degraded.starts_with("HTTP/1.1 200 OK\r\n"), "{degraded}");
@@ -511,7 +534,7 @@ mod tests {
             "GET",
             "/health?token=secret",
             None,
-            Some(Health::Ok),
+            Some(ResolvedHealth::Ok),
         ))
         .unwrap();
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
@@ -524,8 +547,8 @@ mod tests {
     fn head_is_the_get_response_without_its_body() {
         let page = Some("<html></html>");
         for path in ["/", "/index.html", "/health", "/nope"] {
-            let get = static_answer("GET", path, page, Some(Health::Ok));
-            let head = static_answer("HEAD", path, page, Some(Health::Ok));
+            let get = static_answer("GET", path, page, Some(ResolvedHealth::Ok));
+            let head = static_answer("HEAD", path, page, Some(ResolvedHealth::Ok));
             let split = get
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
@@ -546,7 +569,7 @@ mod tests {
                 method,
                 "/health",
                 Some("<html></html>"),
-                Some(Health::Ok),
+                Some(ResolvedHealth::Ok),
             ))
             .unwrap();
             assert!(

@@ -138,3 +138,5 @@ CI's Clippy job runs `cargo clippy --workspace --all-targets -- -D warnings`
 with NO feature flags; feature-gated code referenced only from gated call
 sites will fail it as dead code. Verify clippy both bare and with
 `--features cpal-backend,websocket` before pushing.
+
+- **Runtime key-down faults (COP-322).** See `docs/OPERATING.md` "Health check" for the three-attempt PTT fault and recovery response, and `docs/LIMITATIONS.md` for the remaining synchronous rigctld stalls and lack of idle polling.
