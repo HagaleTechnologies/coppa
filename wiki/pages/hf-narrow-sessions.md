@@ -27,5 +27,6 @@ fade code stay off. Host bandwidth commands do not select the waveform.
 A level 1 frame takes 6.93 seconds, so retry timers and the codeword cap
 must use narrow airtime. The daemon refuses a TX duration limit that cannot
 fit a level 1 station ID plus PTT delays. A due ID can require its own key-up.
-See `docs/OPERATING.md` for the current operator guidance and `BENCHMARKS.md`
-for measured performance and its limits.
+See `docs/OPERATING.md` ("TX level calibration (TUNE)") for the
+profile-specific calibration tones and current operator guidance. See
+`BENCHMARKS.md` for measured performance and its limits.

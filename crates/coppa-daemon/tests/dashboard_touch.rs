@@ -2442,3 +2442,88 @@ mod startup {
         );
     }
 }
+
+const COP357_TUNE_FLOW: &str = r##"(() => {
+  const button = document.getElementById('tune-single');
+  const two = document.getElementById('tune-two');
+  const sent = [];
+  const view = () => [button.textContent, button.disabled, two.disabled, sent.filter(x => x.type === 'tune')];
+  const socket = () => ({readyState: WebSocket.OPEN, send: text => sent.push(JSON.parse(text)), close: () => {}});
+  const steps = [view()];
+  state.socket = socket(); state.phase = 'connecting'; render(); steps.push(view());
+  handle({type:'hello', version:1}); steps.push(view());
+  handle({type:'status'}); steps.push(view());
+  handle({type:'status', tune_single_hz:575.5}); steps.push(view());
+  handle({type:'status', tune_single_hz:299}); const lowInvalid = view();
+  handle({type:'status', tune_single_hz:3001}); const highInvalid = view();
+  handle({type:'status', tune_single_hz:575}); steps.push(view());
+  two.click(); button.click(); steps.push(view());
+  const lastTune = sent.filter(x => x.type === 'tune').at(-1);
+  handle({type:'error', id:lastTune.id, message:'No callsign is set; set MYCALL before TUNE'});
+  const refusal = document.getElementById('tune-result').textContent;
+  handle({type:'ptt', state:true}); steps.push(view());
+  handle({type:'ptt', state:false});
+  const old = state.socket;
+  state.socket = null; resetLive(); state.phase = 'lost'; render(); steps.push(view());
+  state.socket = socket(); state.phase = 'connecting'; render(); steps.push(view());
+  handle({type:'hello', version:1}); steps.push(view());
+  button.click(); steps.push(view());
+  handle({type:'status', tune_single_hz:1500}); button.click(); steps.push(view());
+  const RealWebSocket = window.WebSocket;
+  class FakeWebSocket {
+    static OPEN = 1;
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  }
+  window.WebSocket = FakeWebSocket;
+  connect(false);
+  const stale = state.socket;
+  connect(false);
+  stale.onmessage({data:JSON.stringify({type:'status', tune_single_hz:575})});
+  const staleIgnored = state.tuneSingleHz === null;
+  window.WebSocket = RealWebSocket;
+  return {steps, lowInvalid, highInvalid, refusal, staleIgnored, oldSocketDifferent: old !== state.socket};
+})()"##;
+
+#[tokio::test]
+async fn cop357_dashboard_uses_current_tune_frequency() {
+    let Some(binary) = browser_or_skip() else {
+        return;
+    };
+    let (browser, mut cdp, session) = open_dashboard(&binary).await;
+    let result = cdp.evaluate(Some(session.as_str()), COP357_TUNE_FLOW).await;
+    drop(browser);
+    let steps = result["steps"].as_array().expect("steps");
+    for i in [0, 1, 2, 3, 4, 8, 9, 10, 11] {
+        assert_eq!(steps[i][0], "Single tone", "step {i}: {result}");
+        assert_eq!(steps[i][1], true, "step {i}: {result}");
+    }
+    for invalid in [&result["lowInvalid"], &result["highInvalid"]] {
+        assert_eq!(invalid[0], "Single tone");
+        assert_eq!(invalid[1], true);
+    }
+    assert_eq!(steps[5][0], "Single tone 575 Hz");
+    assert_eq!(steps[5][1], false);
+    let requests = steps[6][3].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["seconds"], 10);
+    assert!(requests[0].get("single_hz").is_none());
+    assert_eq!(requests[1]["single_hz"], 575);
+    assert_eq!(steps[7][1], true);
+    assert_eq!(
+        steps[11][3], steps[10][3],
+        "a click before fresh status sends nothing"
+    );
+    assert_eq!(
+        result["refusal"],
+        "TUNE: refused: No callsign is set; set MYCALL before TUNE"
+    );
+    assert_eq!(steps[12][0], "Single tone 1500 Hz");
+    assert_eq!(
+        steps[12][3].as_array().unwrap().last().unwrap()["single_hz"],
+        1500
+    );
+    assert_eq!(result["oldSocketDifferent"], true);
+    assert_eq!(result["staleIgnored"], true);
+}

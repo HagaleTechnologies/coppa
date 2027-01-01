@@ -1335,5 +1335,4 @@ every coppa MAC frame the station decodes or keys. The message is described in
   frames at level 3 and 22 at level 4.
   The streaming receiver's sync prefilter still passes 250–2850 Hz, so narrow reception collects extra noise. The profile disables the
   low-rate floor, short CP and RS fade protection; the library `Link` refuses
-  it because its timers assume wide HF. Operator TUNE tones are still wide
-  (COP-357); they must not be used as narrow-segment session signals.
+  it because its timers assume wide HF.

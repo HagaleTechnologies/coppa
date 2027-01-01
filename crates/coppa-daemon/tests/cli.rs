@@ -2801,3 +2801,20 @@ fn an_overlong_narrow_key_up_is_a_startup_error() {
     );
     assert!(stderr.contains("[radio] max_tx_duration_s = 10"));
 }
+
+#[cfg(all(feature = "websocket", not(feature = "cpal-backend")))]
+#[tokio::test]
+async fn cop357_daemon_status_uses_configured_profile() {
+    for (profile, expected) in [("HF_NARROW", 575), ("HF_STANDARD", 1500)] {
+        let dir = TempDir::new("cop357-status");
+        dir.write(
+            "station.toml",
+            &format!("[engine]\nprofile = \"{profile}\"\n{}", ws_host_toml("")),
+        );
+        let (mut daemon, _) = start_until_ready(dir.path(), &["--config", "station.toml"], &[]);
+        let port = websocket_port(&daemon.stdout());
+        let mut socket = cop270_client(port).await;
+        assert_eq!(cop270_status(&mut socket).await["tune_single_hz"], expected);
+        daemon.kill();
+    }
+}

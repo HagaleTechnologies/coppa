@@ -829,7 +829,7 @@
           ]
         },
         {
-          "description": "COP-83: key the TX-level calibration tone. `seconds` defaults to 10\nand must be greater than 0 and at most `status.max_tune_s`. Without\n`single_hz` the tone is the 700 + 1900 Hz two-tone; with it, a single\ntone at that frequency (300-3000 Hz). Needs a callsign in force.",
+          "description": "COP-83: key the TX-level calibration tone. `seconds` defaults to 10\nand must be greater than 0 and at most `status.max_tune_s`. Without\n`single_hz` the tone is 450 + 700 Hz on HF_NARROW and 700 + 1900 Hz\non other profiles; with it, a single tone at that frequency (300-3000 Hz).\nNeeds a callsign in force.",
           "type": "object",
           "properties": {
             "seconds": {
@@ -1231,6 +1231,12 @@
                 "maximum": 255,
                 "minimum": 0
               }
+            },
+            "tune_single_hz": {
+              "description": "Optional profile default for dashboard single-tone TUNE, in Hz.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
             },
             "type": {
               "type": "string",
