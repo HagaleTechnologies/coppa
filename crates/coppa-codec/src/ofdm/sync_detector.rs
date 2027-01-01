@@ -61,7 +61,24 @@ const PLATEAU_THRESHOLD: f32 = 0.5;
 /// fraction of the peak since the last direct sum. Rounding residue in the
 /// sliding sums can dominate the true window energy after a frame ends and
 /// make the normalized metric report a plateau in silence.
+/// `RESUM_INTERVAL` keeps the residue below this fraction however long the
+/// detector runs.
 const SUM_DRIFT_FRACTION: f32 = 1e-3;
+/// Exact re-sum interval of the sliding Schmidl-Cox sums, in coarse-stage
+/// windows (COP-361). Each O(1) update can leave up to 2^-24 of the largest
+/// sum as rounding error. Re-adding the sums from the ring every 8192
+/// windows caps the accumulated error at (lag + 8192) * 2^-24, under 5.7e-4
+/// of the peak for the longest lag (1260), even if every update rounds the
+/// same way. That stays under `SUM_DRIFT_FRACTION`, so the silence recheck
+/// keeps working at any uptime. A re-sum costs `lag` multiply-adds, about
+/// 0.15 per input sample on the raw front end and 0.01 on the pre-filtered
+/// one. It is keyed on the absolute window index, so push chunking does not
+/// move it.
+const RESUM_INTERVAL: u64 = 8192;
+const _: () = assert!(
+    RESUM_INTERVAL % STRIDE == 0,
+    "re-sum must land on an evaluated window"
+);
 /// Tap count of `new_prefiltered`'s coarse-stage band-pass (odd, so it is
 /// linear phase with a whole-sample group delay of 60). 121 taps came within
 /// 0.01 dB of the sync threshold a full-rate filter reaches, and the decimated
@@ -562,6 +579,9 @@ impl SyncDetector {
     fn evaluate_metric(&mut self, out: &mut Vec<SyncCandidate>) {
         if self.d % self.coarse.stride != 0 {
             return;
+        }
+        if self.d % RESUM_INTERVAL == 0 {
+            self.sum_ring();
         }
         self.energy_peak = self.energy_peak.max(self.e1).max(self.e2);
         let mut m = self.metric();
@@ -4108,5 +4128,114 @@ mod tests {
                  ({wrapped_checks}, {nonzero_checks} non-zero)"
             );
         }
+    }
+
+    /// COP-361: a detector that has run for hours carries rounding residue in
+    /// its sliding sums. A residue ten times the COP-279 guard's bound stands
+    /// in for that uptime. After noise, a clean frame and digital silence, the
+    /// detector must report the same candidates as one without the residue and
+    /// leave no plateau open in the silence.
+    #[test]
+    fn long_running_detector_opens_no_plateau_in_digital_silence() {
+        let mut failures = Vec::new();
+        for (name, profile) in [
+            ("hf_narrow", CoppaProfile::hf_narrow()),
+            ("vhf_wide", CoppaProfile::vhf_wide()),
+        ] {
+            let frame = test_frame(&profile);
+            let power = coppa_channel::mean_power(&frame);
+            let rate = profile.sample_rate as usize;
+            let noise =
+                coppa_channel::awgn_ref_seeded(&vec![0.0f32; 3 * rate], 10.0, power, 48_000.0, 361);
+            let sym = profile.fft_size + profile.cp_samples;
+            let mut tail = frame;
+            tail.extend(std::iter::repeat_n(0.0f32, 8 * sym));
+            // Reference: same stream, no residue. Also measures the frame's
+            // window energy.
+            let mut reference = SyncDetector::new_prefiltered(profile.clone(), 1);
+            let mut want = push_chunked(&mut reference, &noise, 512);
+            let mut frame_peak = 0.0f32;
+            for chunk in tail.chunks(512) {
+                want.extend(reference.push(chunk));
+                frame_peak = frame_peak.max(reference.e1).max(reference.e2);
+            }
+            assert_eq!(want.len(), 1, "{name}: reference {want:?}");
+            // Stand-in for hours of input: a residue the COP-279 guard cannot
+            // clear.
+            let residue = 10.0 * SUM_DRIFT_FRACTION * frame_peak;
+            let mut detector = SyncDetector::new_prefiltered(profile.clone(), 1);
+            let mut got = push_chunked(&mut detector, &noise[..rate / 2], 512);
+            detector.p += Complex32::new(residue, 0.0);
+            detector.e1 += residue;
+            detector.e2 += residue;
+            got.extend(push_chunked(&mut detector, &noise[rate / 2..], 512));
+            got.extend(push_chunked(&mut detector, &tail, 512));
+            if got != want || detector.in_plateau {
+                failures.push(format!(
+                    "{name}: got {got:?}, want {want:?}, plateau open {}",
+                    detector.in_plateau
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// COP-361: 6 h of a steady tone accumulates real sliding-sum residue,
+    /// with nothing injected. Without the periodic re-sum, the `hf_narrow`
+    /// case reports its frame and then leaves the plateau open in the silence.
+    #[test]
+    #[ignore = "pushes 6 h of 48 kHz audio per case, about 3 min in release: cargo test --release -p coppa-codec --lib long_running_tone -- --ignored"]
+    fn long_running_tone_leaves_no_plateau_open_in_digital_silence() {
+        let cases = [
+            ("vhf_wide", CoppaProfile::vhf_wide(), 0.8955f64, 1170.4f64),
+            ("hf_narrow", CoppaProfile::hf_narrow(), 0.45, 1400.9),
+        ];
+        let failures: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .iter()
+                .map(|(name, profile, amp, hz)| {
+                    scope.spawn(move || -> Option<String> {
+                        let rate = 48_000u64;
+                        let tone_len = 6 * 3600 * rate;
+                        let mut detector = SyncDetector::new_prefiltered(profile.clone(), 1);
+                        let mut found = Vec::new();
+                        let mut chunk = vec![0.0f32; rate as usize];
+                        let mut n = 0u64;
+                        while n < tone_len {
+                            for (i, sample) in chunk.iter_mut().enumerate() {
+                                let cycles = hz * (n + i as u64) as f64 / rate as f64;
+                                *sample =
+                                    (amp * (std::f64::consts::TAU * cycles.fract()).sin()) as f32;
+                            }
+                            found.extend(detector.push(&chunk));
+                            n += rate;
+                        }
+                        if !found.is_empty() {
+                            return Some(format!("{name}: candidates in the tone {found:?}"));
+                        }
+                        let sym = profile.fft_size + profile.cp_samples;
+                        let mut tail = test_frame(profile);
+                        tail.extend(std::iter::repeat_n(0.0f32, 8 * sym));
+                        found.extend(push_chunked(&mut detector, &tail, 512));
+                        let expected = tone_len as i64 + tx_bpf_group_delay(profile);
+                        let near = found.len() == 1
+                            && (found[0].frame_start as i64 - expected).abs()
+                                <= profile.cp_samples as i64;
+                        if !near || detector.in_plateau {
+                            return Some(format!(
+                                "{name}: got {found:?}, want one near {expected}, plateau open {}",
+                                detector.in_plateau
+                            ));
+                        }
+                        None
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().expect("tone case panicked"))
+                .collect()
+        });
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
