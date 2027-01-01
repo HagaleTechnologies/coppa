@@ -156,7 +156,7 @@ on a fixed delay.
 | `DISCONNECT` | `OK`, then `DISCONNECTED` once queued data is acknowledged | ends the session; with no session, `OK` and nothing else |
 | `ABORT` | `OK`, then `DISCONNECTED` at once | ends the session or a pending dial, drops queued data, sends no DISCONNECT frame; with no session, `OK` and nothing else |
 | `BW500`, `BW2300`, `BW2750`, `COMPRESSION <anything>` | `OK` | none; `[engine] profile` sets the waveform |
-| `TUNE [seconds]` | `OK`, then `PTT ON`, `PTT OFF` | coppa extension: two-tone calibration, default 10 s; still `OK` when coppad cannot transmit; a failed key-down logs ERROR and sends no `PTT ON` or audio |
+| `TUNE [seconds]` | `OK`, then `PTT ON`, `PTT OFF` | coppa extension: two-tone calibration (450 + 700 Hz on HF_NARROW, 700 + 1900 Hz otherwise), default 10 s; still `OK` when coppad cannot transmit; a failed key-down logs ERROR and sends no `PTT ON` or audio |
 | `CWID ON` / `CWID OFF` | `OK`; `WRONG` when `[station_id] cwid` locks the state (`"always"` refuses `OFF`, `"never"` refuses `ON`), or for any other argument | turns the closing Morse ID on or off for the whole daemon; the ID follows the DISCONNECT frame of a session this station ends; [OPERATING.md](OPERATING.md#morse-cw-id-at-session-end) has the exceptions |
 | `FREQ` / `FREQ <hz>` | `FREQ <hz>`, a fresh reading from the rig; `WRONG` with no rigctld or TCI frequency source, no clean answer, or a refused set | coppa extension, needs `[radio] ptt_method = "rigctld"` or `"tci"` for reads; `<hz>` (decimal Hz) sets it first. Sets require rigctld and are off unless `[radio] host_rig_control = true`; [OPERATING.md](OPERATING.md#rig-frequency-and-mode-from-a-host-freq-mode) lists every refusal |
 | `MODE` / `MODE <name>` | `MODE <token>`, the rig's own token (`USB`, `PKTLSB`, `CW`, ...); `WRONG` as for `FREQ` | coppa extension: reads the rig's mode; `<name>` is `USB`, `LSB`, `PKTUSB` or `PKTLSB` (any case) and sets it first under the same rules as `FREQ <hz>`; any other name gets `WRONG` |
@@ -290,7 +290,7 @@ Nobody has run coppa against real VARA. For a command that document does not cov
   it sends its own `SNR <n>` after each decoded frame.
 - **Lines coppa never sends:** `REGISTERED`, `LINK REGISTERED|UNREGISTERED`,
   `MISSING SOUNDCARD`, `CQFRAME`.
-- **`TUNE [seconds]`** is a coppa extension for setting TX level.
+- **`TUNE [seconds]`** is a coppa extension for setting TX level. It uses 450 + 700 Hz on `HF_NARROW` and 700 + 1900 Hz on other profiles. The WebSocket `tune` request can select an explicit 300–3000 Hz single tone; its status reply advertises the dashboard default in optional `tune_single_hz` (575 on `HF_NARROW`, 1500 otherwise).
 
 Where the document and coppa agree: `DISCONNECT` waits for the TX buffer to empty, `ABORT` is a
 dirty disconnect, `IAMALIVE` comes every 60 s, `BUFFER` falls when bytes are acknowledged,

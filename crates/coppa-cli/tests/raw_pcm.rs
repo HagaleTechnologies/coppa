@@ -246,3 +246,51 @@ fn clipped_file_warns() {
         stdout(&output)
     );
 }
+
+#[test]
+fn cop357_cli_tune_reports_and_renders_profile_pair() {
+    let scratch = Scratch::new();
+    for (profile, low, high) in [("HF_NARROW", 450, 700), ("HF_STANDARD", 700, 1900)] {
+        let output = run_in(
+            &scratch,
+            &[
+                "tune",
+                "--profile",
+                profile,
+                "--duration",
+                "1",
+                "--output",
+                "-",
+                "--sample-format",
+                "f32le",
+            ],
+        );
+        assert_ok(&output);
+        assert!(
+            stderr(&output).contains(&format!("{low} Hz + {high} Hz")),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(output.stdout.len(), 48_000 * 4);
+        let samples: Vec<f32> = output
+            .stdout
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let power: f64 = samples.iter().map(|&x| (x as f64).powi(2)).sum();
+        for hz in [low, high] {
+            let (sin, cos) = samples
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(s, c), (i, &x)| {
+                    let phase = std::f64::consts::TAU * hz as f64 * i as f64 / 48_000.0;
+                    (s + x as f64 * phase.sin(), c + x as f64 * phase.cos())
+                });
+            let component = 2.0 * (sin * sin + cos * cos) / samples.len() as f64;
+            assert!(
+                component / power > 0.49,
+                "{profile} {hz}: {component}/{power}"
+            );
+        }
+    }
+}

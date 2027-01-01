@@ -185,7 +185,7 @@
       <label for="tune-seconds">Seconds</label>
       <input id="tune-seconds" type="number" min="1" max="30" step="1" value="10" size="5">
       <button id="tune-two" type="button">Two-tone</button>
-      <button id="tune-single" type="button">Single tone 1500 Hz</button>
+      <button id="tune-single" type="button">Single tone</button>
     </div>
     <div id="tune-note" class="muted" hidden>Unavailable while transmitting</div>
     <div id="tune-result" class="muted"></div>
@@ -310,6 +310,7 @@ const state = {
   openedAt: 0,
   lastStatusAt: 0,
   status: null,
+  tuneSingleHz: null,
   ptt: null,
   pttSince: 0,
   busy: null,
@@ -404,6 +405,7 @@ function connect(auto) {
   const url = scheme + "//" + location.host + "/ws?token=" + encodeURIComponent(state.token);
   state.autoRetry = auto;
   state.phase = "connecting";
+  state.tuneSingleHz = null;
   // COP-270: a change made while the socket was down is unknowable.
   state.listening = null;
   let opened = false;
@@ -415,6 +417,7 @@ function connect(auto) {
     state.lastStatusAt = 0;
   };
   ws.onmessage = (event) => {
+    if (state.socket !== ws) return;
     let msg;
     try { msg = JSON.parse(event.data); } catch (_) { return; }
     if (msg && typeof msg.type === "string") handle(msg);
@@ -448,6 +451,7 @@ function scheduleRetry() {
 
 function resetLive() {
   state.status = null;
+  state.tuneSingleHz = null;
   state.ptt = null;
   state.busy = null;
   state.mycall = undefined;
@@ -555,6 +559,9 @@ function applyStatus(msg) {
   state.pending.delete(msg.id);
   state.lastStatusAt = now();
   state.status = msg;
+  state.tuneSingleHz = Number.isInteger(msg.tune_single_hz) &&
+    msg.tune_single_hz >= 300 && msg.tune_single_hz <= 3000
+    ? msg.tune_single_hz : null;
   if (typeof msg.ptt === "boolean") setPtt(msg.ptt, typeof msg.ptt_keyed_ms === "number" ? msg.ptt_keyed_ms : null);
   if (typeof msg.busy === "boolean") state.busy = msg.busy;
   // `max_tx_s` marks a reply carrying daemon data; without it, MYCALL is unknown.
@@ -1224,7 +1231,9 @@ function renderSession() {
 function renderTune() {
   const keyed = isOpen() && state.ptt === true;
   $("tune-two").disabled = !isOpen() || keyed;
-  $("tune-single").disabled = !isOpen() || keyed;
+  $("tune-single").textContent = state.tuneSingleHz === null
+    ? "Single tone" : "Single tone " + state.tuneSingleHz + " Hz";
+  $("tune-single").disabled = !isOpen() || keyed || state.tuneSingleHz === null;
   $("tune-note").hidden = !keyed;
 }
 
@@ -1404,7 +1413,9 @@ function tune(singleHz) {
 }
 
 $("tune-two").addEventListener("click", () => tune(null));
-$("tune-single").addEventListener("click", () => tune(1500));
+$("tune-single").addEventListener("click", () => {
+  if (state.tuneSingleHz !== null && isOpen() && state.ptt !== true) tune(state.tuneSingleHz);
+});
 
 $("mycall-set").addEventListener("click", () => {
   request("mycall", { callsign: $("mycall-input").value.trim() }, outcome($("command-result"), "mycall"));

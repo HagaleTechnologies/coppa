@@ -638,10 +638,28 @@ impl CoppaCore {
         }
     }
 
+    /// Frequencies of the profile's default two-tone calibration signal.
+    pub fn tune_two_tone_hz(&self) -> (f32, f32) {
+        if self.on_narrow_profile() {
+            (450.0, 700.0)
+        } else {
+            (TUNE_TONE_LOW_HZ, TUNE_TONE_HIGH_HZ)
+        }
+    }
+
+    /// Frequency to offer for single-tone calibration in the dashboard.
+    pub fn tune_single_tone_hz(&self) -> u32 {
+        if self.on_narrow_profile() {
+            575
+        } else {
+            1500
+        }
+    }
+
     /// Frequency used for the closing CW station identifier.
     pub fn cw_id_tone_hz(&self) -> f32 {
         if self.on_narrow_profile() {
-            575.0
+            self.tune_single_tone_hz() as f32
         } else {
             crate::morse::CW_ID_TONE_HZ
         }
@@ -1025,16 +1043,14 @@ impl CoppaCore {
         };
         let n = (seconds * sample_rate).round().max(0.0) as usize;
         let two_pi = std::f32::consts::TAU;
+        let (low_hz, high_hz) = self.tune_two_tone_hz();
 
         let mut samples: Vec<f32> = (0..n)
             .map(|i| {
                 let t = i as f32 / sample_rate;
                 match single_hz {
                     Some(freq) => (two_pi * freq * t).sin(),
-                    None => {
-                        (two_pi * TUNE_TONE_LOW_HZ * t).sin()
-                            + (two_pi * TUNE_TONE_HIGH_HZ * t).sin()
-                    }
+                    None => (two_pi * low_hz * t).sin() + (two_pi * high_hz * t).sin(),
                 }
             })
             .collect();

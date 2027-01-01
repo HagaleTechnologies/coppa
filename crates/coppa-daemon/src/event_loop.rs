@@ -2752,6 +2752,11 @@ impl EventLoop {
     }
 
     #[cfg(feature = "websocket")]
+    pub fn tune_single_hz(&self) -> u32 {
+        self.engine.tune_single_tone_hz()
+    }
+
+    #[cfg(feature = "websocket")]
     fn ws_push_reliable(&self, msg: coppa_host::websocket::WsServerMessage) {
         #[cfg(test)]
         if matches!(msg, coppa_host::websocket::WsServerMessage::PhyMode { .. }) {
@@ -20496,6 +20501,181 @@ mod tests {
                 "arq={arq_enabled}: the refusal must be logged once, got: {}",
                 logs.contents()
             );
+        }
+    }
+
+    fn cop357_capture(station: &EventLoop, ring: &mut coppa_audio::AudioRingConsumer) -> Vec<f32> {
+        station.flush_pending_audio_out();
+        let mut samples = vec![0.0; ring.available()];
+        assert_eq!(ring.read(&mut samples), samples.len());
+        assert_eq!(samples.len(), 48_000);
+        samples
+    }
+
+    fn cop357_tone_fraction(samples: &[f32], hz: f64) -> f64 {
+        let (sin, cos) = samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(s, c), (i, &x)| {
+                let phase = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                (s + x as f64 * phase.sin(), c + x as f64 * phase.cos())
+            });
+        let power: f64 = samples.iter().map(|&x| (x as f64).powi(2)).sum();
+        2.0 * (sin * sin + cos * cos) / (samples.len() as f64 * power)
+    }
+
+    fn cop357_assert_pair(samples: &[f32], profile: &str) {
+        let (low, high) = if profile == "HF_NARROW" {
+            (450.0, 700.0)
+        } else {
+            (700.0, 1900.0)
+        };
+        assert!(cop357_tone_fraction(samples, low) > 0.49);
+        assert!(cop357_tone_fraction(samples, high) > 0.49);
+        if profile == "HF_NARROW" {
+            assert!(
+                coppa_channel::spectrum::band_power_fraction(samples, 48_000, 325.0, 825.0) >= 0.99
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cop357_vara_tune_uses_profile_pair() {
+        for profile in ["HF_NARROW", "HF_STANDARD"] {
+            let mut config = tx_config();
+            config.engine.profile = profile.into();
+            let (mut station, mut ring, mut replies) = wired_station(config);
+            mark_identified(&mut station);
+            send_vara_command(&mut station, "TUNE 1").await;
+            assert_eq!(
+                drain_vara(&mut replies),
+                vec![VaraResponse::Ok, VaraResponse::Ptt(true)]
+            );
+            let samples = cop357_capture(&station, &mut ring);
+            cop357_assert_pair(&samples, profile);
+            let generation = station.tx_generation;
+            station.handle_tx_complete(generation, true).await;
+            assert_eq!(drain_vara(&mut replies), vec![VaraResponse::Ptt(false)]);
+        }
+    }
+
+    #[cfg(feature = "websocket")]
+    async fn cop357_ws_fixture(
+        profile: &str,
+    ) -> (
+        EventLoop,
+        coppa_audio::AudioRingConsumer,
+        WsClient,
+        mpsc::Receiver<HostEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use coppa_host::websocket::{WebSocketServer, WsAuth};
+        use futures_util::StreamExt;
+        let mut config = tx_config();
+        config.engine.profile = profile.into();
+        let (mut station, ring, _) = wired_station(config);
+        mark_identified(&mut station);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut server = WebSocketServer::new(0)
+            .with_auth(WsAuth::new("test-token", Vec::<String>::new()))
+            .with_tune_single_hz(station.tune_single_hz());
+        station.set_ws_push(server.push_handle());
+        station.set_ws_status(server.status());
+        station.publish_ws_snapshot().await;
+        let events = server.take_event_rx().unwrap();
+        let task = tokio::spawn(async move {
+            server.run_with_listener(listener).await.unwrap();
+        });
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token=test-token"))
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                ws.next().await.unwrap().unwrap().to_text().unwrap()
+            )
+            .unwrap()["type"],
+            "hello"
+        );
+        (station, ring, ws, events, task)
+    }
+
+    #[cfg(feature = "websocket")]
+    async fn cop357_ws_tune(
+        profile: &str,
+        single: Option<Option<u32>>,
+    ) -> (Vec<f32>, serde_json::Value) {
+        use futures_util::SinkExt;
+        let (mut station, mut ring, mut ws, mut events, task) = cop357_ws_fixture(profile).await;
+        let connected = events.recv().await.unwrap();
+        station.handle_host_event(connected).await;
+        let status = ws_status_reply(&mut ws).await;
+        let hz = single.map(|explicit| {
+            explicit.unwrap_or_else(|| {
+                status["tune_single_hz"]
+                    .as_u64()
+                    .expect("advertised frequency") as u32
+            })
+        });
+        let request = match single {
+            None => serde_json::json!({"type":"tune","id":357,"seconds":1}),
+            Some(_) => {
+                serde_json::json!({"type":"tune","id":357,"seconds":1,"single_hz":hz.unwrap()})
+            }
+        };
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            request.to_string().into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_ws_type(&mut ws, "ack").await["id"], 357);
+        let event = events.recv().await.unwrap();
+        station.handle_host_event(event).await;
+        assert_eq!(next_ws_type(&mut ws, "ptt").await["state"], true);
+        let samples = cop357_capture(&station, &mut ring);
+        let generation = station.tx_generation;
+        station.handle_tx_complete(generation, true).await;
+        assert_eq!(next_ws_type(&mut ws, "ptt").await["state"], false);
+        task.abort();
+        (samples, status)
+    }
+
+    #[cfg(feature = "websocket")]
+    #[tokio::test]
+    async fn cop357_websocket_tune_uses_profile_pair() {
+        for profile in ["HF_NARROW", "HF_STANDARD"] {
+            let (samples, status) = cop357_ws_tune(profile, None).await;
+            assert_eq!(
+                status["tune_single_hz"],
+                if profile == "HF_NARROW" { 575 } else { 1500 }
+            );
+            cop357_assert_pair(&samples, profile);
+        }
+    }
+
+    #[cfg(feature = "websocket")]
+    #[tokio::test]
+    async fn cop357_websocket_single_tune_uses_status_frequency() {
+        for (profile, hz) in [
+            ("HF_NARROW", 575),
+            ("HF_STANDARD", 1500),
+            ("HF_NARROW", 1500),
+        ] {
+            let (samples, status) = cop357_ws_tune(
+                profile,
+                Some(if hz == 1500 && profile == "HF_NARROW" {
+                    Some(hz)
+                } else {
+                    None
+                }),
+            )
+            .await;
+            assert_eq!(
+                status["tune_single_hz"],
+                if profile == "HF_NARROW" { 575 } else { 1500 }
+            );
+            assert!(cop357_tone_fraction(&samples, hz as f64) > 0.99);
         }
     }
 

@@ -898,6 +898,7 @@ async fn run_daemon(
         .with_auth(auth)
         .with_index_html(web::INDEX_HTML)
         .with_health(health)
+        .with_tune_single_hz(event_loop.tune_single_hz())
         .with_ptt_fault(event_loop.ptt_fault());
 
         // Pipe WebSocket events into the daemon event loop
