@@ -93,7 +93,10 @@ These are the traps in the code behind it.
   inbound message, not only a pong, refreshes the timer. The interval's
   first tick fires at once, so a ping can go out immediately. A fake server
   therefore has to keep reading and answering pings while it shuts down
-  (COP-376, test `fake_reads_audio_stop_after_pong_io_fails`).
+  (COP-376, test `fake_reads_audio_stop_after_pong_io_fails`). A fake's
+  send to a client that drops the connection on purpose, as on an
+  oversized message, can fail with `BrokenPipe` or `ConnectionReset`; send
+  it with `send_to_departing_client` (COP-393).
 - **Little-endian is an assumption.** The TCI PDF does not state byte
   order. A big-endian server would send stream types such as `0x01000000`
   and `0x03000000`, which miss the client's binary dispatch, so RX audio and

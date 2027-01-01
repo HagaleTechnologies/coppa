@@ -32,11 +32,28 @@ impl<S> FakeTciStream<S> {
     }
 
     fn peer_closed_while_observing(&self, error: &io::Error) -> bool {
-        self.observing
-            && matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            )
+        self.observing && peer_closed(error)
+    }
+}
+
+/// Whether a socket error means the client has already dropped the connection.
+fn peer_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Sends `message` from a fake whose client may drop the connection on
+/// purpose before the message is fully written (COP-393). `BrokenPipe` and
+/// `ConnectionReset` count as sent; every other error is returned.
+fn send_to_departing_client<S: Read + Write>(
+    ws: &mut WebSocket<S>,
+    message: Message,
+) -> Result<(), WsError> {
+    match ws.send(message) {
+        Err(WsError::Io(error)) if peer_closed(&error) => Ok(()),
+        result => result,
     }
 }
 
@@ -326,6 +343,35 @@ fn fake_shutdown_observer_preserves_other_io_errors() {
         handshake,
         Err(HandshakeError::Failure(WsError::Io(error))) if error.kind() == BrokenPipe
     ));
+}
+
+#[test]
+fn a_send_to_a_departing_client_ignores_only_a_closed_peer() {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, PermissionDenied};
+
+    // A closed peer on the write or the flush counts as sent.
+    for kind in [BrokenPipe, ConnectionReset] {
+        for on_flush in [false, true] {
+            let mut ws = pong_fails(&[], kind, on_flush);
+            let sent = send_to_departing_client(&mut ws, Message::Binary(vec![0; 16].into()));
+            assert!(sent.is_ok(), "{kind:?} on_flush={on_flush}: {sent:?}");
+            let socket = &ws.get_ref().inner;
+            assert!(
+                socket.write_error.is_none() && socket.flush_error.is_none(),
+                "{kind:?} on_flush={on_flush}: the scripted error never fired"
+            );
+        }
+    }
+
+    // Any other write or flush error still reaches the caller.
+    for on_flush in [false, true] {
+        let mut ws = pong_fails(&[], PermissionDenied, on_flush);
+        let sent = send_to_departing_client(&mut ws, Message::Binary(vec![0; 16].into()));
+        assert!(
+            matches!(&sent, Err(WsError::Io(error)) if error.kind() == PermissionDenied),
+            "on_flush={on_flush}: {sent:?}"
+        );
+    }
 }
 
 #[test]
@@ -1061,7 +1107,9 @@ fn an_oversized_message_drops_the_connection_without_buffering_it() {
         let (stream, _) = listener.accept().unwrap();
         let mut ws = accept(stream).unwrap();
         ws.send(Message::Text("READY;".into())).unwrap();
-        ws.send(Message::Binary(vec![0; 1_048_576].into())).unwrap();
+        // The client drops the connection once it reads past its 64 KiB
+        // limit, so this send races the client's reset.
+        send_to_departing_client(&mut ws, Message::Binary(vec![0; 1_048_576].into())).unwrap();
         std::thread::sleep(Duration::from_millis(200));
     });
     let client = TciClient::connect(
