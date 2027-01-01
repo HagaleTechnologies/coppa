@@ -8,12 +8,14 @@ sources:
   - tools/tnc-bench/run.sh
   - crates/coppa-bench/src/afsk_direwolf.rs
   - crates/coppa-codec/src/afsk.rs
+  - crates/coppa-codec/src/fx25.rs
+  - crates/coppa-bench/tests/alloc_per_frame.rs
   - docs/testing/tnc-direwolf-wa8lmf.md
   - docs/testing/tnc-fx25-direwolf.md
   - tools/fx25-interop/run.sh
 verified:
-  commit: eb48839
-  date: 2026-12-28
+  commit: 05fda01
+  date: 2027-01-01
 links:
   - overview
 ---
@@ -37,6 +39,13 @@ The method and the latest counts are in
 - coppa's receiver runs six slicers, each with its own HDLC and FX.25 receiver. An FX.25 slicer
   reports its corrected frame up to 1.7 s after a plain slicer reports the same inner frame, so
   duplicates are merged by where the frame ended in the input, not by when it was reported.
+- **FX.25 receive must not allocate per bit (COP-348).** `BitReceiver::receive_bit` runs for
+  every decided bit in all six lanes. Rebuilding `fx` or `pending_plain` from an empty `Vec`
+  there cost about 10 000 allocation events per FX.25 frame. The receiver walks them in place
+  with `Vec::remove`, which keeps start order. No test pins that order (a `swap_remove` passed
+  every test), so keep it by construction. `alloc_per_frame.rs`'s FX.25 tests and the
+  `afsk-fx25-rx` efficiency row fail when the count grows. See the COP-348 bullet in
+  [LIMITATIONS.md](../../docs/LIMITATIONS.md).
 - **FX.25 vectors and audio have separate proofs (COP-114).** See
   [the FX.25 record](../../docs/testing/tnc-fx25-direwolf.md) and
   [regeneration instructions](../../tools/fx25-interop/README.md). Controlled

@@ -685,13 +685,19 @@ stall scenario does (`docs/testing/bpq-session.md`).
   the RX band-pass output, the encoder above the modem, header FEC and the TX
   conditioning chain, and the turbo-retry path. A level 6 frame with 8
   codewords still makes 121 encode and 489 decode events. The idle streaming
+<<<<<<< HEAD
   receiver's per-chunk allocations are gone (COP-347, below), and FX.25
   receive is COP-348
+=======
+  receiver's per-chunk allocations are COP-347, and FX.25 receive has its own
+  bullet below (COP-348)
+>>>>>>> c978d8fa4183c73362e60594e30f6df9d089509f
   (`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`). COP-283's
   `coppa-bench efficiency` now records every frame row's count with CPU time,
   and `efficiency_allocations_within_ceilings` fails at twice a recorded count;
   aarch64 counts and Pi CPU figures are still unmeasured.
 
+<<<<<<< HEAD
 - **COP-347 idle streaming receive allocations.** `StreamingReceiver::push_samples`
   fed -26 dBFS noise makes no heap allocation in steady state on `hf_standard`
   and `vhf_wide`, at 100, 960 and 4,096-sample chunks. Before, it made 6
@@ -707,6 +713,23 @@ stall scenario does (`docs/testing/bpq-session.md`).
   about 52 s of audio, so it is not guarded. The counts were taken on x86-64
   only; no aarch64 host or Pi has run them, and no CPU change is claimed. See
   `docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md`.
+=======
+- **COP-348 FX.25 receive allocations.** A fresh AFSK demodulator receiving
+  eight 100-byte FX.25 frames makes 507 allocation events in the `cargo test`
+  profile (budget 1 200 in `coppa-bench/tests/alloc_per_frame.rs`, ceiling
+  1 013 in the `afsk-fx25-rx` efficiency row), down from 84 189. Eight blocks
+  needing 16 or 32 corrected symbols make 423 and 513, down from 75 693 and
+  149 943. What remains is bounded per block, not per bit. Each of the six
+  lanes still decodes every block, and each successful decode allocates the
+  frame's bytes plus two small buffers in the check parser. Each lane keeps up
+  to 1 912 bytes of parser scratch after its first FX.25 block. No test pins
+  the delivery order of two frames whose blocks end on the same bit; the
+  receiver keeps start order by construction. Counts were taken on x86-64
+  only; no aarch64 host or Pi has run them. On x86-64 with glibc the CPU
+  change was within run-to-run noise (cpu_ratio 0.56 before, about 0.52
+  after). The existing AFSK rows' CPU ceilings predate COP-288 (COP-402). See
+  `docs/benchmarks/2027-01-01-cop-348-fx25-receive-allocations.md`.
+>>>>>>> c978d8fa4183c73362e60594e30f6df9d089509f
 
 - **COP-291 decoder speed on ARM is unmeasured.** The LDPC decoder's
   failing level 4 decode takes 0.254-0.267 of the pre-COP-291 time, and its

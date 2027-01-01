@@ -582,6 +582,18 @@ pub fn afsk_stream(frames: &[Vec<u8>], gap_ms: usize) -> Vec<f32> {
     audio
 }
 
+/// The frames as FX.25 (`afsk::modulate_fx25`), back to back, plus 200 ms
+/// of leading and trailing silence (COP-348).
+pub fn afsk_fx25_stream(frames: &[Vec<u8>]) -> Vec<f32> {
+    let pad = RATE / 5;
+    let mut audio = vec![0.0f32; pad];
+    for frame in frames {
+        audio.extend(afsk::modulate_fx25(frame).expect("a 100-byte frame fits FX.25"));
+    }
+    audio.extend(std::iter::repeat_n(0.0, pad));
+    audio
+}
+
 /// Feed `audio` to a demodulator block by block and collect its frames.
 fn afsk_receive(d: &mut afsk::Demodulator, audio: &[f32]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -1220,6 +1232,10 @@ pub const WORKLOADS: &[Workload] = &[
         let sent = afsk_frames(true);
         afsk_busy("afsk-rx-back-to-back", &sent, &afsk_stream(&sent, 0), r)
     }),
+    workload!("afsk-fx25-rx", |r| {
+        let sent = afsk_frames(true);
+        afsk_busy("afsk-fx25-rx", &sent, &afsk_fx25_stream(&sent), r)
+    }),
     workload!("afsk-il2p-rx", |r| paired_packet_rx("afsk-il2p-rx", r)),
     workload!("afsk-tx", |r| afsk_tx("afsk-tx", r)),
     workload!("resample-capture", |r| resample_capture("resample-capture")),
@@ -1280,6 +1296,7 @@ mod tests {
             "hf-stream-l4",
             "afsk-rx-gaps",
             "afsk-rx-back-to-back",
+            "afsk-fx25-rx",
             "afsk-il2p-rx",
         ] {
             let m = (find(id).unwrap().run)(1).unwrap_or_else(|e| panic!("{e}"));

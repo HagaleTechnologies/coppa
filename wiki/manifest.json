@@ -1070,7 +1070,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:2502ecf49d99203242f4f8fbcb1b90bc7c23132f6c03ba57f14c8657c6c4cbb5",
+      "hash": "sha256:8de32d43b607b940f657a7ade9e9fa2505120170f037c0ecde11fee3972d88ed",
       "id": "tnc-direwolf-benchmark",
       "kind": "gotcha",
       "links": [
@@ -1083,14 +1083,16 @@
         "tools/tnc-bench/run.sh",
         "crates/coppa-bench/src/afsk_direwolf.rs",
         "crates/coppa-codec/src/afsk.rs",
+        "crates/coppa-codec/src/fx25.rs",
+        "crates/coppa-bench/tests/alloc_per_frame.rs",
         "docs/testing/tnc-direwolf-wa8lmf.md",
         "docs/testing/tnc-fx25-direwolf.md",
         "tools/fx25-interop/run.sh"
       ],
       "status": "current",
       "title": "What will bite you when measuring coppa's TNC against Direwolf?",
-      "verified_commit": "eb48839",
-      "verified_date": "2026-12-28",
+      "verified_commit": "05fda01",
+      "verified_date": "2027-01-01",
       "visibility": "public"
     },
     {
