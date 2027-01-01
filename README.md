@@ -209,7 +209,7 @@ Each crate has a README in `crates/<name>/`; to call the modem from your own Rus
 
 | Crate | Description |
 |-------|-------------|
-| `coppa-dsp` | Pure DSP primitives: FFT/IFFT, FIR design and filtering (windowed-sinc bandpass, Hilbert, root-raised-cosine), AGC, Costas carrier recovery, Gardner timing recovery |
+| `coppa-dsp` | Pure DSP primitives: FFT/IFFT, FIR design and filtering (windowed-sinc bandpass, Hilbert), AGC |
 | `coppa-codec` | Modulation/demodulation: BPSK, QPSK, 8PSK, QAM, OFDM, AFSK 1200 |
 | `coppa-protocol` | OFDM transceiver, NR BG2 LDPC payload coding, framing, ARQ, compression and session management |
 | `coppa-channel` | Channel models for testing: AWGN, Watterson HF fading, SSB passband filter, frequency, timing and sample-clock offsets, sinusoidal fading |

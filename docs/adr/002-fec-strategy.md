@@ -12,6 +12,11 @@ them: `grep -rn 'ViterbiDecoder\|ConvEncoder' crates` finds no use outside that 
 `ARCHITECTURE.md`'s "Legacy code not on the data path" lists the benchmark and fuzz target
 as its only callers. The text below is kept as the original record.
 
+**COP-314 update (2027-01-01):** the convolutional code is deleted. COP-310 had replaced its
+fuzz target, and COP-314 removed its benchmark groups and `fec/convolutional.rs`
+(`ConvEncoder`, `ViterbiDecoder`) in crate version 0.23.0. The COP-146 paragraph above
+describes the code before that.
+
 ## Context
 
 Forward Error Correction (FEC) is critical for reliable communication over noisy HF channels. The project needs to support multiple FEC schemes at different code rates to adapt to varying channel conditions.

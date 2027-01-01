@@ -867,7 +867,7 @@ it is defined for `vhf_wide` only. HF engines expose levels 1-8 through
 
 ### 6.1 Per-mapper bit conventions (`coppa-codec`)
 
-- **BPSK** (`BpskMapper`, `crates/coppa-codec/src/bpsk.rs:13-40`): bit `0` →
+- **BPSK** (`BpskMapper`, `crates/coppa-codec/src/bpsk.rs:6-64`): bit `0` →
   `+1`, bit `1` → `-1`.
 - **QPSK** (`QpskMapper`, `crates/coppa-codec/src/qpsk.rs:31-49`): 2 bits
   `(b0, b1)` map to `SCALE*(1-2*b1, 1-2*b0)` with
@@ -958,7 +958,7 @@ the non-exact-division remainder branch.
 docs/LIMITATIONS.md states the old `coppa-protocol::fec::interleaver`
 was deleted as dead code in Phase 3 Task 9. This spec confirms that by
 direct inspection: `crates/coppa-protocol/src/fec/` contains only
-`convolutional.rs`, `ldpc/`, `mod.rs`, and `scrambler.rs` — **no**
+`ldpc/`, `mod.rs`, `outer_rs.rs` and `scrambler.rs` — **no**
 `interleaver.rs`. The interleaving described in §7.1–§7.2 lives entirely in
 `coppa-codec`, not `coppa-protocol`.
 
@@ -1830,13 +1830,11 @@ traffic is always MAC-framed, and bare transport PDUs shorter than 14 bytes
 ### 16.4 Out of scope
 
 These are not part of the OFDM link wire format and an implementer MUST NOT
-expect them on the air: the legacy `coppa_protocol::frame::Frame`
-(`[Preamble][Sync][Length][MAC PDU][CRC-16]`, used only by tests and a fuzz
-target, `crates/coppa-protocol/src/frame.rs`); `AppPdu` outside the two
-places that carry it, §23's session stream 1 records and the broadcast-file
-application (§15.7; the module comments at `mac.rs:4` and `transport.rs:2-4`
-that show an `[App PDU]` inside every transport PDU are stale, a stream 0
-payload is opaque host bytes); the
+expect them on the air: `AppPdu` outside the two places that carry it,
+§23's session stream 1 records and the broadcast-file application (§15.7;
+the module comments at `mac.rs:4` and `transport.rs:2-4` that show an
+`[App PDU]` inside every transport PDU are stale, a stream 0 payload is
+opaque host bytes); the
 AX.25 codec and the AFSK 1200 TNC (`docs/TNC.md`); and the host interfaces
 (VARA-style TCP, KISS, WebSocket, ARDOP), which are local APIs, not
 over-the-air formats. Raw sessionless data (ARQ off) is host bytes with no

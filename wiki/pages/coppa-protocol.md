@@ -20,7 +20,7 @@ links:
 ---
 `coppa-protocol` contains the full protocol stack above the physical layer:
 framing with a soft-decoded protected header (Golay ML + CRC-assisted list-2),
-payload CRC-32, two FEC families (convolutional and NR BG2 LDPC), half-duplex
+payload CRC-32, NR BG2 LDPC FEC, half-duplex
 selective-repeat ARQ with IR-HARQ, Huffman + LZ4 compression, and session state
 management. This is also where `CoppaTransceiver` lives — the struct that
 composes modem + LDPC + constellation mappers + block interleaver into the
@@ -31,10 +31,9 @@ encode/decode pipeline.
 - **Framing:** frames carry a Golay-protected, soft-decoded header and a
   CRC-32-protected payload; multi-codeword frames (up to `MAX_CODEWORDS=8`)
   interleave across codewords within a frame (see [[adr-007-multi-codeword-frames]]).
-- **FEC:** convolutional (soft Viterbi) for the AFSK/TNC side; the OFDM payload
-  path uses a single 5G-NR-style BG2 LDPC mother code (Zc=176) rate-matched per
-  speed level via a circular buffer — not per-rate codes (see
-  [[adr-005-nr-bg2-ldpc]]). Known-pad LLR pinning and exact max-log LLR scaling
+- **FEC:** the OFDM payload path uses a single 5G-NR-style BG2 LDPC mother
+  code (Zc=176) rate-matched per speed level via a circular buffer — not
+  per-rate codes (see [[adr-005-nr-bg2-ldpc]]). Known-pad LLR pinning and exact max-log LLR scaling
   are part of the decode path.
 - **ARQ:** half-duplex selective repeat with a computed RTO floor, per-event
   backoff, u32 SACK, bounded retransmit budget, and IR-HARQ (RV-cycled

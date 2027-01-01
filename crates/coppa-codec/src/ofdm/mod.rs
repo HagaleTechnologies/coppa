@@ -24,8 +24,7 @@
 //!   stack. (A third piece of this generic stack, `modem::OfdmModem`, was
 //!   removed alongside `sync::SchmidlCox` in the streaming `SyncDetector`
 //!   migration — see `sync_detector` module docs — since it had no consumer
-//!   outside its own tests and existed only to wire `SchmidlCox` into the
-//!   `Modem` trait.)
+//!   outside its own tests.)
 //!
 //! Both are retained intentionally. Start with the generic stack to learn the
 //! mechanics, then read the Coppa stack for the production design.

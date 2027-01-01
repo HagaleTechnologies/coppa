@@ -650,8 +650,10 @@ class KotlinSampleDocs(unittest.TestCase):
         section = limitations.split("\n## COP-171 mobile libraries\n", 1)[1].split("\n## ", 1)[0]
         self.assertIn("`AndroidApiTest`", section)
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        newest = changelog.split("\n## Unreleased: ", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("- COP-342:", newest)
+        unreleased = [section for section in changelog.split("\n## ")
+                      if section.startswith("Unreleased")]
+        self.assertTrue(any("- COP-342:" in section for section in unreleased),
+                        "no Unreleased section of CHANGELOG.md has a COP-342 entry")
 
 
 # ---------------------------------------------------------------- end to end

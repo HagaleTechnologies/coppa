@@ -1,6 +1,6 @@
 # coppa-dsp
 
-Pure DSP primitives: FFT/IFFT, FIR design and filtering (windowed-sinc bandpass, Hilbert, root-raised-cosine), AGC, Costas carrier recovery, Gardner timing recovery.
+Pure DSP primitives: FFT/IFFT, FIR design and filtering (windowed-sinc bandpass, Hilbert), AGC.
 
 Part of [coppa](https://github.com/HagaleTechnologies/coppa), an OFDM HF modem
 reference implementation. Depends on no other coppa crate; used by coppa-audio, coppa-channel, coppa-codec, coppa-daemon, coppa-engine and coppa-protocol.
