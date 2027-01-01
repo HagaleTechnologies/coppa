@@ -162,7 +162,7 @@ class HeaderDecls(unittest.TestCase):
         script = f'source <(sed -n "/^header_functions()/,/^}}/p" "{SMOKE}"); header_functions "{HEADER}"'
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
         awk_names = out.stdout.split()
-        self.assertEqual(len(awk_names), 36)
+        self.assertEqual(len(awk_names), 38)
         self.assertEqual(DECLARED, awk_names)
 
 
@@ -176,7 +176,7 @@ class AppleLib(unittest.TestCase):
     def test_accepts_device_and_simulator_archives(self) -> None:
         device = self._check(device_archive(), "ios")
         self.assertEqual(device.returncode, 0, device.stderr)
-        self.assertIn("3 arm64 objects, platform ios, minimum OS 15.0, 36 exports match coppa.h",
+        self.assertIn("3 arm64 objects, platform ios, minimum OS 15.0, 38 exports match coppa.h",
                       device.stdout)
         sim = self._check(simulator_archive(), "ios-simulator")
         self.assertEqual(sim.returncode, 0, sim.stderr)
@@ -253,7 +253,7 @@ class AndroidLib(unittest.TestCase):
         self.assertEqual(
             r.stdout.strip(),
             "checked x86_64/libcoppa_ffi.so: x86-64, SONAME libcoppa_ffi.so, LOAD alignment 16384, "
-            "NEEDED nothing, 36 exports match coppa.h",
+            "NEEDED nothing, 38 exports match coppa.h",
         )
 
     def test_rejects_missing_or_wrong_soname(self) -> None:

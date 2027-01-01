@@ -142,8 +142,10 @@
  * 2 adds `coppa_link_stats` and `coppa_link_stats_t` (COP-308).
  * 3 adds `coppa_link_set_busy_wait`, `coppa_link_channel_busy` and
  * [`COPPA_LINK_REASON_CHANNEL_BUSY`] (COP-309).
+ * 4 adds `coppa_link_config_v2_t`, `coppa_link_new_v2` and
+ * `coppa_link_tx_speed_level` (COP-307).
  */
-#define COPPA_ABI_VERSION_MINOR 3
+#define COPPA_ABI_VERSION_MINOR 4
 
 /**
  * Link state: idle (`coppa_link_state`).
@@ -392,6 +394,28 @@ typedef struct coppa_link_config_t {
    */
   uint32_t turnaround_ms;
 } coppa_link_config_t;
+
+/**
+ * Settings for [`coppa_link_new_v2`] (`coppa_link_config_v2_t`). Needs ABI
+ * 1.4 (COP-307).
+ *
+ * `base` is the original config, with `base.struct_size` set to
+ * `sizeof(coppa_link_config_v2_t)`, the size of this whole struct. A
+ * zero-initialized struct, once `base.struct_size` and `base.callsign` are
+ * filled, builds the same fixed-rate link as [`coppa_link_new`].
+ */
+typedef struct coppa_link_config_v2_t {
+  /**
+   * The ABI 1.0 settings; `base.struct_size` is `sizeof` this struct.
+   */
+  struct coppa_link_config_t base;
+  /**
+   * `1` changes the OFDM data speed level with the channel during a
+   * session (`LinkConfig::adaptive_speed_level`); `0` keeps it at
+   * `base.speed_level`. Any other value is refused.
+   */
+  uint8_t adaptive_speed_level;
+} coppa_link_config_v2_t;
 
 /**
  * One link event (`coppa_link_event_t`), filled by [`coppa_link_next_event`].
@@ -850,6 +874,22 @@ void coppa_stop_stream(struct CoppaStreamHandle *handle);
 COPPA_API struct coppa_link_t *coppa_link_new(const struct coppa_link_config_t *cfg);
 
 /**
+ * Create a link from the versioned `cfg`, which can turn on speed-level
+ * adaptation. Needs ABI 1.4 (COP-307). Returns null on failure, with
+ * `coppa_last_error()` saying why: a null `cfg`, a `base.struct_size` below
+ * `sizeof(coppa_link_config_v2_t)`, an `adaptive_speed_level` other than 0
+ * or 1, or anything [`coppa_link_new`] refuses. Free the link with
+ * [`coppa_link_destroy`].
+ *
+ * # Safety
+ *
+ * `cfg` must be null or point to a readable `base.struct_size` field; when
+ * that field is at least `sizeof(coppa_link_config_v2_t)`, to a whole
+ * `coppa_link_config_v2_t` with NUL-terminated (or null) strings.
+ */
+COPPA_API struct coppa_link_t *coppa_link_new_v2(const struct coppa_link_config_v2_t *cfg);
+
+/**
  * Destroy a link and set `*link` to null. Null or already-null is a no-op.
  *
  * Destroying a connected link keys nothing. The peer notices when this
@@ -960,6 +1000,20 @@ int32_t coppa_link_recv(struct coppa_link_t *link,
  * must be writable.
  */
 COPPA_API int32_t coppa_link_next_event(struct coppa_link_t *link, struct coppa_link_event_t *out);
+
+/**
+ * The OFDM speed level (1-9) of the last data frame the link keyed in the
+ * current session, a retry or recovery probe included; the configured level
+ * before the session's first OFDM data frame and with no session. A frame
+ * on the robust floor leaves it unchanged. Returns a negative error code on
+ * failure (`COPPA_ERR_NULL_ARG` for a null `link`). Needs ABI 1.4 (COP-307).
+ *
+ * # Safety
+ *
+ * `link` must be null or a live pointer from [`coppa_link_new`] or
+ * [`coppa_link_new_v2`].
+ */
+COPPA_API int32_t coppa_link_tx_speed_level(const struct coppa_link_t *link);
 
 /**
  * The link's state, a `COPPA_LINK_STATE_*` value, or a negative error code.

@@ -115,7 +115,7 @@ use coppa_protocol::session::{self, LinkCapabilities, Session};
 use coppa_protocol::transport::{TransportPdu, TransportType, TRANSPORT_HEADER_SIZE};
 use coppa_protocol::ProtocolError;
 
-use coppa_ml::BusyGate;
+use coppa_ml::{BusyGate, SessionRateControl};
 
 use crate::config::EngineConfig;
 use crate::engine::CoppaCore;
@@ -126,6 +126,10 @@ mod tests;
 
 /// coppad's session ARQ window (`SESSION_ARQ_WINDOW`): stop-and-wait.
 const SESSION_ARQ_WINDOW: u8 = 1;
+
+/// COP-307: recommendations per one-step raise of the session rate
+/// controller, coppad's `RATE_LOOP_RAISE_DWELL`.
+const SESSION_RATE_RAISE_DWELL: u8 = 1;
 
 /// Default half-duplex turnaround: the wait after the last decoded frame
 /// before this station keys up.
@@ -203,6 +207,24 @@ pub struct LinkConfig {
     /// the [`Link::connect`] call; if it ends while the first request is still
     /// held, the call ends with [`DisconnectReason::ChannelBusy`].
     pub busy_wait: Duration,
+    /// COP-307: change the OFDM data speed level with the channel during a
+    /// connected session. Default `false`, as coppad's
+    /// `session.adaptive_speed_level`.
+    ///
+    /// Each session starts at `engine.speed_level`. With this on, the link
+    /// follows the recommendation its peer carries on session ACKs (SPEC
+    /// §18.3): a lower recommendation drops the level at once, a higher one
+    /// raises it one step per ACK, and an unanswered OFDM window drops it one
+    /// step. It changes nothing until the first recommendation arrives, so a
+    /// peer that sends bare ACKs leaves the level fixed. The level stays
+    /// within the OFDM profile the session started on. The robust floor and
+    /// its level-1 recovery probe ([`Self::robust_floor`]) take precedence.
+    /// With it off, ordinary OFDM data stays at `engine.speed_level`.
+    ///
+    /// Either way the link's own session ACKs to OFDM data carry the
+    /// decoded frame's recommendation, so an adaptive peer can adapt.
+    /// [`Link::tx_speed_level`] reads the level in use.
+    pub adaptive_speed_level: bool,
 }
 
 impl LinkConfig {
@@ -220,6 +242,7 @@ impl LinkConfig {
             keepalive_interval: Duration::from_secs(session::DEFAULT_KEEPALIVE_SECS),
             session_timeout: Duration::from_secs(session::DEFAULT_SESSION_TIMEOUT_SECS),
             busy_wait: Duration::ZERO,
+            adaptive_speed_level: false,
         }
     }
 }
@@ -405,6 +428,10 @@ struct QueuedFrame {
     kind: FrameKind,
     bytes: Vec<u8>,
     mode: Option<LinkPhyMode>,
+    /// COP-307: the OFDM level a data frame with no fixed `mode` keys at
+    /// when the floor controller picks ordinary OFDM. `None` keys at the
+    /// configured level.
+    level: Option<u8>,
     /// Carries session data this link already keyed once; `key` counts it in
     /// [`LinkStats::frames_retransmitted`].
     retransmit: bool,
@@ -420,6 +447,28 @@ struct Arq {
     /// floor-negotiated session, [`ofdm_hold_window`] on a v1 one. The v1
     /// rule R2 yield is the same duration.
     hold_window: Duration,
+    /// COP-307: the v1 hold window at the slowest level of the session's
+    /// ladder, used instead of `hold_window` on a v1 session once the rate
+    /// controller is engaged or the peer has sent data below the starting
+    /// level, so a downshift on either side cannot outlast the start-level
+    /// bound. Equal to `hold_window` on floor-negotiated sessions.
+    engaged_hold_window: Duration,
+    /// COP-307: the peer sent OFDM data below this station's starting level
+    /// in this session (an adaptive peer stepped down on this link's advice).
+    peer_below_start: bool,
+    /// COP-307: the session's speed-level controller, when
+    /// [`LinkConfig::adaptive_speed_level`] is on.
+    rate: Option<SessionRateControl>,
+    /// COP-307: the OFDM level the in-flight segment was given when it was
+    /// cut (its first-send level). Retries never climb above it.
+    sent_level: Option<u8>,
+    /// COP-307: whether the last keyed attempt of the in-flight segment was
+    /// ordinary OFDM data (not the floor and not a recovery probe). Taken by
+    /// the next timeout, so one attempt steps the controller at most once.
+    ordinary_attempt: bool,
+    /// COP-307: the level of the last OFDM data frame keyed in this session,
+    /// the value [`Link::tx_speed_level`] reports.
+    tx_level: Option<u8>,
 }
 
 /// COP-384: the v1 (OFDM-only) session's rule R1 hold window and rule R2
@@ -615,6 +664,7 @@ impl Link {
         self.dial_wait = (!self.config.busy_wait.is_zero()).then_some((now, self.config.busy_wait));
         self.req_frame = Some(req.clone());
         self.queue.push_back(QueuedFrame {
+            level: None,
             kind: FrameKind::Req,
             mode: None,
             bytes: req,
@@ -758,7 +808,13 @@ impl Link {
     /// The session's rule R1 hold window (also the v1 rule R2 yield): see
     /// [`Arq::hold_window`]. Zero without an established session.
     fn hold_window(&self) -> Duration {
-        self.arq.as_ref().map_or(Duration::ZERO, |a| a.hold_window)
+        self.arq.as_ref().map_or(Duration::ZERO, |a| {
+            if a.peer_below_start || a.rate.as_ref().is_some_and(SessionRateControl::is_engaged) {
+                a.engaged_hold_window
+            } else {
+                a.hold_window
+            }
+        })
     }
 
     /// COP-298 rule R1 (COP-384 on v1): on an established session, the
@@ -863,6 +919,20 @@ impl Link {
     /// CONNECT_REQ.
     pub fn stats(&self) -> LinkStats {
         self.stats
+    }
+
+    /// COP-307: the OFDM speed level (1-9) of the last data frame this link
+    /// keyed in the current session, a retry or level-1 recovery probe
+    /// included. Before the session's first OFDM data frame, and with no
+    /// session, it is the configured `engine.speed_level`. A frame on the
+    /// robust floor leaves it unchanged; [`Self::phy_mode`] tells the floor
+    /// apart. ACKs and control frames do not change it. Receive-side levels
+    /// are in [`Self::stats`].
+    pub fn tx_speed_level(&self) -> u8 {
+        self.arq
+            .as_ref()
+            .and_then(|a| a.tx_level)
+            .unwrap_or(self.config.engine.speed_level)
     }
 
     /// The config the link was built with, with any later
@@ -1010,15 +1080,59 @@ impl Link {
                 self.config.initial_rto
             },
         )
-        .map(|c| c.with_airtime_params(level, self.config.turnaround, profile));
+        .map(|c| c.with_airtime_params(level, self.config.turnaround, profile.clone()));
+        let ladder = self.rate_ladder();
+        let slowest = ladder.first().copied().unwrap_or(level).min(level);
+        let engaged_hold_window = if self.floor_negotiated() {
+            hold_window
+        } else {
+            ofdm_hold_window(slowest, self.config.turnaround, &profile).max(hold_window)
+        };
+        let rate = self.config.adaptive_speed_level.then(|| {
+            SessionRateControl::new(ladder, SESSION_RATE_RAISE_DWELL, level).unwrap_or_else(|_| {
+                SessionRateControl::new(vec![level], SESSION_RATE_RAISE_DWELL, level)
+                    .expect("a one-level ladder is valid")
+            })
+        });
         // A window of 1 is always valid, so neither step can fail.
         if let Ok(tx) = config.and_then(ArqTx::new) {
             self.arq = Some(Arq {
                 tx,
                 rx: ArqRx::new(SESSION_ARQ_WINDOW),
                 hold_window,
+                engaged_hold_window,
+                peer_below_start: false,
+                rate,
+                sent_level: None,
+                ordinary_attempt: false,
+                tx_level: None,
             });
         }
+    }
+
+    /// COP-307: the levels the session's rate controller may choose: the
+    /// engine's levels on its band that resolve to the same OFDM profile as
+    /// the configured starting level, since a Link never rebuilds its
+    /// profile mid-session. Explicit HF gives 1-8 and explicit VHF 1-9; a
+    /// level-derived engine gives 1-4 below level 5 and 5-9 from it.
+    fn rate_ladder(&self) -> Vec<u8> {
+        let band = self.core.config().ofdm_band;
+        let start_vhf = CoppaCore::resolves_to_vhf(self.config.engine.speed_level, band);
+        self.core
+            .available_speed_levels()
+            .into_iter()
+            .filter(|&l| CoppaCore::resolves_to_vhf(l, band) == start_vhf)
+            .collect()
+    }
+
+    /// COP-307: the OFDM level for the next new data segment: the engaged
+    /// controller's level, else the configured level.
+    fn data_level(&self) -> u8 {
+        self.arq
+            .as_ref()
+            .and_then(|a| a.rate.as_ref())
+            .and_then(SessionRateControl::level)
+            .unwrap_or_else(|| self.core.speed_level())
     }
 
     fn remote_string(&self) -> String {
@@ -1048,6 +1162,7 @@ impl Link {
         let event = LinkEvent::Disconnected { remote, reason };
         if let Some(bytes) = frame {
             self.queue.push_back(QueuedFrame {
+                level: None,
                 kind: FrameKind::Control,
                 mode: Some(closing_mode),
                 bytes,
@@ -1076,17 +1191,21 @@ impl Link {
         self.events.push_back(LinkEvent::Connected { remote });
     }
 
-    fn queue_ack(&mut self) {
+    /// Queue the session ACK. `advice` is the recommendation the engine
+    /// decoded with the OFDM frame this ACK answers (SPEC §18.3), `None` for
+    /// a floor frame or a reassembled or repeated fragment.
+    fn queue_ack(&mut self, advice: Option<u8>) {
         let (Some(session), Some(arq)) = (self.session.as_ref(), self.arq.as_ref()) else {
             return;
         };
-        let bytes = session_ack_frame(session, &arq.rx);
+        let bytes = session_ack_frame(session, &arq.rx, advice);
         // One ACK covers everything received, so a newer one replaces any
         // ACK still waiting for the channel, and supersedes a fragment
         // progress reply.
         self.queue
             .retain(|f| !matches!(f.kind, FrameKind::Ack | FrameKind::FragmentAck));
         self.queue.push_back(QueuedFrame {
+            level: None,
             kind: FrameKind::Ack,
             mode: None,
             bytes,
@@ -1116,6 +1235,7 @@ impl Link {
                         LinkPhyMode::Ofdm {
                             level: frame.speed_level,
                         },
+                        Some(frame.recommended_level),
                     ));
                 }
                 // The PHY decoded the frame but its payload did not decompress.
@@ -1134,10 +1254,10 @@ impl Link {
                 self.core
                     .push_floor_samples(rx)
                     .into_iter()
-                    .map(|p| (p, LinkPhyMode::Floor)),
+                    .map(|p| (p, LinkPhyMode::Floor, None)),
             );
         }
-        for (payload, mode) in frames {
+        for (payload, mode, advice) in frames {
             self.frames_rx += 1;
             self.last_decode = Some(now);
             // Only the floor waveform carries fragment frame types.
@@ -1225,7 +1345,7 @@ impl Link {
                 }
             }
             self.rx_mode = Some(mode);
-            self.handle_pdu(pdu, now);
+            self.handle_pdu(pdu, now, advice);
             // Replies stay on the received waveform, including OFDM probes.
             for reply in &mut self.queue {
                 if reply.mode.is_none()
@@ -1261,7 +1381,10 @@ impl Link {
                 .is_some_and(|t| now.saturating_duration_since(t) >= RESTART_GUARD)
     }
 
-    fn handle_pdu(&mut self, pdu: MacPdu, now: Instant) {
+    /// Act on one validated PDU. `advice` is the recommendation decoded with
+    /// its OFDM frame (`None` on the floor), echoed on the ACK to a data
+    /// frame (COP-307).
+    fn handle_pdu(&mut self, pdu: MacPdu, now: Instant, advice: Option<u8>) {
         if pdu.dest != self.local
             || matches!(pdu.frame_type, MacFrameType::Beacon | MacFrameType::Relay)
         {
@@ -1280,6 +1403,7 @@ impl Link {
                     self.req_keyed_at = None;
                     self.dial_wait = None;
                     self.queue.push_back(QueuedFrame {
+                        level: None,
                         kind: FrameKind::Cfm,
                         mode: None,
                         bytes: cfm.to_bytes(),
@@ -1324,9 +1448,17 @@ impl Link {
                 if let Some(segment) = segment.filter(|_| self.arq.is_some()) {
                     if let Some(mode) = self.rx_mode {
                         self.floor.received(mode);
+                        // COP-307: a peer below our starting level sends
+                        // longer frames; hold for its slowest airtime.
+                        if let (LinkPhyMode::Ofdm { level }, Some(arq)) = (mode, self.arq.as_mut())
+                        {
+                            if level < self.config.engine.speed_level {
+                                arq.peer_below_start = true;
+                            }
+                        }
                     }
                     self.last_peer_data = Some(now);
-                    self.deliver_segment(segment, &pdu.payload);
+                    self.deliver_segment(segment, &pdu.payload, advice);
                 }
             }
             MacFrameType::FloorFragment
@@ -1390,7 +1522,8 @@ impl Link {
     /// Deliver one reliable segment through ARQ and queue the ACK. `transport`
     /// is the segment's transport PDU as received (or reassembled), kept so a
     /// floor fragment of it from a peer that missed the ACK is re-ACKed.
-    fn deliver_segment(&mut self, segment: TransportPdu, transport: &[u8]) {
+    /// `advice` is the ACK's recommendation (see [`Self::queue_ack`]).
+    fn deliver_segment(&mut self, segment: TransportPdu, transport: &[u8], advice: Option<u8>) {
         let Some(arq) = self.arq.as_mut() else {
             return;
         };
@@ -1406,7 +1539,7 @@ impl Link {
                 Identity::new(transport, seq).map(|id| (id, transport.to_vec()));
         }
         // Built after `receive`, so a duplicate is re-ACKed too.
-        self.queue_ack();
+        self.queue_ack(advice);
     }
 
     /// A peer's floor fragment (COP-222), as coppad's `handle_floor_fragment`.
@@ -1429,7 +1562,7 @@ impl Link {
                 });
         if delivered {
             self.floor.received(LinkPhyMode::Floor);
-            self.queue_ack();
+            self.queue_ack(None);
             return;
         }
         match self.fragment_rx.push(id, index, bytes, expected) {
@@ -1449,6 +1582,7 @@ impl Link {
                 .to_bytes();
                 self.queue.retain(|f| f.kind != FrameKind::FragmentAck);
                 self.queue.push_back(QueuedFrame {
+                    level: None,
                     kind: FrameKind::FragmentAck,
                     mode: Some(LinkPhyMode::Floor),
                     bytes,
@@ -1458,7 +1592,7 @@ impl Link {
             Receive::Complete(segment) => {
                 self.floor.received(LinkPhyMode::Floor);
                 let transport = segment.to_bytes();
-                self.deliver_segment(segment, &transport);
+                self.deliver_segment(segment, &transport, None);
             }
         }
     }
@@ -1495,6 +1629,7 @@ impl Link {
         let tx = self.fragment_tx.as_ref()?;
         let session = self.session.as_ref()?;
         Some(QueuedFrame {
+            level: None,
             kind: FrameKind::Fragment,
             mode: Some(LinkPhyMode::Floor),
             bytes: MacPdu::new(
@@ -1576,6 +1711,7 @@ impl Link {
         }
         self.phase = Phase::Accepting;
         self.queue.push_back(QueuedFrame {
+            level: None,
             kind: FrameKind::Control,
             mode: None,
             bytes: ack.to_bytes(),
@@ -1604,6 +1740,17 @@ impl Link {
         if arq.tx.in_flight() < before {
             if let Some(mode) = self.rx_mode {
                 self.floor.acknowledged(seq, mode);
+            }
+            // COP-307: an ACK that newly acknowledges the segment drives the
+            // rate controller, after the floor policy has seen it, and only
+            // when it came on OFDM (a successful recovery probe's ACK
+            // included). A bare ACK carries no advice and changes nothing.
+            arq.ordinary_attempt = false;
+            arq.sent_level = None;
+            if matches!(self.rx_mode, Some(LinkPhyMode::Ofdm { .. })) {
+                if let Some(rate) = arq.rate.as_mut() {
+                    rate.on_ack(ack.suggested_rate());
+                }
             }
         }
         if arq.tx.in_flight() == 0 {
@@ -1668,6 +1815,7 @@ impl Link {
                         if let Some(req) = self.req_frame.clone() {
                             self.req_keyed_at = None;
                             self.queue.push_back(QueuedFrame {
+                                level: None,
                                 kind: FrameKind::Req,
                                 mode: None,
                                 bytes: req,
@@ -1753,6 +1901,7 @@ impl Link {
         {
             if let Some(Ok(pdu)) = self.session.as_mut().map(|s| s.keepalive(now)) {
                 self.queue.push_back(QueuedFrame {
+                    level: None,
                     kind: FrameKind::Control,
                     mode: None,
                     bytes: pdu.to_bytes(),
@@ -1841,6 +1990,7 @@ impl Link {
         self.cfm_replays += 1;
         // A handshake re-send, not a retransmission (see `LinkStats`).
         self.queue.push_back(QueuedFrame {
+            level: None,
             kind: FrameKind::Cfm,
             mode: None,
             bytes,
@@ -1882,6 +2032,7 @@ impl Link {
                             {
                                 let bytes = cfm.to_bytes();
                                 self.queue.push_back(QueuedFrame {
+                                    level: None,
                                     kind: FrameKind::Cfm,
                                     mode: None,
                                     bytes,
@@ -1921,12 +2072,23 @@ impl Link {
         }
         let seqs = arq.tx.get_retransmits(now);
         if !seqs.is_empty() {
+            // COP-307: the attempt this timeout ends, taken so a retry still
+            // queued behind the turnaround is not counted a second time.
+            let ordinary = std::mem::take(&mut arq.ordinary_attempt);
             let enabled = self
                 .session
                 .as_ref()
                 .and_then(|s| s.negotiated.as_ref())
                 .is_some_and(|c| c.robust_floor);
             self.floor.timeout(enabled);
+            // One unanswered ordinary OFDM window steps the engaged
+            // controller down one level, unless that timeout just handed
+            // the level to the floor, which takes precedence.
+            if ordinary && !self.floor.floor_active() {
+                if let Some(rate) = self.arq.as_mut().and_then(|a| a.rate.as_mut()) {
+                    rate.on_timeout();
+                }
+            }
         }
         if !seqs.is_empty() {
             // The window is one frame, so an older queued copy of the same
@@ -1947,6 +2109,7 @@ impl Link {
             if self.awaiting_first_ack {
                 if let Some(cfm) = session.last_cfm.as_ref() {
                     self.queue.push_back(QueuedFrame {
+                        level: None,
                         kind: FrameKind::Cfm,
                         mode: None,
                         bytes: cfm.to_bytes(),
@@ -1955,13 +2118,39 @@ impl Link {
                 }
             }
             let bytes = session_data_frame(session, seq, &data);
+            let level = self.retry_level(&bytes);
             self.queue.push_back(QueuedFrame {
+                level: Some(level),
                 kind: FrameKind::Data,
                 mode: None,
                 bytes,
                 retransmit: true,
             });
         }
+    }
+
+    /// COP-307: the OFDM level for a retry of the in-flight segment, whose
+    /// plain data frame is `bytes`. Without an engaged controller it is the
+    /// segment's first-send level (the configured level on a fixed link).
+    /// Engaged, it may step down towards the controller's level, to the most
+    /// robust level whose one-codeword budget still holds the frame as
+    /// `key` sends it; it never climbs above the first-send level.
+    fn retry_level(&self, bytes: &[u8]) -> u8 {
+        let Some(arq) = self.arq.as_ref() else {
+            return self.core.speed_level();
+        };
+        let sent = arq.sent_level.unwrap_or_else(|| self.core.speed_level());
+        let Some(rate) = arq.rate.as_ref() else {
+            return sent;
+        };
+        let len = if self.session_compress() {
+            self.core.encoded_payload_len(bytes)
+        } else {
+            self.core.encoded_payload_len_uncompressed(bytes)
+        };
+        rate.retry_level(sent, |l| {
+            coppa_protocol::modem::max_payload_for_level(l).is_some_and(|budget| len <= budget)
+        })
     }
 
     fn key_up(&mut self, now: Instant) {
@@ -2042,14 +2231,20 @@ impl Link {
             return;
         };
         self.floor.prepare_data(seq);
-        let take = self.fit_chunk_len(seq);
+        // COP-307: choose the level before cutting, and cut and key at it.
+        let level = self.data_level();
+        let take = self.fit_chunk_len(seq, level);
         let chunk: Vec<u8> = self.backlog.iter().take(take).copied().collect();
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let bytes = session_data_frame(session, seq, &chunk);
+        if let Some(arq) = self.arq.as_mut() {
+            arq.sent_level = Some(level);
+        }
         if !self.key(
             QueuedFrame {
+                level: Some(level),
                 kind: FrameKind::Data,
                 mode: None,
                 bytes,
@@ -2072,9 +2267,13 @@ impl Link {
             // A stale fragment of an exchange that already ended.
             return false;
         }
-        let mut mode = frame
-            .mode
-            .unwrap_or_else(|| self.floor.mode(self.core.speed_level()));
+        let data_level = frame.level.unwrap_or_else(|| self.core.speed_level());
+        let mut mode = frame.mode.unwrap_or_else(|| self.floor.mode(data_level));
+        // COP-307: ordinary OFDM data, neither the floor nor a recovery probe.
+        let ordinary = frame.kind == FrameKind::Data
+            && frame.mode.is_none()
+            && matches!(mode, LinkPhyMode::Ofdm { .. })
+            && !self.floor.floor_active();
         if frame.kind == FrameKind::Data
             && mode == LinkPhyMode::Floor
             && frame.bytes.len() > coppa_protocol::modem::floor::MAX_PAYLOAD
@@ -2086,9 +2285,7 @@ impl Link {
                 fragment.retransmit = frame.retransmit;
                 return self.key(fragment, now);
             }
-            mode = LinkPhyMode::Ofdm {
-                level: self.core.speed_level(),
-            };
+            mode = LinkPhyMode::Ofdm { level: data_level };
         }
         let encoded =
             match mode {
@@ -2131,10 +2328,31 @@ impl Link {
                     }
                     FrameKind::Data => {
                         self.data_keyed_at = Some(now);
-                        if self.floor_negotiated() {
-                            let floor = floor_policy::floor_rto_floor(self.config.turnaround);
-                            if let Some(arq) = self.arq.as_mut() {
+                        let mut segment_floor = self
+                            .floor_negotiated()
+                            .then(|| floor_policy::floor_rto_floor(self.config.turnaround));
+                        if let LinkPhyMode::Ofdm { level } = mode {
+                            // COP-307: an adapted OFDM attempt waits for its
+                            // own airtime, a level-1 ACK and both turnarounds.
+                            if self.config.adaptive_speed_level {
+                                let profile = CoppaCore::select_ofdm_profile(
+                                    self.core.speed_level(),
+                                    self.core.cp_mode(),
+                                    self.core.config().ofdm_band,
+                                );
+                                let adapted =
+                                    arq::rto_floor(1, level, 1, self.config.turnaround, &profile);
+                                segment_floor =
+                                    Some(segment_floor.map_or(adapted, |f| f.max(adapted)));
+                            }
+                        }
+                        if let Some(arq) = self.arq.as_mut() {
+                            if let Some(floor) = segment_floor {
                                 arq.tx.set_segment_floor(floor);
+                            }
+                            arq.ordinary_attempt = ordinary;
+                            if let LinkPhyMode::Ofdm { level } = mode {
+                                arq.tx_level = Some(level);
                             }
                         }
                     }
@@ -2193,7 +2411,9 @@ impl Link {
     /// (COP-293, as coppad does). A session without bit 7 keeps the floor cut
     /// throughout, because nothing else can carry an oversized segment on
     /// the floor.
-    fn fit_chunk_len(&self, seq: u8) -> usize {
+    ///
+    /// `level` is the OFDM level the segment will key at (COP-307).
+    fn fit_chunk_len(&self, seq: u8, level: u8) -> usize {
         let floor_cut =
             self.floor_negotiated() && (self.floor.floor_active() || !self.fragments_negotiated());
         let floor_limit = if floor_cut {
@@ -2208,11 +2428,7 @@ impl Link {
         };
         // Floor-capable segments can be retransmitted on a level-1 recovery
         // probe. Bound both the raw floor PDU and its compressed OFDM payload.
-        let level = if floor_cut {
-            1
-        } else {
-            self.core.speed_level()
-        };
+        let level = if floor_cut { 1 } else { level };
         let budget = coppa_protocol::modem::max_payload_for_level(level).unwrap_or(0);
         let header = MacPdu::HEADER_SIZE + TRANSPORT_HEADER_SIZE;
         let optimistic = budget.saturating_sub(header + 1).max(1).min(floor_limit);
@@ -2283,12 +2499,17 @@ fn session_data_frame(session: &Session, seq: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// The session ACK frame for everything `rx` holds, as coppad's
-/// `session_ack_frame` (`crates/coppa-daemon/src/event_loop.rs`).
-/// `builders_emit_spec_21_vectors` pins it to SPEC §21, and
+/// `session_ack_frame` (`crates/coppa-daemon/src/event_loop.rs`): with
+/// `advice`, the decoded frame's recommended level as the optional SPEC §18.3
+/// byte (COP-307), else the bare 7-byte transport ACK.
+/// `builders_emit_spec_21_vectors` pins the bare form to SPEC §21, and
 /// `crates/coppa-daemon/tests/link_interop.rs` runs it against coppad.
-fn session_ack_frame(session: &Session, rx: &ArqRx) -> Vec<u8> {
+fn session_ack_frame(session: &Session, rx: &ArqRx, advice: Option<u8>) -> Vec<u8> {
     let (ack_num, bitmap) = rx.ack_info();
-    let ack = TransportPdu::new_ack(0, ack_num, bitmap);
+    let ack = match advice {
+        Some(level) => TransportPdu::new_ack_with_rate(0, ack_num, bitmap, level),
+        None => TransportPdu::new_ack(0, ack_num, bitmap),
+    };
     MacPdu::new(
         MacFrameType::Ack,
         session.remote.clone(),

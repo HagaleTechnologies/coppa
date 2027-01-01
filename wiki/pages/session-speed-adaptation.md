@@ -13,9 +13,11 @@ sources:
   - crates/coppa-daemon/src/event_loop.rs
   - BENCHMARKS.md
   - crates/coppa-bench/src/session_rate.rs
+  - crates/coppa-engine/src/link.rs
+  - crates/coppa-ffi/src/lib.rs
 verified:
-  commit: 2ca31c366aeb70cf971cf38acc47866f59491d94
-  date: 2026-12-30
+  commit: 35c1eb0e82382781bc3f01c276853c31aa50ba72
+  date: 2027-01-01
 links:
   - low-rate-floor
   - session-fade-protection
@@ -46,10 +48,24 @@ grows on a retry (COP-69), so a segment cut at level 7 can drop only to 4.
 There is no capability bit. The byte is the optional `Ack` payload §18.3
 already allowed, the flags byte is full, and every reader keeps trailing
 transport bytes as payload (§18.4). Each ACK shows whether a suggestion
-came, so the controller engages on the first one and a bare-ACK peer (the
-library `Link`, older coppad) changes nothing, timeouts included. The
-receiver sends the byte whatever its own key or pin says; do not gate it.
-ACKs to floor frames and fragments stay bare.
+came, so the controller engages on the first one and a bare-ACK peer
+(coppad before 0.22.0, a `Link` before 0.24.0) changes nothing, timeouts
+included. The receiver sends the byte whatever its own key or pin says; do
+not gate it. ACKs to floor frames and fragments stay bare.
+
+COP-307 gives the library `Link` the same controller, behind
+`LinkConfig::adaptive_speed_level` (off by default). Its ACKs carry the
+byte whether or not it adapts, so an adaptive coppad now engages against
+any 0.24.0 `Link`; the COP-305 interop test that expected it to stay
+disengaged was replaced by a `legacy_session_acks` case. The `Link` never
+rebuilds its OFDM profile mid-session, so its ladder keeps only levels that
+resolve to the starting level's profile (a level-derived band at 2 climbs
+no higher than 4). It chooses the level before `fit_chunk_len` cuts a
+segment and keys at that level; passing the configured level there instead
+would cut segments the chosen level cannot hold. In C the flag needs
+`coppa_link_new_v2`: `coppa_link_new` accepts an over-reported
+`struct_size`, so reading a flag through it would let an old caller opt in
+by accident.
 
 A test that builds a session ACK itself passes `None` to
 `session_ack_frame` for the 7-byte P05 shape. One that reads a real
