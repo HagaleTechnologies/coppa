@@ -80,9 +80,19 @@ These are the traps in the code behind it.
   1 s. Closing a socket with unread data makes Linux reset the connection
   and drop what the client has not sent yet. With Nagle on, that can be the
   `TRX:0,false;` the `Shutdown` arm just wrote, although `send` returned
-  `Ok` (COP-378). Shutdown, reconnect, abandoned startup and a reconnect
-  that changed the audio rate all close through it; only a failed
-  `negotiate` still drops its socket. Tests:
+  `Ok` (COP-378). Shutdown, a requested reconnect, abandoned startup and
+  a reconnect that changed the audio rate all close through it. Two paths
+  drop a socket without it: a failed `negotiate`, and a lost link (the
+  heartbeat timeout, a send or read error, the server's Close or the end
+  of the stream), whose socket stays in `ws` until a reconnect replaces it
+  or the client stops. Neither can lose an unkey while the client runs.
+  `close_gracefully` never sends `TRX:0,false;` itself; a lost socket has
+  already failed, gone silent or been closed by the server; a failed
+  startup `negotiate` never keyed; and `may_be_keyed` survives the rest,
+  so the next socket that negotiates sends `TRX:0,false;` first (see
+  "Unkey first on reconnect"). A client stopped while the link is down
+  sends no further unkey: it returns from the backoff wait, and an unkey
+  a failed reconnect `negotiate` sent may have died with its socket. Tests:
   `closing_with_unread_server_data_ends_in_an_orderly_close_not_a_reset`,
   `closing_stops_waiting_for_a_server_that_never_answers_close`,
   `dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio`.
