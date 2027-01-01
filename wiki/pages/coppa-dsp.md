@@ -20,14 +20,15 @@ repo consumes it directly for FFT and filtering (see [[coppa-dsp-skimmer-interfa
 
 ## How it works
 
-The crate provides six modules:
+The crate provides three public modules:
 - `fft::FftProcessor` — FFT/IFFT via `rustfft`-backed helpers with plan caching
 - `fir` — windowed-sinc FIR design (`design_bandpass`, `design_hilbert`) and
   filtering (`Fir`, `StreamingFir`, `DecimatingFir`)
-- `filter::RrcFilter` — root-raised-cosine FIR pulse shaping
-- `agc::AdaptiveAgc` — block-adaptive, asymmetric attack/release
-- `carrier_recovery::CostasLoop` — Costas carrier recovery
-- `timing_recovery::GardnerTimingRecovery` — Gardner timing recovery
+- `agc::AdaptiveAgc` — block-adaptive, asymmetric attack/release. No modem
+  stage uses it; `coppa-channel` applies it as a test impairment
+
+COP-314 (crate version 0.23.0) deleted three legacy single-carrier modules
+that no production path used; `CHANGELOG.md` names them.
 
 The 601-tap bandpasses on the waveform's TX/RX paths and the test SSB filter
 are built from `design_bandpass` inside `coppa-codec`, `coppa-protocol` and

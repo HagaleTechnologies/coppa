@@ -513,7 +513,9 @@ apologizing for not being ML. **`coppa-protocol::fec::convolutional` (`ConvEncod
 assumption**: it is used by `benches/throughput.rs` (a `[[bench]]` target of the root package)
 and `fuzz/fuzz_targets/fuzz_viterbi.rs` (a real cargo-fuzz target, excluded from the Cargo
 workspace but still a maintained tool) — both outside the crate boundary a narrower grep might
-have checked. It was kept, unchanged.
+have checked. It was kept, unchanged. **COP-314 update (2027-01-01):** both callers are gone.
+COP-310 replaced `fuzz_viterbi.rs`, and COP-314 removed the benchmark groups and deleted the
+module in crate version 0.23.0.
 
 ## Related
 

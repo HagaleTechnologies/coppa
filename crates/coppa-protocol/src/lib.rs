@@ -5,8 +5,7 @@
 //!   OFDM modem, LDPC coding, constellation mapping and interleaving, plus
 //!   `StreamingReceiver`, the speed-level tables and the airtime model,
 //! - `fec`: the NR BG2 LDPC code every payload uses and the scrambler, plus
-//!   legacy 802.11 QC-LDPC codes and a K=7 convolutional code that no
-//!   transmit or receive path uses,
+//!   legacy 802.11 QC-LDPC codes that no transmit or receive path uses,
 //! - PHY framing, MAC/transport/application PDUs, selective-repeat ARQ,
 //!   sessions, compression, the AX.25 UI frame codec, and the CP-profile
 //!   negotiator (`cp_negotiator`).
@@ -97,7 +96,6 @@ pub mod cp_negotiator;
 pub mod fec;
 pub mod floor_controller;
 pub mod floor_fragments;
-pub mod frame;
 pub mod mac;
 pub mod outer_code;
 pub mod session;
@@ -110,5 +108,3 @@ pub mod ax25;
 /// The modem pipeline: `CoppaTransceiver`, `StreamingReceiver`, the speed
 /// levels and the airtime model.
 pub mod modem;
-
-pub use frame::Frame;

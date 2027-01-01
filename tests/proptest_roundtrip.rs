@@ -2,7 +2,6 @@
 
 use coppa_engine::CoppaCore;
 use coppa_protocol::mac::Callsign;
-use coppa_protocol::Frame;
 use proptest::prelude::*;
 
 proptest! {
@@ -13,12 +12,6 @@ proptest! {
         let samples = core.encode(&msg).unwrap();
         let decoded = core.decode(&samples).unwrap();
         prop_assert_eq!(msg, decoded);
-    }
-
-    /// Frame creation from arbitrary bytes should not panic.
-    #[test]
-    fn prop_frame_from_bytes_no_panic(data in prop::collection::vec(any::<u8>(), 0..256)) {
-        let _ = Frame::new(data);
     }
 
     /// Callsign encoding should roundtrip for valid callsigns.
@@ -66,17 +59,6 @@ proptest! {
         prop_assert_eq!(&data, &decoded);
     }
 
-    /// Frame bit serialization should roundtrip for valid payloads.
-    #[test]
-    fn prop_frame_bits_roundtrip(data in prop::collection::vec(any::<u8>(), 1..200)) {
-        let frame = Frame::new(data.clone()).unwrap();
-        let (_header_bits, payload_bits) = frame.to_bits_split().unwrap();
-
-        // Payload bits from a valid frame should always roundtrip
-        let recovered = Frame::from_payload_bits(&payload_bits)
-            .map_err(|e| TestCaseError::fail(format!("Failed to recover frame: {}", e)))?;
-        prop_assert_eq!(data, recovered.data);
-    }
 }
 
 #[cfg(test)]

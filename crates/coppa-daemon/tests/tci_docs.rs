@@ -121,11 +121,13 @@ fn example_config_shows_tci() {
 #[test]
 fn changelog_has_a_cop_282_entry() {
     let changelog = read("CHANGELOG.md");
-    let unreleased = changelog
-        .split("\n## ")
-        .find(|s| s.starts_with("Unreleased"))
-        .expect("CHANGELOG.md has an Unreleased section");
-    assert!(unreleased.contains("COP-282"), "Unreleased lacks COP-282");
+    assert!(
+        changelog
+            .split("\n## ")
+            .filter(|release| release.starts_with("Unreleased"))
+            .any(|release| release.contains("COP-282")),
+        "no Unreleased section of CHANGELOG.md names COP-282"
+    );
 }
 
 #[test]

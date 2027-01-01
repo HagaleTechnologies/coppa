@@ -203,40 +203,6 @@ pub enum ProtocolError {
         /// Shortest valid application PDU, in bytes.
         min: usize,
     },
-    /// Data too long.
-    #[error("Data too long: {len} bytes (max {max})")]
-    FrameDataTooLong {
-        /// Length of the data the caller passed, in bytes.
-        len: usize,
-        /// Largest payload one PHY frame carries, in bytes.
-        max: usize,
-    },
-    /// Bit sequence too short.
-    #[error("Bit sequence too short")]
-    FrameBitsTooShort,
-    /// Bit sequence too short for sync detection.
-    #[error("Bit sequence too short for sync detection")]
-    SyncBitsTooShort,
-    /// Sync word not found.
-    #[error("Sync word not found")]
-    SyncNotFound,
-    /// Sync word not found in either polarity.
-    #[error("Sync word not found in either polarity")]
-    SyncNotFoundEitherPolarity,
-    /// Payload too short.
-    #[error("Payload too short")]
-    FramePayloadTooShort,
-    /// Truncated frame.
-    #[error("Truncated frame: missing data or CRC")]
-    FrameTruncated,
-    /// CRC mismatch.
-    #[error("CRC mismatch: expected 0x{expected:04X}, got 0x{actual:04X}")]
-    FrameCrcMismatch {
-        /// CRC-16 computed over the received length byte and data.
-        expected: u16,
-        /// CRC-16 carried in the frame.
-        actual: u16,
-    },
     /// Capabilities too short.
     #[error("Capabilities too short: {actual} bytes (need 7)")]
     CapabilitiesTooShort {
