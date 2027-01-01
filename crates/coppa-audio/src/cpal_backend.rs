@@ -297,7 +297,6 @@ impl std::ops::Deref for SendStream {
 /// CPAL-based audio source for capturing audio from hardware.
 pub struct CpalSource {
     consumer: AudioRingConsumer,
-    sample_rate: u32,
     stream: Option<SendStream>,
     /// COP-304: the first terminal error the current stream's error
     /// callback reported; replaced on every `start()`.
@@ -316,7 +315,6 @@ pub struct CpalSource {
 /// consumed by the device callback and are predicted to have finished playing.
 pub struct CpalSink {
     producer: AudioRingProducer,
-    sample_rate: u32,
     stream: Option<SendStream>,
     /// Progress published by the current stream's output callback; replaced
     /// on every `start()` so counts never carry across streams.
@@ -344,50 +342,21 @@ impl CpalSource {
     /// error (anything but an xrun or a refused real-time promotion, see
     /// `is_terminal_stream_error`) or its capture callback is gone, so a lost
     /// device is an error rather than endless silence (COP-304).
-    pub fn new(sample_rate: u32, _buffer_size: usize) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| anyhow!("No input device available"))?;
-
-        let config =
-            choose_device_config(&device, AudioDirection::Input, sample_rate, sample_rate, 0)?;
-
-        // Create a placeholder consumer; start() will replace it with a
-        // properly wired ring buffer connected to the CPAL callback.
-        let (_producer, consumer) = audio_ring(64);
-
-        Ok(Self {
-            consumer,
-            sample_rate,
-            stream: None,
-            failure: Arc::default(),
-            device,
-            config,
-            channel: 0,
-        })
+    ///
+    /// The stream runs at the rate the device offers closest to
+    /// `sample_rate` (`sample_rate` itself when the device offers it), and
+    /// `sample_rate()` reports that rate.
+    pub fn new(sample_rate: u32, buffer_size: usize) -> Result<Self> {
+        Self::with_options(None, sample_rate, sample_rate, buffer_size, 0)
     }
 
     /// Create a CPAL source from a specific device.
-    pub fn from_device(
-        device: cpal::Device,
-        sample_rate: u32,
-        _buffer_size: usize,
-    ) -> Result<Self> {
-        let config =
-            choose_device_config(&device, AudioDirection::Input, sample_rate, sample_rate, 0)?;
-
-        let (_producer, consumer) = audio_ring(64);
-
-        Ok(Self {
-            consumer,
-            sample_rate,
-            stream: None,
-            failure: Arc::default(),
-            device,
-            config,
-            channel: 0,
-        })
+    ///
+    /// The stream runs at the rate the device offers closest to
+    /// `sample_rate` (`sample_rate` itself when the device offers it), and
+    /// `sample_rate()` reports that rate.
+    pub fn from_device(device: cpal::Device, sample_rate: u32, buffer_size: usize) -> Result<Self> {
+        Self::with_options(Some(device), sample_rate, sample_rate, buffer_size, 0)
     }
 
     pub fn with_options(
@@ -414,7 +383,6 @@ impl CpalSource {
         let (_producer, consumer) = audio_ring(64);
         Ok(Self {
             consumer,
-            sample_rate: config.sample_rate,
             stream: None,
             failure: Arc::default(),
             device,
@@ -426,11 +394,9 @@ impl CpalSource {
 
 impl AudioSource for CpalSource {
     fn read(&mut self, buf: &mut [f32]) -> Result<usize> {
-        // COP-292: wait for 20 ms of audio (or a full `buf`), not the first
-        // write, so a callback that delivers one period in several pieces
-        // wakes the input pump once per chunk. The ring fills at the
-        // device's rate, which `new` and `from_device` do not store in
-        // `sample_rate`.
+        // COP-292: wait for 20 ms of audio at the device rate (or a full
+        // `buf`), not the first write, so a callback that delivers one
+        // period in several pieces wakes the input pump once per chunk.
         if self.stream.is_some() && self.failure.reason().is_none() {
             let wanted = capture_wait_samples(self.config.sample_rate, buf.len());
             self.consumer
@@ -445,7 +411,7 @@ impl AudioSource for CpalSource {
     }
 
     fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.config.sample_rate
     }
 
     fn start(&mut self) -> Result<()> {
@@ -499,53 +465,21 @@ impl CpalSink {
     /// Create a new CPAL sink using the default output device.
     ///
     /// You must call `start()` before `write()` will output audio.
-    pub fn new(sample_rate: u32, _buffer_size: usize) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("No output device available"))?;
-
-        let config =
-            choose_device_config(&device, AudioDirection::Output, sample_rate, sample_rate, 0)?;
-
-        // Placeholder producer; start() replaces with properly wired one.
-        let (producer, _consumer) = audio_ring(64);
-
-        Ok(Self {
-            producer,
-            sample_rate,
-            stream: None,
-            progress: None,
-            flush_request: None,
-            flushed_reported: 0,
-            device,
-            config,
-            channel: 0,
-        })
+    ///
+    /// The stream runs at the rate the device offers closest to
+    /// `sample_rate` (`sample_rate` itself when the device offers it), and
+    /// `sample_rate()` reports that rate.
+    pub fn new(sample_rate: u32, buffer_size: usize) -> Result<Self> {
+        Self::with_options(None, sample_rate, sample_rate, buffer_size, 0)
     }
 
     /// Create a CPAL sink from a specific device.
-    pub fn from_device(
-        device: cpal::Device,
-        sample_rate: u32,
-        _buffer_size: usize,
-    ) -> Result<Self> {
-        let config =
-            choose_device_config(&device, AudioDirection::Output, sample_rate, sample_rate, 0)?;
-
-        let (producer, _consumer) = audio_ring(64);
-
-        Ok(Self {
-            producer,
-            sample_rate,
-            stream: None,
-            progress: None,
-            flush_request: None,
-            flushed_reported: 0,
-            device,
-            config,
-            channel: 0,
-        })
+    ///
+    /// The stream runs at the rate the device offers closest to
+    /// `sample_rate` (`sample_rate` itself when the device offers it), and
+    /// `sample_rate()` reports that rate.
+    pub fn from_device(device: cpal::Device, sample_rate: u32, buffer_size: usize) -> Result<Self> {
+        Self::with_options(Some(device), sample_rate, sample_rate, buffer_size, 0)
     }
 
     pub fn with_options(
@@ -572,7 +506,6 @@ impl CpalSink {
         let (producer, _consumer) = audio_ring(64);
         Ok(Self {
             producer,
-            sample_rate: config.sample_rate,
             stream: None,
             progress: None,
             flush_request: None,
@@ -735,7 +668,7 @@ impl AudioSink for CpalSink {
     }
 
     fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.config.sample_rate
     }
 
     fn start(&mut self) -> Result<()> {
@@ -746,8 +679,8 @@ impl AudioSink for CpalSink {
         let progress = Arc::new(ProgressShared::new(Instant::now()));
         let callback_progress = progress.clone();
         let error_progress = progress.clone();
-        let mut callback_state = CallbackState::new(self.sample_rate);
-        let callback_rate = self.sample_rate;
+        let mut callback_state = CallbackState::new(self.config.sample_rate);
+        let callback_rate = self.config.sample_rate;
         let channels = self.config.channels as usize;
         let channel = self.channel as usize;
 
@@ -1671,5 +1604,159 @@ mod tests {
     fn test_find_output_device_returns_none_for_nonexistent() {
         let result = find_output_device_by_name("NONEXISTENT_DEVICE_XYZ_12345");
         assert!(result.is_none());
+    }
+
+    /// COP-343: a device with one mono f32 range, `min_rate..=max_rate`,
+    /// in both directions. It opens no stream: the constructors under test
+    /// only read its supported configs.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct FakeDevice {
+        min_rate: u32,
+        max_rate: u32,
+    }
+
+    impl std::fmt::Display for FakeDevice {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "fake {}-{} Hz", self.min_rate, self.max_rate)
+        }
+    }
+
+    impl FakeDevice {
+        fn range(&self) -> cpal::SupportedStreamConfigRange {
+            cpal::SupportedStreamConfigRange::new(
+                1,
+                self.min_rate,
+                self.max_rate,
+                cpal::SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            )
+        }
+    }
+
+    /// A stream that never runs; `FakeDevice` never builds one.
+    struct NoStream;
+
+    impl StreamTrait for NoStream {
+        fn play(&self) -> std::result::Result<(), cpal::Error> {
+            Ok(())
+        }
+
+        fn pause(&self) -> std::result::Result<(), cpal::Error> {
+            Ok(())
+        }
+
+        fn buffer_size(&self) -> std::result::Result<cpal::FrameCount, cpal::Error> {
+            Ok(1024)
+        }
+
+        fn now(&self) -> cpal::StreamInstant {
+            cpal::StreamInstant::ZERO
+        }
+    }
+
+    impl DeviceTrait for FakeDevice {
+        type SupportedInputConfigs = std::iter::Once<cpal::SupportedStreamConfigRange>;
+        type SupportedOutputConfigs = std::iter::Once<cpal::SupportedStreamConfigRange>;
+        type Stream = NoStream;
+
+        fn description(&self) -> std::result::Result<cpal::DeviceDescription, cpal::Error> {
+            Ok(cpal::DeviceDescriptionBuilder::new(self.to_string()).build())
+        }
+
+        fn id(&self) -> std::result::Result<cpal::DeviceId, cpal::Error> {
+            Err(cpal::Error::new(cpal::ErrorKind::UnsupportedOperation))
+        }
+
+        fn supported_input_configs(
+            &self,
+        ) -> std::result::Result<Self::SupportedInputConfigs, cpal::Error> {
+            Ok(std::iter::once(self.range()))
+        }
+
+        fn supported_output_configs(
+            &self,
+        ) -> std::result::Result<Self::SupportedOutputConfigs, cpal::Error> {
+            Ok(std::iter::once(self.range()))
+        }
+
+        fn default_input_config(
+            &self,
+        ) -> std::result::Result<cpal::SupportedStreamConfig, cpal::Error> {
+            Ok(self.range().with_max_sample_rate())
+        }
+
+        fn default_output_config(
+            &self,
+        ) -> std::result::Result<cpal::SupportedStreamConfig, cpal::Error> {
+            Ok(self.range().with_max_sample_rate())
+        }
+
+        fn build_input_stream_raw<D, E>(
+            &self,
+            _config: StreamConfig,
+            _sample_format: SampleFormat,
+            _data_callback: D,
+            _error_callback: E,
+            _timeout: Option<std::time::Duration>,
+        ) -> std::result::Result<Self::Stream, cpal::Error>
+        where
+            D: FnMut(&cpal::Data, &cpal::InputCallbackInfo) + Send + 'static,
+            E: FnMut(cpal::Error) + Send + 'static,
+        {
+            Err(cpal::Error::new(cpal::ErrorKind::UnsupportedOperation))
+        }
+
+        fn build_output_stream_raw<D, E>(
+            &self,
+            _config: StreamConfig,
+            _sample_format: SampleFormat,
+            _data_callback: D,
+            _error_callback: E,
+            _timeout: Option<std::time::Duration>,
+        ) -> std::result::Result<Self::Stream, cpal::Error>
+        where
+            D: FnMut(&mut cpal::Data, &cpal::OutputCallbackInfo) + Send + 'static,
+            E: FnMut(cpal::Error) + Send + 'static,
+        {
+            Err(cpal::Error::new(cpal::ErrorKind::UnsupportedOperation))
+        }
+    }
+
+    /// A `cpal::Device` on cpal's custom host whose only range is mono f32
+    /// `min_rate..=max_rate`, so no sound card is needed.
+    fn fake_device(min_rate: u32, max_rate: u32) -> cpal::Device {
+        cpal::Device::from(cpal::platform::CustomDevice::from_device(FakeDevice {
+            min_rate,
+            max_rate,
+        }))
+    }
+
+    /// COP-343: a source or sink reports the rate its stream runs at, which
+    /// is the device's rate when the device lacks the requested one.
+    #[test]
+    fn constructors_report_the_rate_the_device_runs_at() {
+        // AC1: a 44.1 kHz-only device asked for 48 kHz.
+        let source = CpalSource::from_device(fake_device(44_100, 44_100), 48_000, 1024).unwrap();
+        assert_eq!(source.sample_rate(), 44_100);
+        assert_eq!(source.config.sample_rate, 44_100);
+        let source =
+            CpalSource::with_options(Some(fake_device(44_100, 44_100)), 48_000, 48_000, 1024, 0)
+                .unwrap();
+        assert_eq!(source.sample_rate(), 44_100);
+
+        // AC2: the same for a sink.
+        let sink = CpalSink::from_device(fake_device(44_100, 44_100), 48_000, 1024).unwrap();
+        assert_eq!(sink.sample_rate(), 44_100);
+        assert_eq!(sink.config.sample_rate, 44_100);
+        let sink =
+            CpalSink::with_options(Some(fake_device(44_100, 44_100)), 48_000, 48_000, 1024, 0)
+                .unwrap();
+        assert_eq!(sink.sample_rate(), 44_100);
+
+        // AC3: a device that offers the requested rate runs at it.
+        let source = CpalSource::from_device(fake_device(8_000, 96_000), 48_000, 1024).unwrap();
+        assert_eq!(source.sample_rate(), 48_000);
+        let sink = CpalSink::from_device(fake_device(8_000, 96_000), 48_000, 1024).unwrap();
+        assert_eq!(sink.sample_rate(), 48_000);
     }
 }
