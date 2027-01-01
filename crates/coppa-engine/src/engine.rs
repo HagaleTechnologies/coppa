@@ -1032,6 +1032,12 @@ impl CoppaCore {
     /// Peak-normalized to the same [`TX_PEAK`] frames use, so the drive level
     /// an operator sets here transfers directly to real traffic.
     ///
+    /// On HF_NARROW both ends of the buffer rise and fall over
+    /// [`crate::morse::CW_EDGE_SECONDS`] (raised cosine, at most half the
+    /// buffer), so a two-tone or 575 Hz burst of 20 ms or more keeps at
+    /// least 99% of its power inside 325-825 Hz. Other profiles are
+    /// hard-keyed.
+    ///
     /// `seconds` is capped at [`MAX_TUNE_SECONDS`]; a NaN or negative
     /// duration gives an empty buffer.
     pub fn tune_tone(&self, seconds: f32, single_hz: Option<f32>) -> Vec<f32> {
@@ -1054,6 +1060,22 @@ impl CoppaCore {
                 }
             })
             .collect();
+
+        // COP-357: hard-keyed edges spread a short narrow burst past the
+        // 325-825 Hz segment (a 50 ms two-tone kept 98.98% inside). Shape
+        // both ends like the CW ID's key-down runs. Wide profiles keep
+        // today's hard-keyed buffer.
+        if self.on_narrow_profile() && n > 1 {
+            let edge = ((crate::morse::CW_EDGE_SECONDS * sample_rate).round() as usize).min(n / 2);
+            let last = n - 1;
+            for (k, s) in samples.iter_mut().enumerate() {
+                let from_edge = k.min(last - k);
+                if from_edge < edge {
+                    let x = std::f32::consts::PI * from_edge as f32 / edge as f32;
+                    *s *= 0.5 * (1.0 - x.cos());
+                }
+            }
+        }
 
         let peak = samples.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         if peak > 1e-12 {

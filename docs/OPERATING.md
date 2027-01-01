@@ -194,9 +194,10 @@ across all carriers at once and wrecks decode on every one of them.
    PTT lead, tone and tail add up to more than `max_tx_duration_s`. From the
    dashboard or any WebSocket client,
    send `{"type":"tune"}` (optional `seconds`, `single_hz`); see
-   [Operator dashboard](#operator-dashboard). Very short host TUNE bursts
-   can spread more than 1% of their power beyond the 325–825 Hz narrow
-   segment; the 99% measurement applies to bursts of at least 0.1 s.
+   [Operator dashboard](#operator-dashboard). On `HF_NARROW` each TUNE
+   fades in and out over 5 ms, so bursts of 20 ms or more keep at least 99%
+   of their power inside the 325–825 Hz segment. Shorter two-tone bursts can
+   spread more than 1% outside it; a 10 ms two-tone keeps about 98.4% inside.
 4. Slowly advance your audio drive level until the ALC meter *just* begins to
    register (first needle movement / first LED).
 5. Back off slightly from that point — a few dB is enough. ALC actively

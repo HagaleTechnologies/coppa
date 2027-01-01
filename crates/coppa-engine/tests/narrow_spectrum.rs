@@ -93,3 +93,21 @@ fn cop357_narrow_two_tone_stays_inside_segment() {
     let single = core.tune_tone(1.0, Some(core.tune_single_tone_hz() as f32));
     assert!(band_power_fraction(&single, 48_000, 325.0, 825.0) >= 0.99);
 }
+
+/// COP-357 validation: a 50 ms two-tone, which the dashboard and the VARA
+/// `TUNE` command both accept, put only 98.98% of its power in the segment
+/// while its edges were hard-keyed. Narrow TUNE edges are now raised-cosine
+/// shaped, so bursts from 20 ms up stay inside 325-825 Hz too.
+#[test]
+fn cop357_short_narrow_tune_bursts_stay_inside_segment() {
+    let core = CoppaCore::from_profile(&HF_NARROW);
+    let single = core.tune_single_tone_hz() as f32;
+    for seconds in [0.02, 0.025, 0.05, 0.075] {
+        for (name, tone) in [("two-tone", None), ("single", Some(single))] {
+            let samples = core.tune_tone(seconds, tone);
+            assert_eq!(samples.len(), (seconds * 48_000.0_f32).round() as usize);
+            let fraction = band_power_fraction(&samples, 48_000, 325.0, 825.0);
+            assert!(fraction >= 0.99, "{name} {seconds}s: {fraction}");
+        }
+    }
+}
