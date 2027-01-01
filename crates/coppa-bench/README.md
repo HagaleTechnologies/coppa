@@ -72,7 +72,8 @@ every always-on and per-frame path in process: HF encode and clean decode at
 levels 1, 4 and 8, level 6 with eight codewords, VHF levels 5 and 9, short-CP
 level 4, the streaming receiver idle and with one frame, the floor receiver
 idle, the busy detector idle, AFSK 1200 receive (idle, eight frames with
-200 ms gaps, eight back to back) and transmit, and `CoppaCore::new()`. The
+200 ms gaps, eight back to back, the same eight as FX.25 back to back) and
+transmit, and `CoppaCore::new()`. The
 matrix also covers L4/L6 moderate fading and matched AWGN, paired AFSK and
 IL2P receive, both 44.1/48 kHz resampler directions, the level meter and
 WebSocket spectrum, library Link idle with the floor on and off, and a

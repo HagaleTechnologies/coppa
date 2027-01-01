@@ -232,6 +232,17 @@ release_alloc_limit = 553
 linux_x86_64_cpu_ratio_baseline = 3.4369
 linux_x86_64_cpu_ratio_limit = 6.8738
 
+# COP-348: recorded 2027-01-01 at 05fda01 on AMD Ryzen 9 5950X 16-Core
+# Processor, rustc 1.98.0.
+[workload.afsk-fx25-rx]
+test_alloc_baseline = 507
+ci_alloc_baseline = 507
+release_alloc_baseline = 507
+debug_alloc_limit = 1013
+release_alloc_limit = 1013
+linux_x86_64_cpu_ratio_baseline = 0.5225
+linux_x86_64_cpu_ratio_limit = 1.045
+
 [workload.afsk-tx]
 test_alloc_baseline = 14
 ci_alloc_baseline = 14
