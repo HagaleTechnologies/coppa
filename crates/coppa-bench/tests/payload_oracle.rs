@@ -8,6 +8,8 @@
 //! CPU's FFT kernels and libm, so the check is a diff of this output between
 //! the merge base and the branch head on one machine. It uses only APIs that
 //! exist at the merge base, so the same file compiles in a base worktree.
+//! COP-347 adds `print_streaming_oracle`, the same check for
+//! `StreamingReceiver`.
 //!
 //! `cargo test -p coppa-bench --test payload_oracle -- --ignored --nocapture`
 use coppa_bench::runner::run_scenario;
@@ -281,6 +283,102 @@ fn print_payload_oracle() {
                 "bracket L{level} {} dB: {}/{} errors, goodput {:.3}, failures {:?}",
                 pt.snr_db, pt.frame_errors, pt.trials, pt.goodput_bps, pt.failures
             );
+        }
+    }
+}
+
+/// COP-347: digests of every frame `StreamingReceiver::push_samples` returns,
+/// for a before/after diff of the streaming path. Each case is three frames
+/// with 0.5 s gaps through AWGN, Watterson Moderate plus AWGN, or AWGN with a
+/// 20 Hz offset, pushed in 960-sample chunks and in chunks that shrink and
+/// grow. It asserts nothing, like `print_payload_oracle`.
+///
+/// `cargo test -p coppa-bench --test payload_oracle print_streaming_oracle -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn print_streaming_oracle() {
+    use coppa_protocol::modem::streaming::StreamingReceiver;
+    const RESIZING: [usize; 6] = [4_800, 1, 960, 37, 4_096, 100];
+    for (band, level, snr) in [
+        ("hf", 1u8, 8.0f32),
+        ("hf", 4, 12.0),
+        ("hf", 8, 22.0),
+        ("vhf", 5, 14.0),
+        ("vhf", 9, 28.0),
+    ] {
+        let profile = if band == "vhf" {
+            CoppaProfile::vhf_wide()
+        } else {
+            CoppaProfile::hf_standard()
+        };
+        let tx = CoppaTransceiver::new(profile.clone(), 1);
+        let len = max_payload_for_level(level).unwrap();
+        let mut clean = vec![0.0f32; 24_000];
+        let mut p = 0.0;
+        for seq in 0..3u8 {
+            let header = CoppaHeader {
+                version: 1,
+                phy_mode: 0,
+                frame_type: CoppaFrameType::Data,
+                bandwidth: tx.profile().bandwidth_id,
+                fec_type: 0,
+                speed_level: level,
+                seq_num: seq,
+                payload_len: len as u16,
+                codewords: 1,
+            };
+            let payload: Vec<u8> = (0..len)
+                .map(|i| (i * 37 + 11 + usize::from(seq)) as u8)
+                .collect();
+            let frame = tx.transmit(&header, &payload).unwrap();
+            p = coppa_channel::mean_power(&frame);
+            clean.extend_from_slice(&frame);
+            clean.extend(std::iter::repeat_n(0.0f32, 24_000));
+        }
+        for ch in ["awgn", "watterson_moderate", "cfo20"] {
+            let rx = match ch {
+                "awgn" => coppa_channel::awgn_ref_seeded(&clean, snr, p, 48_000.0, 99),
+                "watterson_moderate" => {
+                    let f = watterson_preset(&clean, 48_000.0, WattersonPreset::Moderate, 7);
+                    coppa_channel::awgn_ref_seeded(&f, snr + 10.0, p, 48_000.0, 99)
+                }
+                _ => coppa_channel::frequency_shift(
+                    &coppa_channel::awgn_ref_seeded(&clean, snr, p, 48_000.0, 99),
+                    20.0,
+                    48_000.0,
+                ),
+            };
+            for (sched, sizes) in [("960", &[960usize][..]), ("resizing", &RESIZING[..])] {
+                let mut receiver = StreamingReceiver::new(profile.clone(), 1);
+                let mut d = Fnv::new();
+                let mut frames = 0;
+                let mut pos = 0;
+                for &size in sizes.iter().cycle() {
+                    if pos >= rx.len() {
+                        break;
+                    }
+                    let end = (pos + size).min(rx.len());
+                    for f in receiver.push_samples(&rx[pos..end]) {
+                        frames += 1;
+                        d.u32(u32::from(f.header.speed_level));
+                        d.u32(u32::from(f.header.seq_num));
+                        for &b in &f.payload {
+                            d.u32(u32::from(b));
+                        }
+                        d.u32(f.snr_db.to_bits());
+                        d.u32(u32::from(f.recommended_level));
+                        d.u32(f.cfo_hz.to_bits());
+                        d.u32(f.frame_start as u32);
+                        d.u32((f.frame_start >> 32) as u32);
+                        d.u32(f.delay_spread_ms.to_bits());
+                    }
+                    pos = end;
+                }
+                println!(
+                    "stream {band} L{level} {ch} {sched}: frames={frames} {:016x}",
+                    d.0
+                );
+            }
         }
     }
 }

@@ -86,6 +86,9 @@ pub struct StreamingFir {
     /// coefficient contributes nothing) and matters on the per-sample hot path
     /// (e.g. `SyncDetector`'s streaming analytic signal).
     nonzero: Vec<(usize, f32)>,
+    /// COP-347: storage for `history ++ x`, reused by every `process` call so
+    /// a steady chunk size allocates nothing. Empty between calls.
+    scratch: Vec<f32>,
 }
 
 impl StreamingFir {
@@ -104,6 +107,7 @@ impl StreamingFir {
             coeffs,
             history: vec![0.0; hist_len],
             nonzero,
+            scratch: Vec::new(),
         }
     }
 
@@ -116,7 +120,8 @@ impl StreamingFir {
             return;
         }
         let hist_len = self.history.len();
-        let mut buf = Vec::with_capacity(hist_len + x.len());
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
         buf.extend_from_slice(&self.history);
         buf.extend_from_slice(x);
 
@@ -151,6 +156,8 @@ impl StreamingFir {
             let total = buf.len();
             self.history.copy_from_slice(&buf[total - hist_len..]);
         }
+        buf.clear();
+        self.scratch = buf;
     }
 }
 
@@ -185,6 +192,12 @@ pub struct DecimatingFir {
     history: Vec<f32>,
     /// Input samples passed to `process` since construction.
     consumed: u64,
+    /// COP-347: storage for `history ++ x`, reused across calls. Empty
+    /// between calls.
+    scratch: Vec<f32>,
+    /// COP-347: storage for the polyphase copy, reused across calls. Empty
+    /// between calls.
+    poly_scratch: Vec<f32>,
 }
 
 impl DecimatingFir {
@@ -198,6 +211,8 @@ impl DecimatingFir {
             factor,
             history: vec![0.0; hist_len],
             consumed: 0,
+            scratch: Vec::new(),
+            poly_scratch: Vec::new(),
         }
     }
 
@@ -209,7 +224,8 @@ impl DecimatingFir {
             return;
         }
         let hist_len = self.history.len();
-        let mut buf = Vec::with_capacity(hist_len + x.len());
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
         buf.extend_from_slice(&self.history);
         buf.extend_from_slice(x);
 
@@ -233,7 +249,9 @@ impl DecimatingFir {
             .filter(|&span| n.checked_add(span).is_some_and(|end| end < x.len()));
         if let Some(span) = span {
             let stride = buf.len().div_ceil(factor);
-            let mut poly = vec![0.0f32; factor * stride];
+            let mut poly = std::mem::take(&mut self.poly_scratch);
+            poly.clear();
+            poly.resize(factor * stride, 0.0);
             for (i, &v) in buf.iter().enumerate() {
                 poly[(i % factor) * stride + i / factor] = v;
             }
@@ -258,6 +276,8 @@ impl DecimatingFir {
                 out.extend_from_slice(&acc);
                 n += STREAM_TILE * factor;
             }
+            poly.clear();
+            self.poly_scratch = poly;
         }
         while n < x.len() {
             let window = &buf[n..n + taps];
@@ -274,6 +294,8 @@ impl DecimatingFir {
             let total = buf.len();
             self.history.copy_from_slice(&buf[total - hist_len..]);
         }
+        buf.clear();
+        self.scratch = buf;
     }
 
     /// The decimation factor: one output is kept per `factor` inputs.
@@ -1158,6 +1180,68 @@ mod tests {
                         &old,
                     );
                 }
+            }
+        }
+    }
+
+    // ---- COP-347: filters reuse their scratch across calls ----
+
+    /// Chunk sizes that grow and shrink, so one filter's reused scratch serves
+    /// a shorter call after a longer one and a longer call after a shorter one.
+    const RESIZING_CHUNKS: [usize; 8] = [960, 1, 512, 17, 2_048, 3, 100, 4_096];
+
+    fn resizing_signal() -> Vec<f32> {
+        noise(12_000, 347)
+            .iter()
+            .zip(two_tone_ramp(12_000))
+            .map(|(a, b)| a + b)
+            .collect()
+    }
+
+    fn for_each_resizing_chunk(x: &[f32], mut f: impl FnMut(&[f32])) {
+        let mut pos = 0;
+        for &size in RESIZING_CHUNKS.iter().cycle() {
+            if pos >= x.len() {
+                break;
+            }
+            let end = (pos + size).min(x.len());
+            f(&x[pos..end]);
+            pos = end;
+        }
+    }
+
+    #[test]
+    fn streaming_fir_reusing_its_scratch_is_bit_identical_to_the_old_kernel() {
+        let x = resizing_signal();
+        for (fname, taps) in streaming_filters() {
+            let mut fir = StreamingFir::new(taps.clone());
+            let mut new = Vec::new();
+            for_each_resizing_chunk(&x, |piece| {
+                fir.process(piece, &mut new);
+                assert!(fir.scratch.is_empty(), "{fname}: scratch kept samples");
+            });
+            let old = old_streaming(&taps, &x, x.len());
+            assert_bits_eq(fname, &new, &old);
+        }
+    }
+
+    #[test]
+    fn decimating_fir_reusing_its_scratch_is_bit_identical_to_the_old_kernel() {
+        let x = resizing_signal();
+        for (fname, taps) in streaming_filters() {
+            for factor in [1usize, 2, 3, 4, 7] {
+                let nz = NonZeroUsize::new(factor).expect("non-zero");
+                let mut fir = DecimatingFir::new(taps.clone(), nz);
+                let mut new = Vec::new();
+                for_each_resizing_chunk(&x, |piece| {
+                    fir.process(piece, &mut new);
+                    assert!(
+                        fir.scratch.is_empty() && fir.poly_scratch.is_empty(),
+                        "{fname}, factor {factor}: scratch kept samples"
+                    );
+                });
+                let old = old_decimating(&taps, factor, &x, x.len());
+                assert_bits_eq(&format!("{fname}, factor {factor}"), &new, &old);
             }
         }
     }

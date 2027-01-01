@@ -58,6 +58,15 @@ no scratch itself and stays `Send + Sync`. `coppa-codec`'s `CoppaModem` keeps
 these buffers per modem; the counts are in
 `docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`.
 
+`StreamingFir` and `DecimatingFir` keep the buffer that holds `history ++ x`
+between calls, and `DecimatingFir` also keeps its polyphase copy (COP-347), so
+a steady chunk size allocates nothing after the first call. Each buffer is
+cleared before it is stored, so a clone or a `{:?}` print carries no samples,
+and its capacity stays at the largest chunk seen. `coppa-codec`'s
+`SyncDetector::push` keeps its three per-push buffers the same way, which makes
+idle streaming receive allocation-free
+(`docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md`).
+
 All operations are on `f32` or `Complex<f32>`. There is no internal state shared
 across threads; callers own and pass their own state structs.
 

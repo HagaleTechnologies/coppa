@@ -15,6 +15,9 @@
 #
 # Re-record with the commands in crates/coppa-bench/README.md and keep the
 # benchmark log in step.
+#
+# A row re-recorded after 0329926 carries a comment naming the ticket and its
+# benchmark log; every other row keeps its 0329926 recording.
 
 [workload.hf-encode-l1]
 test_alloc_baseline = 25
@@ -151,41 +154,44 @@ release_alloc_limit = 393
 linux_x86_64_cpu_ratio_baseline = 1.3461
 linux_x86_64_cpu_ratio_limit = 2.6922
 
+# COP-347 re-recorded the four stream rows below on 2027-01-01, on top
+# of ea5c0ba, after idle streaming receive stopped allocating per chunk
+# (docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md).
 [workload.hf-stream-idle]
-test_alloc_baseline = 3000
-ci_alloc_baseline = 3000
-release_alloc_baseline = 3000
-debug_alloc_limit = 5999
-release_alloc_limit = 5999
-linux_x86_64_cpu_ratio_baseline = 0.293
-linux_x86_64_cpu_ratio_limit = 0.586
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.2969
+linux_x86_64_cpu_ratio_limit = 0.5938
 
 [workload.vhf-stream-idle]
-test_alloc_baseline = 1500
-ci_alloc_baseline = 1500
-release_alloc_baseline = 1500
-debug_alloc_limit = 2999
-release_alloc_limit = 2999
-linux_x86_64_cpu_ratio_baseline = 0.495
-linux_x86_64_cpu_ratio_limit = 0.99
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.4966
+linux_x86_64_cpu_ratio_limit = 0.9932
 
 [workload.hf-stream-l4]
-test_alloc_baseline = 2086
-ci_alloc_baseline = 2086
-release_alloc_baseline = 1919
-debug_alloc_limit = 4171
-release_alloc_limit = 3837
-linux_x86_64_cpu_ratio_baseline = 0.8731
-linux_x86_64_cpu_ratio_limit = 1.7462
+test_alloc_baseline = 195
+ci_alloc_baseline = 195
+release_alloc_baseline = 138
+debug_alloc_limit = 389
+release_alloc_limit = 275
+linux_x86_64_cpu_ratio_baseline = 0.6234
+linux_x86_64_cpu_ratio_limit = 1.2468
 
 [workload.vhf-stream-l9]
-test_alloc_baseline = 1209
-ci_alloc_baseline = 1209
-release_alloc_baseline = 1060
-debug_alloc_limit = 2417
-release_alloc_limit = 2119
-linux_x86_64_cpu_ratio_baseline = 1.1722
-linux_x86_64_cpu_ratio_limit = 2.3444
+test_alloc_baseline = 159
+ci_alloc_baseline = 159
+release_alloc_baseline = 108
+debug_alloc_limit = 317
+release_alloc_limit = 215
+linux_x86_64_cpu_ratio_baseline = 0.8399
+linux_x86_64_cpu_ratio_limit = 1.6798
 
 [workload.floor-idle]
 test_alloc_baseline = 0
@@ -269,8 +275,7 @@ linux_x86_64_cpu_ratio_baseline = 1.1214
 linux_x86_64_cpu_ratio_limit = 2.2428
 
 # COP-291 re-recorded this row on 2026-12-28 at 2a24419 after the LDPC decoder
-# restructure (docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md); every
-# other row keeps its 0329926 recording.
+# restructure (docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md).
 [workload.hf-decode-l6-watterson]
 test_alloc_baseline = 468
 ci_alloc_baseline = 468
@@ -334,29 +339,32 @@ release_alloc_limit = 159
 linux_x86_64_cpu_ratio_baseline = 0.0534
 linux_x86_64_cpu_ratio_limit = 0.1068
 
+# COP-347 re-recorded the three link rows below on 2027-01-01, on top
+# of ea5c0ba, after idle streaming receive stopped allocating per chunk
+# (docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md).
 [workload.link-idle-floor-on]
-test_alloc_baseline = 3000
-ci_alloc_baseline = 3000
-release_alloc_baseline = 3000
-debug_alloc_limit = 5999
-release_alloc_limit = 5999
-linux_x86_64_cpu_ratio_baseline = 1.1186
-linux_x86_64_cpu_ratio_limit = 2.2372
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 1.0373
+linux_x86_64_cpu_ratio_limit = 2.0746
 
 [workload.link-idle-floor-off]
-test_alloc_baseline = 3000
-ci_alloc_baseline = 3000
-release_alloc_baseline = 3000
-debug_alloc_limit = 5999
-release_alloc_limit = 5999
-linux_x86_64_cpu_ratio_baseline = 0.4478
-linux_x86_64_cpu_ratio_limit = 0.8956
+test_alloc_baseline = 0
+ci_alloc_baseline = 0
+release_alloc_baseline = 0
+debug_alloc_limit = 0
+release_alloc_limit = 0
+linux_x86_64_cpu_ratio_baseline = 0.4569
+linux_x86_64_cpu_ratio_limit = 0.9138
 
 [workload.link-session-l4]
-test_alloc_baseline = 50701
-ci_alloc_baseline = 50701
-release_alloc_baseline = 45282
-debug_alloc_limit = 101401
-release_alloc_limit = 90563
-linux_x86_64_cpu_ratio_baseline = 4.7847
-linux_x86_64_cpu_ratio_limit = 9.5694
+test_alloc_baseline = 14002
+ci_alloc_baseline = 14002
+release_alloc_baseline = 12406
+debug_alloc_limit = 28003
+release_alloc_limit = 24811
+linux_x86_64_cpu_ratio_baseline = 2.2947
+linux_x86_64_cpu_ratio_limit = 4.5894
