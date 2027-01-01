@@ -1318,3 +1318,386 @@ fn closing_stops_waiting_for_a_server_that_never_answers_close() {
     server.join().unwrap();
     assert!(elapsed < Duration::from_secs(2), "closing took {elapsed:?}");
 }
+
+/// Answers the commands a keying client sends on its first connection.
+fn answer_first_session<S: Read + Write>(ws: &mut WebSocket<S>, text: &str, keyed: &mut bool) {
+    let reply = match text {
+        "AUDIO_SAMPLERATE;" => Some("AUDIO_SAMPLERATE:48000;".to_string()),
+        "AUDIO_STREAM_SAMPLE_TYPE;" => Some("AUDIO_STREAM_SAMPLE_TYPE:float32;".to_string()),
+        "AUDIO_STREAM_CHANNELS;" => Some("AUDIO_STREAM_CHANNELS:1;".to_string()),
+        "TRX:0;" => Some(format!("TRX:0,{keyed};")),
+        "TRX:0,false;" => {
+            *keyed = false;
+            Some("TRX:0,false;".to_string())
+        }
+        text if text.starts_with("TRX:0,true") => {
+            *keyed = true;
+            Some("TRX:0,true;".to_string())
+        }
+        _ => None,
+    };
+    if let Some(reply) = reply {
+        let _ = ws.send(Message::Text(reply.into()));
+    }
+}
+
+/// Serves one session until `drop_now` fires, then drops it without a Close.
+fn serve_until_dropped(listener: &TcpListener, drop_now: &std::sync::mpsc::Receiver<()>) {
+    let (stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let mut ws = accept(stream).unwrap();
+    ws.send(Message::Text("TX_ENABLE:0,true;READY;".into()))
+        .unwrap();
+    let mut keyed = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while drop_now.try_recv().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the test never dropped the first session"
+        );
+        match ws.read() {
+            Ok(Message::Text(text)) => answer_first_session(&mut ws, &text, &mut keyed),
+            Ok(_) => {}
+            Err(WsError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("first session: {error}"),
+        }
+    }
+}
+
+/// What a keyed-loss server saw after the client was told to stop.
+struct StopOutcome<T> {
+    /// What the handler made of the first connection after the stop.
+    last: Option<T>,
+    /// Every TCP connection accepted after the stop.
+    accepts: usize,
+}
+
+/// A server whose first session is dropped on a test signal, which then
+/// refuses two reconnects so the client waits out a 1 s backoff. Once
+/// `refused` fires, the test stops the client; the first connection after
+/// that goes to `last`, and later accepts are only counted (COP-395).
+fn keyed_loss_server<T, F>(last: F) -> KeyedLossServer<T>
+where
+    T: Send + 'static,
+    F: FnOnce(TcpStream) -> T + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+    let (refused_tx, refused_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        serve_until_dropped(&listener, &drop_rx);
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        }
+        refused_tx.send(()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut last = Some(last);
+        let mut outcome = StopOutcome {
+            last: None,
+            accepts: 0,
+        };
+        // Long enough for a stop-time dial, and for a wrong second one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    outcome.accepts += 1;
+                    stream.set_nonblocking(false).unwrap();
+                    if let Some(last) = last.take() {
+                        outcome.last = Some(last(stream));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+            if drop_rx.try_recv().is_ok() {
+                break;
+            }
+        }
+        outcome
+    });
+    KeyedLossServer {
+        address,
+        drop_tx,
+        refused: refused_rx,
+        thread,
+    }
+}
+
+/// A running `keyed_loss_server`.
+struct KeyedLossServer<T> {
+    address: String,
+    /// Drops the first session, and later ends the accept loop.
+    drop_tx: std::sync::mpsc::Sender<()>,
+    /// Fires once two reconnects have been refused.
+    refused: std::sync::mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<StopOutcome<T>>,
+}
+
+/// Reads a stop-time connection: its text frames, and whether it closed
+/// with a Close frame. With `ready`, the server sends `READY;` only after
+/// the first text arrives.
+fn read_stop_connection(stream: TcpStream, ready: bool) -> (Vec<String>, bool) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut ws = accept(FakeTciStream::new(stream)).unwrap();
+    let mut texts = Vec::new();
+    loop {
+        match read_observed(&mut ws) {
+            Ok(Message::Text(text)) => {
+                texts.push(text.to_string());
+                if ready && texts.len() == 1 {
+                    send_to_departing_client(&mut ws, Message::Text("READY;".into())).unwrap();
+                }
+            }
+            Ok(Message::Close(_)) => {
+                let _ = ws.flush();
+                return (texts, true);
+            }
+            Ok(_) => {}
+            Err(_) => return (texts, false),
+        }
+    }
+}
+
+/// Keys the radio, confirmed, and then has the server drop the session.
+/// Returns once the client has seen the loss and two refused reconnects.
+fn key_then_lose(
+    client: &TciClient,
+    unkey: bool,
+    drop_tx: &std::sync::mpsc::Sender<()>,
+    refused: &std::sync::mpsc::Receiver<()>,
+) {
+    let mut ptt = client.ptt();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    if unkey {
+        ptt.set_ptt(PttState::Rx).unwrap();
+    }
+    let mut link = client.link();
+    drop_tx.send(()).unwrap();
+    let lost = std::time::Instant::now() + Duration::from_secs(5);
+    while link.borrow_and_update().losses == 0 {
+        assert!(
+            std::time::Instant::now() < lost,
+            "the client never lost the link"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    refused
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the client never retried twice");
+}
+
+fn control_options() -> TciOptions {
+    TciOptions {
+        audio: false,
+        ..Default::default()
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Waits for the socket task to end: every link sender is then gone.
+fn wait_for_worker(watcher: &mut tokio::sync::watch::Receiver<TciLink>) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if watcher.has_changed().is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// COP-395 AC1: a stop during keyed reconnect backoff opens one connection
+/// that only unkeys, repeating it after an early `READY;`, then closes.
+#[test]
+fn stopping_during_keyed_backoff_makes_one_unkey_connection() {
+    // An explicit shutdown while a PTT adapter still holds the session, to a
+    // server that sends READY; once it has the first unkey.
+    let KeyedLossServer {
+        address,
+        drop_tx,
+        refused,
+        thread: server,
+    } = keyed_loss_server(|stream| read_stop_connection(stream, true));
+    let client = TciClient::connect(&address, control_options()).unwrap();
+    let ptt = client.ptt();
+    key_then_lose(&client, false, &drop_tx, &refused);
+    let started = std::time::Instant::now();
+    runtime().block_on(client.shutdown());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "shutdown took {elapsed:?}"
+    );
+    assert!(!client.link().borrow().connected);
+    assert!(client.ptt().get_ptt().is_err());
+    drop((ptt, client));
+    std::thread::sleep(Duration::from_millis(500));
+    drop_tx.send(()).unwrap();
+    let outcome = server.join().unwrap();
+    let (texts, closed) = outcome.last.expect("no stop-time connection");
+    assert_eq!(texts, ["TRX:0,false;", "TRX:0,false;"]);
+    assert!(closed, "the stop-time connection ended without a Close");
+    assert_eq!(outcome.accepts, 1);
+
+    // The last handle dropped, to a server that never sends READY;.
+    let KeyedLossServer {
+        address,
+        drop_tx,
+        refused,
+        thread: server,
+    } = keyed_loss_server(|stream| read_stop_connection(stream, false));
+    let client = TciClient::connect(&address, control_options()).unwrap();
+    let mut watcher = client.link();
+    key_then_lose(&client, false, &drop_tx, &refused);
+    drop(client);
+    assert!(wait_for_worker(&mut watcher), "the socket task never ended");
+    std::thread::sleep(Duration::from_millis(500));
+    drop_tx.send(()).unwrap();
+    let outcome = server.join().unwrap();
+    let (texts, closed) = outcome.last.expect("no stop-time connection");
+    assert_eq!(texts, ["TRX:0,false;"]);
+    assert!(closed, "the stop-time connection ended without a Close");
+    assert_eq!(outcome.accepts, 1);
+}
+
+/// COP-395 AC2: a server that accepts TCP and never answers the upgrade
+/// costs the stop one connect time-out, not a full negotiation.
+#[test]
+fn stopping_during_keyed_backoff_bounds_a_stalled_upgrade() {
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    let KeyedLossServer {
+        address,
+        drop_tx,
+        refused,
+        thread: server,
+    } = keyed_loss_server(move |stream| {
+        // Hold the connection open without answering the upgrade.
+        let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+        drop(stream);
+    });
+    let options = TciOptions {
+        connect_timeout: Duration::from_millis(300),
+        ..control_options()
+    };
+    let client = TciClient::connect(&address, options).unwrap();
+    let mut watcher = client.link();
+    key_then_lose(&client, false, &drop_tx, &refused);
+    let started = std::time::Instant::now();
+    runtime().block_on(client.shutdown());
+    let elapsed = started.elapsed();
+    drop(client);
+    assert!(wait_for_worker(&mut watcher), "the socket task never ended");
+    hold_tx.send(()).unwrap();
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "a stalled upgrade held the stop for {elapsed:?}"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    drop_tx.send(()).unwrap();
+    let outcome = server.join().unwrap();
+    assert!(outcome.last.is_some(), "no stop-time connection");
+    assert_eq!(outcome.accepts, 1);
+}
+
+/// COP-395 AC3: after a confirmed unkey, a stop during backoff dials nobody.
+#[test]
+fn stopping_during_confirmed_unkey_backoff_skips_the_dial() {
+    let KeyedLossServer {
+        address,
+        drop_tx,
+        refused,
+        thread: server,
+    } = keyed_loss_server(|_stream| ());
+    let client = TciClient::connect(&address, control_options()).unwrap();
+    let mut watcher = client.link();
+    key_then_lose(&client, true, &drop_tx, &refused);
+    let started = std::time::Instant::now();
+    runtime().block_on(client.shutdown());
+    let elapsed = started.elapsed();
+    drop(client);
+    assert!(wait_for_worker(&mut watcher), "the socket task never ended");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "shutdown took {elapsed:?}"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    drop_tx.send(()).unwrap();
+    let outcome = server.join().unwrap();
+    assert_eq!(outcome.accepts, 0);
+}
+
+/// COP-395 AC5: a keyed reconnect that has sent its unkeys and then fails on
+/// an unsupported audio rate closes with a Close frame rather than dropping
+/// a socket with unread data, which Linux answers with a reset.
+#[test]
+fn failed_keyed_reconnect_closes_after_sending_unkey() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        serve_until_dropped(&listener, &drop_rx);
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = accept(FakeTciStream::new(stream)).unwrap();
+        let mut seen = Vec::new();
+        let mut next_text = |ws: &mut WebSocket<FakeTciStream<TcpStream>>| loop {
+            match read_observed(ws) {
+                Ok(Message::Text(text)) => {
+                    seen.push(text.to_string());
+                    return text.to_string();
+                }
+                Ok(_) => {}
+                Err(error) => panic!("reconnect: {error}"),
+            }
+        };
+        assert_eq!(next_text(&mut ws), "TRX:0,false;");
+        ws.send(Message::Text("READY;".into())).unwrap();
+        assert_eq!(next_text(&mut ws), "TRX:0,false;");
+        while next_text(&mut ws) != "AUDIO_SAMPLERATE;" {}
+        ws.send(Message::Text("AUDIO_SAMPLERATE:96000;".into()))
+            .unwrap();
+        // Data the client will not read before it gives up on this socket.
+        send_to_departing_client(&mut ws, Message::Text("TX_ENABLE:0,true;".into())).unwrap();
+        let end = loop {
+            match read_observed(&mut ws) {
+                Ok(Message::Close(_)) => {
+                    let _ = ws.flush();
+                    break Ok(());
+                }
+                Ok(_) => {}
+                Err(error) => break Err(error.to_string()),
+            }
+        };
+        (seen, end)
+    });
+    let client = TciClient::connect(&address, TciOptions::default()).unwrap();
+    let mut ptt = client.ptt();
+    ptt.set_ptt(PttState::Tx).unwrap();
+    drop_tx.send(()).unwrap();
+    let (seen, end) = server.join().unwrap();
+    drop(ptt);
+    drop(client);
+    assert_eq!(seen[..2], ["TRX:0,false;", "TRX:0,false;"]);
+    assert_eq!(end, Ok(()), "the failed reconnect dropped its socket");
+}

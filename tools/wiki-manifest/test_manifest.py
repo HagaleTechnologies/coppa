@@ -1,11 +1,11 @@
-"""Guard wiki/manifest.json against stale page entries (COP-114 CI failure).
+"""Check wiki page sizes and manifest entries offline.
 
 ci-full.yml lints wiki/ with sunto's wiki-lint, which requires each page's
 manifest entry to carry the sha256 of the page body (after the closing ---
 of the frontmatter, leading newlines stripped) and a copy of the page's
 verified and sources fields. Editing a wiki page without syncing its
-manifest entry turns the required "CI" check red. This test reproduces that
-contract offline so the drift is caught before the push.
+manifest entry turns the required "CI" check red. The linter also rejects
+page bodies over 120 lines or 8192 UTF-8 bytes.
 """
 import hashlib
 import json
@@ -43,6 +43,18 @@ def parse_frontmatter(fm):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_page_bodies_fit_wiki_lint_limits(self):
+        for path in sorted((WIKI / "pages").glob("*.md")):
+            _, body = split_page(path)
+            lines = len(body.splitlines())
+            size = len(body.encode("utf-8"))
+            with self.subTest(page=path.name):
+                self.assertTrue(
+                    lines <= 120 and size <= 8192,
+                    f"WK-L3: body has {lines} lines and {size} bytes. "
+                    "The limits are 120 lines and 8192 bytes.",
+                )
+
     def test_entries_are_sorted_by_id(self):
         # wiki-lint --manifest emits pages sorted by id, and WK-L10 compares
         # the committed pages list with that output, order included. A new

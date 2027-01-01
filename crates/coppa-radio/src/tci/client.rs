@@ -19,6 +19,16 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a closing client waits for the server's Close (COP-378).
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The longest a stop-time unkey connection may take to open (COP-395).
+const STOP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a stop-time unkey connection sends and waits for `READY;`
+/// before it closes (COP-395).
+const STOP_COMMAND_TIMEOUT: Duration = Duration::from_millis(750);
+/// How long `TciClient::shutdown` waits for the socket task (COP-395).
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+type TciSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[derive(Debug, Clone)]
 pub struct TciOptions {
@@ -56,7 +66,6 @@ pub struct TciTxProgress {
 enum Outbound {
     Text(String),
     Reconnect { session: u64, reason: &'static str },
-    Shutdown,
 }
 struct RadioState {
     connected: bool,
@@ -84,14 +93,16 @@ struct Shared {
     reply_timeout: Duration,
     link: watch::Sender<TciLink>,
 }
+/// Dropping the last `Handle` closes `send` and `stop`, which the socket
+/// task also takes as a stop (COP-395).
 struct Handle {
     shared: Arc<Shared>,
     send: mpsc::UnboundedSender<Outbound>,
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = self.send.send(Outbound::Shutdown);
-    }
+    /// Set once to ask the socket task to stop, even while adapters still
+    /// hold this handle.
+    stop: watch::Sender<bool>,
+    /// Closes when the socket thread finishes.
+    done: watch::Receiver<()>,
 }
 #[derive(Clone)]
 pub struct TciClient {
@@ -109,11 +120,15 @@ impl TciClient {
         let (send, receive) = mpsc::unbounded_channel();
         let (startup_tx, startup_rx) = std_mpsc::sync_channel(1);
         let (link, _) = watch::channel(TciLink::default());
+        let (stop, stop_rx) = watch::channel(false);
+        let (done_tx, done) = watch::channel(());
         let thread_address = address.clone();
         let thread_options = options.clone();
         std::thread::Builder::new()
             .name("coppa-tci".into())
             .spawn(move || {
+                // Dropped when this thread ends, which wakes `shutdown`.
+                let _done = done_tx;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -123,6 +138,7 @@ impl TciClient {
                         thread_options,
                         send,
                         receive,
+                        stop_rx,
                         startup_tx,
                         link,
                     )),
@@ -140,7 +156,12 @@ impl TciClient {
             )
             .context("TCI startup timed out")??;
         Ok(Self {
-            handle: Arc::new(Handle { shared, send }),
+            handle: Arc::new(Handle {
+                shared,
+                send,
+                stop,
+                done,
+            }),
             rx_taken: Arc::new(Mutex::new(false)),
             tx_taken: Arc::new(Mutex::new(false)),
         })
@@ -189,6 +210,24 @@ impl TciClient {
     }
     pub fn link(&self) -> watch::Receiver<TciLink> {
         self.handle.shared.link.subscribe()
+    }
+    /// Stops the session this client, its clones and its adapters share,
+    /// and waits up to 5 s for the socket task to finish (COP-395).
+    ///
+    /// A connected session unkeys if it may have keyed, stops audio and
+    /// closes. A session stopped while the link is down and that may have
+    /// keyed the radio makes one bounded connection to send `TRX:0,false;`.
+    /// The return gives no PTT confirmation: an unreachable server, or a
+    /// wait that runs out, can still leave the radio keyed. Later and
+    /// concurrent calls share the same stop. Needs a Tokio runtime with
+    /// the time driver enabled.
+    pub async fn shutdown(&self) {
+        self.handle.stop.send_replace(true);
+        let mut done = self.handle.done.clone();
+        let _ = tokio::time::timeout(SHUTDOWN_WAIT, async move {
+            while done.changed().await.is_ok() {}
+        })
+        .await;
     }
 }
 
@@ -473,26 +512,49 @@ fn capture_initial(initial: &mut Vec<String>, text: &str) -> Result<()> {
     Ok(())
 }
 
-async fn negotiate(
-    address: &str,
-    options: &TciOptions,
-    may_be_keyed: bool,
-) -> Result<(
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    u32,
-    Vec<String>,
-)> {
+/// Opens the WebSocket with the 64 KiB frame and message caps.
+async fn open_socket(address: &str, timeout: Duration) -> Result<TciSocket> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(64 * 1024))
         .max_frame_size(Some(64 * 1024));
-    let (mut ws, _) = tokio::time::timeout(
-        options.connect_timeout,
+    let (ws, _) = tokio::time::timeout(
+        timeout,
         tokio_tungstenite::connect_async_with_config(address, Some(config), false),
     )
     .await
     .context("TCI connect timed out")??;
+    Ok(ws)
+}
+
+async fn negotiate(
+    address: &str,
+    options: &TciOptions,
+    may_be_keyed: bool,
+) -> Result<(TciSocket, u32, Vec<String>)> {
+    let mut ws = open_socket(address, options.connect_timeout).await?;
+    match setup_session(&mut ws, options, may_be_keyed).await {
+        Ok((rate, initial)) => Ok((ws, rate, initial)),
+        Err(error) => {
+            if may_be_keyed {
+                // COP-395: this socket carries a `TRX:0,false;` and may hold
+                // server data it has not read. Dropping it could reset the
+                // connection before the server reads the unkey.
+                close_gracefully(&mut ws).await;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Everything after the WebSocket opens: the keyed-session unkey, `READY;`,
+/// the audio settings and the first PTT query.
+async fn setup_session(
+    ws: &mut TciSocket,
+    options: &TciOptions,
+    may_be_keyed: bool,
+) -> Result<(u32, Vec<String>)> {
     if may_be_keyed {
-        send_text(&mut ws, "TRX:0,false;").await?;
+        send_text(ws, "TRX:0,false;").await?;
     }
     let deadline = tokio::time::Instant::now() + options.ready_timeout;
     let mut initial = Vec::new();
@@ -516,7 +578,7 @@ async fn negotiate(
     }
     if may_be_keyed {
         // A server may ignore commands sent before its READY; say it again.
-        send_text(&mut ws, "TRX:0,false;").await?;
+        send_text(ws, "TRX:0,false;").await?;
     }
     let mut rate = 48_000;
     if options.audio {
@@ -526,14 +588,14 @@ async fn negotiate(
             "AUDIO_STREAM_CHANNELS:1;",
             "TX_STREAM_AUDIO_BUFFERING:50;",
         ] {
-            send_text(&mut ws, text).await?;
+            send_text(ws, text).await?;
         }
         for (name, expected) in [
             ("AUDIO_SAMPLERATE", "48000"),
             ("AUDIO_STREAM_SAMPLE_TYPE", "float32"),
             ("AUDIO_STREAM_CHANNELS", "1"),
         ] {
-            send_text(&mut ws, &format!("{name};")).await?;
+            send_text(ws, &format!("{name};")).await?;
             let mut value = expected.to_owned();
             let deadline = tokio::time::Instant::now() + options.reply_timeout;
             loop {
@@ -582,12 +644,80 @@ async fn negotiate(
                 _ => {}
             }
         }
-        send_text(&mut ws, "AUDIO_START:0;").await?;
+        send_text(ws, "AUDIO_START:0;").await?;
     }
-    send_text(&mut ws, "TRX:0;").await?;
+    send_text(ws, "TRX:0;").await?;
     // Frequency reads must be fresh. An unsolicited startup VFO read can
     // produce a delayed reply after a host query, which TCI cannot correlate.
-    Ok((ws, rate, initial))
+    Ok((rate, initial))
+}
+
+/// COP-395: a session that may have keyed the radio stopped while its link
+/// was down. Make one bounded connection that sends `TRX:0,false;` at once,
+/// repeats it if `READY;` arrives in time, then closes. It never negotiates
+/// audio or becomes a live session.
+async fn unkey_on_stop(address: &str, options: &TciOptions) {
+    let timeout = options.connect_timeout.min(STOP_CONNECT_TIMEOUT);
+    let mut ws = match open_socket(address, timeout).await {
+        Ok(ws) => ws,
+        Err(error) => {
+            tracing::error!(address = %address, error = %format!("{error:#}"), "TCI stopped while disconnected and could not send transmit off; the radio may still be keyed");
+            return;
+        }
+    };
+    let deadline = tokio::time::Instant::now() + STOP_COMMAND_TIMEOUT;
+    let sent = matches!(
+        tokio::time::timeout_at(deadline, send_text(&mut ws, "TRX:0,false;")).await,
+        Ok(Ok(()))
+    );
+    if sent {
+        // A server may ignore commands sent before its READY; say it again.
+        while let Ok(Some(Ok(message))) = tokio::time::timeout_at(deadline, ws.next()).await {
+            if let Message::Text(text) = message {
+                if parse_text(&text).iter().any(|c| c.name == "ready") {
+                    let _ =
+                        tokio::time::timeout_at(deadline, send_text(&mut ws, "TRX:0,false;")).await;
+                    break;
+                }
+            }
+        }
+    }
+    close_gracefully(&mut ws).await;
+    if sent {
+        tracing::info!(address = %address, "TCI stopped while disconnected; sent transmit off on a final connection");
+    } else {
+        tracing::error!(address = %address, "TCI stopped while disconnected and could not send transmit off; the radio may still be keyed");
+    }
+}
+
+/// Resolves once a stop is requested or every handle is gone (COP-395).
+async fn stop_requested(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Publishes a stopped, disconnected session to the adapters and link
+/// watchers that may still hold it.
+fn finish(shared: &Shared, link: &watch::Sender<TciLink>) {
+    {
+        let mut state = shared.radio.lock().unwrap();
+        state.stopped = true;
+        state.connected = false;
+    }
+    shared.changed.notify_all();
+    shared.rx_changed.notify_all();
+    link.send_modify(|link| link.connected = false);
+}
+
+/// Unkeys if the session may have keyed, stops audio and closes.
+async fn stop_connected(ws: &mut TciSocket, shared: &Shared, options: &TciOptions) {
+    let keyed = shared.radio.lock().unwrap().may_be_keyed;
+    if keyed {
+        let _ = tokio::time::timeout(Duration::from_secs(1), send_text(ws, "TRX:0,false;")).await;
+    }
+    if options.audio {
+        let _ = tokio::time::timeout(Duration::from_secs(1), send_text(ws, "AUDIO_STOP:0;")).await;
+    }
+    close_gracefully(ws).await;
 }
 
 fn warn_limited(warnings: &mut HashMap<String, (Option<Instant>, u64)>, reason: &str) {
@@ -605,6 +735,7 @@ async fn run(
     options: TciOptions,
     send: mpsc::UnboundedSender<Outbound>,
     mut receive: mpsc::UnboundedReceiver<Outbound>,
+    mut stop: watch::Receiver<bool>,
     startup: std_mpsc::SyncSender<Result<(Arc<Shared>, mpsc::UnboundedSender<Outbound>)>>,
     link: watch::Sender<TciLink>,
 ) {
@@ -680,6 +811,11 @@ async fn run(
                     }
                     if let Err(error) = ws.send(Message::Ping(Vec::new().into())).await { break format!("{error:#}"); }
                 },
+                () = stop_requested(&mut stop) => {
+                    stop_connected(&mut ws, &shared, &options).await;
+                    finish(&shared, &link);
+                    return;
+                },
                 command = receive.recv() => match command {
                     Some(Outbound::Text(text)) => {
                         if text.starts_with("TRX:0,true") && !key_command_active {
@@ -700,12 +836,10 @@ async fn run(
                             break reason.into();
                         }
                     }
-                    Some(Outbound::Shutdown) | None => {
-                        let keyed = shared.radio.lock().unwrap().may_be_keyed;
-                        if keyed { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "TRX:0,false;")).await; }
-                        if options.audio { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "AUDIO_STOP:0;")).await; }
-                        close_gracefully(&mut ws).await;
-                        let mut state = shared.radio.lock().unwrap(); state.stopped = true; state.connected = false; shared.changed.notify_all(); shared.rx_changed.notify_all(); return;
+                    None => {
+                        stop_connected(&mut ws, &shared, &options).await;
+                        finish(&shared, &link);
+                        return;
                     }
                 },
                 message = ws.next() => { last_heard = tokio::time::Instant::now(); match message {
@@ -759,15 +893,26 @@ async fn run(
             // the backoff wait.
             let wait = tokio::time::sleep(backoff);
             tokio::pin!(wait);
-            loop {
+            let stopping = loop {
                 tokio::select! {
-                    _ = &mut wait => break,
+                    // A stop wins over a backoff that is also ready.
+                    biased;
+                    () = stop_requested(&mut stop) => break true,
                     command = receive.recv() => {
-                        if matches!(command, Some(Outbound::Shutdown) | None) {
-                            let mut state = shared.radio.lock().unwrap(); state.stopped = true; shared.changed.notify_all(); shared.rx_changed.notify_all(); return;
+                        if command.is_none() {
+                            break true;
                         }
                     }
+                    _ = &mut wait => break false,
                 }
+            };
+            if stopping {
+                // COP-395: no socket is left to carry an unkey, so open one.
+                if keyed {
+                    unkey_on_stop(&address, &options).await;
+                }
+                finish(&shared, &link);
+                return;
             }
             match negotiate(&address, &options, keyed).await {
                 Ok((next_ws, next_rate, initial)) if next_rate == rate => {
@@ -809,10 +954,9 @@ async fn run(
                 }
                 Err(error) => tracing::debug!(error = %error, "TCI reconnect failed"),
             }
+            // A stop that came during this attempt is seen first by the
+            // next wait, which then unkeys if needed.
             backoff = (backoff * 2).min(Duration::from_secs(5));
-            if receive.is_closed() {
-                return;
-            }
         }
     }
 }

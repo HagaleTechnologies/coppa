@@ -69,33 +69,42 @@ These are the traps in the code behind it.
   `TciLink::losses` with the last value it saw and emits `RadioLinkLost`
   when it grows. The counter also names the connection session, so a
   reconnect request for an older session is ignored. Test: `link_watch_counts_each_loss`.
-- **Unkey first on reconnect.** If the old session may have keyed, the
-  client sends `TRX:0,false;` as the first message on the new socket and
-  again after `READY;`, because some servers ignore commands sent before
-  `READY;`. `may_be_keyed` survives the reconnect and clears only when the
-  server confirms the unkey. Tests: `reconnect_sends_transmit_off_first_when_it_may_have_keyed`,
-  `a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect`.
+- **Unkey first on reconnect.** When `may_be_keyed` is set, the client sends
+  `TRX:0,false;` first and repeats it after `READY;` for servers that ignore
+  early commands. Only a confirmed unkey clears the flag. If `setup_session`
+  fails on a keyed reconnect, `negotiate` still owns the socket and calls
+  `close_gracefully` before returning the error (COP-395).
+  See `reconnect_sends_transmit_off_first_when_it_may_have_keyed`,
+  `a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect`,
+  and `failed_keyed_reconnect_closes_after_sending_unkey`.
 - **Close only after the server's Close.** `close_gracefully` sends Close
   and then reads until the server's Close, the end of the connection or
-  1 s. Closing a socket with unread data makes Linux reset the connection
-  and drop what the client has not sent yet. With Nagle on, that can be the
-  `TRX:0,false;` the `Shutdown` arm just wrote, although `send` returned
-  `Ok` (COP-378). Shutdown, a requested reconnect, abandoned startup and
-  a reconnect that changed the audio rate all close through it. Two paths
-  drop a socket without it: a failed `negotiate`, and a lost link (the
-  heartbeat timeout, a send or read error, the server's Close or the end
-  of the stream), whose socket stays in `ws` until a reconnect replaces it
-  or the client stops. Neither can lose an unkey while the client runs.
-  `close_gracefully` never sends `TRX:0,false;` itself; a lost socket has
-  already failed, gone silent or been closed by the server; a failed
-  startup `negotiate` never keyed; and `may_be_keyed` survives the rest,
-  so the next socket that negotiates sends `TRX:0,false;` first (see
-  "Unkey first on reconnect"). A client stopped while the link is down
-  sends no further unkey: it returns from the backoff wait, and an unkey
-  a failed reconnect `negotiate` sent may have died with its socket. Tests:
+  1 s. Closing with unread data can make Linux reset the socket and discard
+  a buffered unkey, even after `send` returned `Ok` (COP-378). The helper
+  covers connected shutdown, requested reconnect, abandoned startup, a
+  changed audio rate on reconnect, failed keyed negotiation and the final
+  unkey dial. Failed startup and unkeyed negotiation send no unkey. A
+  failed upgrade has no WebSocket. On link loss (heartbeat timeout, I/O
+  error, peer Close or end of stream), `ws` retains the old socket until
+  replacement or shutdown. The next socket sends the unkey first if
+  `may_be_keyed` remains set. See
   `closing_with_unread_server_data_ends_in_an_orderly_close_not_a_reset`,
   `closing_stops_waiting_for_a_server_that_never_answers_close`,
-  `dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio`.
+  and `dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio`.
+- **A stop while the link is down can dial once.** `TciClient::shutdown` or
+  dropping the last handle takes priority over reconnect backoff (COP-395).
+  When `may_be_keyed` is set, `unkey_on_stop` dials once within
+  `min(connect_timeout, 2 s)`. It sends `TRX:0,false;`, repeats it after an
+  early `READY;` within the shared 750 ms command window, and closes
+  gracefully. The final socket never starts audio or clears `may_be_keyed`.
+  coppad awaits `shutdown` after the event loop because its adapters still
+  hold the client. An ongoing reconnect can consume the 5 s shutdown wait.
+  A second stop signal forces exit. See
+  [the remaining risks](../../docs/LIMITATIONS.md#cop-282-tci-client) and
+  `stopping_during_keyed_backoff_makes_one_unkey_connection`,
+  `stopping_during_keyed_backoff_bounds_a_stalled_upgrade`,
+  `stopping_during_confirmed_unkey_backoff_skips_the_dial`,
+  and `sigterm_during_keyed_tci_backoff_waits_for_the_unkey`.
 - **The heartbeat finds a peer that vanished without an error.** A server
   that loses power or network never errors the read. The ping period and
   the silence limit are in
