@@ -69,7 +69,7 @@ mod tests {
         "TUNE",
         "Seconds",
         "Two-tone",
-        "Single tone 1500 Hz",
+        "Single tone",
         "Unavailable while transmitting",
         "Session",
         "No session",

@@ -62,3 +62,34 @@ fn narrow_cw_id_stays_inside_500_hz() {
         assert!(fraction >= 0.99, "{wpm} wpm: {fraction}");
     }
 }
+
+#[test]
+fn cop357_narrow_two_tone_stays_inside_segment() {
+    let core = CoppaCore::from_profile(&HF_NARROW);
+    assert_eq!(core.tune_two_tone_hz(), (450.0, 700.0));
+    assert_eq!(core.tune_single_tone_hz(), 575);
+    for seconds in [0.1, 0.37, 1.0, 10.0] {
+        let samples = core.tune_tone(seconds, None);
+        assert_eq!(samples.len(), (seconds * 48_000.0_f32).round() as usize);
+        let fraction = band_power_fraction(&samples, 48_000, 325.0, 825.0);
+        assert!(fraction >= 0.99, "{seconds}s: {fraction}");
+    }
+    let samples = core.tune_tone(1.0, None);
+    let projection = |hz: f64| -> f64 {
+        let (sin, cos) = samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(s, c), (i, &x)| {
+                let phase = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                (s + x as f64 * phase.sin(), c + x as f64 * phase.cos())
+            });
+        sin.hypot(cos)
+    };
+    let low = projection(450.0);
+    let high = projection(700.0);
+    assert!(low > 1_000.0 && high > 1_000.0);
+    assert!((low / high - 1.0).abs() < 0.01);
+    assert!(projection(1900.0) < low * 0.01);
+    let single = core.tune_tone(1.0, Some(core.tune_single_tone_hz() as f32));
+    assert!(band_power_fraction(&single, 48_000, 325.0, 825.0) >= 0.99);
+}

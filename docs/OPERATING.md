@@ -187,21 +187,24 @@ across all carriers at once and wrecks decode on every one of them.
    come from the same `coppad.toml`; default 10 seconds,
    `--duration N` (`-d N`, more than 0 and at most 120) to change it; the old
    `--seconds N` still works for one release with a deprecation warning), or `TUNE` (or `TUNE <seconds>`) on the daemon's
-   VARA command port. This transmits a standard two-tone signal (700 Hz +
-   1900 Hz, equal amplitude) — the same drive-level convention hams use for
-   SSB two-tone tests. The daemon caps a TUNE at `[radio] max_tx_duration_s`
+   VARA command port. On `HF_NARROW` this transmits 450 + 700 Hz;
+   other profiles use 700 + 1900 Hz. Both tones have equal amplitude.
+   The daemon caps a TUNE at `[radio] max_tx_duration_s`
    (and never more than 120 s). `coppa tune` refuses a `--duration` whose
    PTT lead, tone and tail add up to more than `max_tx_duration_s`. From the
    dashboard or any WebSocket client,
    send `{"type":"tune"}` (optional `seconds`, `single_hz`); see
-   [Operator dashboard](#operator-dashboard).
+   [Operator dashboard](#operator-dashboard). Very short host TUNE bursts
+   can spread more than 1% of their power beyond the 325–825 Hz narrow
+   segment; the 99% measurement applies to bursts of at least 0.1 s.
 4. Slowly advance your audio drive level until the ALC meter *just* begins to
    register (first needle movement / first LED).
 5. Back off slightly from that point — a few dB is enough. ALC actively
    compensating (rather than merely twitching) means you're already
    over-driving and generating splatter.
 6. For a wattmeter power reading instead of an ALC check, use
-   `coppa tune --single 1500` — a two-tone signal's fluctuating envelope makes
+   `coppa tune --single 575` on `HF_NARROW`, or `--single 1500` on
+   `HF_STANDARD` — a two-tone signal's fluctuating envelope makes
    a peak-power reading ambiguous, so use the single-tone variant for that.
 
 Re-run this any time you change antennas, radios, or soundcard levels.
@@ -1190,6 +1193,7 @@ In a session, `remote_call`, `snr`, `level` and `cfo` appear as before, and
 | `mycall` | Callsign in force; absent when none |
 | `max_tx_s` | `[radio] max_tx_duration_s` |
 | `max_tune_s` | Longest TUNE accepted: the smaller of `max_tx_s` and 120 |
+| `tune_single_hz` | Optional dashboard single-tone default: 575 on `HF_NARROW`, 1500 on other profiles. A standalone server may omit it |
 | `loop_age_ms` | Milliseconds since the daemon's event loop last completed its 500 ms housekeeping tick or a busy-channel wait step, computed when the reply is built |
 | `heard` | The same snapshot the `heard` push carries |
 | `link` | Session ARQ link: `in_flight`, `retries` (transmissions of the in-flight segment minus one), `max_retries`, `rto_ms`, `fade_hold`. Absent without a session link |
@@ -1209,9 +1213,10 @@ before it pushes.
 
 `tune` keys the TX-level calibration tone, exactly like VARA `TUNE`.
 `seconds` defaults to 10 and must be greater than 0 and at most `max_tune_s`.
-Without `single_hz` the tone is the 700 + 1900 Hz two-tone; with it, a single
-tone at that frequency, between 300 and 3000 Hz (the CLI's
-`coppa tune --single`). A daemon with no callsign in force refuses it:
+Without `single_hz` the tone is 450 + 700 Hz on `HF_NARROW` or
+700 + 1900 Hz on other profiles. With it, a single tone at that
+frequency, between 300 and 3000 Hz (the CLI's `coppa tune --single`).
+A daemon with no callsign in force refuses it:
 
 ```json
 {"type":"tune","id":2}
@@ -1663,7 +1668,9 @@ every card below. The page makes no external requests. Each card:
   shows the pinned level, because the next frame goes on OFDM. After a
   socket loss the page shows the integer text until the next `status`.
 - **TUNE**: `Seconds` (default 10, at most `max_tune_s`), `Two-tone` and
-  `Single tone 1500 Hz`. Disabled while PTT is keyed. A TUNE cannot be stopped
+  `Single tone 575 Hz` on `HF_NARROW`, or `Single tone 1500 Hz` on other profiles.
+  The single-tone button waits for a fresh status after connection or reconnect.
+  Both buttons are disabled while PTT is keyed. A TUNE cannot be stopped
   early; it ends after its seconds.
 - **Session**: the session state, the ARQ link (in flight, retries, RTO, fade
   hold) and the heard list of recent session peers. The `Listen` switch

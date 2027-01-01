@@ -611,7 +611,7 @@ enum Commands {
     #[command(
         about = "Transmit a TX-level calibration tone (two-tone by default)",
         long_about = "Transmit a TX-level calibration (\"TUNE\") tone: standard SSB two-tone \
-            (700 Hz + 1900 Hz) by default, or a single tone via `--single`. Key this while \
+            (700 Hz + 1900 Hz, or 450 Hz + 700 Hz on HF_NARROW) by default, or a single tone via `--single`. Key this while \
             advancing your radio's audio drive level until ALC just registers, then back off. \
             See `docs/OPERATING.md`."
     )]
@@ -1749,10 +1749,13 @@ fn cmd_tx(
 /// Occupied bandwidth (Hz) of the calibration signal `cmd_tune` emits: the
 /// two-tone spacing, or zero for a single tone. The tune signal is not an
 /// OFDM frame, so the profile's bandwidth does not apply to it.
-fn tune_occupied_hz(single: Option<f32>) -> u32 {
+fn tune_occupied_hz(core: &CoppaCore, single: Option<f32>) -> u32 {
     match single {
         Some(_) => 0,
-        None => (coppa_engine::TUNE_TONE_HIGH_HZ - coppa_engine::TUNE_TONE_LOW_HZ).round() as u32,
+        None => {
+            let (low, high) = core.tune_two_tone_hz();
+            (high - low).round() as u32
+        }
     }
 }
 
@@ -1771,6 +1774,7 @@ fn cmd_tune(
     let config = resolve_config(profile)?;
     let core = CoppaCore::with_config(config);
 
+    let (low_hz, high_hz) = core.tune_two_tone_hz();
     if verbosity != Verbosity::Quiet {
         match single {
             Some(freq) => eprintln!(
@@ -1779,9 +1783,7 @@ fn cmd_tune(
             ),
             None => eprintln!(
                 "Generating two-tone calibration signal: {} Hz + {} Hz, {:.1}s",
-                coppa_engine::TUNE_TONE_LOW_HZ,
-                coppa_engine::TUNE_TONE_HIGH_HZ,
-                seconds
+                low_hz, high_hz, seconds
             ),
         }
     }
@@ -1798,7 +1800,7 @@ fn cmd_tune(
             // gated; live transmission is (COP-40).
             let gate = LiveTxGate {
                 profile: profile.unwrap_or("default"),
-                occupied_hz: tune_occupied_hz(single),
+                occupied_hz: tune_occupied_hz(&core, single),
                 stated: rig.frequency_evidence()?,
             };
             #[cfg(feature = "cpal-backend")]
@@ -4318,9 +4320,14 @@ mod tests {
     /// the flags are still validated.
     #[test]
     fn cli_tune_is_gated_on_the_tone_not_the_profile() {
-        assert_eq!(tune_occupied_hz(None), 1200);
-        assert_eq!(tune_occupied_hz(Some(1500.0)), 0);
-        assert!(cli_gate_decision("VHF_FAST", tune_occupied_hz(None), None, None).is_ok());
+        let standard = CoppaCore::from_profile(&coppa_engine::HF_STANDARD);
+        let narrow = CoppaCore::from_profile(&coppa_engine::HF_NARROW);
+        let vhf = CoppaCore::from_profile(&coppa_engine::VHF_FAST);
+        assert_eq!(tune_occupied_hz(&standard, None), 1200);
+        assert_eq!(tune_occupied_hz(&narrow, None), 250);
+        assert_eq!(tune_occupied_hz(&vhf, None), 1200);
+        assert_eq!(tune_occupied_hz(&narrow, Some(1500.0)), 0);
+        assert!(cli_gate_decision("VHF_FAST", tune_occupied_hz(&vhf, None), None, None).is_ok());
         assert!(cmd_tune(
             0.1,
             None,

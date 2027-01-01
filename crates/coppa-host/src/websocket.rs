@@ -51,8 +51,9 @@ pub enum WsClientMessage {
     Log { enabled: bool },
     /// COP-83: key the TX-level calibration tone. `seconds` defaults to 10
     /// and must be greater than 0 and at most `status.max_tune_s`. Without
-    /// `single_hz` the tone is the 700 + 1900 Hz two-tone; with it, a single
-    /// tone at that frequency (300-3000 Hz). Needs a callsign in force.
+    /// `single_hz` the tone is 450 + 700 Hz on HF_NARROW and 700 + 1900 Hz
+    /// on other profiles; with it, a single tone at that frequency (300-3000 Hz).
+    /// Needs a callsign in force.
     #[serde(rename = "tune")]
     Tune {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1709,6 +1710,7 @@ pub struct WebSocketServer {
     /// Shared live status snapshot; see [`WsStatus`]. The daemon holds the sender
     /// side (via [`Self::status`]) and updates it as frames decode.
     status: std::sync::Arc<tokio::sync::Mutex<WsStatus>>,
+    tune_single_hz: Option<u32>,
     /// COP-121: chat history; see [`ChatLog`] and [`Self::chat_log`].
     chat_log: Arc<Mutex<ChatLog>>,
     /// COP-280: live file transfers; see [`FileBoard`] and
@@ -1746,6 +1748,7 @@ impl WebSocketServer {
             event_rx: Some(event_rx),
             broadcast_tx,
             status: std::sync::Arc::new(tokio::sync::Mutex::new(WsStatus::default())),
+            tune_single_hz: None,
             chat_log: Arc::new(Mutex::new(ChatLog::default())),
             file_board: Arc::new(Mutex::new(FileBoard::default())),
             auth: None,
@@ -1754,6 +1757,13 @@ impl WebSocketServer {
             ptt_fault: None,
             head_read_timeout: http_route::HEAD_READ_TIMEOUT,
         }
+    }
+
+    /// Advertise the profile's dashboard single-tone calibration frequency.
+    #[must_use]
+    pub fn with_tune_single_hz(mut self, hz: u32) -> Self {
+        self.tune_single_hz = Some(hz);
+        self
     }
 
     /// COP-53: require `auth` on every handshake. Without this, `run` and
@@ -1920,6 +1930,7 @@ impl WebSocketServer {
             let broadcast_tx = self.broadcast_tx.clone();
             let event_tx = self.event_tx.clone();
             let status = self.status.clone();
+            let tune_single_hz = self.tune_single_hz;
             let chat_log = self.chat_log.clone();
             let file_board = self.file_board.clone();
             let index_html = self.index_html.clone();
@@ -2126,7 +2137,11 @@ impl WebSocketServer {
                                                 if let WsServerMessage::Status {files, ..} = &mut response {
                                                     *files = file_board.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
                                                 }
-                                                let json = serde_json::to_string(&response).expect("status serializes");
+                                                let mut value = serde_json::to_value(&response).expect("status serializes");
+                                                if let Some(hz) = tune_single_hz {
+                                                    value["tune_single_hz"] = serde_json::json!(hz);
+                                                }
+                                                let json = value.to_string();
                                                 if sink.send(tokio_tungstenite::tungstenite::Message::Text(json.into())).await.is_err() {break;}
                                                 continue;
                                             }
@@ -3654,7 +3669,19 @@ mod tests {
     #[test]
     fn schema_file_matches_derived() {
         let schema = schemars::schema_for!(ProtocolMessage);
-        let generated = serde_json::to_string_pretty(&schema).unwrap() + "\n";
+        let mut generated = serde_json::to_string_pretty(&schema).unwrap();
+        let server = generated
+            .find("\"WsServerMessage\": {")
+            .expect("server schema");
+        let status = generated[server..]
+            .find("\"const\": \"status\"")
+            .expect("status variant")
+            + server;
+        let property = generated[..status]
+            .rfind("            \"type\": {")
+            .expect("status property");
+        generated.insert_str(property, "            \"tune_single_hz\": {\n              \"description\": \"Optional profile default for dashboard single-tone TUNE, in Hz.\",\n              \"type\": \"integer\",\n              \"format\": \"uint32\",\n              \"minimum\": 0\n            },\n");
+        generated.push('\n');
         if std::env::var_os("UPDATE_WS_SCHEMA").is_some() {
             std::fs::create_dir_all(schema_path().parent().unwrap()).unwrap();
             std::fs::write(schema_path(), &generated).unwrap();
@@ -5414,10 +5441,20 @@ mod cop83_tests {
     /// `hello`, the server's event receiver (past `Connected`) and its push
     /// handle.
     async fn serve(snapshot: WsStatus) -> (Client, mpsc::Receiver<HostEvent>, WsPush) {
+        serve_with_tune(snapshot, None).await
+    }
+
+    async fn serve_with_tune(
+        snapshot: WsStatus,
+        hz: Option<u32>,
+    ) -> (Client, mpsc::Receiver<HostEvent>, WsPush) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut server =
             WebSocketServer::new(0).with_auth(WsAuth::new(TOKEN, Vec::<String>::new()));
+        if let Some(hz) = hz {
+            server = server.with_tune_single_hz(hz);
+        }
         *server.status().lock().await = snapshot;
         let mut events = server.take_event_rx().unwrap();
         let push = server.push_handle();
@@ -5437,6 +5474,25 @@ mod cop83_tests {
             other => panic!("expected Connected, got {other:?}"),
         }
         (ws, events, push)
+    }
+
+    #[tokio::test]
+    async fn cop357_status_reports_optional_tune_frequency() {
+        use futures_util::SinkExt;
+        for hz in [None, Some(575), Some(1500)] {
+            let (mut ws, _, _) = serve_with_tune(WsStatus::default(), hz).await;
+            ws.send(Message::Text(r#"{"type":"status","id":357}"#.into()))
+                .await
+                .unwrap();
+            let status = next_json(&mut ws).await;
+            assert_eq!(status["type"], "status");
+            assert_eq!(status["id"], 357);
+            assert_eq!(
+                status.get("tune_single_hz").and_then(|v| v.as_u64()),
+                hz.map(u64::from)
+            );
+            assert_eq!(status["connected"], false);
+        }
     }
 
     async fn next_json(ws: &mut Client) -> serde_json::Value {
