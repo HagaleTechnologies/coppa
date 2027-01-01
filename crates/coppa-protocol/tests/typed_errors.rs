@@ -19,7 +19,6 @@ use coppa_protocol::{
     mac::{MacFrameType, MacPdu, StationIdPayload},
     session::{LinkCapabilities, Session, SessionManager, SessionState},
     transport::{TransportPdu, TransportType},
-    Frame,
 };
 use std::{
     error::Error,
@@ -208,58 +207,6 @@ fn fragment_failures_retain_positions_and_values() {
         },
         "Wrong frag flags at index 1: expected Middle, got Complete"
     );
-}
-
-#[test]
-fn frame_failures_and_crc_values() {
-    failure!(
-        Frame::new(vec![0; 256]),
-        ProtocolError::FrameDataTooLong { len: 256, max: 255 },
-        "Data too long: 256 bytes (max 255)"
-    );
-    failure!(
-        Frame::from_bits(&[]),
-        ProtocolError::FrameBitsTooShort,
-        "Bit sequence too short"
-    );
-    failure!(
-        Frame::find_sync(&[]),
-        ProtocolError::SyncBitsTooShort,
-        "Bit sequence too short for sync detection"
-    );
-    failure!(
-        Frame::find_sync(&[0; 256]),
-        ProtocolError::SyncNotFound,
-        "Sync word not found"
-    );
-    failure!(
-        Frame::find_sync_with_polarity(&[0; 256]),
-        ProtocolError::SyncNotFoundEitherPolarity,
-        "Sync word not found in either polarity"
-    );
-    failure!(
-        Frame::from_payload_bits(&[]),
-        ProtocolError::FramePayloadTooShort,
-        "Payload too short"
-    );
-    failure!(
-        Frame::from_payload_bits(&[1; 24]),
-        ProtocolError::FrameTruncated,
-        "Truncated frame: missing data or CRC"
-    );
-    let (_, mut bits) = Frame::new(vec![42]).unwrap().to_bits_split().unwrap();
-    *bits.last_mut().unwrap() ^= 1;
-    let error = Frame::from_payload_bits(&bits).unwrap_err();
-    match error {
-        ProtocolError::FrameCrcMismatch { expected, actual } => {
-            assert_eq!(expected ^ actual, 1);
-            assert_eq!(
-                error.to_string(),
-                format!("CRC mismatch: expected 0x{expected:04X}, got 0x{actual:04X}")
-            );
-        }
-        other => panic!("{other:?}"),
-    }
 }
 
 fn session(caps: LinkCapabilities) -> Session {

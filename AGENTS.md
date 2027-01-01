@@ -26,7 +26,7 @@ cargo bench --workspace
 
 | Crate | Role |
 |-------|------|
-| `coppa-dsp` | Pure DSP: FFT, FIR filters, AGC, carrier and timing recovery |
+| `coppa-dsp` | Pure DSP: FFT, FIR filters, AGC |
 | `coppa-codec` | Modulation: BPSK, QPSK, 8PSK, QAM, OFDM, AFSK 1200 |
 | `coppa-protocol` | CoppaTransceiver pipeline, NR BG2 LDPC, framing, ARQ, compression, sessions |
 | `coppa-channel` | Channel models for testing (AWGN, Watterson fading, SSB filter, CFO, sinusoidal fade) |

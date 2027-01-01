@@ -30,9 +30,11 @@ across a wide SNR range.
 **Superseded detail:** this ADR's original LDPC design (six separate 802.11
 QC-LDPC base matrices at a fixed 1,944-bit codeword) was replaced in Phase 2 by
 a single 5G-NR-style BG2 mother code (Zc=176) rate-matched per speed level via
-a circular buffer — a wire-format break. Neither family describes the shipped system: convolutional FEC is off the
-transmit/receive path, and [[adr-005-nr-bg2-ldpc]] governs LDPC. See the
-COP-146 update in `docs/adr/002-fec-strategy.md`.
+a circular buffer — a wire-format break.
+Neither family describes the shipped system: COP-314 (crate version 0.23.0)
+deleted the convolutional code, which no transmit or receive path used, and
+[[adr-005-nr-bg2-ldpc]] governs LDPC. See the COP-146 and COP-314 updates in
+`docs/adr/002-fec-strategy.md`.
 
 The old caveat about levels 9/10 non-convergence at high SNR is fixed (by the
 BG2 change plus level 10 moving 7/8 → 5/6); a narrower level-9-under-fading

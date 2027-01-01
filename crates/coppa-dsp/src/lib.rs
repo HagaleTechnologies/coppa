@@ -2,11 +2,9 @@
 //!
 //! Provides:
 //! - `fft`: forward and inverse FFTs,
-//! - `fir` and `filter`: windowed-sinc bandpass, Hilbert and root-raised-cosine
-//!   FIR design, plus block and streaming filters,
-//! - `agc`: automatic gain control,
-//! - `carrier_recovery`: a Costas loop,
-//! - `timing_recovery`: a Gardner symbol-timing loop.
+//! - `fir`: windowed-sinc bandpass and Hilbert FIR design, plus block and
+//!   streaming filters,
+//! - `agc`: automatic gain control.
 //!
 //! No other coppa crate is a dependency.
 //!
@@ -48,9 +46,5 @@ pub use num_complex::{Complex, Complex32};
 
 /// Block-adaptive automatic gain control.
 pub mod agc;
-pub mod carrier_recovery;
 pub mod fft;
-pub mod filter;
 pub mod fir;
-/// Gardner symbol timing recovery and cubic interpolation.
-pub mod timing_recovery;

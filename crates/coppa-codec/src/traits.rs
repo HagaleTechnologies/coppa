@@ -1,4 +1,4 @@
-//! Core traits for modulation, constellation mapping, and FEC codecs.
+//! Core traits for constellation mapping, FEC codecs and channel estimation.
 //!
 //! These traits are the intended abstraction boundaries of the codec, not a
 //! fully plug-and-play framework. How "live" each one is varies:
@@ -9,17 +9,10 @@
 //!   `coppa-protocol`.
 //! - [`ChannelEstimator`] is used via `&dyn ChannelEstimator` by the OFDM
 //!   equalizer, but currently has a single implementor.
-//! - [`Modem`] is a uniform interface implemented by `BpskModem` (the OFDM
-//!   pedagogical implementor, `ofdm::modem::OfdmModem`, was removed in the
-//!   streaming `SyncDetector` migration — see `ofdm::sync_detector` docs —
-//!   since it had no consumer outside its own tests). It is an extension
-//!   point rather than the hot path: the flagship `CoppaModem` does not
-//!   implement it and is called directly, and nothing dispatches over
-//!   `dyn Modem`.
-//! - [`FecCodec`] has no implementor in this crate. The real codecs
-//!   (convolutional and LDPC) implement it in `coppa-protocol`, and the
-//!   reference pipeline wires them in concretely rather than through this
-//!   trait. Treat it as the intended FEC abstraction boundary.
+//! - [`FecCodec`] has no implementor in this crate. The legacy 802.11
+//!   QC-LDPC `LdpcCodec` in `coppa-protocol` implements it; the reference
+//!   pipeline wires NR BG2 LDPC in concretely rather than through this trait.
+//!   Treat it as the intended FEC abstraction boundary.
 use num_complex::Complex32;
 
 /// Maps bits to complex symbols and back, with soft demapping.
@@ -59,22 +52,6 @@ pub trait ConstellationMapper: Send {
     fn demap_soft_into(&self, symbol: Complex32, noise_variance: f32, out: &mut Vec<f32>) {
         out.extend(self.demap_soft(symbol, noise_variance));
     }
-}
-
-/// Complete modem: modulates bytes to audio samples, demodulates samples to bytes.
-pub trait Modem: Send {
-    /// Modulate bits to audio samples.
-    fn modulate(&self, bits: &[u8]) -> Result<Vec<f32>, crate::CodecError>;
-
-    /// Demodulate audio samples to soft symbols.
-    /// Positive = likely bit 0, negative = likely bit 1.
-    fn demodulate_soft(&mut self, samples: &[f32]) -> Result<Vec<f32>, crate::CodecError>;
-
-    /// Sample rate in Hz.
-    fn sample_rate(&self) -> f32;
-
-    /// Samples per symbol.
-    fn samples_per_symbol(&self) -> usize;
 }
 
 /// Forward error correction codec.

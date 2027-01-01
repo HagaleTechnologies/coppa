@@ -22,7 +22,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:e1f9af198f5bfa8f12218958f0a458017d7dabea314eae28ba3c61ed1890cb4b",
+      "hash": "sha256:f293ba37dee445f3cd86c3114bf31412112d359127747d1b5a69dce08633493b",
       "id": "adr-002-fec-strategy",
       "kind": "decision-digest",
       "links": [
@@ -384,7 +384,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:607a3ff975db02897e0ecdb18202dc3fb382802c5de0844b91d5a6412c2f9ac6",
+      "hash": "sha256:7c9a4e0d363025398773ebbc73b22035e158748acd6c719ac7434f3a7ace9da7",
       "id": "coppa-dsp",
       "kind": "subsystem",
       "links": [
@@ -446,7 +446,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:591e1e6483a2ba3c7f0cbf7178e288a6d1e764aadb791f3b83c9ef388e1b8664",
+      "hash": "sha256:ab2e54e5fd45e03155e45564e1276dd43db25a0909a31bb57934a9c36ab26b29",
       "id": "coppa-protocol",
       "kind": "subsystem",
       "links": [
@@ -848,7 +848,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:13c9ab0863a6b69d115041c381dcaf3fa186860bb96fc50f0695506c8dca6ce3",
+      "hash": "sha256:a541d2a4f3042e8b979dafb4294af3aa877ba75ef4679fa704f38273455b9db7",
       "id": "overview",
       "kind": "overview",
       "links": [],
