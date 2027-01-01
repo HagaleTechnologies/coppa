@@ -60,8 +60,8 @@ pub enum WsClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         single_hz: Option<f32>,
     },
-    /// COP-83: pin the TX speed level every new frame uses, or return it to
-    /// the rate loop with `"auto"`. The level must be one of
+    /// COP-83: pin the TX speed level every new frame uses, or clear the pin
+    /// with `"auto"`. The level must be one of
     /// `status.speed_levels`.
     #[serde(rename = "set_speed_level")]
     SetSpeedLevel { level: SpeedLevelSetting },
@@ -111,7 +111,9 @@ pub enum WsClientMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum SpeedLevelSetting {
-    /// Return the TX level to the rate loop.
+    /// Clear the pin. The TX level becomes the session controller's level when
+    /// a session is up and its controller has engaged (only with
+    /// `[session] adaptive_speed_level`), otherwise the rate loop's current level.
     Auto(AutoKeyword),
     /// Pin the TX level.
     Level(u8),
@@ -124,13 +126,14 @@ pub enum AutoKeyword {
     Auto,
 }
 
-/// COP-83: who chose the TX speed level in force.
+/// COP-83: whether the TX speed level in force is pinned by `set_speed_level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SpeedLevelMode {
-    /// No manual pin. The rate loop chooses; inside a connected session the
-    /// session controller does (`[session] adaptive_speed_level`, COP-305),
-    /// else the session keeps the level it started at.
+    /// No manual speed-level pin. Sessionless, the rate loop sets the level.
+    /// A connected session normally keeps its starting level. ACKs change it
+    /// only with `[session] adaptive_speed_level` on (default `false`, COP-305).
+    /// Clearing a pin can apply the rate loop's current level.
     Auto,
     /// Pinned by `set_speed_level`.
     Manual,
@@ -302,9 +305,8 @@ pub enum WsServerMessage {
         /// peer's, as decoded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speed_level: Option<u8>,
-        /// COP-83: `auto` (no pin: the rate loop chooses, or in a connected
-        /// session the session controller or the session's starting level)
-        /// or `manual` (pinned by `set_speed_level`).
+        /// COP-83: `auto` (no manual speed-level pin) or `manual` (pinned by
+        /// `set_speed_level`). It reports only whether a level is pinned.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speed_level_mode: Option<SpeedLevelMode>,
         /// COP-83: levels `set_speed_level` accepts on this engine.
@@ -408,7 +410,7 @@ pub enum WsServerMessage {
     /// changes (the same moment VARA `BUFFER` goes out). Reliable.
     #[serde(rename = "buffer")]
     Buffer { bytes: u64 },
-    /// COP-83: the TX speed level our next frame uses and who chose it, sent
+    /// COP-83: the TX speed level our next frame uses and whether it is pinned, sent
     /// whenever either changes. Reliable.
     #[serde(rename = "speed_level")]
     SpeedLevel { level: u8, mode: SpeedLevelMode },
@@ -1245,7 +1247,7 @@ pub struct WsStatus {
     pub buffer: Option<u64>,
     /// COP-83: speed level our next frame is encoded at.
     pub speed_level: Option<u8>,
-    /// COP-83: who chose `speed_level`.
+    /// COP-83: whether `speed_level` is pinned (`manual`) or not (`auto`).
     pub speed_level_mode: Option<SpeedLevelMode>,
     /// COP-83: levels `set_speed_level` accepts.
     pub speed_levels: Option<Vec<u8>>,

@@ -2367,7 +2367,8 @@ impl EventLoop {
 
     /// COP-83: the WebSocket `set_speed_level` request. `Some(level)` pins
     /// the level every new frame uses, sessionless or in a session, until
-    /// `None` returns control to the rate loop. A pin set mid-session raises
+    /// `None` clears it and applies an engaged session controller's level,
+    /// else the rate loop's. A pin set mid-session raises
     /// the session link's RTO floor for the new level, so a slower level
     /// does not cause spurious retransmits.
     async fn handle_set_speed_level(&mut self, level: Option<u8>) {

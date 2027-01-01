@@ -649,10 +649,10 @@
       ]
     },
     "SpeedLevelMode": {
-      "description": "COP-83: who chose the TX speed level in force.",
+      "description": "COP-83: whether the TX speed level in force is pinned by `set_speed_level`.",
       "oneOf": [
         {
-          "description": "No manual pin. The rate loop chooses; inside a connected session the\nsession controller does (`[session] adaptive_speed_level`, COP-305),\nelse the session keeps the level it started at.",
+          "description": "No manual speed-level pin. Sessionless, the rate loop sets the level.\nA connected session normally keeps its starting level. ACKs change it\nonly with `[session] adaptive_speed_level` on (default `false`, COP-305).\nClearing a pin can apply the rate loop's current level.",
           "type": "string",
           "const": "auto"
         },
@@ -667,7 +667,7 @@
       "description": "COP-83: the `level` of a `set_speed_level` request: a speed level, or the\nstring `\"auto\"`.",
       "anyOf": [
         {
-          "description": "Return the TX level to the rate loop.",
+          "description": "Clear the pin. The TX level becomes the session controller's level when\na session is up and its controller has engaged (only with\n`[session] adaptive_speed_level`), otherwise the rate loop's current level.",
           "$ref": "#/$defs/AutoKeyword"
         },
         {
@@ -856,7 +856,7 @@
           ]
         },
         {
-          "description": "COP-83: pin the TX speed level every new frame uses, or return it to\nthe rate loop with `\"auto\"`. The level must be one of\n`status.speed_levels`.",
+          "description": "COP-83: pin the TX speed level every new frame uses, or clear the pin\nwith `\"auto\"`. The level must be one of\n`status.speed_levels`.",
           "type": "object",
           "properties": {
             "level": {
@@ -1209,7 +1209,7 @@
               "minimum": 0
             },
             "speed_level_mode": {
-              "description": "COP-83: `auto` (no pin: the rate loop chooses, or in a connected\nsession the session controller or the session's starting level)\nor `manual` (pinned by `set_speed_level`).",
+              "description": "COP-83: `auto` (no manual speed-level pin) or `manual` (pinned by\n`set_speed_level`). It reports only whether a level is pinned.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/SpeedLevelMode"
@@ -1492,7 +1492,7 @@
           ]
         },
         {
-          "description": "COP-83: the TX speed level our next frame uses and who chose it, sent\nwhenever either changes. Reliable.",
+          "description": "COP-83: the TX speed level our next frame uses and whether it is pinned, sent\nwhenever either changes. Reliable.",
           "type": "object",
           "properties": {
             "level": {

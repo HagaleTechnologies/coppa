@@ -1,4 +1,5 @@
-//! Main Coppa engine: thin wrapper around CoppaTransceiver with compression and squelch.
+//! Main Coppa engine: `CoppaCore` configures `CoppaTransceiver` and exposes
+//! batch encode/decode and streaming receive, with optional compression and squelch.
 
 use crate::EngineError;
 
@@ -111,8 +112,9 @@ pub struct StreamFrame {
 
 /// Core engine for Coppa digital communications.
 ///
-/// CoppaCore is a thin wrapper around [`CoppaTransceiver`] that adds optional
-/// compression (Huffman + LZ4) and squelch gating. All modulation, FEC, and
+/// CoppaCore configures a [`CoppaTransceiver`] and exposes batch encode/decode
+/// and streaming receive APIs, with optional compression (Huffman + LZ4) and
+/// squelch gating. All modulation, FEC, and
 /// framing are handled by the transceiver.
 ///
 /// # Example
