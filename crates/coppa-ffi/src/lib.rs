@@ -4661,16 +4661,17 @@ mod cop307_ffi_tests {
         // covered by `old`.
         let mut link = unsafe { coppa_link_new(&old.base) };
         assert!(!link.is_null());
-        // SAFETY: `link` is live; the lock is taken and released here.
-        let adaptive = unsafe {
-            (*link)
-                .inner
-                .lock()
-                .unwrap()
-                .link
-                .config()
-                .adaptive_speed_level
-        };
+        // SAFETY: `link` is the live link `coppa_link_new` returned. No other
+        // reference to it exists, and this shared borrow ends before
+        // `coppa_link_destroy` below.
+        let adaptive = unsafe { link.as_ref() }
+            .expect("coppa_link_new returned a live link")
+            .inner
+            .lock()
+            .unwrap()
+            .link
+            .config()
+            .adaptive_speed_level;
         assert!(!adaptive, "coppa_link_new never opts in");
         // SAFETY: `link` is the live pointer returned above, freed once.
         unsafe { coppa_link_destroy(&mut link) };
