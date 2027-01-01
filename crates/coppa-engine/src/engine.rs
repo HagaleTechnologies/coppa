@@ -10,7 +10,7 @@ use coppa_protocol::compression::huffman::HuffmanCodec;
 use coppa_protocol::compression::lz4::{lz4_compress, lz4_decompress};
 use coppa_protocol::cp_negotiator::CpMode;
 use coppa_protocol::modem::floor::{FloorFrame, FloorStream};
-use coppa_protocol::modem::streaming::{FailedFrame, StreamingReceiver};
+use coppa_protocol::modem::streaming::{FailedFrame, InProgressFrame, StreamingReceiver};
 use coppa_protocol::modem::transceiver::{CoppaTransceiver, HarqPolicy, MAX_CODEWORDS};
 
 use std::sync::Arc;
@@ -406,6 +406,13 @@ impl ReceiveHalf {
     /// fed to the receiver and is not counted.
     pub fn samples_pushed(&self) -> u64 {
         self.streaming.samples_pushed()
+    }
+
+    /// COP-389: pass-through of [`StreamingReceiver::in_progress`] for the
+    /// engine's [`CoppaCore::rx_in_progress`] query: the OFDM frame still
+    /// arriving, with the time left before it completes.
+    pub fn in_progress(&self) -> Option<InProgressFrame> {
+        self.streaming.in_progress()
     }
 }
 
@@ -1276,6 +1283,17 @@ impl CoppaCore {
         }
     }
 
+    /// COP-389: the OFDM frame currently being received, if any — a
+    /// sync-confirmed candidate whose protected header has decoded, still
+    /// accumulating (see [`StreamingReceiver::in_progress`]). Read between
+    /// decode jobs: while a worker holds the receive half the engine has
+    /// nothing to report. Callers use it to keep transmissions off the
+    /// channel until a peer frame that is still arriving finishes (the
+    /// daemon's SPEC §23 R1 peer-data hold).
+    pub fn rx_in_progress(&self) -> Option<InProgressFrame> {
+        self.receive.as_ref().and_then(|half| half.in_progress())
+    }
+
     /// Change this engine's configured speed level in place (Phase 4 Task 6,
     /// added for FFI v2's `coppa_engine_set_speed_level`).
     ///
@@ -1477,6 +1495,51 @@ mod tests {
         let frames = core.push_samples(&samples);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].payload.as_ref().unwrap(), b"new profile");
+    }
+
+    /// COP-389: the core surfaces the streaming receiver's in-progress frame
+    /// while a peer frame is mid-reception, reads nothing while a worker
+    /// holds the receive half, and nothing once the frame completed.
+    #[test]
+    fn rx_in_progress_tracks_a_frame_and_reads_nothing_while_taken_out() {
+        use std::time::Duration;
+        let mut core = CoppaCore::new();
+        let samples = with_lead_and_trail(&core.encode("in progress report").unwrap());
+        let midpoint = samples.len() / 2;
+        let mut seen = Vec::new();
+        for chunk in samples[..midpoint].chunks(960) {
+            core.push_samples(chunk);
+            if let Some(in_progress) = core.rx_in_progress() {
+                seen.push(in_progress);
+            }
+        }
+        assert!(
+            !seen.is_empty(),
+            "the frame was mid-reception at some chunk"
+        );
+        assert!(
+            seen.iter().all(|p| p.remaining > Duration::ZERO),
+            "a frame still arriving has time left"
+        );
+        assert!(
+            seen.iter()
+                .map(|p| p.start)
+                .all(|start| start == seen[0].start),
+            "the same candidate is reported until it completes"
+        );
+        let taken = core.take_receive().unwrap();
+        assert!(
+            core.rx_in_progress().is_none(),
+            "nothing to report while a worker holds the half"
+        );
+        core.put_receive(taken);
+        let frames = core.push_samples(&samples[midpoint..]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload.as_ref().unwrap(), b"in progress report");
+        assert!(
+            core.rx_in_progress().is_none(),
+            "nothing is in progress once the frame completed"
+        );
     }
 
     /// COP-278 fixture: a level-1, 39-byte frame behind 4,800 zero samples

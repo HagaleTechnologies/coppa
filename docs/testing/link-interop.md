@@ -115,6 +115,14 @@ on its own 20 ms tick once the window ends, and coppad then decodes a full level
 first request of each run takes about 1.5 to 1.9 s, as no peer data has been heard yet. Both
 callsign orders of the mixed pair measured the same times.
 
+The review-round guard `cop389_hold_covers_a_longer_peer_frame_still_arriving` runs on the same
+cable: W1AW sends a one-codeword frame, gets its ACK, then drains a 4,096-byte write as
+multi-codeword frames, and VK3ABC answers the short frame. Before the guard the answer keyed
+15.5 s into the run, over the still-arriving long frame; with the in-progress extension of the
+hold (`rx_in_progress`) the long frame was delivered at 65 s and the answer keyed at 77.5 s,
+after the long frame's own R1 window (the adaptive level climbs from 1 during the bulk drain,
+which is why five multi-codeword frames carry the write).
+
 ## How to run them
 
 ```bash

@@ -35,6 +35,7 @@
 //!    that slice, is emitted as a [`DecodedFrame`], and the receiver returns to
 //!    `Searching`.
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use coppa_codec::ofdm::coppa_modem::SPEED_LEVELS;
 use coppa_codec::ofdm::frame::CoppaHeader;
@@ -106,6 +107,28 @@ pub struct DecodedFrame {
     /// `DelayDomainEstimator::delay_spread_ms`, Task 6b). Feeds `coppa_ml::CpGate`'s
     /// daemon wiring.
     pub delay_spread_ms: f32,
+}
+
+/// One OFDM frame currently being received, reported by
+/// [`StreamingReceiver::in_progress`] (COP-389): a sync-confirmed candidate
+/// whose protected header has decoded, whose payload samples are still
+/// arriving. Callers that must not key a transmission over an in-progress
+/// reception (the daemon's SPEC §23 R1 peer-data hold) use it to hold until
+/// the frame finishes arriving, where sizing the hold from the last decoded
+/// frame would assume the peer's next frame is never longer than the last
+/// one — which `multi_frame_ack` sessions do not guarantee.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InProgressFrame {
+    /// Absolute sample index of the frame's preamble start, in the same
+    /// coordinate as [`DecodedFrame::frame_start`]. A later report with the
+    /// same `start` is the same frame still arriving; a different one is a
+    /// new frame.
+    pub start: u64,
+    /// Time left before this frame's last sample has been pushed: the
+    /// candidate's remaining sample requirement over the profile's sample
+    /// rate. Shrinks as audio advances; a frame still arriving at the caller
+    /// holds it for at most this long.
+    pub remaining: Duration,
 }
 
 /// Why a frame whose protected header decoded still failed its full decode
@@ -360,6 +383,25 @@ impl StreamingReceiver {
     /// tracking across receiver rebuilds.
     pub fn samples_pushed(&self) -> u64 {
         self.total_pushed
+    }
+
+    /// The OFDM frame currently being received, if any (COP-389): a
+    /// sync-confirmed candidate whose protected header has decoded, so its
+    /// full sample requirement is known and final. `None` while searching,
+    /// while a candidate is still headerless (its requirement may still grow
+    /// when the header decodes, so it is not yet reportable as a bound), and
+    /// once the frame has completed or failed. See [`InProgressFrame`] for
+    /// what a caller may rely on.
+    pub fn in_progress(&self) -> Option<InProgressFrame> {
+        let pending = self.pending.as_ref()?;
+        pending.header.as_ref()?;
+        let remaining_samples =
+            (pending.start + pending.need as u64).saturating_sub(self.total_pushed);
+        let sample_rate = self.transceiver.profile().sample_rate as f64;
+        Some(InProgressFrame {
+            start: pending.start,
+            remaining: Duration::from_secs_f64(remaining_samples as f64 / sample_rate.max(1.0)),
+        })
     }
 
     /// Queue one failed frame, dropping the oldest at [`MAX_FAILED_FRAMES`].
@@ -1543,6 +1585,88 @@ mod tests {
         );
         assert_eq!(decoded[0].header.codewords, 8);
         assert_eq!(decoded[0].payload[..payload.len()], payload[..]);
+    }
+
+    /// COP-389: `in_progress` reports a candidate whose header has decoded
+    /// while its payload is still arriving, with the time left before the
+    /// frame finishes, and nothing before the header decodes or after the
+    /// frame completes. A caller holding its transmissions off the channel
+    /// (the daemon's R1 peer-data hold) relies on exactly that.
+    #[test]
+    fn in_progress_reports_the_frame_still_arriving() {
+        let profile = CoppaProfile::hf_standard();
+        let sample_rate = profile.sample_rate as f64;
+        let tx = CoppaTransceiver::new(profile.clone(), 1);
+        let payload = multi_payload(2, 4);
+        let frame = make_multi_frame(&tx, 2, &payload, 4);
+
+        let symbol_len = profile.fft_size + profile.cp_samples;
+        let mut stream = Vec::new();
+        stream.extend(std::iter::repeat_n(0.0f32, 4 * symbol_len));
+        let frame_start = stream.len() as u64;
+        stream.extend_from_slice(&frame);
+        stream.extend(std::iter::repeat_n(0.0f32, 4 * symbol_len));
+
+        let mut rx = StreamingReceiver::new(profile, 1);
+        let chunk = 2_000;
+        let mut decoded = Vec::new();
+        let mut observations = Vec::new();
+        for chunk_samples in stream.chunks(chunk) {
+            decoded.extend(rx.push_samples(chunk_samples));
+            let at = rx.samples_pushed();
+            observations.push((at, rx.in_progress()));
+        }
+
+        assert_eq!(decoded.len(), 1, "the frame must still decode");
+        assert_eq!(decoded[0].header.codewords, 4);
+        assert!(
+            observations
+                .first()
+                .is_some_and(|(_, in_progress)| in_progress.is_none()),
+            "nothing is in progress before the preamble arrives"
+        );
+        assert!(
+            observations
+                .last()
+                .is_some_and(|(_, in_progress)| in_progress.is_none()),
+            "nothing is in progress after the frame completed"
+        );
+        let seen: Vec<(u64, InProgressFrame)> = observations
+            .into_iter()
+            .filter_map(|(at, p)| p.map(|p| (at, p)))
+            .collect();
+        assert!(!seen.is_empty(), "the frame was mid-reception at some push");
+        for (at, in_progress) in &seen {
+            assert!(
+                (in_progress.start as i64 - frame_start as i64).unsigned_abs() < symbol_len as u64,
+                "at {at}: start {:?} should be near {frame_start}",
+                in_progress.start
+            );
+            // The remaining time covers exactly the samples not yet pushed.
+            let not_pushed = (frame_start + frame.len() as u64).saturating_sub(*at);
+            let expected = Duration::from_secs_f64(not_pushed as f64 / sample_rate);
+            let drift = in_progress.remaining.abs_diff(expected);
+            assert!(
+                drift <= Duration::from_millis(500),
+                "at {at}: remaining {:?} should track the {expected:?} of samples not yet pushed",
+                in_progress.remaining
+            );
+        }
+        // The requirement is final once the header has decoded, so the
+        // remaining time only shrinks as audio advances.
+        for pair in seen.windows(2) {
+            assert!(
+                pair[0].1.remaining >= pair[1].1.remaining,
+                "remaining must not grow while the same frame arrives: {} ms then {} ms",
+                pair[0].1.remaining.as_millis(),
+                pair[1].1.remaining.as_millis()
+            );
+        }
+        assert!(
+            seen.iter()
+                .any(|(_, p)| p.remaining > Duration::from_millis(500)),
+            "a 4-codeword frame is in progress for a meaningfully long time"
+        );
     }
 
     /// An 8-codeword frame followed by a 1-codeword frame: both decode, and
