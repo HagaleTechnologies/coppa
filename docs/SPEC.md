@@ -2306,7 +2306,12 @@ like every session frame (§20.2).
 
 **Timing (informative).** The reference initiator and responder remove a
 session still in `Connecting` or `Accepting` after 30 s
-(`HANDSHAKE_TIMEOUT_SECS`, `session.rs:197`). coppad as initiator does not
+(`HANDSHAKE_TIMEOUT_SECS`, `session.rs:197`). On HF_NARROW, coppad holds a
+`Connecting` session from the key-up of its last `ConnectReq`, and an
+`Accepting` session from the key-up of its `ConnectAck`, for its narrow answer
+window plus one turnaround and 1 s, and never less than 30 s (COP-279,
+COP-359). The window covers the longest level 1 reply with both station IDs,
+and counts the local PTT delays for both stations. coppad as initiator does not
 retry a lost `ConnectCfm`: it is already `Established`, and the responder
 stays in `Accepting` until that timeout (ADR-010, "Limits";
 `docs/LIMITATIONS.md`). The library `Link` as initiator re-sends its cached

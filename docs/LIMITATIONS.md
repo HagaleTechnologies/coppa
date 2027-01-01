@@ -1342,3 +1342,18 @@ every coppa MAC frame the station decodes or keys. The message is described in
   The streaming receiver's sync prefilter still passes 250–2850 Hz, so narrow reception collects extra noise. The profile disables the
   low-rate floor, short CP and RS fade protection; the library `Link` refuses
   it because its timers assume wide HF.
+- **COP-359 narrow handshake holds.** An HF_NARROW answerer keeps a pending
+  call for the caller's `CONNECT_CFM` longer than the flat 30 s handshake
+  timeout (see `docs/OPERATING.md`, "Narrow segments (HF_NARROW)"). The cost is
+  a longer half-open wait. When the caller never confirms, the answerer reports
+  `CANCELPENDING` 41.1 s after `PENDING` at default delays, 51.1 s with a 5 s
+  `ptt_pre_delay_ms` and 58.1 s with 8 s, against 30-35 s on other profiles,
+  and it answers no other station until then. The window assumes the caller's
+  confirmation fits in one narrow frame plus a station ID, and it counts the
+  answerer's own PTT delays for the caller too, so a caller with a longer
+  `ptt_pre_delay_ms` than the answerer's can confirm too late. These figures come
+  from two in-process coppads on a virtual clock and a clean audio cable.
+  Successful handshakes were also run at 15 dB AWGN and with pre-delays up to
+  10 s. Watterson paths, on-air timing and a `ptt_pre_delay_ms` above 10 s were
+  not run. The scanner dwell advice in `docs/BPQ.md` is sized for the flat
+  35 s and was not re-measured for HF_NARROW.
