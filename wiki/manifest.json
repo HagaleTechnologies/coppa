@@ -1040,7 +1040,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:4d3d209407661a62dfb5b2ecbd13f69c81340e45083c0ce4395a05519fb1b5ee",
+      "hash": "sha256:e81ac43eba31b479e6765e196b364e8fd7797ef3add85d0bee42880e1f4832f4",
       "id": "tci-radio-link",
       "kind": "gotcha",
       "links": [
@@ -1063,8 +1063,8 @@
       ],
       "status": "current",
       "title": "What will bite you when changing coppad's TCI radio link?",
-      "verified_commit": "43ac4db",
-      "verified_date": "2026-12-31",
+      "verified_commit": "d09651d",
+      "verified_date": "2027-01-01",
       "visibility": "public"
     },
     {
