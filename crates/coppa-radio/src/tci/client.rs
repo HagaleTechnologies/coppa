@@ -17,6 +17,8 @@ use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(2);
 /// Silence after which a connection is treated as lost.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a closing client waits for the server's Close (COP-378).
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct TciOptions {
@@ -444,6 +446,23 @@ where
     Ok(())
 }
 
+/// Sends Close, then reads until the server's Close, the end of the
+/// connection or `CLOSE_TIMEOUT`. Closing a socket with unread data makes the
+/// kernel reset the connection and drop what it has not sent yet, which can
+/// be a `TRX:0,false;` that `send` already reported as written (COP-378).
+pub(super) async fn close_gracefully<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+    let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
+    while let Ok(Some(Ok(message))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
+    }
+}
+
 fn capture_initial(initial: &mut Vec<String>, text: &str) -> Result<()> {
     if initial.len() >= 256
         || initial.iter().map(String::len).sum::<usize>() + text.len() > 64 * 1024
@@ -637,7 +656,7 @@ async fn run(
                 tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "AUDIO_STOP:0;"))
                     .await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+        close_gracefully(&mut ws).await;
         return;
     }
     let mut losses = 0;
@@ -677,7 +696,7 @@ async fn run(
                             // so the server sees the old session end unkeyed.
                             let keyed = shared.radio.lock().unwrap().may_be_keyed;
                             if keyed { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "TRX:0,false;")).await; }
-                            let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+                            close_gracefully(&mut ws).await;
                             break reason.into();
                         }
                     }
@@ -685,7 +704,7 @@ async fn run(
                         let keyed = shared.radio.lock().unwrap().may_be_keyed;
                         if keyed { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "TRX:0,false;")).await; }
                         if options.audio { let _ = tokio::time::timeout(Duration::from_secs(1), send_text(&mut ws, "AUDIO_STOP:0;")).await; }
-                        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+                        close_gracefully(&mut ws).await;
                         let mut state = shared.radio.lock().unwrap(); state.stopped = true; state.connected = false; shared.changed.notify_all(); shared.rx_changed.notify_all(); return;
                     }
                 },
@@ -780,11 +799,14 @@ async fn run(
                     key_command_active = false;
                     break;
                 }
-                Ok((_, next_rate, _)) => tracing::error!(
-                    old_rate = rate,
-                    new_rate = next_rate,
-                    "TCI reconnect changed audio rate"
-                ),
+                Ok((mut next_ws, next_rate, _)) => {
+                    tracing::error!(
+                        old_rate = rate,
+                        new_rate = next_rate,
+                        "TCI reconnect changed audio rate"
+                    );
+                    close_gracefully(&mut next_ws).await;
+                }
                 Err(error) => tracing::debug!(error = %error, "TCI reconnect failed"),
             }
             backoff = (backoff * 2).min(Duration::from_secs(5));

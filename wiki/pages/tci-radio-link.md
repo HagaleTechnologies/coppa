@@ -14,8 +14,8 @@ sources:
   - crates/coppa-daemon/tests/support/fake_tci.rs
   - docs/OPERATING.md
 verified:
-  commit: 43ac4db
-  date: 2026-12-31
+  commit: d09651d
+  date: 2027-01-01
 links:
   - audio-device-loss
   - phase4-field-readiness
@@ -75,6 +75,17 @@ These are the traps in the code behind it.
   `READY;`. `may_be_keyed` survives the reconnect and clears only when the
   server confirms the unkey. Tests: `reconnect_sends_transmit_off_first_when_it_may_have_keyed`,
   `a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect`.
+- **Close only after the server's Close.** `close_gracefully` sends Close
+  and then reads until the server's Close, the end of the connection or
+  1 s. Closing a socket with unread data makes Linux reset the connection
+  and drop what the client has not sent yet. With Nagle on, that can be the
+  `TRX:0,false;` the `Shutdown` arm just wrote, although `send` returned
+  `Ok` (COP-378). Shutdown, reconnect, abandoned startup and a reconnect
+  that changed the audio rate all close through it; only a failed
+  `negotiate` still drops its socket. Tests:
+  `closing_with_unread_server_data_ends_in_an_orderly_close_not_a_reset`,
+  `closing_stops_waiting_for_a_server_that_never_answers_close`,
+  `dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio`.
 - **The heartbeat finds a peer that vanished without an error.** A server
   that loses power or network never errors the read. The ping period and
   the silence limit are in

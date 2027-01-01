@@ -1187,3 +1187,86 @@ fn a_keyed_full_tx_queue_pushes_back_then_drops_once_starved_for_1_s() {
     drop(client);
     thread.join().unwrap();
 }
+
+/// COP-378: the client must not close its socket while the server has sent
+/// data it has not read. Linux answers such a close with a reset and drops
+/// what the client has not sent yet, which can be its `TRX:0,false;`.
+#[test]
+fn closing_with_unread_server_data_ends_in_an_orderly_close_not_a_reset() {
+    use futures_util::SinkExt;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
+        // A reply the client has not read when it starts to close.
+        ws.send(Message::Text("TRX:0,true;".into())).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => seen.push(text.to_string()),
+                Ok(Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(error) => return (seen, Err(format!("read: {error}"))),
+            }
+        }
+        // Send the Close reply tungstenite queued, then see how the TCP
+        // connection ends: Ok(0) is the client's FIN, an error its reset.
+        // tungstenite reports a server's written Close reply as ConnectionClosed.
+        let end = match ws.flush() {
+            Ok(()) | Err(WsError::ConnectionClosed) => ws
+                .get_mut()
+                .read(&mut [0; 16])
+                .map_err(|error| format!("end: {error}")),
+            Err(error) => Err(format!("flush: {error}")),
+        };
+        (seen, end)
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        // Start closing only once the server's frame is waiting unread.
+        stream.peek(&mut [0; 1]).await.unwrap();
+        let mut ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        ws.send(Message::Text("TRX:0,false;".into())).await.unwrap();
+        super::client::close_gracefully(&mut ws).await;
+    });
+    let (seen, end) = server.join().unwrap();
+    assert_eq!(seen, ["TRX:0,false;"]);
+    assert_eq!(end, Ok(0), "the client reset the connection");
+}
+
+#[test]
+fn closing_stops_waiting_for_a_server_that_never_answers_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done, done_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        // Hold the connection open and read nothing, so no Close comes back.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(stream);
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let elapsed = runtime.block_on(async {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let start = std::time::Instant::now();
+        super::client::close_gracefully(&mut ws).await;
+        start.elapsed()
+    });
+    done.send(()).unwrap();
+    server.join().unwrap();
+    assert!(elapsed < Duration::from_secs(2), "closing took {elapsed:?}");
+}
