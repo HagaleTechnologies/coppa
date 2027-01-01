@@ -1349,7 +1349,9 @@ every coppa MAC frame the station decodes or keys. The message is described in
   `CANCELPENDING` 41.1 s after `PENDING` at default delays, 51.1 s with a 5 s
   `ptt_pre_delay_ms` and 58.1 s with 8 s, against 30-35 s on other profiles,
   and it answers no other station until then. The window assumes the caller's
-  confirmation fits in one narrow frame plus a station ID. These figures come
+  confirmation fits in one narrow frame plus a station ID, and it counts the
+  answerer's own PTT delays for the caller too, so a caller with a longer
+  `ptt_pre_delay_ms` than the answerer's can confirm too late. These figures come
   from two in-process coppads on a virtual clock and a clean audio cable.
   Successful handshakes were also run at 15 dB AWGN and with pre-delays up to
   10 s. Watterson paths, on-air timing and a `ptt_pre_delay_ms` above 10 s were

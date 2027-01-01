@@ -277,9 +277,10 @@ ID going out in a separate key-up.
 The connect handshake waits on the same terms (COP-279, COP-359). A caller
 waits for the answer after each `CONNECT_REQ` it keys. An answerer keeps a
 pending call for the caller's confirmation after it keys its `CONNECT_ACK`.
-Each waits for the longest level 1 reply with station IDs on both sides and
-both stations' PTT delays, plus a turnaround and 1 s, and never less than
-30 s. With a 5 s `ptt_pre_delay_ms`, a successful handshake takes about 32 s
+Each waits for the longest level 1 reply with station IDs on both sides, plus
+a turnaround and 1 s, and never less than 30 s. It counts its own PTT delays
+for both stations, so a peer with longer delays can run past the wait.
+With a 5 s `ptt_pre_delay_ms` on both, a successful handshake takes about 32 s
 from `PENDING` to `CONNECTED`. If the confirmation never arrives, the host gets
 `CANCELPENDING` about 40-45 s after `PENDING` at default delays, or about
 50-55 s with a 5 s `ptt_pre_delay_ms`. Until then coppad answers no other
