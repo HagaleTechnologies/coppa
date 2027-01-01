@@ -211,14 +211,18 @@ release_alloc_limit = 0
 linux_x86_64_cpu_ratio_baseline = 0.1614
 linux_x86_64_cpu_ratio_limit = 0.3228
 
+# COP-402 re-recorded the CPU ratio of the three rows below on 2027-01-01, on
+# top of 5de39bb, after COP-288's 12 kHz receiver
+# (docs/benchmarks/2027-01-01-cop-402-afsk-cpu-ceilings.md). Allocation
+# columns keep the 0329926 recording.
 [workload.afsk-rx-idle]
 test_alloc_baseline = 13
 ci_alloc_baseline = 13
 release_alloc_baseline = 13
 debug_alloc_limit = 25
 release_alloc_limit = 25
-linux_x86_64_cpu_ratio_baseline = 3.5049
-linux_x86_64_cpu_ratio_limit = 7.0098
+linux_x86_64_cpu_ratio_baseline = 0.4872
+linux_x86_64_cpu_ratio_limit = 0.9744
 
 [workload.afsk-rx-gaps]
 test_alloc_baseline = 273
@@ -226,8 +230,8 @@ ci_alloc_baseline = 273
 release_alloc_baseline = 273
 debug_alloc_limit = 545
 release_alloc_limit = 545
-linux_x86_64_cpu_ratio_baseline = 3.3235
-linux_x86_64_cpu_ratio_limit = 6.647
+linux_x86_64_cpu_ratio_baseline = 0.4557
+linux_x86_64_cpu_ratio_limit = 0.9114
 
 [workload.afsk-rx-back-to-back]
 test_alloc_baseline = 277
@@ -235,8 +239,8 @@ ci_alloc_baseline = 277
 release_alloc_baseline = 277
 debug_alloc_limit = 553
 release_alloc_limit = 553
-linux_x86_64_cpu_ratio_baseline = 3.4369
-linux_x86_64_cpu_ratio_limit = 6.8738
+linux_x86_64_cpu_ratio_baseline = 0.4483
+linux_x86_64_cpu_ratio_limit = 0.8966
 
 # COP-348: recorded 2027-01-01 at 05fda01 on AMD Ryzen 9 5950X 16-Core
 # Processor, rustc 1.98.0.
@@ -305,14 +309,18 @@ release_alloc_limit = 361
 linux_x86_64_cpu_ratio_baseline = 1.7077
 linux_x86_64_cpu_ratio_limit = 3.4154
 
+# COP-402 re-recorded the CPU ratio of the row below on 2027-01-01, on top of
+# 5de39bb, after COP-288's 12 kHz receiver
+# (docs/benchmarks/2027-01-01-cop-402-afsk-cpu-ceilings.md). Allocation
+# columns keep the 0329926 recording.
 [workload.afsk-il2p-rx]
 test_alloc_baseline = 571
 ci_alloc_baseline = 571
 release_alloc_baseline = 571
 debug_alloc_limit = 1141
 release_alloc_limit = 1141
-linux_x86_64_cpu_ratio_baseline = 3.7770
-linux_x86_64_cpu_ratio_limit = 7.5540
+linux_x86_64_cpu_ratio_baseline = 0.6138
+linux_x86_64_cpu_ratio_limit = 1.2276
 
 [workload.resample-capture]
 test_alloc_baseline = 0

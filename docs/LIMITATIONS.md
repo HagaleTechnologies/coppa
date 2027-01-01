@@ -705,8 +705,12 @@ stall scenario does (`docs/testing/bpq-session.md`).
   receiver keeps start order by construction. Counts were taken on x86-64
   only; no aarch64 host or Pi has run them. On x86-64 with glibc the CPU
   change was within run-to-run noise (cpu_ratio 0.56 before, about 0.52
-  after). The existing AFSK rows' CPU ceilings predate COP-288 (COP-402). See
-  `docs/benchmarks/2027-01-01-cop-348-fx25-receive-allocations.md`.
+  after). COP-402 re-recorded the CPU ceilings of the four older AFSK receive
+  rows on COP-288's receiver
+  (`docs/benchmarks/2027-01-01-cop-402-afsk-cpu-ceilings.md`). Their
+  allocation baselines still date from `0329926` (13, 273, 277 and 571
+  recorded; 18, 286, 297 and 585 measured at `5de39bb`), under their limits.
+  See `docs/benchmarks/2027-01-01-cop-348-fx25-receive-allocations.md`.
 
 - **COP-347 idle streaming receive allocations.** `StreamingReceiver::push_samples`
   fed -26 dBFS noise makes no heap allocation in steady state on `hf_standard`
