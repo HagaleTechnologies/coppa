@@ -139,6 +139,23 @@ fn changelog_has_a_cop_282_entry() {
     assert!(unreleased.contains("COP-282"), "Unreleased lacks COP-282");
 }
 
+/// COP-395: `close_gracefully` ignores a failed Close write and stops
+/// draining on a timeout or read error, so the release note may say only that
+/// the Close lowers the risk of a reset, not that the unkey always survives.
+#[test]
+fn changelog_cop_395_entry_keeps_the_close_residual_risk() {
+    let changelog = read("CHANGELOG.md");
+    let entry = line_with(&changelog, "- COP-395:");
+    assert!(
+        !entry.contains("does not reset away"),
+        "COP-395 entry promises the unkey survives the close: {entry}"
+    );
+    assert!(
+        entry.contains("can still leave the unkey undelivered"),
+        "COP-395 entry lacks the Close residual risk: {entry}"
+    );
+}
+
 #[test]
 fn ci_and_release_lists_name_the_tci_feature() {
     let release = read(".github/workflows/release.yml");
