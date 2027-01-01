@@ -2033,16 +2033,19 @@ retransmission is byte-identical to its first transmission (§19.4).
 
 An `Ack` PDU MAY carry one payload byte: the receiver's recommended speed
 level for the peer's next transmissions (`new_ack_with_rate`,
-`transport.rs:124`). coppad 0.22.0 and later put it on every session ACK
-that answers an OFDM frame, taken from that frame's
+`transport.rs:124`). Both reference session senders put it on every
+session ACK that answers an OFDM frame, taken from that frame's
 `StreamFrame::recommended_level`, and send no byte when answering a floor
-frame (`session_ack_frame`). The sessionless ACK carries it as before. A
-receiver reads the first payload byte of any `Ack` as advice
-(`suggested_rate`, `transport.rs:229`), clamps it into its own speed-level
-ladder, and MUST NOT treat a missing byte as a recommendation. Receivers
-that ignore the byte (coppad before 0.22.0, the library `Link`) stay
-compatible because `TransportPdu::from_bytes` keeps trailing bytes as
-payload (§18.4).
+frame or a reassembled or repeated floor fragment: coppad 0.22.0 and later
+(`session_ack_frame` in `event_loop.rs`) and the library `Link` 0.24.0 and
+later (`session_ack_frame` in `link.rs`, whether or not the Link adapts its
+own level). The sessionless ACK carries it as before. A receiver reads the
+first payload byte of any `Ack` as advice (`suggested_rate`,
+`transport.rs:229`), clamps it into its own speed-level ladder, and MUST NOT
+treat a missing byte as a recommendation. Receivers that ignore the byte
+(coppad before 0.22.0, the library `Link` before 0.24.0 or with
+`LinkConfig::adaptive_speed_level` off) stay compatible because
+`TransportPdu::from_bytes` keeps trailing bytes as payload (§18.4).
 
 ### 18.4 Parse rules
 

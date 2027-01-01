@@ -6,6 +6,9 @@
  * heard). Then connects N0AAA to N0BBB over an in-memory audio cable and
  * checks N0AAA's report: a decoded frame at speed level 1 with a clean SNR
  * and an offset within 1 Hz, and no retransmitted or failed frames.
+ * COP-307: test_tx_speed_api builds a link through coppa_link_new_v2 with
+ * adaptation on, reads its TX level with coppa_link_tx_speed_level, and
+ * checks the null, short-size and bad-flag errors.
  * Exits 1 at the first mismatch.
  * Builds as C11 and as C++17 with -Wall -Wextra -Wpedantic -Werror; CI runs
  * both (.github/workflows/ci.yml).
@@ -67,6 +70,38 @@ static void init_stats(coppa_link_stats_t *s) {
   s->struct_size = (uint32_t)sizeof *s;
 }
 
+/* COP-307 (ABI 1.4): the versioned config and the TX level query. */
+static int test_tx_speed_api(void) {
+  coppa_link_config_v2_t cfg;
+  coppa_link_t *link;
+  int32_t level;
+  if (!check("ABI is 1.4 or later within major 1",
+             (coppa_abi_version() >> 16) == 1u && (coppa_abi_version() & 0xffffu) >= 4u))
+    return 0;
+  if (!check("coppa_link_new_v2(NULL) is NULL", coppa_link_new_v2(NULL) == NULL))
+    return 0;
+  if (!check_rc("coppa_link_tx_speed_level(NULL)", coppa_link_tx_speed_level(NULL),
+                COPPA_ERR_NULL_ARG, "coppa_link_tx_speed_level"))
+    return 0;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.base.struct_size = (uint32_t)sizeof cfg.base;
+  cfg.base.callsign = "N1LIB";
+  if (!check("short struct_size is refused", coppa_link_new_v2(&cfg) == NULL))
+    return 0;
+  cfg.base.struct_size = (uint32_t)sizeof cfg;
+  cfg.adaptive_speed_level = 2;
+  if (!check("flag 2 is refused", coppa_link_new_v2(&cfg) == NULL))
+    return 0;
+  cfg.base.speed_level = 2;
+  cfg.adaptive_speed_level = 1;
+  link = coppa_link_new_v2(&cfg);
+  if (!check("coppa_link_new_v2 with adaptation on", link != NULL))
+    return 0;
+  level = coppa_link_tx_speed_level(link);
+  coppa_link_destroy(&link);
+  return check("idle TX level is the configured level", level == 2);
+}
+
 int main(void) {
   static float a_out[BLOCK], b_out[BLOCK], a_next[BLOCK], b_next[BLOCK];
   coppa_link_stats_t s;
@@ -77,6 +112,8 @@ int main(void) {
   coppa_link_t *b;
 
   if (!check("sizeof(coppa_link_stats_t) == 32", sizeof(coppa_link_stats_t) == 32))
+    return 1;
+  if (!test_tx_speed_api())
     return 1;
 
   a = make_link("N0AAA");

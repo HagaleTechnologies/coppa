@@ -81,7 +81,7 @@ def _looped_blocks(frame):
 class LinkTests(unittest.TestCase):
     def test_version_and_abi(self):
         self.assertEqual(coppa.version(), workspace_version())
-        self.assertEqual(coppa.abi_version(), (1, 3))
+        self.assertEqual(coppa.abi_version(), (1, 4))
 
     def test_air_protocol_and_host_api_versions(self):
         # COP-178: separate fields, the same values TCP and WebSocket report.

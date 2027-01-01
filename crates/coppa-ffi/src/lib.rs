@@ -161,7 +161,9 @@ pub const COPPA_ABI_VERSION_MAJOR: u32 = 1;
 /// 2 adds `coppa_link_stats` and `coppa_link_stats_t` (COP-308).
 /// 3 adds `coppa_link_set_busy_wait`, `coppa_link_channel_busy` and
 /// [`COPPA_LINK_REASON_CHANNEL_BUSY`] (COP-309).
-pub const COPPA_ABI_VERSION_MINOR: u32 = 3;
+/// 4 adds `coppa_link_config_v2_t`, `coppa_link_new_v2` and
+/// `coppa_link_tx_speed_level` (COP-307).
+pub const COPPA_ABI_VERSION_MINOR: u32 = 4;
 
 const POISONED_REASON: &str =
     "handle is unusable: an earlier internal panic poisoned its lock; destroy it and create a new one";
@@ -1370,6 +1372,24 @@ pub struct CoppaLinkConfig {
     pub turnaround_ms: u32,
 }
 
+/// Settings for [`coppa_link_new_v2`] (`coppa_link_config_v2_t`). Needs ABI
+/// 1.4 (COP-307).
+///
+/// `base` is the original config, with `base.struct_size` set to
+/// `sizeof(coppa_link_config_v2_t)`, the size of this whole struct. A
+/// zero-initialized struct, once `base.struct_size` and `base.callsign` are
+/// filled, builds the same fixed-rate link as [`coppa_link_new`].
+#[repr(C)]
+#[derive(Debug)]
+pub struct CoppaLinkConfigV2 {
+    /// The ABI 1.0 settings; `base.struct_size` is `sizeof` this struct.
+    pub base: CoppaLinkConfig,
+    /// `1` changes the OFDM data speed level with the channel during a
+    /// session (`LinkConfig::adaptive_speed_level`); `0` keeps it at
+    /// `base.speed_level`. Any other value is refused.
+    pub adaptive_speed_level: u8,
+}
+
 /// One link event (`coppa_link_event_t`), filled by [`coppa_link_next_event`].
 #[repr(C)]
 #[derive(Debug)]
@@ -1474,49 +1494,109 @@ pub unsafe extern "C" fn coppa_link_new(cfg: *const CoppaLinkConfig) -> *mut Cop
         );
         return std::ptr::null_mut();
     }
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_link(F, &*cfg, false)));
+    finish_ptr(F, result)
+}
+
+/// Create a link from the versioned `cfg`, which can turn on speed-level
+/// adaptation. Needs ABI 1.4 (COP-307). Returns null on failure, with
+/// `coppa_last_error()` saying why: a null `cfg`, a `base.struct_size` below
+/// `sizeof(coppa_link_config_v2_t)`, an `adaptive_speed_level` other than 0
+/// or 1, or anything [`coppa_link_new`] refuses. Free the link with
+/// [`coppa_link_destroy`].
+///
+/// # Safety
+///
+/// `cfg` must be null or point to a readable `base.struct_size` field; when
+/// that field is at least `sizeof(coppa_link_config_v2_t)`, to a whole
+/// `coppa_link_config_v2_t` with NUL-terminated (or null) strings.
+#[no_mangle]
+pub unsafe extern "C" fn coppa_link_new_v2(cfg: *const CoppaLinkConfigV2) -> *mut CoppaLink {
+    const F: &str = "coppa_link_new_v2";
+    clear_error();
+    if cfg.is_null() {
+        set_error(F, "cfg is null");
+        return std::ptr::null_mut();
+    }
+    // Read the size word alone first: a short allocation may end after it.
+    let struct_size = std::ptr::addr_of!((*cfg).base.struct_size).read();
+    let need = std::mem::size_of::<CoppaLinkConfigV2>();
+    if (struct_size as usize) < need {
+        set_error(
+            F,
+            format_args!(
+                "struct_size {struct_size} is smaller than this library's coppa_link_config_v2_t ({need} bytes); set base.struct_size to sizeof(coppa_link_config_v2_t)"
+            ),
+        );
+        return std::ptr::null_mut();
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let cfg = &*cfg;
-        if cfg.callsign.is_null() {
-            set_error(F, "callsign is null");
-            return std::ptr::null_mut();
-        }
-        let callsign = match CStr::from_ptr(cfg.callsign).to_str() {
-            Ok(s) => s,
-            Err(_) => {
-                set_error(F, "callsign is not valid UTF-8");
+        let adaptive = match cfg.adaptive_speed_level {
+            0 => false,
+            1 => true,
+            other => {
+                set_error(
+                    F,
+                    format_args!("adaptive_speed_level {other} is not 0 or 1"),
+                );
                 return std::ptr::null_mut();
             }
         };
-        let mut engine = match resolve_profile(cfg.profile) {
-            Ok(c) => c,
-            Err(reason) => {
-                set_error(F, reason);
-                return std::ptr::null_mut();
-            }
-        };
-        if cfg.speed_level != 0 {
-            engine.speed_level = cfg.speed_level;
-        }
-        let mut lc = coppa_engine::LinkConfig::new(callsign);
-        lc.engine = engine;
-        if cfg.turnaround_ms != 0 {
-            lc.turnaround = Duration::from_millis(u64::from(cfg.turnaround_ms));
-        }
-        match coppa_engine::Link::new(lc) {
-            Ok(link) => Box::into_raw(Box::new(CoppaLink {
-                inner: Mutex::new(LinkInner {
-                    link,
-                    base: Instant::now(),
-                    last_now_ms: None,
-                }),
-            })),
-            Err(e) => {
-                set_error(F, e);
-                std::ptr::null_mut()
-            }
-        }
+        build_link(F, &cfg.base, adaptive)
     }));
     finish_ptr(F, result)
+}
+
+/// The shared body of [`coppa_link_new`] and [`coppa_link_new_v2`]: build a
+/// link from the ABI 1.0 fields of `cfg` with `adaptive` speed levels.
+/// Records failures under `func`.
+///
+/// # Safety
+///
+/// `cfg`'s strings must be null or NUL-terminated.
+unsafe fn build_link(func: &str, cfg: &CoppaLinkConfig, adaptive: bool) -> *mut CoppaLink {
+    if cfg.callsign.is_null() {
+        set_error(func, "callsign is null");
+        return std::ptr::null_mut();
+    }
+    let callsign = match CStr::from_ptr(cfg.callsign).to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            set_error(func, "callsign is not valid UTF-8");
+            return std::ptr::null_mut();
+        }
+    };
+    let mut engine = match resolve_profile(cfg.profile) {
+        Ok(c) => c,
+        Err(reason) => {
+            set_error(func, reason);
+            return std::ptr::null_mut();
+        }
+    };
+    if cfg.speed_level != 0 {
+        engine.speed_level = cfg.speed_level;
+    }
+    let mut lc = coppa_engine::LinkConfig::new(callsign);
+    lc.engine = engine;
+    lc.adaptive_speed_level = adaptive;
+    if cfg.turnaround_ms != 0 {
+        lc.turnaround = Duration::from_millis(u64::from(cfg.turnaround_ms));
+    }
+    match coppa_engine::Link::new(lc) {
+        Ok(link) => Box::into_raw(Box::new(CoppaLink {
+            inner: Mutex::new(LinkInner {
+                link,
+                base: Instant::now(),
+                last_now_ms: None,
+            }),
+        })),
+        Err(e) => {
+            set_error(func, e);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Destroy a link and set `*link` to null. Null or already-null is a no-op.
@@ -1782,6 +1862,23 @@ pub unsafe extern "C" fn coppa_link_next_event(
         };
         *out = ev;
         Ok(code)
+    })
+}
+
+/// The OFDM speed level (1-9) of the last data frame the link keyed in the
+/// current session, a retry or recovery probe included; the configured level
+/// before the session's first OFDM data frame and with no session. A frame
+/// on the robust floor leaves it unchanged. Returns a negative error code on
+/// failure (`COPPA_ERR_NULL_ARG` for a null `link`). Needs ABI 1.4 (COP-307).
+///
+/// # Safety
+///
+/// `link` must be null or a live pointer from [`coppa_link_new`] or
+/// [`coppa_link_new_v2`].
+#[no_mangle]
+pub unsafe extern "C" fn coppa_link_tx_speed_level(link: *const CoppaLink) -> i32 {
+    with_link(link, "coppa_link_tx_speed_level", |l| {
+        Ok(i32::from(l.link.tx_speed_level()))
     })
 }
 
@@ -3616,8 +3713,8 @@ mod tests {
             (COPPA_ABI_VERSION_MAJOR << 16) | COPPA_ABI_VERSION_MINOR
         );
         assert_eq!(COPPA_ABI_VERSION_MAJOR, 1);
-        assert_eq!(COPPA_ABI_VERSION_MINOR, 3);
-        assert_eq!(coppa_abi_version(), 0x0001_0003);
+        assert_eq!(COPPA_ABI_VERSION_MINOR, 4);
+        assert_eq!(coppa_abi_version(), 0x0001_0004);
     }
 
     /// COP-178: the air-protocol and host-API versions are their own
@@ -3643,7 +3740,7 @@ mod tests {
             "uint32_t coppa_host_api_version(void);",
             "uint32_t coppa_abi_version(void);",
             "const char *coppa_version(void);",
-            "#define COPPA_ABI_VERSION_MINOR 3",
+            "#define COPPA_ABI_VERSION_MINOR 4",
         ] {
             assert!(h.contains(needle), "coppa.h is missing {needle:?}");
         }
@@ -3654,7 +3751,7 @@ mod tests {
         let h = header();
         for needle in [
             "#define COPPA_ABI_VERSION_MAJOR 1",
-            "#define COPPA_ABI_VERSION_MINOR 3",
+            "#define COPPA_ABI_VERSION_MINOR 4",
             "coppa_abi_version(void)",
             " * Thread safety",
             "must not",
@@ -3974,7 +4071,7 @@ mod tests {
 
     /// Run two links over a lockstep 960-sample cable through the C ABI only,
     /// until `done` or `max_ticks`. Returns the tick count reached.
-    fn ffi_cable(
+    pub(super) fn ffi_cable(
         a: usize,
         b: usize,
         start_tick: u64,
@@ -4476,6 +4573,170 @@ mod tests {
         // reading the other fields.
         assert!(unsafe { coppa_link_new(&cfg) }.is_null());
         assert!(last_error().unwrap().contains("(32 bytes)"));
+        // COP-307: the versioned config appends its flag after the whole
+        // original struct, tail padding included.
+        assert_eq!(std::mem::offset_of!(CoppaLinkConfigV2, base), 0);
+        assert_eq!(
+            std::mem::offset_of!(CoppaLinkConfigV2, adaptive_speed_level),
+            32
+        );
+        assert_eq!(std::mem::size_of::<CoppaLinkConfigV2>(), 40);
+    }
+}
+
+#[cfg(test)]
+mod cop307_ffi_tests {
+    use super::tests::{ffi_cable, last_error, link_cfg};
+    use super::*;
+
+    fn v2(callsign: *const c_char, adaptive: u8) -> CoppaLinkConfigV2 {
+        let mut base = link_cfg(callsign);
+        base.struct_size = std::mem::size_of::<CoppaLinkConfigV2>() as u32;
+        base.profile = c"HF_STANDARD".as_ptr();
+        base.speed_level = 2;
+        CoppaLinkConfigV2 {
+            base,
+            adaptive_speed_level: adaptive,
+        }
+    }
+
+    /// AC8: null, short and invalid versioned configs fail cleanly; an old
+    /// config on the old entry point stays fixed-rate even when it reports a
+    /// larger size.
+    #[test]
+    fn cop307_ffi_versioned_config_validation() {
+        // SAFETY: a null `cfg` is documented as allowed and returns null.
+        assert!(unsafe { coppa_link_new_v2(std::ptr::null()) }.is_null());
+        assert_eq!(
+            last_error().as_deref(),
+            Some("coppa_link_new_v2: cfg is null")
+        );
+        // A short allocation holding only the size word.
+        let short: u32 = std::mem::size_of::<CoppaLinkConfig>() as u32;
+        // SAFETY: `&short` is a readable u32 at the struct's first field; the
+        // call reads only that word and refuses the size before reading more.
+        assert!(unsafe { coppa_link_new_v2(std::ptr::addr_of!(short).cast()) }.is_null());
+        assert!(last_error().unwrap().contains("coppa_link_config_v2_t"));
+        // A size that stops before the flag.
+        let mut cfg = v2(c"N0AAA".as_ptr(), 1);
+        cfg.base.struct_size = std::mem::size_of::<CoppaLinkConfig>() as u32 + 1;
+        // SAFETY: `&cfg` is a live, fully initialized v2 config.
+        assert!(unsafe { coppa_link_new_v2(&cfg) }.is_null());
+        assert!(last_error().unwrap().contains("(40 bytes)"));
+        // Flag 2.
+        let cfg = v2(c"N0AAA".as_ptr(), 2);
+        // SAFETY: `&cfg` is a live, fully initialized v2 config.
+        assert!(unsafe { coppa_link_new_v2(&cfg) }.is_null());
+        assert!(last_error().unwrap().contains("adaptive_speed_level 2"));
+        // Exact size and a larger object both work.
+        #[repr(C)]
+        struct Bigger {
+            cfg: CoppaLinkConfigV2,
+            extra: [u8; 16],
+        }
+        let mut big = Bigger {
+            cfg: v2(c"N0AAA".as_ptr(), 1),
+            extra: [0xAA; 16],
+        };
+        big.cfg.base.struct_size = std::mem::size_of::<Bigger>() as u32;
+        for cfg in [
+            &v2(c"N0AAA".as_ptr(), 0),
+            &v2(c"N0AAA".as_ptr(), 1),
+            &big.cfg,
+        ] {
+            // SAFETY: `cfg` is a live, fully initialized v2 config; `big`
+            // covers its reported larger size.
+            let mut link = unsafe { coppa_link_new_v2(cfg) };
+            assert!(!link.is_null(), "{:?}", last_error());
+            // SAFETY: `link` is live.
+            assert_eq!(unsafe { coppa_link_tx_speed_level(link) }, 2);
+            // SAFETY: `link` is the live pointer returned above, freed once.
+            unsafe { coppa_link_destroy(&mut link) };
+        }
+        assert_eq!(big.extra, [0xAA; 16]);
+        // The old entry point with a reported larger size cannot opt in.
+        let mut old = v2(c"N0AAA".as_ptr(), 1);
+        old.base.struct_size = std::mem::size_of::<CoppaLinkConfigV2>() as u32;
+        // SAFETY: `&old.base` is a live old config, whose reported size is
+        // covered by `old`.
+        let mut link = unsafe { coppa_link_new(&old.base) };
+        assert!(!link.is_null());
+        // SAFETY: `link` is live; the lock is taken and released here.
+        let adaptive = unsafe {
+            (*link)
+                .inner
+                .lock()
+                .unwrap()
+                .link
+                .config()
+                .adaptive_speed_level
+        };
+        assert!(!adaptive, "coppa_link_new never opts in");
+        // SAFETY: `link` is the live pointer returned above, freed once.
+        unsafe { coppa_link_destroy(&mut link) };
+        // A null link for the getter.
+        // SAFETY: a null link is documented as allowed; `with_link` rejects it
+        // before dereferencing.
+        let rc = unsafe { coppa_link_tx_speed_level(std::ptr::null()) };
+        assert_eq!(rc, COPPA_ERR_NULL_ARG);
+    }
+
+    /// AC8: over the FFI audio loop, flag 0 stays at level 2 and flag 1
+    /// climbs, read through `coppa_link_tx_speed_level`.
+    #[test]
+    fn cop307_ffi_adapts_and_reports_tx_level() {
+        for adaptive in [0u8, 1] {
+            let (ca, cb) = (
+                v2(c"N0AAA".as_ptr(), adaptive),
+                v2(c"N0BBB".as_ptr(), adaptive),
+            );
+            // SAFETY: `&ca`/`&cb` are live, fully initialized v2 configs.
+            let (mut a, mut b) = unsafe { (coppa_link_new_v2(&ca), coppa_link_new_v2(&cb)) };
+            assert!(!a.is_null() && !b.is_null());
+            // SAFETY: `a` and `b` are live links; the callsign is a C literal.
+            unsafe {
+                assert_eq!(coppa_link_listen(b, true), 0);
+                assert_eq!(coppa_link_connect(a, c"N0BBB".as_ptr(), 0), 0);
+            }
+            let msg: Vec<u8> = (0..3000u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+                .collect();
+            let mut sent = false;
+            let mut got = Vec::new();
+            let mut levels = Vec::new();
+            // SAFETY: `a` and `b` are live links that are destroyed only after this `ffi_cable`
+            // call returns; `msg`, `buf`, `n` and `pending` are live locals passed with their
+            // exact lengths.
+            ffi_cable(a as usize, b as usize, 0, 30_000, |_| unsafe {
+                if !sent && coppa_link_state(a) == COPPA_LINK_STATE_CONNECTED {
+                    assert_eq!(coppa_link_send(a, msg.as_ptr(), msg.len()), 0);
+                    sent = true;
+                }
+                let mut buf = [0u8; 512];
+                let mut n = 0usize;
+                assert_eq!(coppa_link_recv(b, buf.as_mut_ptr(), 512, &mut n), 0);
+                if n > 0 {
+                    levels.push(coppa_link_tx_speed_level(a));
+                }
+                got.extend_from_slice(&buf[..n]);
+                let mut pending = usize::MAX;
+                assert_eq!(coppa_link_pending(a, &mut pending), 0);
+                sent && got.len() == msg.len() && pending == 0
+            });
+            assert_eq!(got, msg, "adaptive {adaptive}: bytes delivered");
+            assert!(levels.iter().all(|&l| (1..=9).contains(&l)));
+            if adaptive == 0 {
+                assert!(levels.iter().all(|&l| l == 2), "fixed: {levels:?}");
+            } else {
+                assert_eq!(levels.first(), Some(&2));
+                assert!(levels.iter().any(|&l| l > 2), "adaptive climbs: {levels:?}");
+            }
+            // SAFETY: `a` and `b` are the live pointers returned above, freed once.
+            unsafe {
+                coppa_link_destroy(&mut a);
+                coppa_link_destroy(&mut b);
+            }
+        }
     }
 }
 

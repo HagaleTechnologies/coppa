@@ -861,7 +861,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa \u2014 what is this and where do things live?",
+      "title": "Coppa — what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"
@@ -990,7 +990,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:1d21efd2f42900eabc06d7637d2df7bbc620c658859c0835730ee8d45d816255",
+      "hash": "sha256:6bbe5079a3dbcb18741f101af7c29b1c9ba1037930d81a2b1435d3f2e26e1f30",
       "id": "session-speed-adaptation",
       "kind": "gotcha",
       "links": [
@@ -1009,12 +1009,14 @@
         "crates/coppa-ml/src/session_rate.rs",
         "crates/coppa-daemon/src/event_loop.rs",
         "BENCHMARKS.md",
-        "crates/coppa-bench/src/session_rate.rs"
+        "crates/coppa-bench/src/session_rate.rs",
+        "crates/coppa-engine/src/link.rs",
+        "crates/coppa-ffi/src/lib.rs"
       ],
       "status": "current",
       "title": "What will bite you about connected-session speed adaptation?",
-      "verified_commit": "2ca31c366aeb70cf971cf38acc47866f59491d94",
-      "verified_date": "2026-12-30",
+      "verified_commit": "35c1eb0e82382781bc3f01c276853c31aa50ba72",
+      "verified_date": "2027-01-01",
       "visibility": "public"
     },
     {

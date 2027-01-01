@@ -111,6 +111,7 @@ exclude = []
 "CoppaLinkConfig" = "coppa_link_config_t"
 "CoppaLinkEvent" = "coppa_link_event_t"
 "CoppaLinkStats" = "coppa_link_stats_t"
+"CoppaLinkConfigV2" = "coppa_link_config_v2_t"
 
 [fn]
 # COP-139: every prototype starts with COPPA_API (empty unless the caller

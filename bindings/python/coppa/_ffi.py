@@ -32,7 +32,7 @@ NONE_PENDING = 1
 
 # ABI version (coppa.h COPPA_ABI_VERSION_*).
 ABI_VERSION_MAJOR = 1
-ABI_VERSION_MINOR = 3
+ABI_VERSION_MINOR = 4
 
 # Link states, events and disconnect reasons (coppa.h COPPA_LINK_*).
 LINK_STATE_IDLE = 0

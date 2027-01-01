@@ -276,15 +276,36 @@ async fn link_and_coppad_exchange_bytes_both_ways() {
     .await;
 }
 
-/// COP-305 AC4 (b): an adaptive coppad and a library `Link`, which sends
-/// bare session ACKs and reads only the ACK number and bitmap. The Link
-/// tolerates coppad's suggestion byte, and coppad keeps its configured level
-/// because no recommendation ever arrives.
-#[tokio::test(start_paused = true)]
-async fn cop305_adaptive_coppad_and_link_exchange_bytes() {
+/// COP-307: rebuild the rig's Link at HF_STANDARD level 2 with
+/// [`LinkConfig::adaptive_speed_level`] set to `adapt`, and set coppad's
+/// session adaptation flag (no manual speed pin) and legacy bare-ACK switch.
+fn cop307_rig(link_adapt: bool, coppad_adapt: bool, legacy_acks: bool) -> Rig {
     let mut rig = Rig::new();
-    rig.station.config.session.adaptive_speed_level = true;
-    let level = rig.station.engine.speed_level();
+    let mut config = rig.link.config().clone();
+    config.engine.speed_level = 2;
+    config.adaptive_speed_level = link_adapt;
+    rig.link = Link::new(config).unwrap();
+    rig.station.config.session.adaptive_speed_level = coppad_adapt;
+    rig.station.legacy_session_acks = legacy_acks;
+    assert_eq!(rig.station.engine.speed_level(), 2);
+    assert_eq!(rig.link.tx_speed_level(), 2);
+    rig
+}
+
+/// COP-307: 2,048 seeded incompressible bytes.
+fn cop307_payload(seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    (0..2048)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+async fn cop307_connect(rig: &mut Rig) {
     rig.link.connect("N0GW", clock_now()).unwrap();
     rig.step_until(
         "link to coppad",
@@ -299,88 +320,150 @@ async fn cop305_adaptive_coppad_and_link_exchange_bytes() {
         },
     )
     .await;
+}
 
-    let up: Vec<u8> = (0..1000u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
-    rig.link.send(&up).unwrap();
-    rig.step_until(
-        "link to coppad",
-        "1000 bytes at coppad's host",
-        Duration::from_secs(300),
-        false,
-        |r| r.host_data.len() >= up.len(),
-    )
-    .await;
-    assert_eq!(rig.host_data, up, "link to coppad: the bytes differ");
-    assert!(
-        !rig.station.session_ack_log.is_empty()
-            && rig.station.session_ack_log.iter().all(Option::is_some),
-        "link to coppad: coppad's session ACKs carry a suggestion: {:?}",
-        rig.station.session_ack_log
-    );
+/// COP-307: send `data` from the Link and step until coppad's host holds all
+/// of it and the Link has nothing pending (300 virtual seconds). Returns the
+/// OFDM level of the Link's data frame each time coppad released data (the
+/// Link's TX level then names the data frame coppad just decoded; the engine
+/// tests prove the getter against the decoded header).
+async fn cop307_link_to_coppad(rig: &mut Rig, data: &[u8]) -> Vec<u8> {
+    rig.host_data.clear();
+    rig.link.send(data).unwrap();
+    let mut levels = Vec::new();
+    let mut held = 0;
+    let start = tokio::time::Instant::now();
+    while !(rig.host_data.len() >= data.len() && rig.link.pending_tx_bytes() == 0) {
+        assert!(
+            rig.floor.is_none(),
+            "link to coppad: fell back to the floor"
+        );
+        assert!(
+            !rig.link_events
+                .iter()
+                .any(|e| matches!(e, LinkEvent::Disconnected { .. })),
+            "link to coppad: the session ended early: {:?}",
+            rig.link_events
+        );
+        assert!(
+            start.elapsed() <= Duration::from_secs(300),
+            "link to coppad: {} of {} bytes in 300 s",
+            rig.host_data.len(),
+            data.len()
+        );
+        rig.tick().await;
+        if rig.host_data.len() > held {
+            held = rig.host_data.len();
+            assert!(matches!(
+                rig.link.phy_mode().0,
+                Some(LinkPhyMode::Ofdm { .. })
+            ));
+            levels.push(rig.link.tx_speed_level());
+        }
+    }
+    assert_eq!(rig.host_data, data, "link to coppad: the bytes differ");
+    levels
+}
 
-    let down: Vec<u8> = (0..1000u32)
-        .map(|i| (i.wrapping_mul(40_503) >> 7) as u8 ^ 0x5a)
-        .collect();
+/// COP-307: queue `data` at coppad's host and step until the Link holds all
+/// of it and coppad's buffer is empty (300 virtual seconds). Returns the
+/// level the Link decoded each data frame it released at.
+async fn cop307_coppad_to_link(rig: &mut Rig, data: &[u8]) -> Vec<u8> {
+    rig.link_received.clear();
     rig.station
         .handle_host_event(HostEvent::DataReceived {
             client_id: 1,
-            data: down.clone(),
+            data: data.to_vec(),
         })
         .await;
-    rig.step_until(
-        "coppad to link",
-        "1000 bytes at the link",
-        Duration::from_secs(300),
-        false,
-        |r| r.link_received.len() >= down.len(),
-    )
-    .await;
-    assert_eq!(rig.link_received, down, "coppad to link: the bytes differ");
-    rig.step_until(
-        "coppad to link",
-        "BUFFER 0",
-        Duration::from_secs(60),
-        false,
-        |r| r.station.buffered_tx_bytes() == 0,
-    )
-    .await;
+    let mut levels = Vec::new();
+    let mut held = 0;
+    let start = tokio::time::Instant::now();
+    while !(rig.link_received.len() >= data.len() && rig.station.buffered_tx_bytes() == 0) {
+        assert!(
+            rig.floor.is_none(),
+            "coppad to link: fell back to the floor"
+        );
+        assert!(
+            !rig.link_events
+                .iter()
+                .any(|e| matches!(e, LinkEvent::Disconnected { .. })),
+            "coppad to link: the session ended early: {:?}",
+            rig.link_events
+        );
+        assert!(
+            start.elapsed() <= Duration::from_secs(300),
+            "coppad to link: {} of {} bytes in 300 s",
+            rig.link_received.len(),
+            data.len()
+        );
+        rig.tick().await;
+        if rig.link_received.len() > held {
+            held = rig.link_received.len();
+            let Some(LinkPhyMode::Ofdm { level }) = rig.link.phy_mode().1 else {
+                panic!(
+                    "coppad to link: data not on OFDM: {:?}",
+                    rig.link.phy_mode()
+                );
+            };
+            levels.push(level);
+        }
+    }
+    assert_eq!(rig.link_received, data, "coppad to link: the bytes differ");
+    levels
+}
+
+/// COP-307 AC7: an opted-in Link and an opted-in coppad climb against each
+/// other on the clean cable, one direction at a time.
+#[tokio::test(start_paused = true)]
+async fn cop307_link_and_coppad_climb_both_ways() {
+    let mut rig = cop307_rig(true, true, false);
+    cop307_connect(&mut rig).await;
+    let up = cop307_payload(0x0307);
+    let levels = cop307_link_to_coppad(&mut rig, &up).await;
+    assert_eq!(levels.first(), Some(&2), "link to coppad: starts at 2");
+    assert!(
+        levels.iter().skip(1).any(|&l| l > 2),
+        "link to coppad: later data above 2: {levels:?}"
+    );
+    let down = cop307_payload(0x7030);
+    let levels = cop307_coppad_to_link(&mut rig, &down).await;
+    assert_eq!(levels.first(), Some(&2), "coppad to link: starts at 2");
+    assert!(
+        levels.iter().skip(1).any(|&l| l > 2),
+        "coppad to link: later data above 2: {levels:?}"
+    );
     let link = rig.station.session_link.as_ref().expect("session link");
     assert!(
-        !link.rate.is_engaged(),
-        "coppad to link: no recommendation, so the controller never engaged"
+        link.rate.is_engaged(),
+        "coppad engaged on the Link's advice"
     );
-    assert_eq!(rig.station.engine.speed_level(), level);
-    assert_eq!(rig.station.phy_tx, Some(LinkPhyMode::Ofdm { level }));
-
-    rig.link.disconnect(clock_now()).unwrap();
-    rig.step_until(
-        "link to coppad",
-        "a clean disconnect",
-        Duration::from_secs(60),
-        true,
-        |r| {
-            r.link_events.iter().any(|e| {
-                matches!(
-                    e,
-                    LinkEvent::Disconnected {
-                        reason: DisconnectReason::Local,
-                        ..
-                    }
-                )
-            }) && r.host_status.iter().any(|s| s == "DISCONNECTED")
-        },
-    )
-    .await;
     assert!(
-        !rig.link_events.iter().any(|e| matches!(
-            e,
-            LinkEvent::Disconnected { reason, .. } if *reason != DisconnectReason::Local
-        )),
-        "no error event: {:?}",
-        rig.link_events
+        rig.station.session_ack_log.iter().all(Option::is_some),
+        "coppad's ACKs carry advice"
     );
+}
+
+/// COP-307 AC7: an opted-in Link against a coppad that sends bare session
+/// ACKs (built before COP-305) stays at its configured level.
+#[tokio::test(start_paused = true)]
+async fn cop307_link_with_legacy_coppad_stays_fixed() {
+    let mut rig = cop307_rig(true, false, true);
+    cop307_connect(&mut rig).await;
+    let up = cop307_payload(0x0307);
+    let levels = cop307_link_to_coppad(&mut rig, &up).await;
+    assert!(
+        levels.iter().all(|&l| l == 2),
+        "link to coppad: every data frame at 2: {levels:?}"
+    );
+    assert!(
+        !rig.station.session_ack_log.is_empty()
+            && rig.station.session_ack_log.iter().all(Option::is_none),
+        "legacy coppad sends bare ACKs: {:?}",
+        rig.station.session_ack_log
+    );
+    assert_eq!(rig.link.tx_speed_level(), 2);
+    assert_eq!(rig.link.phy_mode().0, Some(LinkPhyMode::Ofdm { level: 2 }));
 }
 
 /// COP-383 AC2 and AC3: coppad and a library Link on a noiseless cable, the

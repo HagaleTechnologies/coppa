@@ -1296,9 +1296,25 @@ receiver's recommendation carried on each session ACK (SPEC §18.3,
   releases before 0.22.0 ignore it rests on SPEC §18.4's parse rule
   (`TransportPdu::from_bytes` keeps trailing bytes as payload) and on the
   current readers using only `ack_num` and `ack_bitmap`.
-- **The library `Link` does not adapt (COP-307).** It ignores the byte and
-  sends bare ACKs, so a session between coppad and a `Link` keeps a fixed
-  level in both directions.
+- **The library `Link` adapts only when opted in, and was accepted on a
+  clean cable only (COP-307, 2027-01-01).** `LinkConfig::adaptive_speed_level`
+  (C: `coppa_link_config_v2_t.adaptive_speed_level`) is off by default, as
+  coppad's flag is, because COP-368's daemon bench missed its fading
+  threshold. Its acceptance tests run two Links, and a Link against coppad,
+  on noiseless virtual cables; no fading, noise or on-air run measured it. A
+  Link's session ACKs to OFDM data carry the recommendation whether or not it
+  adapts, so an adaptive coppad now adapts against any 0.24.0 Link. A Link
+  never changes its OFDM profile: the ladder is the configured level's
+  profile (levels 1-8 on HF; 1-4 or 5-9 on a level-derived band). The
+  retry step-down and the level-1 ACK allowance above apply to it too, and
+  an engaged v1 session, or one whose peer has sent data below the starting
+  level, holds for the peer's data at the ladder's slowest level. A segment
+  cut full at a high level cannot retry below the lowest level whose budget
+  holds it (level 4 for a full level-4, 7 or 8 segment on HF). On a session
+  without the robust floor, a fade that needs a lower level can therefore
+  exhaust the retries where a link fixed at that lower level would not. The
+  Link has no fade hold and never re-cuts an in-flight segment. `Link::tx_speed_level` reports transmit levels only; the receive
+  level is in `Link::stats`.
 
 ## COP-275 channel monitor
 

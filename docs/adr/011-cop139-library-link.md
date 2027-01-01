@@ -121,6 +121,28 @@ frames, over a 960-sample-per-20-ms lockstep cable.
    SSB-shaped audio can latch it busy; a steady broadband signal can read
    clear while on the air) are in `docs/OPERATING.md` ("BUSY lines on the
    command port"); tuning them is COP-135.
+10. **Opt-in session speed adaptation (COP-307, 2027-01-01).**
+    `LinkConfig::adaptive_speed_level` (default `false`, as coppad's
+    `session.adaptive_speed_level`) gives each session a
+    `coppa_ml::SessionRateControl`, the controller coppad's session uses,
+    with a one-step raise per recommendation. It engages on the first
+    in-window ACK from the peer that newly acknowledges the in-flight
+    segment and carries the SPEC §18.3 byte, steps down once per unanswered
+    ordinary OFDM window after that, and yields to the floor and its probe.
+    The ladder is the configured level's OFDM profile, because the Link never
+    rebuilds its profile mid-session. The link picks the level before it cuts
+    a segment, cuts and keys at that level, and steps a retry down only where
+    the same bytes still fit one codeword. Item 4's ACK now carries the
+    answered OFDM frame's recommendation (`new_ack_with_rate`), adapting or
+    not, and stays bare for floor frames and fragments, as coppad's does, so
+    a Link and coppad adapt against each other. `Link::tx_speed_level` reads
+    the last OFDM data level. C gets it at ABI 1.4 through a new record,
+    `coppa_link_config_v2_t`, which embeds `coppa_link_config_t` as `base`
+    and appends the flag, and a new constructor, `coppa_link_new_v2`, plus
+    `coppa_link_tx_speed_level`. Appending to `coppa_link_config_t` would
+    change a frozen layout (ABI 2.0), and reusing `coppa_link_new` would let
+    an old caller that over-reports `struct_size` opt in by accident. The
+    Rust field is a source break for struct literals, released as 0.24.0.
 
 ## Rejected alternatives
 
