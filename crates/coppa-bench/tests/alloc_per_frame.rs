@@ -229,6 +229,85 @@ fn resamplers_allocate_nothing_in_steady_state() {
     }
 }
 
+/// COP-347: seed of the -26 dBFS noise both idle guards push.
+const IDLE_SEED: u64 = 0x0C0F_F347;
+
+/// COP-347 AC1: a `StreamingReceiver` that has heard 10 s of -26 dBFS noise
+/// allocates nothing over the next 10 s. Before COP-347 it made 6 allocation
+/// events per push on `hf_standard` and 3 on `vhf_wide`, so smaller chunks
+/// cost more.
+#[test]
+fn idle_streaming_receiver_allocates_nothing_in_steady_state() {
+    use coppa_bench::efficiency::workloads::idle_noise;
+    use coppa_protocol::modem::streaming::StreamingReceiver;
+    use coppa_protocol::AIR_PROTOCOL_VERSION;
+    let noise = idle_noise(20, IDLE_SEED);
+    let (warm, window) = noise.split_at(10 * 48_000);
+    let mut counts = Vec::new();
+    for (name, profile) in [
+        ("hf_standard", CoppaProfile::hf_standard()),
+        ("vhf_wide", CoppaProfile::vhf_wide()),
+    ] {
+        // A fresh receiver per chunk size: its buffers keep the capacity of
+        // the largest chunk they have seen, so the warm-up uses the measured
+        // size.
+        for chunk in [100usize, 960, 4096] {
+            let mut rx = StreamingReceiver::new(profile.clone(), AIR_PROTOCOL_VERSION);
+            let mut frames = 0;
+            for c in warm.chunks(chunk) {
+                frames += rx.push_samples(c).len();
+            }
+            let ((), idle) = events(|| {
+                for c in window.chunks(chunk) {
+                    frames += rx.push_samples(c).len();
+                }
+            });
+            println!("{name} chunk {chunk}: {idle} allocation events in 10 s, {frames} frames");
+            counts.push((name, chunk, idle, frames));
+        }
+    }
+    assert!(
+        counts
+            .iter()
+            .all(|&(_, _, idle, frames)| idle == 0 && frames == 0),
+        "idle receive allocated or decoded noise: {counts:?}"
+    );
+}
+
+/// COP-347 AC2: the same through `CoppaCore::push_samples`, which a host's
+/// `coppa_engine_feed_samples` calls, with squelch off as by default.
+#[test]
+fn idle_engine_allocates_nothing_in_steady_state() {
+    use coppa_bench::efficiency::workloads::idle_noise;
+    use coppa_engine::{CoppaCore, EngineConfig, OfdmBand};
+    let noise = idle_noise(20, IDLE_SEED);
+    let (warm, window) = noise.split_at(10 * 48_000);
+    let mut counts = Vec::new();
+    for (name, band) in [("hf", OfdmBand::Hf), ("vhf", OfdmBand::Vhf)] {
+        let mut core = CoppaCore::with_config(EngineConfig {
+            ofdm_band: band,
+            ..EngineConfig::default()
+        });
+        let mut frames = 0;
+        for c in warm.chunks(960) {
+            frames += core.push_samples(c).len();
+        }
+        let ((), idle) = events(|| {
+            for c in window.chunks(960) {
+                frames += core.push_samples(c).len();
+            }
+        });
+        println!("engine {name}: {idle} allocation events in 10 s, {frames} frames");
+        counts.push((name, idle, frames));
+    }
+    assert!(
+        counts
+            .iter()
+            .all(|&(_, idle, frames)| idle == 0 && frames == 0),
+        "idle engine receive allocated or decoded noise: {counts:?}"
+    );
+}
+
 /// Prints the warm encode and decode counts of the other frames the
 /// benchmark record tables (COP-290): level 1 at 8 dB, level 6 with 8
 /// codewords at 20 dB and VHF level 9 at 30 dB. Not a guard.

@@ -685,8 +685,8 @@ stall scenario does (`docs/testing/bpq-session.md`).
   the RX band-pass output, the encoder above the modem, header FEC and the TX
   conditioning chain, and the turbo-retry path. A level 6 frame with 8
   codewords still makes 121 encode and 489 decode events. The idle streaming
-  receiver's per-chunk allocations are COP-347, and FX.25 receive has its own
-  bullet below (COP-348)
+  receiver's per-chunk allocations are gone (COP-347, below), and FX.25
+  receive has its own bullet below (COP-348)
   (`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`). COP-283's
   `coppa-bench efficiency` now records every frame row's count with CPU time,
   and `efficiency_allocations_within_ceilings` fails at twice a recorded count;
@@ -707,6 +707,22 @@ stall scenario does (`docs/testing/bpq-session.md`).
   change was within run-to-run noise (cpu_ratio 0.56 before, about 0.52
   after). The existing AFSK rows' CPU ceilings predate COP-288 (COP-402). See
   `docs/benchmarks/2027-01-01-cop-348-fx25-receive-allocations.md`.
+
+- **COP-347 idle streaming receive allocations.** `StreamingReceiver::push_samples`
+  fed -26 dBFS noise makes no heap allocation in steady state on `hf_standard`
+  and `vhf_wide`, at 100, 960 and 4,096-sample chunks. Before, it made 6
+  allocation events per push on HF and 3 on VHF (3,000 and 1,500 per 10 s at
+  960 samples). `coppa-bench/tests/alloc_per_frame.rs` guards the receiver and
+  `CoppaCore::push_samples`, and the `hf-stream-idle`, `vhf-stream-idle` and
+  `link-idle-*` efficiency rows now cap at zero. `StreamingFir`,
+  `DecimatingFir` and `SyncDetector` keep the capacity of the largest chunk
+  pushed, with no shrink: about 13 KB per receiver at 960 samples, and about
+  0.58 MB after one 48,000-sample push (computed). Input that opens a sync
+  plateau, such as a frame or a preamble-like signal, still allocates while it
+  is confirmed and decoded. `hf_narrow` keeps growing its sample ring until
+  about 52 s of audio, so it is not guarded. The counts were taken on x86-64
+  only; no aarch64 host or Pi has run them, and no CPU change is claimed. See
+  `docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md`.
 
 - **COP-291 decoder speed on ARM is unmeasured.** The LDPC decoder's
   failing level 4 decode takes 0.254-0.267 of the pre-COP-291 time, and its

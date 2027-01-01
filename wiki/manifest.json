@@ -384,7 +384,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:7c9a4e0d363025398773ebbc73b22035e158748acd6c719ac7434f3a7ace9da7",
+      "hash": "sha256:225bdb9cd91230622e3cc24c5238a5b378dbe8adaf35ec89f9a2229eae0c659c",
       "id": "coppa-dsp",
       "kind": "subsystem",
       "links": [
