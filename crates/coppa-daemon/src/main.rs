@@ -1072,6 +1072,22 @@ async fn run_daemon(
         });
     }
 
+    // COP-395: stop the TCI session and wait for it before exiting, even
+    // while the audio and PTT adapters still hold it. If the link is down and
+    // the last session may have keyed the radio, this is one bounded
+    // connection that sends TRX:0,false;. The wait ends after 5 s at most,
+    // and a second stop request still forces the exit.
+    #[cfg(feature = "tci")]
+    if let Some(client) = &tci {
+        tokio::select! {
+            () = client.shutdown() => {}
+            () = force.notified() => {
+                tracing::warn!("Daemon stopped before its shutdown finished");
+                std::process::exit(signals::FORCED_EXIT_STATUS);
+            }
+        }
+    }
+
     // COP-140: goodbye packets, on an event-loop error too, so peers drop
     // coppad.local now rather than when its records expire.
     #[cfg(feature = "mdns")]

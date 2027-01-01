@@ -22,6 +22,12 @@ pub enum Event {
     TxBlock(TxHeader, Vec<f32>),
     ChronoSent(u32),
     Dropped,
+    /// A connection closed at once while reconnects are refused (COP-395).
+    Refused,
+    /// A connection accepted while upgrades are held, before its upgrade.
+    Accepted,
+    /// The client's Close, which the server answers.
+    Closed,
 }
 #[derive(Clone, Debug)]
 pub struct Record {
@@ -39,6 +45,9 @@ pub struct FakeTci {
     period_ms: Arc<AtomicU64>,
     rate: Arc<AtomicU64>,
     tx_enable: Arc<AtomicBool>,
+    refuse: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -55,7 +64,11 @@ impl FakeTci {
         let period_ms = Arc::new(AtomicU64::new(43));
         let rate = Arc::new(AtomicU64::new(48_000));
         let tx_enable = Arc::new(AtomicBool::new(true));
+        let refuse = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let (f, h, l) = (refuse.clone(), hold.clone(), release.clone());
         let (e, r, x, v, d, p, a, t, s) = (
             events.clone(),
             rx.clone(),
@@ -73,6 +86,23 @@ impl FakeTci {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         connection += 1;
+                        if f.load(Ordering::Relaxed) {
+                            record(&e, connection, Event::Refused);
+                            drop(stream);
+                            continue;
+                        }
+                        if h.load(Ordering::Relaxed) {
+                            record(&e, connection, Event::Accepted);
+                            // A finite gate, so a failed test cannot strand
+                            // this thread.
+                            let gate = Instant::now() + Duration::from_secs(10);
+                            while !l.load(Ordering::Relaxed)
+                                && !s.load(Ordering::Relaxed)
+                                && Instant::now() < gate
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
                         serve(
                             stream,
                             connection,
@@ -106,6 +136,9 @@ impl FakeTci {
             period_ms,
             rate,
             tx_enable,
+            refuse,
+            hold,
+            release,
             stop,
             thread: Some(thread),
         }
@@ -140,6 +173,21 @@ impl FakeTci {
     /// The `TX_ENABLE:0,{}` value the next connection greets with (default true).
     pub fn set_tx_enable(&self, enabled: bool) {
         self.tx_enable.store(enabled, Ordering::Relaxed);
+    }
+    /// While set, each new connection is recorded as `Refused` and closed
+    /// before its WebSocket upgrade (COP-395).
+    pub fn refuse_connections(&self, refuse: bool) {
+        self.refuse.store(refuse, Ordering::Relaxed);
+    }
+    /// While set, each new connection is recorded as `Accepted` and its
+    /// WebSocket upgrade waits for `release_upgrades`, or 10 s (COP-395).
+    pub fn hold_upgrades(&self) {
+        self.release.store(false, Ordering::Relaxed);
+        self.hold.store(true, Ordering::Relaxed);
+    }
+    /// Lets held upgrades complete.
+    pub fn release_upgrades(&self) {
+        self.release.store(true, Ordering::Relaxed);
     }
 }
 impl Drop for FakeTci {
@@ -286,7 +334,12 @@ fn serve(stream: TcpStream, connection: usize, state: ServeState<'_>) {
                     }
                 }
             }
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) => {
+                record(events, connection, Event::Closed);
+                // Send the Close reply tungstenite queued.
+                let _ = ws.flush();
+                break;
+            }
             Ok(_) => {}
             Err(Error::Io(error))
                 if matches!(

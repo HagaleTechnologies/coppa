@@ -119,8 +119,11 @@ If a running connection drops, coppad logs `TCI connection lost; reconnecting`,
 fails a transmission in progress and reconnects. coppad pings the server every
 2 s; 8 s with nothing from it, not even a pong, also counts as a drop. When it might have keyed, it
 sends `TRX:0,false;` first on the new connection. Until then, release is up to
-the radio program. The PTT guardian does not cover TCI, so configure the rig's
-TX time-out timer. A real ExpertSDR3 or Thetis station has not been tested;
+the radio program. If coppad stops during the reconnect wait and the old
+session might have keyed the radio, it makes one bounded connection attempt to
+send `TRX:0,false;` before exiting. If the server is still unreachable or does
+not act on the command, the radio can stay keyed. The PTT guardian does not
+cover TCI, so configure the rig's TX time-out timer. A real ExpertSDR3 or Thetis station has not been tested;
 the wire byte order is assumed little-endian.
 
 ## When the sound card disappears
@@ -314,6 +317,7 @@ and restart.
 | SIGHUP (`systemctl reload coppad`) | Not a stop. coppad re-reads its configuration and keeps running; see [Reloading the configuration](#reloading-the-configuration). |
 | The audio input or output device is lost after `Daemon ready` (COP-304) | coppad, before it exits with status 1. The log shows `Audio device lost; stopping coppad so its service manager can restart it`, then `Releasing PTT before shutdown` if it was keyed. See [When the sound card disappears](#when-the-sound-card-disappears). |
 | The TCI connection drops (COP-282) | coppad fails the transmission, logs `TCI connection lost; reconnecting`, and sends `TRX:0,false;` first on the new connection. Until it reconnects, release is up to the radio program. |
+| SIGTERM, Ctrl-C or `systemctl stop` while the TCI connection is down (COP-395) | coppad, as best it can. If the lost session might have keyed the radio, it makes one bounded connection attempt that sends `TRX:0,false;` and closes, then exits; it waits at most 5 s for this. The log shows `TCI stopped while disconnected; sent transmit off on a final connection`, or `TCI stopped while disconnected and could not send transmit off; the radio may still be keyed`. If the server is still unreachable or does not act on the command, the radio can stay keyed; use the rig's TX time-out timer. |
 | `kill -9`, an out-of-memory kill or a crash, with TCI PTT | Nothing in coppad. The PTT guardian does not cover TCI. What the radio program does when a keyed client disconnects is not stated in the TCI specification; use the rig's TX time-out timer. |
 | An error or a panic | The PTT backend, as coppad unwinds. |
 | coppad keeps running, but the task that ends a transmission has died | A check that runs every 500 ms. Once PTT has been keyed for `max_tx_duration_s` plus 2 s, it forces PTT off and logs `PTT backstop: keyed past max_tx_duration_s plus grace with no release; forcing PTT off`. |

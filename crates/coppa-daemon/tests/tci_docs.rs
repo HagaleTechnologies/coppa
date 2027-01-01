@@ -63,6 +63,9 @@ fn operating_guide_has_a_tci_section() {
         "TRX:0,false;",
         "max_tx_duration_s",
         "48000",
+        // COP-395: the single stop-time attempt and what it cannot cover.
+        "one bounded connection attempt",
+        "the radio can stay keyed",
     ] {
         assert!(tci.contains(needle), "TCI section lacks {needle:?}");
     }
@@ -106,7 +109,15 @@ fn freq_docs_name_tci() {
 fn limitations_has_a_cop_282_section() {
     let doc = read("docs/LIMITATIONS.md");
     let tci = section(&doc, "## COP-282 TCI client");
-    for needle in ["little-endian", "ExpertSDR3", "Thetis"] {
+    for needle in [
+        "little-endian",
+        "ExpertSDR3",
+        "Thetis",
+        // COP-395: the stop-time unkey is one attempt, and can still fail.
+        "COP-395",
+        "one connection attempt",
+        "can still leave the radio keyed",
+    ] {
         assert!(tci.contains(needle), "COP-282 section lacks {needle:?}");
     }
 }

@@ -73,29 +73,55 @@ These are the traps in the code behind it.
   client sends `TRX:0,false;` as the first message on the new socket and
   again after `READY;`, because some servers ignore commands sent before
   `READY;`. `may_be_keyed` survives the reconnect and clears only when the
-  server confirms the unkey. Tests: `reconnect_sends_transmit_off_first_when_it_may_have_keyed`,
-  `a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect`.
+  server confirms the unkey. A keyed reconnect that sent this unkey and then
+  fails, on an unsupported audio setting, a `capture_initial` overflow or a
+  failed write, closes through `close_gracefully` before it returns the
+  error (COP-395): `negotiate` owns the socket and `setup_session` only
+  borrows it. Tests: `reconnect_sends_transmit_off_first_when_it_may_have_keyed`,
+  `a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect`,
+  `failed_keyed_reconnect_closes_after_sending_unkey`.
 - **Close only after the server's Close.** `close_gracefully` sends Close
   and then reads until the server's Close, the end of the connection or
   1 s. Closing a socket with unread data makes Linux reset the connection
   and drop what the client has not sent yet. With Nagle on, that can be the
-  `TRX:0,false;` the `Shutdown` arm just wrote, although `send` returned
-  `Ok` (COP-378). Shutdown, a requested reconnect, abandoned startup and
-  a reconnect that changed the audio rate all close through it. Two paths
-  drop a socket without it: a failed `negotiate`, and a lost link (the
-  heartbeat timeout, a send or read error, the server's Close or the end
-  of the stream), whose socket stays in `ws` until a reconnect replaces it
-  or the client stops. Neither can lose an unkey while the client runs.
-  `close_gracefully` never sends `TRX:0,false;` itself; a lost socket has
-  already failed, gone silent or been closed by the server; a failed
-  startup `negotiate` never keyed; and `may_be_keyed` survives the rest,
-  so the next socket that negotiates sends `TRX:0,false;` first (see
-  "Unkey first on reconnect"). A client stopped while the link is down
-  sends no further unkey: it returns from the backoff wait, and an unkey
-  a failed reconnect `negotiate` sent may have died with its socket. Tests:
+  `TRX:0,false;` `stop_connected` just wrote, although `send` returned
+  `Ok` (COP-378). A connected stop, a requested reconnect, abandoned
+  startup, a reconnect that changed the audio rate, a failed `negotiate`
+  that may have keyed and the stop-time unkey connection all close through
+  it (COP-395). Three paths still drop a socket without it: a failed
+  startup or unkeyed `negotiate`, a WebSocket upgrade that failed (there is
+  no WebSocket to close), and a lost link (the heartbeat timeout, a send or
+  read error, the server's Close or the end of the stream), whose socket
+  stays in `ws` until a reconnect replaces it or the client stops. None can
+  lose an unkey: `close_gracefully` never sends `TRX:0,false;` itself, an
+  unkeyed `negotiate` sent none, a failed upgrade sent nothing, and a lost
+  socket has already failed, gone silent or been closed by the server.
+  `may_be_keyed` survives all of them, so the next socket sends
+  `TRX:0,false;` first (see "Unkey first on reconnect" and "A stop while
+  the link is down dials once"). Tests:
   `closing_with_unread_server_data_ends_in_an_orderly_close_not_a_reset`,
   `closing_stops_waiting_for_a_server_that_never_answers_close`,
-  `dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio`.
+  `dropping_the_client_unkeys_if_it_may_be_keyed_and_stops_audio`,
+  `failed_keyed_reconnect_closes_after_sending_unkey`.
+- **A stop while the link is down dials once.** `TciClient::shutdown`, or
+  dropping the last handle, sets a sticky stop that the socket task checks
+  before the backoff timer (COP-395). If `may_be_keyed` is set,
+  `unkey_on_stop` opens one WebSocket, within the smaller of
+  `connect_timeout` and 2 s, sends `TRX:0,false;` at once, repeats it if
+  `READY;` arrives within a shared 750 ms, and closes through
+  `close_gracefully`. It never negotiates audio, never becomes a live
+  session and leaves `may_be_keyed` set. After a confirmed unkey it dials
+  nobody. `shutdown` waits up to 5 s for the socket thread to end. coppad
+  awaits it in `run_daemon` after the event loop returns, because the audio
+  and PTT adapters still hold the client then and dropping it alone would
+  not stop the task; a second stop signal still forces the exit. A stop
+  that arrives during a reconnect `negotiate` waits for it, which can use
+  up those 5 s. An unreachable server, or one that ignores the command,
+  leaves the radio keyed. Tests:
+  `stopping_during_keyed_backoff_makes_one_unkey_connection`,
+  `stopping_during_keyed_backoff_bounds_a_stalled_upgrade`,
+  `stopping_during_confirmed_unkey_backoff_skips_the_dial`,
+  `sigterm_during_keyed_tci_backoff_waits_for_the_unkey`.
 - **The heartbeat finds a peer that vanished without an error.** A server
   that loses power or network never errors the read. The ping period and
   the silence limit are in
