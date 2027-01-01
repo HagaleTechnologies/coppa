@@ -6,7 +6,10 @@
 //! computed by one piece of code (COP-195, COP-202).
 use std::time::Duration;
 
+use coppa_codec::ofdm::CoppaProfile;
+
 use crate::mac::{MacFrameType, MacPdu};
+use crate::modem::airtime::multi_frame_airtime_s;
 use crate::modem::floor::MAX_PAYLOAD as FLOOR_MAX_PAYLOAD;
 use crate::session::{LinkCapabilities, Session, SessionState, HANDSHAKE_TIMEOUT_SECS};
 use crate::transport::TRANSPORT_HEADER_SIZE;
@@ -163,6 +166,40 @@ pub fn floor_segment_limit(negotiated_max_payload: u16) -> usize {
 pub fn floor_rto_floor(turnaround: Duration) -> Duration {
     FloorController::response_window(LinkPhyMode::Floor, Duration::ZERO, turnaround)
         + Duration::from_secs(1)
+}
+
+/// The slowest peer turnaround [`ofdm_peer_data_hold`] allows for: the top
+/// of the turnaround range the COP-298 sweep tested, and the library Link's
+/// `V1_PEER_TURNAROUND`. A station cannot learn its peer's turnaround, and
+/// COP-384 measured a session drop when a hold sized from a 250 ms local
+/// turnaround met a 1.5 s peer.
+pub const PEER_SAFE_TURNAROUND: Duration = Duration::from_millis(1500);
+
+/// COP-389 (SPEC §23, "Reference two-way timing"): the rule R1 peer-data
+/// hold window on a floor-negotiated session while the peer's last data
+/// frame was decoded on OFDM. One [`FloorController::response_window`] at
+/// the decoded frame's airtime (`level` and `codewords`) and the greater of
+/// `turnaround` and [`PEER_SAFE_TURNAROUND`], capped at [`floor_rto_floor`].
+/// About 5.73 s at level 2 with one codeword and the default 500 ms
+/// turnaround, against the 20 s floor window that floor-carried peer data
+/// keeps. An invalid level or a degenerate profile gets
+/// [`floor_rto_floor`]. Used by both adapters.
+pub fn ofdm_peer_data_hold(
+    level: u8,
+    codewords: u8,
+    turnaround: Duration,
+    profile: &CoppaProfile,
+) -> Duration {
+    let floor_window = floor_rto_floor(turnaround);
+    let Some(airtime) = multi_frame_airtime_s(level, codewords, profile) else {
+        return floor_window;
+    };
+    FloorController::response_window(
+        LinkPhyMode::Ofdm { level },
+        Duration::from_secs_f64(airtime),
+        turnaround.max(PEER_SAFE_TURNAROUND),
+    )
+    .min(floor_window)
 }
 
 /// Keepalive interval for a floor-negotiated session: at least 60 s, so a
@@ -330,6 +367,67 @@ mod tests {
         assert_eq!(calling_handshake_timeout(s(20), ms(500)), s(30));
         assert_eq!(calling_handshake_timeout(s(31), ms(500)), ms(32_500));
     }
+    #[test]
+    fn cop389_ofdm_peer_data_hold_is_one_response_window_at_the_peer_safe_turnaround() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(500);
+        let air = crate::modem::frame_airtime_s(2, &profile).unwrap();
+        let window = ofdm_peer_data_hold(2, 1, ta, &profile);
+        assert_eq!(
+            window,
+            FloorController::response_window(
+                LinkPhyMode::Ofdm { level: 2 },
+                Duration::from_secs_f64(air),
+                Duration::from_millis(1500),
+            )
+        );
+        assert_eq!(window.as_millis(), 5730, "{window:?}");
+        // COP-384's v1 hold at the same level and turnaround: one data/ACK
+        // RTO floor plus the 1 s peer-turnaround allowance and 1 s margin.
+        let v1 = crate::arq::rto_floor(1, 2, 2, ta, &profile)
+            + PEER_SAFE_TURNAROUND.saturating_sub(ta)
+            + Duration::from_secs(1);
+        assert!(
+            window.abs_diff(v1) < Duration::from_millis(1),
+            "{window:?} vs {v1:?}"
+        );
+        assert!(window < floor_rto_floor(ta));
+    }
+
+    #[test]
+    fn cop389_ofdm_peer_data_hold_scales_with_codewords_and_caps_at_the_floor_rto_floor() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(500);
+        let one = ofdm_peer_data_hold(2, 1, ta, &profile);
+        let four = ofdm_peer_data_hold(2, 4, ta, &profile);
+        assert!(four > one, "{four:?} vs {one:?}");
+        assert!(four < floor_rto_floor(ta));
+        assert_eq!(ofdm_peer_data_hold(2, 8, ta, &profile), floor_rto_floor(ta));
+    }
+
+    #[test]
+    fn cop389_ofdm_peer_data_hold_uses_the_local_turnaround_above_1_5_s() {
+        let profile = CoppaProfile::hf_standard();
+        let low = ofdm_peer_data_hold(2, 1, Duration::from_millis(250), &profile);
+        let default = ofdm_peer_data_hold(2, 1, Duration::from_millis(500), &profile);
+        let peer_safe = ofdm_peer_data_hold(2, 1, Duration::from_millis(1500), &profile);
+        let high = ofdm_peer_data_hold(2, 1, Duration::from_secs(2), &profile);
+        assert_eq!(low, default);
+        assert_eq!(default, peer_safe);
+        assert_eq!(high, peer_safe + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cop389_ofdm_peer_data_hold_falls_back_to_the_floor_window() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(500);
+        assert_eq!(ofdm_peer_data_hold(0, 1, ta, &profile), floor_rto_floor(ta));
+        assert_eq!(
+            ofdm_peer_data_hold(42, 1, ta, &profile),
+            floor_rto_floor(ta)
+        );
+    }
+
     #[test]
     fn floor_active_tracks_floor_and_probe() {
         let mut c = FloorController::default();

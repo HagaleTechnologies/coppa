@@ -2772,6 +2772,103 @@ fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
     );
 }
 
+/// COP-389: the R1 window [`Link::peer_data_window`] sizes after OFDM
+/// peer data at `level` on `link`'s own profile selection.
+fn cop389_ofdm_window(link: &Link, level: u8) -> Duration {
+    let profile =
+        CoppaCore::select_ofdm_profile(level, link.core.cp_mode(), link.core.config().ofdm_band);
+    floor_policy::ofdm_peer_data_hold(level, 1, link.config.turnaround, &profile)
+}
+
+#[test]
+fn cop389_ofdm_peer_data_hold_is_one_response_window() {
+    let ms = Duration::from_millis(1);
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    let t0 = Instant::now();
+    cop298_in_flight(&mut link, t0);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    // The peer's level 2 OFDM data is decoded after our RTO is overdue.
+    let heard = t0 + rto + Duration::from_secs(1);
+    link.last_peer_data = Some(heard);
+    link.last_peer_data_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    let window = cop389_ofdm_window(&link, 2);
+    assert_eq!(link.peer_data_window(), window);
+    assert_eq!(window.as_millis(), 5730, "{window:?}");
+    assert!(window < floor_policy::floor_rto_floor(link.config.turnaround));
+    assert!(link.peer_data_hold(heard + window - ms));
+    assert!(!link.peer_data_hold(heard + window));
+
+    // The reply keys during the hold; data and a keepalive do not.
+    link.backlog.extend(xorshift_bytes(100));
+    let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
+    link.queue.push_back(QueuedFrame {
+        kind: FrameKind::Data,
+        mode: None,
+        bytes: data,
+        retransmit: true,
+    });
+    let keepalive = link.session.as_mut().unwrap().keepalive(heard).unwrap();
+    link.queue.push_back(QueuedFrame {
+        kind: FrameKind::Control,
+        mode: None,
+        bytes: keepalive.to_bytes(),
+        retransmit: false,
+    });
+    link.queue_ack();
+    let now = heard + Duration::from_secs(1);
+    link.key_up(now);
+    assert_eq!(link.frames_tx, 1, "the ACK keys");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+    link.tx_samples.clear();
+    link.key_up(now);
+    assert_eq!(
+        link.frames_tx, 1,
+        "no data or keepalive keys during the hold"
+    );
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 1);
+    assert_eq!(cop298_queued(&link, FrameKind::Control), 1);
+    link.queue.clear();
+    link.tx_samples.clear();
+
+    // The overdue slot stays paused to the last millisecond of the window.
+    let before = cop298_transmits(&link);
+    for at in [heard, heard + window / 2, heard + window - ms] {
+        link.run_retransmits(at);
+        assert_eq!(cop298_transmits(&link), before);
+        assert_eq!(link.arq.as_ref().unwrap().tx.rto(), rto);
+        assert!(link.queue.is_empty(), "a retry was queued during the hold");
+    }
+    // From one OFDM response window after the decode, not 20 s, the retry
+    // is queued.
+    link.run_retransmits(heard + window);
+    assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 1);
+
+    // A v1 session keeps its fixed COP-384 window whatever carried the data.
+    let mut v1 = cop298_link("N0AAA", "N0BBB", LinkCapabilities::default());
+    v1.last_peer_data = Some(heard);
+    v1.last_peer_data_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    assert_eq!(v1.peer_data_window(), v1.arq.as_ref().unwrap().hold_window);
+}
+
+#[test]
+fn cop389_floor_fragment_peer_data_keeps_the_floor_window() {
+    let floor_window = floor_policy::floor_rto_floor(Duration::from_millis(500));
+    assert_eq!(floor_window, Duration::from_secs(20));
+    let heard = Instant::now();
+    for mode in [Some(LinkPhyMode::Floor), None] {
+        let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+        link.last_peer_data = Some(heard);
+        link.last_peer_data_mode = mode;
+        assert_eq!(link.peer_data_window(), floor_window, "{mode:?}");
+        assert!(
+            link.peer_data_hold(heard + Duration::from_secs(19)),
+            "{mode:?}"
+        );
+        assert!(!link.peer_data_hold(heard + floor_window), "{mode:?}");
+    }
+}
+
 #[test]
 fn cop298_yielding_station_waits_on_every_rung_and_the_other_does_not() {
     let ms = Duration::from_millis(1);
@@ -3109,12 +3206,17 @@ fn cop384_two_way(
     );
     assert_eq!(events(&mut c.a), [connected(&b_call)], "{tag}");
     assert_eq!(events(&mut c.b), [connected(&a_call)], "{tag}");
+    // COP-389: a pair configured with the floor negotiates it; a v1 pair
+    // keeps its short fixed window.
+    let floor = c.a.config().robust_floor;
     for link in [&c.a, &c.b] {
-        assert!(!link.floor_negotiated(), "{tag}: the floor was negotiated");
-        assert!(
-            link.arq.as_ref().unwrap().hold_window < Duration::from_secs(8),
-            "{tag}: not the v1 hold window"
-        );
+        assert_eq!(link.floor_negotiated(), floor, "{tag}: floor negotiation");
+        if !floor {
+            assert!(
+                link.arq.as_ref().unwrap().hold_window < Duration::from_secs(8),
+                "{tag}: not the v1 hold window"
+            );
+        }
         cop384_assert_ofdm(link, &tag);
     }
     let start = c.t;
@@ -3609,6 +3711,62 @@ fn cop384_v1_finished_drain_keys_disconnect() {
         link.key_up(t0 + ta);
         assert_eq!(link.frames_tx, 1, "level {level}: the DISCONNECT keys");
         assert_eq!(link.phase, Phase::Closing);
+    }
+}
+
+/// COP-389: a floor-negotiated pair at `level` on the noiseless cable,
+/// ordered as [`cop384_pair`] orders its v1 pair.
+fn cop389_floor_pair(level: u8, swap: bool) -> Cable {
+    let mut c = floor_pair(level, true);
+    if swap {
+        std::mem::swap(&mut c.a, &mut c.b);
+    }
+    c.a.set_listening(false);
+    c.b.set_listening(true);
+    c
+}
+
+#[test]
+fn cop389_ofdm_hold_keeps_level1_two_way_on_ofdm() {
+    // With no R1 hold this case fell back to the floor; with the flat 20 s
+    // floor window every turn waited 20 s. One OFDM response window keeps
+    // both directions serialized and on OFDM.
+    for swap in [false, true] {
+        let mut c = cop389_floor_pair(1, swap);
+        cop384_two_way(
+            &mut c,
+            600,
+            Duration::ZERO,
+            Duration::from_secs(240),
+            Duration::from_secs(60),
+        );
+    }
+}
+
+#[test]
+fn cop389_floor_pair_asymmetric_turnarounds_stay_connected() {
+    // The COP-384 v1 asymmetric case on a floor-negotiated session: the
+    // OFDM window's 1.5 s peer-safe turnaround covers a slow peer.
+    for level in [1u8, 4] {
+        for swap in [false, true] {
+            for (ta_a, ta_b) in [(1500u64, 250u64), (250, 1500)] {
+                let mut c = cop389_floor_pair(level, swap);
+                for (link, ta) in [(&mut c.a, ta_a), (&mut c.b, ta_b)] {
+                    let mut config = link.config().clone();
+                    config.turnaround = Duration::from_millis(ta);
+                    *link = Link::new(config).unwrap();
+                }
+                c.b.set_listening(true);
+                eprintln!("floor pair turnaround: caller {ta_a} ms, called {ta_b} ms");
+                cop384_two_way(
+                    &mut c,
+                    600,
+                    Duration::from_secs(15),
+                    Duration::from_secs(240),
+                    Duration::from_secs(35),
+                );
+            }
+        }
     }
 }
 

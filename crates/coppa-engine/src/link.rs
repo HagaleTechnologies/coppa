@@ -80,12 +80,17 @@
 //!
 //! Established traffic does follow half-duplex timing rules so two stations
 //! with data queued both ways do not keep keying over each other (COP-298
-//! on a floor-negotiated session, COP-384 on a v1 OFDM-only one). The hold
-//! window is fixed when the session starts: the floor RTO floor (20 s at the
-//! default turnaround) on a floor session, and on a v1 session two
+//! on a floor-negotiated session, COP-384 on a v1 OFDM-only one). On a v1
+//! session the hold window is fixed when the session starts: two
 //! single-codeword frame airtimes at the session's level, this station's
 //! turnaround, the larger of that turnaround and 1.5 s (for a slower peer),
-//! and 1 s (about 5.7 s at level 1 and 4.6 s at level 4 by default).
+//! and 1 s (about 5.7 s at level 1 and 4.6 s at level 4 by default). On a
+//! floor session it follows the waveform of the peer's last data (COP-389):
+//! the floor RTO floor (20 s at the default turnaround) after a floor
+//! fragment, and one OFDM response window at the decoded frame's level, one
+//! codeword and the larger of this station's turnaround and 1.5 s
+//! (`floor_policy::ofdm_peer_data_hold`, about 5.7 s at level 2 by default)
+//! after an OFDM data frame.
 //!
 //! - R1 (both): while the peer's last data frame or floor fragment was
 //!   decoded less than the hold window ago, the link keys only replies (and
@@ -418,7 +423,9 @@ struct Arq {
     /// The rule R1 peer-data hold window for this session, fixed when the
     /// session starts: [`floor_policy::floor_rto_floor`] on a
     /// floor-negotiated session, [`ofdm_hold_window`] on a v1 one. The v1
-    /// rule R2 yield is the same duration.
+    /// rule R2 yield is the same duration. COP-389: on a floor-negotiated
+    /// session this is the window for floor-carried peer data only; see
+    /// [`Link::peer_data_window`].
     hold_window: Duration,
 }
 
@@ -496,6 +503,10 @@ pub struct Link {
     last_peer_frame: Option<Instant>,
     /// When the peer's last data frame or floor fragment was decoded.
     last_peer_data: Option<Instant>,
+    /// COP-389: the waveform that carried the peer data `last_peer_data`
+    /// stamped (`None` when unknown). It sizes the R1 window on a
+    /// floor-negotiated session; see [`Link::peer_data_window`].
+    last_peer_data_mode: Option<LinkPhyMode>,
     /// When the in-flight data frame was last keyed.
     data_keyed_at: Option<Instant>,
     /// When the last frame was decoded (any station's).
@@ -568,6 +579,7 @@ impl Link {
             established_at: None,
             last_peer_frame: None,
             last_peer_data: None,
+            last_peer_data_mode: None,
             data_keyed_at: None,
             last_decode: None,
             fragment_tx: None,
@@ -761,21 +773,47 @@ impl Link {
         self.arq.as_ref().map_or(Duration::ZERO, |a| a.hold_window)
     }
 
-    /// COP-298 rule R1 (COP-384 on v1): on an established session, the
-    /// peer's stop-and-wait direction owns the channel while its last data
-    /// frame or floor fragment was decoded less than the session's hold
-    /// window ago: one floor RTO floor (`floor_rto_floor`, 20 s at the
-    /// default turnaround) on a floor-negotiated session, and
-    /// [`ofdm_hold_window`] (about 5.7 s at level 1, 4.6 s at level 4) on a
-    /// v1 one. The link then keys only replies and pauses its own
-    /// retransmission slot, so two stations with data queued serialize their
-    /// directions instead of keying over each other on the half-duplex
-    /// channel.
+    /// COP-389 (SPEC §23): the rule R1 window the peer's last data starts.
+    /// On a v1 session it is the session's [`ofdm_hold_window`]. On a
+    /// floor-negotiated session it follows the waveform that carried that
+    /// data: one [`floor_policy::ofdm_peer_data_hold`] at the decoded
+    /// frame's level for an OFDM data frame (about 5.7 s at level 2 with the
+    /// default turnaround), and the floor RTO floor (20 s) for a floor
+    /// fragment or an unknown waveform. The OFDM window is sized for one
+    /// codeword: the link advertises no `multi_frame_ack`, the bit
+    /// negotiates as an AND, and a peer sends multi-codeword frames only
+    /// when it is negotiated, so every data frame a session peer sends this
+    /// link is one codeword long.
+    fn peer_data_window(&self) -> Duration {
+        match self.last_peer_data_mode {
+            Some(LinkPhyMode::Ofdm { level }) if self.floor_negotiated() => {
+                let profile = CoppaCore::select_ofdm_profile(
+                    level,
+                    self.core.cp_mode(),
+                    self.core.config().ofdm_band,
+                );
+                floor_policy::ofdm_peer_data_hold(level, 1, self.config.turnaround, &profile)
+            }
+            _ => self.hold_window(),
+        }
+    }
+
+    /// COP-298 rule R1 (COP-384 on v1, COP-389 on OFDM): on an established
+    /// session, the peer's stop-and-wait direction owns the channel while
+    /// its last data frame or floor fragment was decoded less than
+    /// [`Self::peer_data_window`] ago: one floor RTO floor
+    /// (`floor_rto_floor`, 20 s at the default turnaround) after floor peer
+    /// data and one OFDM response window after OFDM peer data on a
+    /// floor-negotiated session, and [`ofdm_hold_window`] (about 5.7 s at
+    /// level 1, 4.6 s at level 4) on a v1 one. The link then keys only
+    /// replies and pauses its own retransmission slot, so two stations with
+    /// data queued serialize their directions instead of keying over each
+    /// other on the half-duplex channel.
     fn peer_data_hold(&self, now: Instant) -> bool {
         matches!(self.phase, Phase::Connected | Phase::Draining)
             && self
                 .last_peer_data
-                .is_some_and(|t| now.saturating_duration_since(t) < self.hold_window())
+                .is_some_and(|t| now.saturating_duration_since(t) < self.peer_data_window())
     }
 
     /// Whether the R1 hold would outlast the session: with nothing more
@@ -790,7 +828,7 @@ impl Link {
             return false;
         };
         let hold_left = self
-            .hold_window()
+            .peer_data_window()
             .saturating_sub(now.saturating_duration_since(heard));
         let session_left = s
             .session_timeout
@@ -935,6 +973,7 @@ impl Link {
         self.established_at = None;
         self.last_peer_frame = None;
         self.last_peer_data = None;
+        self.last_peer_data_mode = None;
         self.data_keyed_at = None;
         self.fragment_tx = None;
         self.fragment_rx.reset();
@@ -1326,6 +1365,7 @@ impl Link {
                         self.floor.received(mode);
                     }
                     self.last_peer_data = Some(now);
+                    self.last_peer_data_mode = self.rx_mode;
                     self.deliver_segment(segment, &pdu.payload);
                 }
             }
@@ -1333,6 +1373,7 @@ impl Link {
                 if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
             {
                 self.last_peer_data = Some(now);
+                self.last_peer_data_mode = Some(LinkPhyMode::Floor);
                 self.on_floor_fragment(&pdu);
             }
             MacFrameType::FloorFragmentAck
