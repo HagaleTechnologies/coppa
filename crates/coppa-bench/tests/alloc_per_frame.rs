@@ -12,12 +12,15 @@
 
 use coppa_audio::resampler::{ResamplingSink, ResamplingSource};
 use coppa_audio::{AudioSink, AudioSource, PlaybackProgress};
+use coppa_bench::efficiency::workloads::{afsk_frames, afsk_fx25_stream, afsk_stream, BLOCK, RATE};
+use coppa_codec::afsk::{self, append_fcs};
 use coppa_codec::ofdm::frame::{CoppaFrameType, CoppaHeader};
 use coppa_codec::ofdm::CoppaProfile;
 use coppa_protocol::modem::speed_levels::max_payload_for_level;
 use coppa_protocol::modem::transceiver::CoppaTransceiver;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::f64::consts::TAU;
 use std::time::Duration;
 
 struct Counting;
@@ -66,6 +69,9 @@ fn events<T>(f: impl FnOnce() -> T) -> (T, u64) {
 
 const ENCODE_BUDGET: u64 = 40;
 const DECODE_BUDGET: u64 = 300;
+
+/// COP-348: ten times plain AX.25's 116 events for the same 8 frames, rounded.
+const FX25_RECEIVE_BUDGET: u64 = 1200;
 
 /// One warm level 4 frame on `hf_standard`: (encode events, decode events).
 fn level4_frame() -> (u64, u64) {
@@ -267,6 +273,118 @@ fn report_other_frames() {
             warm.is_ok(),
             result.is_ok(),
             tx.turbo_attempts()
+        );
+    }
+}
+
+/// Receive `audio` on a fresh demodulator in 960-sample blocks, as coppad
+/// feeds it: (frames, allocation events). The demodulator is built outside
+/// the count, as `coppa-bench efficiency`'s AFSK rows build it, so the count
+/// includes its first-use buffer growth.
+fn afsk_receive_events(audio: &[f32]) -> (Vec<Vec<u8>>, u64) {
+    let mut demodulator = afsk::Demodulator::new();
+    events(|| {
+        let mut frames = Vec::new();
+        for block in audio.chunks(BLOCK) {
+            demodulator.process(block);
+            frames.extend(demodulator.take_frames());
+        }
+        frames
+    })
+}
+
+/// COP-348: the eight 100-byte frames of `coppa-bench efficiency`'s AFSK rows,
+/// sent as FX.25 back to back (the 128 + 32 profile). Plain AX.25 of the same
+/// frames is measured alongside for the record.
+#[test]
+fn fx25_receive_of_8_frames_makes_fewer_than_1200_allocations() {
+    let sent = afsk_frames(true);
+    let (plain, plain_events) = afsk_receive_events(&afsk_stream(&sent, 0));
+    assert_eq!(plain, sent, "plain AX.25 receive");
+    let (got, fx25) = afsk_receive_events(&afsk_fx25_stream(&sent));
+    assert_eq!(got, sent, "FX.25 receive");
+    println!(
+        "8 FX.25 frames: {fx25} allocation events, budget < {FX25_RECEIVE_BUDGET} \
+         (plain AX.25: {plain_events})"
+    );
+    assert!(
+        fx25 < FX25_RECEIVE_BUDGET,
+        "8 FX.25 frames made {fx25} allocation events; budget < {FX25_RECEIVE_BUDGET}"
+    );
+}
+
+/// COP-114's FX.25 fixture frame: an AX.25 UI header and "????~~~~\n", FCS appended.
+fn fx25_fixture_frame() -> Vec<u8> {
+    let mut frame = vec![
+        0x82, 0xa0, 0xa4, 0xa6, 0x40, 0x40, 0xe0, 0x9c, 0x60, 0x86, 0x82, 0x98, 0x98, 0xe1, 3, 0xf0,
+    ];
+    frame.extend(b"????~~~~\n");
+    append_fcs(&frame)
+}
+
+/// NRZI AFSK 1200 at 48 kHz, LSB first, without coppa's modulator: the
+/// renderer of `crates/coppa-codec/tests/fx25_vectors.rs`.
+fn render(bytes: &[u8]) -> Vec<f32> {
+    let (mut phase, mut state) = (0.0_f64, true);
+    let mut out = Vec::new();
+    for &b in bytes {
+        for i in 0..8 {
+            if b & (1 << i) == 0 {
+                state = !state;
+            }
+            for _ in 0..40 {
+                out.push(phase.sin() as f32);
+                phase = (phase + TAU * if state { 1200.0 } else { 2200.0 } / 48000.0) % TAU;
+            }
+        }
+    }
+    out
+}
+
+/// COP-348: eight blocks that Reed-Solomon must correct, at the most symbols
+/// each profile corrects. The damage covers the inner frame's opening flag,
+/// so only the corrected copy can deliver the frame.
+#[test]
+fn damaged_fx25_receive_makes_fewer_than_1200_allocations() {
+    let expected = fx25_fixture_frame();
+    // (fixture block, its correlation tag, damaged symbols = parity / 2)
+    for (name, tag, damaged_symbols) in [
+        ("tag06.bin", 0xFF94_DC63_4F1C_FF4E_u64, 16_usize),
+        ("tag09.bin", 0x3ADB_0C13_DEAE_2836, 32),
+    ] {
+        let path = format!(
+            "{}/../coppa-codec/tests/fixtures/fx25/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let clean = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut block = clean.clone();
+        // First and last symbols alternately, as `fx25.rs`'s correction test does.
+        for k in 0..damaged_symbols {
+            let at = if k % 2 == 0 {
+                k / 2
+            } else {
+                clean.len() - 1 - k / 2
+            };
+            block[at] ^= 0xff;
+        }
+        let mut wire = vec![0x7e; 36];
+        for _ in 0..8 {
+            wire.extend(tag.to_le_bytes());
+            wire.extend(&block);
+            wire.extend([0x7e; 4]);
+        }
+        let mut audio = vec![0.0; RATE / 5];
+        audio.extend(render(&wire));
+        audio.extend(vec![0.0; RATE / 5]);
+        let (got, fx25) = afsk_receive_events(&audio);
+        assert_eq!(got, vec![expected.clone(); 8], "{name}");
+        println!(
+            "8 FX.25 blocks of {name} with {damaged_symbols} damaged symbols: \
+             {fx25} allocation events, budget < {FX25_RECEIVE_BUDGET}"
+        );
+        assert!(
+            fx25 < FX25_RECEIVE_BUDGET,
+            "{name}: {fx25} allocation events; budget < {FX25_RECEIVE_BUDGET}"
         );
     }
 }

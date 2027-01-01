@@ -180,7 +180,7 @@ struct ReceivedFrame {
     end: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct FxReception {
     profile: crate::fx25::Profile,
     start: u64,
@@ -791,6 +791,8 @@ struct BitReceiver {
     fx_bits: VecDeque<u8>,
     pending_plain: Vec<ReceivedFrame>,
     delivered_spans: VecDeque<(u64, u64)>,
+    // The FX.25 check parser's bit buffer, kept between blocks.
+    parse_bits: Vec<u8>,
 
     // Completed frames
     frames: Vec<ReceivedFrame>,
@@ -819,6 +821,7 @@ impl BitReceiver {
             fx_bits: VecDeque::new(),
             pending_plain: Vec::new(),
             delivered_spans: VecDeque::new(),
+            parse_bits: Vec::new(),
             bit_samples: VecDeque::new(),
             sample: 0,
         }
@@ -870,34 +873,45 @@ impl BitReceiver {
         if self.fx_bits.len() > FX_WINDOW_BITS {
             self.fx_bits.pop_front();
         }
-        let candidates = std::mem::take(&mut self.fx);
-        for rx in candidates {
+        // Walk the candidates in place, in start order: finished blocks are
+        // removed and decoded, unfinished ones stay. The decode path reads
+        // neither `fx` nor `pending_plain`. Rebuilding `fx` from empty here
+        // allocated once per bit per pending block (COP-348).
+        let mut i = 0;
+        while i < self.fx.len() {
+            let rx = self.fx[i];
             let length = (rx.profile.data + rx.profile.parity) * 8;
             if self.bit_position - rx.start < length as u64 {
-                self.fx.push(rx);
+                i += 1;
                 continue;
             }
-            let bits: Vec<_> = self
-                .fx_bits
-                .iter()
-                .skip(self.fx_bits.len() - length)
-                .copied()
-                .collect();
-            let block: Vec<_> = bits.chunks_exact(8).map(bits_to_byte_lsb).collect();
-            let corrected = crate::fx25::decode(&block, rx.profile).and_then(|data| {
-                // Reuse ordinary HDLC/FCS validation without tag detection.
-                let mut parser = Self::new();
-                for b in data {
-                    for bit in byte_to_bits_lsb(b) {
-                        parser.bit_position += 1;
-                        parser.hdlc_process_bit(bit);
-                    }
+            self.fx.remove(i);
+            let first = self.fx_bits.len() - length;
+            let mut block = [0u8; 255];
+            for (j, byte) in block[..length / 8].iter_mut().enumerate() {
+                for k in 0..8 {
+                    *byte |= self.fx_bits[first + j * 8 + k] << k;
                 }
-                parser.frames.into_iter().next().map(|mut frame| {
-                    frame.start += rx.start;
-                    frame.end += rx.start;
-                    frame
-                })
+            }
+            let mut word = [0u8; 255];
+            if !crate::fx25::decode_into(&block[..length / 8], rx.profile, &mut word) {
+                continue;
+            }
+            // Reuse ordinary HDLC/FCS validation without tag detection.
+            let mut parser = Self::new();
+            parser.bit_buffer = std::mem::take(&mut self.parse_bits);
+            for &b in &word[..rx.profile.data] {
+                for bit in byte_to_bits_lsb(b) {
+                    parser.bit_position += 1;
+                    parser.hdlc_process_bit(bit);
+                }
+            }
+            self.parse_bits = std::mem::take(&mut parser.bit_buffer);
+            self.parse_bits.clear();
+            let corrected = parser.frames.into_iter().next().map(|mut frame| {
+                frame.start += rx.start;
+                frame.end += rx.start;
+                frame
             });
             if let Some(frame) = corrected {
                 self.pending_plain.retain(|plain| {
@@ -908,14 +922,16 @@ impl BitReceiver {
                 self.emit_frame(frame);
             }
         }
-        let pending = std::mem::take(&mut self.pending_plain);
-        for frame in pending {
+        let mut i = 0;
+        while i < self.pending_plain.len() {
+            let frame = &self.pending_plain[i];
             if self.fx.iter().any(|rx| {
                 rx.start < frame.start
                     && frame.end <= rx.start + ((rx.profile.data + rx.profile.parity) * 8) as u64
             }) {
-                self.pending_plain.push(frame);
+                i += 1;
             } else {
+                let frame = self.pending_plain.remove(i);
                 self.emit_frame(frame);
             }
         }
