@@ -16,6 +16,10 @@ rubato = "4.0.0"
 cpal = { workspace = true, optional = true }
 hound = { workspace = true, optional = true }
 
+[dev-dependencies]
+# COP-343: cpal's pure-Rust custom host backs a fake device in unit tests.
+cpal = { workspace = true, features = ["custom"] }
+
 [features]
 default = ["cpal-backend", "file-backend"]
 cpal-backend = ["dep:cpal"]
