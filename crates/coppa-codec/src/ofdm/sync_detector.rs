@@ -61,7 +61,53 @@ const PLATEAU_THRESHOLD: f32 = 0.5;
 /// fraction of the peak since the last direct sum. Rounding residue in the
 /// sliding sums can dominate the true window energy after a frame ends and
 /// make the normalized metric report a plateau in silence.
+/// `RESUM_INTERVAL` keeps the residue below this fraction however long the
+/// detector runs.
 const SUM_DRIFT_FRACTION: f32 = 1e-3;
+/// Exact re-sum interval of the sliding Schmidl-Cox sums, in coarse-stage
+/// windows (COP-361). The silence recheck compares `e1` and `e2` with
+/// `energy_peak`, so their rounding error is what must stay under
+/// `SUM_DRIFT_FRACTION`. The error in `p` does not matter, because the
+/// recheck re-adds all three sums. With u = 2^-24, the `e1` or `e2` error
+/// since the last exact sum has three parts, each bounded here against
+/// `energy_peak` to first order in u:
+///
+/// - The exact sum adds `lag` terms in turn, so it leaves up to
+///   (lag - 1) * u of that window's energy.
+/// - Each O(1) update rounds twice. Adding the difference to the running sum
+///   rounds by up to u of the new window's energy. Over n updates that is u
+///   times the sum of n consecutive window energies. `energy_peak` samples
+///   only every `stride`-th window, n / stride + 1 of them since the exact
+///   sum. No term lies in more than lag / floor(lag / stride) times as many
+///   of the n windows as of the sampled ones, so with
+///   g = stride * floor(lag / stride) the sum is at most
+///   (lag / g) * (n + stride) * `energy_peak`.
+/// - Forming the difference of the entering and leaving terms rounds by up
+///   to u of the larger term. Each of the two runs of n terms fits in
+///   ceil(n / g) + 1 sampled windows, so this part adds at most
+///   2 * (ceil(n / g) + 1) * u of `energy_peak`.
+///
+/// The recheck runs on sampled windows, so n is at most
+/// `RESUM_INTERVAL - stride`. For the longest lag (1260, raw front end,
+/// stride 16) the total is under 9600 * u, or 5.8e-4 of `energy_peak`, even
+/// if every rounding goes the same way. The pre-filtered front end (lag 315
+/// or less, stride 4) stays under 8700 * u, or 5.2e-4. Both stay under
+/// `SUM_DRIFT_FRACTION`, so the silence recheck keeps working at any uptime.
+/// `resum_interval_bound_stays_under_the_silence_recheck` checks these
+/// numbers for every profile.
+///
+/// A re-sum runs `lag` ring iterations. Each one is a complex conjugate
+/// multiply-accumulate plus two squared norms: 8 real multiplications and 8
+/// real additions or subtractions. Every 8192 windows that averages about
+/// 0.15 ring iterations per input sample on the raw front end (lag 1260) and
+/// 0.01 on the pre-filtered one (lag 315, one window per 4 input samples).
+/// It is keyed on the absolute window index, so push chunking does not move
+/// it.
+const RESUM_INTERVAL: u64 = 8192;
+const _: () = assert!(
+    RESUM_INTERVAL % STRIDE == 0,
+    "re-sum must land on an evaluated window"
+);
 /// Tap count of `new_prefiltered`'s coarse-stage band-pass (odd, so it is
 /// linear phase with a whole-sample group delay of 60). 121 taps came within
 /// 0.01 dB of the sync threshold a full-rate filter reaches, and the decimated
@@ -562,6 +608,9 @@ impl SyncDetector {
     fn evaluate_metric(&mut self, out: &mut Vec<SyncCandidate>) {
         if self.d % self.coarse.stride != 0 {
             return;
+        }
+        if self.d % RESUM_INTERVAL == 0 {
+            self.sum_ring();
         }
         self.energy_peak = self.energy_peak.max(self.e1).max(self.e2);
         let mut m = self.metric();
@@ -4108,5 +4157,163 @@ mod tests {
                  ({wrapped_checks}, {nonzero_checks} non-zero)"
             );
         }
+    }
+
+    /// COP-361: a detector that has run for hours carries rounding residue in
+    /// its sliding sums. A residue ten times the COP-279 guard's bound stands
+    /// in for that uptime. After noise, a clean frame and digital silence, the
+    /// detector must report the same candidates as one without the residue and
+    /// leave no plateau open in the silence.
+    #[test]
+    fn long_running_detector_opens_no_plateau_in_digital_silence() {
+        let mut failures = Vec::new();
+        for (name, profile) in [
+            ("hf_narrow", CoppaProfile::hf_narrow()),
+            ("vhf_wide", CoppaProfile::vhf_wide()),
+        ] {
+            let frame = test_frame(&profile);
+            let power = coppa_channel::mean_power(&frame);
+            let rate = profile.sample_rate as usize;
+            let noise =
+                coppa_channel::awgn_ref_seeded(&vec![0.0f32; 3 * rate], 10.0, power, 48_000.0, 361);
+            let sym = profile.fft_size + profile.cp_samples;
+            let mut tail = frame;
+            tail.extend(std::iter::repeat_n(0.0f32, 8 * sym));
+            // Reference: same stream, no residue. Also measures the frame's
+            // window energy.
+            let mut reference = SyncDetector::new_prefiltered(profile.clone(), 1);
+            let mut want = push_chunked(&mut reference, &noise, 512);
+            let mut frame_peak = 0.0f32;
+            for chunk in tail.chunks(512) {
+                want.extend(reference.push(chunk));
+                frame_peak = frame_peak.max(reference.e1).max(reference.e2);
+            }
+            assert_eq!(want.len(), 1, "{name}: reference {want:?}");
+            // Stand-in for hours of input: a residue the COP-279 guard cannot
+            // clear.
+            let residue = 10.0 * SUM_DRIFT_FRACTION * frame_peak;
+            let mut detector = SyncDetector::new_prefiltered(profile.clone(), 1);
+            let mut got = push_chunked(&mut detector, &noise[..rate / 2], 512);
+            detector.p += Complex32::new(residue, 0.0);
+            detector.e1 += residue;
+            detector.e2 += residue;
+            got.extend(push_chunked(&mut detector, &noise[rate / 2..], 512));
+            got.extend(push_chunked(&mut detector, &tail, 512));
+            if got != want || detector.in_plateau {
+                failures.push(format!(
+                    "{name}: got {got:?}, want {want:?}, plateau open {}",
+                    detector.in_plateau
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// COP-361: 6 h of a steady tone accumulates real sliding-sum residue,
+    /// with nothing injected. Without the periodic re-sum, the `hf_narrow`
+    /// case reports its frame and then leaves the plateau open in the silence.
+    #[test]
+    #[ignore = "pushes 6 h of 48 kHz audio per case, about 3 min in release: cargo test --release -p coppa-codec --lib long_running_tone -- --ignored"]
+    fn long_running_tone_leaves_no_plateau_open_in_digital_silence() {
+        let cases = [
+            ("vhf_wide", CoppaProfile::vhf_wide(), 0.8955f64, 1170.4f64),
+            ("hf_narrow", CoppaProfile::hf_narrow(), 0.45, 1400.9),
+        ];
+        let failures: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .iter()
+                .map(|(name, profile, amp, hz)| {
+                    scope.spawn(move || -> Option<String> {
+                        let rate = 48_000u64;
+                        let tone_len = 6 * 3600 * rate;
+                        let mut detector = SyncDetector::new_prefiltered(profile.clone(), 1);
+                        let mut found = Vec::new();
+                        let mut chunk = vec![0.0f32; rate as usize];
+                        let mut n = 0u64;
+                        while n < tone_len {
+                            for (i, sample) in chunk.iter_mut().enumerate() {
+                                let cycles = hz * (n + i as u64) as f64 / rate as f64;
+                                *sample =
+                                    (amp * (std::f64::consts::TAU * cycles.fract()).sin()) as f32;
+                            }
+                            found.extend(detector.push(&chunk));
+                            n += rate;
+                        }
+                        if !found.is_empty() {
+                            return Some(format!("{name}: candidates in the tone {found:?}"));
+                        }
+                        let sym = profile.fft_size + profile.cp_samples;
+                        let mut tail = test_frame(profile);
+                        tail.extend(std::iter::repeat_n(0.0f32, 8 * sym));
+                        found.extend(push_chunked(&mut detector, &tail, 512));
+                        let expected = tone_len as i64 + tx_bpf_group_delay(profile);
+                        let near = found.len() == 1
+                            && (found[0].frame_start as i64 - expected).abs()
+                                <= profile.cp_samples as i64;
+                        if !near || detector.in_plateau {
+                            return Some(format!(
+                                "{name}: got {found:?}, want one near {expected}, plateau open {}",
+                                detector.in_plateau
+                            ));
+                        }
+                        None
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().expect("tone case panicked"))
+                .collect()
+        });
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// COP-361: the numbers in `RESUM_INTERVAL`'s comment. One sliding update
+    /// rounds twice, so it can leave more than u = 2^-24 of the new sum. The
+    /// documented worst case, from each coarse stage's real lag and stride,
+    /// stays under the caps the comment states and under `SUM_DRIFT_FRACTION`.
+    #[test]
+    fn resum_interval_bound_stays_under_the_silence_recheck() {
+        let u = f64::from(f32::EPSILON) / 2.0;
+        // Outgoing, retained and incoming samples of a two-term window, updated
+        // the way `ingest_analytic_sample` updates `e1`.
+        let [out, kept, new] = [0x3ea2_9fcc_u32, 0x3f21_2583, 0x3f4f_bf10]
+            .map(|bits| Complex32::new(f32::from_bits(bits), 0.0).norm_sqr());
+        let sum = out + kept;
+        assert_eq!(f64::from(sum), f64::from(out) + f64::from(kept));
+        let slid = sum + (new - out);
+        let error = (f64::from(slid) - (f64::from(kept) + f64::from(new))).abs();
+        assert!(error > u * f64::from(slid), "error {error:e}");
+        assert!(error <= u * (f64::from(slid) + f64::from(new.max(out))));
+
+        let mut longest = 0;
+        for profile in [
+            CoppaProfile::hf_standard(),
+            CoppaProfile::hf_robust(),
+            CoppaProfile::hf_narrow(),
+            CoppaProfile::hf_wide(),
+            CoppaProfile::hf_standard_short_cp(),
+            CoppaProfile::vhf_narrow(),
+            CoppaProfile::vhf_wide(),
+        ] {
+            for detector in [
+                SyncDetector::new(profile.clone(), 1),
+                SyncDetector::new_prefiltered(profile.clone(), 1),
+            ] {
+                let (lag, stride) = (detector.coarse.lag as u64, detector.coarse.stride);
+                let g = stride * (lag / stride);
+                let n = RESUM_INTERVAL - stride;
+                let bound = (lag - 1) as f64
+                    + lag as f64 / g as f64 * (n + stride) as f64
+                    + 2.0 * (n.div_ceil(g) + 1) as f64;
+                let cap = if stride == STRIDE { 9600.0 } else { 8700.0 };
+                assert!(
+                    bound < cap && bound * u < f64::from(SUM_DRIFT_FRACTION),
+                    "lag {lag}, stride {stride}: {bound} u"
+                );
+                longest = longest.max(lag);
+            }
+        }
+        assert_eq!(longest, 1260);
     }
 }
