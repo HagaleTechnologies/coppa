@@ -119,21 +119,39 @@ pub(crate) fn encode(data: &[u8], p: Profile) -> Vec<u8> {
     out.extend_from_slice(&word[255 - p.parity..]);
     out
 }
-pub(crate) fn decode(block: &[u8], p: Profile) -> Option<Vec<u8>> {
-    if block.len() != p.data + p.parity {
-        return None;
+// Largest parity length of any profile; sizes the decoder's stack scratch.
+const MAX_PARITY: usize = 64;
+const _: () = {
+    let mut i = 0;
+    while i < PROFILES.len() {
+        assert!(PROFILES[i].parity <= MAX_PARITY);
+        i += 1;
     }
+};
+#[cfg(any(test, feature = "_fuzzing"))]
+pub(crate) fn decode(block: &[u8], p: Profile) -> Option<Vec<u8>> {
     let mut word = [0; 255];
+    decode_into(block, p, &mut word).then(|| word[..p.data].to_vec())
+}
+/// Decodes `block` without allocating: on success `word[..p.data]` holds the data.
+pub(crate) fn decode_into(block: &[u8], p: Profile, word: &mut [u8; 255]) -> bool {
+    if block.len() != p.data + p.parity {
+        return false;
+    }
+    *word = [0; 255];
     word[..p.data].copy_from_slice(&block[..p.data]);
     word[255 - p.parity..].copy_from_slice(&block[p.data..]);
-    let synd: Vec<_> = (1..=p.parity).map(|i| eval(&word, pow(2, i))).collect();
-    if synd.iter().all(|&v| v == 0) {
-        return Some(word[..p.data].to_vec());
+    let mut synd = [0u8; MAX_PARITY];
+    for (i, s) in synd[..p.parity].iter_mut().enumerate() {
+        *s = eval(word, pow(2, i + 1));
+    }
+    if synd[..p.parity].iter().all(|&v| v == 0) {
+        return true;
     }
     // Berlekamp-Massey over the syndrome sequence; locator is low order first.
-    let mut c = vec![0; p.parity + 1];
+    let mut c = [0u8; MAX_PARITY + 1];
     c[0] = 1;
-    let mut b = c.clone();
+    let mut b = c;
     let (mut degree, mut shift, mut previous) = (0, 1, 1);
     for n in 0..p.parity {
         let mut d = synd[n];
@@ -144,7 +162,7 @@ pub(crate) fn decode(block: &[u8], p: Profile) -> Option<Vec<u8>> {
             shift += 1;
             continue;
         }
-        let old = c.clone();
+        let old = c;
         let scale = mul(d, pow(previous, 254));
         for i in 0..=p.parity - shift {
             c[i + shift] ^= mul(scale, b[i]);
@@ -159,32 +177,39 @@ pub(crate) fn decode(block: &[u8], p: Profile) -> Option<Vec<u8>> {
         }
     }
     if degree == 0 || degree > p.parity / 2 {
-        return None;
+        return false;
     }
-    let mut positions = Vec::new();
+    let mut positions = [0usize; MAX_PARITY / 2];
+    let mut found = 0;
     for pos in 0..255 {
         let inv = pow(2, (255 - (254 - pos)) % 255);
         let value = c[..=degree].iter().rev().fold(0, |v, &a| mul(v, inv) ^ a);
         if value == 0 {
-            positions.push(pos);
+            if found < degree {
+                positions[found] = pos;
+            }
+            found += 1;
         }
     }
-    if positions.len() != degree {
-        return None;
+    if found != degree {
+        return false;
     }
+    let positions = &positions[..degree];
     // Solve the first 'degree' syndrome equations for error magnitudes.
-    let mut matrix = vec![vec![0; degree + 1]; degree];
-    for (row, values) in matrix.iter_mut().enumerate() {
+    let mut matrix = [[0u8; MAX_PARITY / 2 + 1]; MAX_PARITY / 2];
+    for (row, values) in matrix[..degree].iter_mut().enumerate() {
         for (col, &pos) in positions.iter().enumerate() {
             values[col] = pow(2, ((254 - pos) * (row + 1)) % 255);
         }
         values[degree] = synd[row];
     }
     for col in 0..degree {
-        let pivot = (col..degree).find(|&r| matrix[r][col] != 0)?;
+        let Some(pivot) = (col..degree).find(|&r| matrix[r][col] != 0) else {
+            return false;
+        };
         matrix.swap(col, pivot);
         let inv = pow(matrix[col][col], 254);
-        for v in &mut matrix[col][col..] {
+        for v in &mut matrix[col][col..=degree] {
             *v = mul(*v, inv);
         }
         for r in 0..degree {
@@ -192,8 +217,10 @@ pub(crate) fn decode(block: &[u8], p: Profile) -> Option<Vec<u8>> {
                 continue;
             }
             let scale = matrix[r][col];
-            let pivot = matrix[col].clone();
-            for (value, &coefficient) in matrix[r][col..].iter_mut().zip(&pivot[col..]) {
+            let pivot = matrix[col];
+            for (value, &coefficient) in
+                matrix[r][col..=degree].iter_mut().zip(&pivot[col..=degree])
+            {
                 *value ^= mul(scale, coefficient);
             }
         }
@@ -201,12 +228,8 @@ pub(crate) fn decode(block: &[u8], p: Profile) -> Option<Vec<u8>> {
     for (i, &pos) in positions.iter().enumerate() {
         word[pos] ^= matrix[i][degree];
     }
-    if (1..=p.parity).any(|i| eval(&word, pow(2, i)) != 0)
-        || word[p.data..255 - p.parity].iter().any(|&v| v != 0)
-    {
-        return None;
-    }
-    Some(word[..p.data].to_vec())
+    !((1..=p.parity).any(|i| eval(word, pow(2, i)) != 0)
+        || word[p.data..255 - p.parity].iter().any(|&v| v != 0))
 }
 
 #[cfg(test)]
@@ -254,6 +277,93 @@ mod tests {
             0x93210201E8F4C706,
         ] {
             assert!(find_tag(t).is_none());
+        }
+    }
+
+    /// COP-348: every decode result for a seeded corpus (every profile, 0 to
+    /// parity + 5 damaged symbols), folded into one digest recorded before
+    /// `decode` moved its scratch to the stack. Xorshift and FNV-1a keep the
+    /// corpus and the digest independent of the toolchain.
+    #[test]
+    fn seeded_decode_corpus_is_unchanged() {
+        let mut state = 0x0348_0348_0348_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        let mut fold = |byte: u8| {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        };
+        let (mut decoded, mut rejected) = (0, 0);
+        for p in PROFILES {
+            for trial in 0..400 {
+                let data: Vec<u8> = (0..p.data).map(|_| next() as u8).collect();
+                let mut block = encode(&data, p);
+                for _ in 0..trial % (p.parity + 6) {
+                    let at = (next() % block.len() as u64) as usize;
+                    block[at] ^= next() as u8 | 1;
+                }
+                match decode(&block, p) {
+                    Some(out) => {
+                        decoded += 1;
+                        fold(1);
+                        out.iter().for_each(|&b| fold(b));
+                    }
+                    None => {
+                        rejected += 1;
+                        fold(0);
+                    }
+                }
+            }
+        }
+        println!("decoded {decoded} rejected {rejected} digest {digest:#018x}");
+        assert_eq!(
+            (decoded, rejected, digest),
+            (2157, 2243, 0x12de_fc32_1525_d1a0)
+        );
+    }
+
+    /// COP-348: each correctable count decodes exactly; past the bound a
+    /// result, if any, is a codeword within parity / 2 symbols of the input.
+    #[test]
+    fn every_correctable_count_decodes_and_miscorrection_stays_bounded() {
+        let mut state = 0x348_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for p in PROFILES {
+            let n = p.data + p.parity;
+            for errors in 0..=p.parity {
+                for _ in 0..4 {
+                    let data: Vec<u8> = (0..p.data).map(|_| next() as u8).collect();
+                    let clean = encode(&data, p);
+                    let mut order: Vec<usize> = (0..n).collect();
+                    for i in (1..n).rev() {
+                        order.swap(i, (next() % (i as u64 + 1)) as usize);
+                    }
+                    let mut damaged = clean.clone();
+                    for &at in &order[..errors] {
+                        damaged[at] ^= next() as u8 | 1;
+                    }
+                    let out = decode(&damaged, p);
+                    if errors <= p.parity / 2 {
+                        assert_eq!(out.as_deref(), Some(&data[..]), "{p:?} errors {errors}");
+                    } else if let Some(out) = out {
+                        let word = encode(&out, p);
+                        let distance = word.iter().zip(&damaged).filter(|(a, b)| a != b).count();
+                        assert!(
+                            distance <= p.parity / 2,
+                            "{p:?} errors {errors}: distance {distance}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
