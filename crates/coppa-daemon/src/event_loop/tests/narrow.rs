@@ -600,6 +600,70 @@ async fn narrow_responder_waits_out_the_ack_and_cfm() {
     event.force_release_ptt().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn narrow_responder_holds_the_handshake_at_a_5_s_pre_delay() {
+    // COP-359: with a 5 s PTT pre-delay and a station ID due, the answerer's
+    // ID and CONNECT_ACK, then the caller's CONNECT_CFM, land 31.3 s after
+    // the ACK key-up and 31.8 s after the CONNECT_REQ decoded
+    // (`narrow_answerer_waits_for_the_cfm_at_a_5_s_pre_delay`). Both are past
+    // the flat 30 s handshake timeout, so the hold must run from the key-up
+    // over the narrow answer window.
+    let mut event = station();
+    event.config.radio.ptt_pre_delay_ms = 5_000;
+    event.listening = true;
+    let (producer, _consumer) = coppa_audio::audio_ring(10_000_000);
+    event.set_audio_out(producer);
+    assert!(event.id_due(), "the first transmission identifies (COP-61)");
+    let mut caller = coppa_protocol::session::Session::new(
+        1,
+        Callsign::new("N0CALL").unwrap(),
+        Callsign::new("N1CALL").unwrap(),
+        0,
+        LinkCapabilities::default(),
+        clock_now(),
+    );
+    let request = caller.initiate(clock_now()).unwrap();
+    let decoded = clock_now();
+    // A decode arms the RX->TX turnaround (COP-60), so the ACK keys after it.
+    event.rx_turnaround_until =
+        Some(tokio::time::Instant::now() + Duration::from_millis(event.config.radio.turnaround_ms));
+    event.handle_mac_pdu(request).await;
+    let ids = event.session_mgr.active_sessions();
+    assert_eq!(ids.len(), 1);
+    assert!(
+        event.last_id_time.is_some(),
+        "the CONNECT_ACK carried an ID"
+    );
+    let keyed = event.tx_keyed_since.expect("the CONNECT_ACK keyed");
+    assert!(
+        keyed.into_std() > decoded,
+        "the ACK keyed after the turnaround"
+    );
+    assert_eq!(
+        event.session_mgr.get(ids[0]).map(|s| s.last_activity),
+        Some(keyed.into_std()),
+        "the hold runs from the CONNECT_ACK key-up"
+    );
+    let cfm_can_still_arrive = keyed + Duration::from_secs(35);
+    tokio::time::advance(
+        cfm_can_still_arrive.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+    event.reap_timed_out_sessions().await;
+    assert_eq!(
+        event.session_mgr.get(ids[0]).map(|s| s.state),
+        Some(SessionState::Accepting),
+        "reaped before the CONNECT_CFM could arrive"
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    event.reap_timed_out_sessions().await;
+    assert!(
+        event.session_mgr.active_sessions().is_empty(),
+        "still held 65 s after the key-up"
+    );
+    event.force_release_ptt().await;
+}
+
 #[test]
 fn narrow_disconnect_timeout_covers_split_ids_on_both_sides() {
     let mut event = station();
