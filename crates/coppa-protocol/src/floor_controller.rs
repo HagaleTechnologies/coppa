@@ -200,6 +200,10 @@ pub const PEER_SAFE_TURNAROUND: Duration = Duration::from_millis(1500);
 /// received passes `level` and the term is zero. An invalid `level` or
 /// `ack_level`, or a degenerate profile, gets [`floor_rto_floor`]. Used by
 /// both adapters.
+///
+/// This is [`ofdm_peer_data_hold_acked`] for one ACK copy keyed with no
+/// delay. coppad calls that function instead, so it can count both copies
+/// of its outer-code block ACK and the wait for the burst's end (COP-406).
 pub fn ofdm_peer_data_hold(
     level: u8,
     codewords: u8,
@@ -207,20 +211,69 @@ pub fn ofdm_peer_data_hold(
     turnaround: Duration,
     profile: &CoppaProfile,
 ) -> Duration {
+    ofdm_peer_data_hold_acked(
+        level,
+        codewords,
+        PeerDataAck {
+            level: ack_level,
+            copies: 1,
+            delay: Duration::ZERO,
+        },
+        turnaround,
+        profile,
+    )
+}
+
+/// How this station answers the peer data an R1 window is sized for
+/// (COP-406). See [`ofdm_peer_data_hold_acked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerDataAck {
+    /// The OFDM level the ACK keys at.
+    pub level: u8,
+    /// ACK codewords keyed back to back in one key-up: 1 for an ordinary
+    /// ACK, 2 for coppad's outer-code block ACK. 0 counts as 1.
+    pub copies: u8,
+    /// The wait from the decode to the ACK's earliest key-up, before the
+    /// turnaround: zero for an ordinary ACK, the time left to the burst's
+    /// estimated end for a block ACK.
+    pub delay: Duration,
+}
+
+/// COP-406 (SPEC §23): [`ofdm_peer_data_hold`] for an ACK of `ack.copies`
+/// codewords keyed `ack.delay` after the decode. The window is the
+/// [`FloorController::response_window`] at the decoded frame's airtime and
+/// the greater of `turnaround` and [`PEER_SAFE_TURNAROUND`], plus
+/// `max(0, copies × ack_airtime − airtime)`, plus `delay`, capped at
+/// [`floor_rto_floor`]. One copy and no delay give [`ofdm_peer_data_hold`].
+///
+/// coppad answers an outer-coded burst with a block ACK of two level
+/// `ack.level` codewords in one key-up, keyed at the burst's estimated end.
+/// A level 1 station that decodes one level 8 outer packet with 1.5 s
+/// turnarounds holds about 6.12 s, against the 5.73 s before the peer's next
+/// frame can start. An invalid `level` or `ack.level`, or a degenerate
+/// profile, gets [`floor_rto_floor`].
+pub fn ofdm_peer_data_hold_acked(
+    level: u8,
+    codewords: u8,
+    ack: PeerDataAck,
+    turnaround: Duration,
+    profile: &CoppaProfile,
+) -> Duration {
     let floor_window = floor_rto_floor(turnaround);
-    let (Some(airtime), Some(ack)) = (
+    let (Some(airtime), Some(ack_air)) = (
         multi_frame_airtime_s(level, codewords, profile),
-        multi_frame_airtime_s(ack_level, 1, profile),
+        multi_frame_airtime_s(ack.level, 1, profile),
     ) else {
         return floor_window;
     };
     let airtime = Duration::from_secs_f64(airtime);
-    let ack = Duration::from_secs_f64(ack);
+    let ack_air = Duration::from_secs_f64(ack_air) * u32::from(ack.copies.max(1));
     (FloorController::response_window(
         LinkPhyMode::Ofdm { level },
         airtime,
         turnaround.max(PEER_SAFE_TURNAROUND),
-    ) + ack.saturating_sub(airtime))
+    ) + ack_air.saturating_sub(airtime))
+    .saturating_add(ack.delay)
     .min(floor_window)
 }
 
@@ -534,6 +587,170 @@ mod tests {
             let hold = ofdm_peer_data_hold(8, 1, ack_level, ta, &profile);
             assert_eq!(hold, floor_rto_floor(ta), "ack level {ack_level}");
             assert_eq!(hold, Duration::from_secs(20), "ack level {ack_level}");
+        }
+    }
+
+    #[test]
+    fn cop406_one_copy_no_delay_matches_ofdm_peer_data_hold() {
+        let profile = CoppaProfile::hf_standard();
+        for level in 1..=8u8 {
+            for codewords in [1u8, 2, 4, 8] {
+                for ack_level in 1..=8u8 {
+                    for ta_ms in [0u64, 250, 500, 1500, 2000] {
+                        let ta = Duration::from_millis(ta_ms);
+                        let case = format!("L{level} x{codewords} ack L{ack_level} ta {ta_ms} ms");
+                        let old = ofdm_peer_data_hold(level, codewords, ack_level, ta, &profile);
+                        for copies in [0u8, 1] {
+                            let ack = PeerDataAck {
+                                level: ack_level,
+                                copies,
+                                delay: Duration::ZERO,
+                            };
+                            assert_eq!(
+                                ofdm_peer_data_hold_acked(level, codewords, ack, ta, &profile),
+                                old,
+                                "{case} copies {copies}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cop406_two_block_ack_copies_cover_the_peers_next_frame() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(1500);
+        let us = Duration::from_micros(1);
+        let ack1 = Duration::from_secs_f64(multi_frame_airtime_s(1, 1, &profile).unwrap());
+        let block_ack = PeerDataAck {
+            level: 1,
+            copies: 2,
+            delay: Duration::ZERO,
+        };
+        let hold = ofdm_peer_data_hold_acked(8, 1, block_ack, ta, &profile);
+        // The local turnaround, both level 1 ACK copies and the peer's
+        // turnaround pass before the peer's next frame can start.
+        let next_start = ta + ack1 * 2 + ta;
+        assert!(hold >= next_start, "{hold:?} vs {next_start:?}");
+        assert!(
+            next_start.abs_diff(Duration::from_millis(5730)) < us,
+            "{next_start:?}"
+        );
+        assert!(
+            hold.abs_diff(Duration::from_micros(6_123_750)) < us,
+            "{hold:?}"
+        );
+        // The single-copy window this replaces was short of that instant.
+        let one = ofdm_peer_data_hold(8, 1, 1, ta, &profile);
+        assert!(one < next_start, "{one:?} vs {next_start:?}");
+        // Equal levels: two level 2 copies after a level 2 packet.
+        let equal = PeerDataAck {
+            level: 2,
+            copies: 2,
+            delay: Duration::ZERO,
+        };
+        assert!(
+            ofdm_peer_data_hold_acked(2, 1, equal, ta, &profile)
+                .abs_diff(Duration::from_micros(7_095_000))
+                < us
+        );
+        for level in 1..=8u8 {
+            for codewords in [1u8, 2, 4, 8] {
+                for ack_level in 1..=8u8 {
+                    for ta_ms in [0u64, 250, 500, 1500, 2000] {
+                        for delay in [Duration::ZERO, Duration::from_micros(2_362_500)] {
+                            let ta = Duration::from_millis(ta_ms);
+                            let t = ta.max(PEER_SAFE_TURNAROUND);
+                            let air = Duration::from_secs_f64(
+                                multi_frame_airtime_s(level, codewords, &profile).unwrap(),
+                            );
+                            let ack = Duration::from_secs_f64(
+                                multi_frame_airtime_s(ack_level, 1, &profile).unwrap(),
+                            );
+                            let cap = floor_rto_floor(ta);
+                            let acked = PeerDataAck {
+                                level: ack_level,
+                                copies: 2,
+                                delay,
+                            };
+                            let hold =
+                                ofdm_peer_data_hold_acked(level, codewords, acked, ta, &profile);
+                            let case = format!(
+                                "L{level} x{codewords} ack L{ack_level} ta {ta_ms} ms delay {delay:?}"
+                            );
+                            let exact = (air + ack * 2 + t * 2 + delay).min(cap);
+                            assert!(hold + us >= exact, "{case}: {hold:?} < {exact:?}");
+                            assert!(hold <= cap, "{case}: {hold:?} > {cap:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cop406_block_ack_delay_adds_to_the_window_up_to_the_cap() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(1500);
+        let us = Duration::from_micros(1);
+        let block_ack = PeerDataAck {
+            level: 1,
+            copies: 2,
+            delay: Duration::ZERO,
+        };
+        let no_delay = ofdm_peer_data_hold_acked(8, 1, block_ack, ta, &profile);
+        let delay = Duration::from_micros(2_362_500);
+        let delayed =
+            ofdm_peer_data_hold_acked(8, 1, PeerDataAck { delay, ..block_ack }, ta, &profile);
+        assert_eq!(delayed, no_delay + delay);
+        assert!(
+            delayed.abs_diff(Duration::from_micros(8_486_250)) < us,
+            "{delayed:?}"
+        );
+        let long = PeerDataAck {
+            delay: Duration::from_secs(30),
+            ..block_ack
+        };
+        assert_eq!(
+            ofdm_peer_data_hold_acked(8, 1, long, ta, &profile),
+            floor_rto_floor(ta)
+        );
+        let huge = PeerDataAck {
+            delay: Duration::MAX,
+            ..block_ack
+        };
+        assert_eq!(
+            ofdm_peer_data_hold_acked(8, 1, huge, ta, &profile),
+            floor_rto_floor(ta)
+        );
+    }
+
+    #[test]
+    fn cop406_invalid_levels_fall_back_to_the_floor_window() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(500);
+        for bad in [0u8, 42] {
+            let block_ack = PeerDataAck {
+                level: 1,
+                copies: 2,
+                delay: Duration::from_secs(1),
+            };
+            assert_eq!(
+                ofdm_peer_data_hold_acked(bad, 1, block_ack, ta, &profile),
+                floor_rto_floor(ta),
+                "level {bad}"
+            );
+            let bad_ack = PeerDataAck {
+                level: bad,
+                ..block_ack
+            };
+            assert_eq!(
+                ofdm_peer_data_hold_acked(8, 1, bad_ack, ta, &profile),
+                floor_rto_floor(ta),
+                "ack level {bad}"
+            );
         }
     }
 
