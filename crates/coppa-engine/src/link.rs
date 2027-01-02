@@ -90,7 +90,9 @@
 //! fragment, and one OFDM response window at the decoded frame's level, one
 //! codeword and the larger of this station's turnaround and 1.5 s
 //! (`floor_policy::ofdm_peer_data_hold`, about 5.7 s at level 2 by default)
-//! after an OFDM data frame.
+//! after an OFDM data frame. The link passes the decoded level as that
+//! function's `ack_level`, because it answers on the waveform it received,
+//! so COP-405's ACK term is zero for it.
 //!
 //! - R1 (both): while the peer's last data frame or floor fragment was
 //!   decoded less than the hold window ago, the link keys only replies (and
@@ -839,7 +841,10 @@ impl Link {
     /// codeword: the link advertises no `multi_frame_ack`, the bit
     /// negotiates as an AND, and a peer sends multi-codeword frames only
     /// when it is negotiated, so every data frame a session peer sends this
-    /// link is one codeword long.
+    /// link is one codeword long. COP-405: the decoded level is also the
+    /// `ack_level`, because the link answers on the waveform it received
+    /// (the received-mode rule in `receive`), so the ACK is as long as
+    /// the decoded frame and adds nothing to the window.
     fn peer_data_window(&self) -> Duration {
         match self.last_peer_data_mode {
             Some(LinkPhyMode::Ofdm { level }) if self.floor_negotiated() => {
@@ -848,7 +853,7 @@ impl Link {
                     self.core.cp_mode(),
                     self.core.config().ofdm_band,
                 );
-                floor_policy::ofdm_peer_data_hold(level, 1, self.config.turnaround, &profile)
+                floor_policy::ofdm_peer_data_hold(level, 1, level, self.config.turnaround, &profile)
             }
             _ => self.hold_window(),
         }

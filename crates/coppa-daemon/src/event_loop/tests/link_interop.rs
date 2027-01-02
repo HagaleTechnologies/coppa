@@ -781,6 +781,7 @@ async fn cop389_mixed_ping_pong(coppad: &str, link: &str) {
             windows.push(floor_policy::ofdm_peer_data_hold(
                 level,
                 1,
+                level,
                 turnaround,
                 &coppa_codec::ofdm::CoppaProfile::hf_standard(),
             ));

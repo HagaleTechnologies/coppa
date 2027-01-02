@@ -182,23 +182,38 @@ pub const PEER_SAFE_TURNAROUND: Duration = Duration::from_millis(1500);
 /// `turnaround` and [`PEER_SAFE_TURNAROUND`], capped at [`floor_rto_floor`].
 /// About 5.73 s at level 2 with one codeword and the default 500 ms
 /// turnaround, against the 20 s floor window that floor-carried peer data
-/// keeps. An invalid level or a degenerate profile gets
-/// [`floor_rto_floor`]. Used by both adapters.
+/// keeps.
+///
+/// `ack_level` is the OFDM level this station keys its one-codeword ACK to
+/// that frame at. When that ACK is longer than the decoded frame, the window
+/// grows by the difference, `max(0, ack_airtime − airtime)` (COP-405), so a
+/// slow station does not key over a faster peer's next frame: a level 1
+/// station that decodes one level 8 codeword with 1.5 s turnarounds holds
+/// about 4.76 s, not 3.79 s. A caller that answers on the waveform it
+/// received passes `level` and the term is zero. An invalid `level` or
+/// `ack_level`, or a degenerate profile, gets [`floor_rto_floor`]. Used by
+/// both adapters.
 pub fn ofdm_peer_data_hold(
     level: u8,
     codewords: u8,
+    ack_level: u8,
     turnaround: Duration,
     profile: &CoppaProfile,
 ) -> Duration {
     let floor_window = floor_rto_floor(turnaround);
-    let Some(airtime) = multi_frame_airtime_s(level, codewords, profile) else {
+    let (Some(airtime), Some(ack)) = (
+        multi_frame_airtime_s(level, codewords, profile),
+        multi_frame_airtime_s(ack_level, 1, profile),
+    ) else {
         return floor_window;
     };
-    FloorController::response_window(
+    let airtime = Duration::from_secs_f64(airtime);
+    let ack = Duration::from_secs_f64(ack);
+    (FloorController::response_window(
         LinkPhyMode::Ofdm { level },
-        Duration::from_secs_f64(airtime),
+        airtime,
         turnaround.max(PEER_SAFE_TURNAROUND),
-    )
+    ) + ack.saturating_sub(airtime))
     .min(floor_window)
 }
 
@@ -372,7 +387,7 @@ mod tests {
         let profile = CoppaProfile::hf_standard();
         let ta = Duration::from_millis(500);
         let air = crate::modem::frame_airtime_s(2, &profile).unwrap();
-        let window = ofdm_peer_data_hold(2, 1, ta, &profile);
+        let window = ofdm_peer_data_hold(2, 1, 2, ta, &profile);
         assert_eq!(
             window,
             FloorController::response_window(
@@ -398,20 +413,23 @@ mod tests {
     fn cop389_ofdm_peer_data_hold_scales_with_codewords_and_caps_at_the_floor_rto_floor() {
         let profile = CoppaProfile::hf_standard();
         let ta = Duration::from_millis(500);
-        let one = ofdm_peer_data_hold(2, 1, ta, &profile);
-        let four = ofdm_peer_data_hold(2, 4, ta, &profile);
+        let one = ofdm_peer_data_hold(2, 1, 2, ta, &profile);
+        let four = ofdm_peer_data_hold(2, 4, 2, ta, &profile);
         assert!(four > one, "{four:?} vs {one:?}");
         assert!(four < floor_rto_floor(ta));
-        assert_eq!(ofdm_peer_data_hold(2, 8, ta, &profile), floor_rto_floor(ta));
+        assert_eq!(
+            ofdm_peer_data_hold(2, 8, 2, ta, &profile),
+            floor_rto_floor(ta)
+        );
     }
 
     #[test]
     fn cop389_ofdm_peer_data_hold_uses_the_local_turnaround_above_1_5_s() {
         let profile = CoppaProfile::hf_standard();
-        let low = ofdm_peer_data_hold(2, 1, Duration::from_millis(250), &profile);
-        let default = ofdm_peer_data_hold(2, 1, Duration::from_millis(500), &profile);
-        let peer_safe = ofdm_peer_data_hold(2, 1, Duration::from_millis(1500), &profile);
-        let high = ofdm_peer_data_hold(2, 1, Duration::from_secs(2), &profile);
+        let low = ofdm_peer_data_hold(2, 1, 2, Duration::from_millis(250), &profile);
+        let default = ofdm_peer_data_hold(2, 1, 2, Duration::from_millis(500), &profile);
+        let peer_safe = ofdm_peer_data_hold(2, 1, 2, Duration::from_millis(1500), &profile);
+        let high = ofdm_peer_data_hold(2, 1, 2, Duration::from_secs(2), &profile);
         assert_eq!(low, default);
         assert_eq!(default, peer_safe);
         assert_eq!(high, peer_safe + Duration::from_secs(1));
@@ -421,11 +439,95 @@ mod tests {
     fn cop389_ofdm_peer_data_hold_falls_back_to_the_floor_window() {
         let profile = CoppaProfile::hf_standard();
         let ta = Duration::from_millis(500);
-        assert_eq!(ofdm_peer_data_hold(0, 1, ta, &profile), floor_rto_floor(ta));
         assert_eq!(
-            ofdm_peer_data_hold(42, 1, ta, &profile),
+            ofdm_peer_data_hold(0, 1, 0, ta, &profile),
             floor_rto_floor(ta)
         );
+        assert_eq!(
+            ofdm_peer_data_hold(42, 1, 42, ta, &profile),
+            floor_rto_floor(ta)
+        );
+    }
+
+    #[test]
+    fn cop405_ofdm_peer_data_hold_covers_a_slower_local_ack() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(1500);
+        let us = Duration::from_micros(1);
+        let air8 = Duration::from_secs_f64(multi_frame_airtime_s(8, 1, &profile).unwrap());
+        let ack1 = Duration::from_secs_f64(multi_frame_airtime_s(1, 1, &profile).unwrap());
+        let hold = ofdm_peer_data_hold(8, 1, 1, ta, &profile);
+        // The local turnaround, the level 1 ACK and the peer's turnaround
+        // pass before the peer's next frame can start.
+        let next_start = ta + ack1 + ta;
+        assert!(hold >= next_start, "{hold:?} vs {next_start:?}");
+        assert!(
+            hold.abs_diff(next_start + air8) < us,
+            "{hold:?} vs {:?}",
+            next_start + air8
+        );
+        assert!(
+            hold.abs_diff(Duration::from_micros(4_758_750)) < us,
+            "{hold:?}"
+        );
+        // Answering at the decoded level keeps the COP-389 window.
+        assert_eq!(
+            ofdm_peer_data_hold(8, 1, 8, ta, &profile).as_micros(),
+            3_787_500
+        );
+    }
+
+    #[test]
+    fn cop405_ofdm_peer_data_hold_adds_only_the_ack_excess() {
+        let profile = CoppaProfile::hf_standard();
+        let us = Duration::from_micros(1);
+        for level in 1..=8u8 {
+            for codewords in [1u8, 2, 4, 8] {
+                for ack_level in 1..=8u8 {
+                    for ta_ms in [0u64, 250, 500, 1500, 2000] {
+                        let ta = Duration::from_millis(ta_ms);
+                        let t = ta.max(PEER_SAFE_TURNAROUND);
+                        let air = Duration::from_secs_f64(
+                            multi_frame_airtime_s(level, codewords, &profile).unwrap(),
+                        );
+                        let ack = Duration::from_secs_f64(
+                            multi_frame_airtime_s(ack_level, 1, &profile).unwrap(),
+                        );
+                        let cap = floor_rto_floor(ta);
+                        let window =
+                            FloorController::response_window(LinkPhyMode::Ofdm { level }, air, t);
+                        let today = window.min(cap);
+                        let hold = ofdm_peer_data_hold(level, codewords, ack_level, ta, &profile);
+                        let case = format!("L{level} x{codewords} ack L{ack_level} ta {ta_ms} ms");
+                        assert!(hold >= today, "{case}: {hold:?} < {today:?}");
+                        assert!(hold <= cap, "{case}: {hold:?} > {cap:?}");
+                        if ack <= air {
+                            assert_eq!(hold, today, "{case}");
+                        } else {
+                            let want = (window + ack - air).min(cap);
+                            assert!(hold.abs_diff(want) < us, "{case}: {hold:?} vs {want:?}");
+                        }
+                        let exact = (air + ack + t * 2).min(cap);
+                        assert!(hold + us >= exact, "{case}: {hold:?} < {exact:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ofdm_peer_data_hold(2, 1, 2, Duration::from_millis(500), &profile).as_millis(),
+            5730
+        );
+    }
+
+    #[test]
+    fn cop405_invalid_ack_level_falls_back_to_the_floor_window() {
+        let profile = CoppaProfile::hf_standard();
+        let ta = Duration::from_millis(500);
+        for ack_level in [0u8, 42] {
+            let hold = ofdm_peer_data_hold(8, 1, ack_level, ta, &profile);
+            assert_eq!(hold, floor_rto_floor(ta), "ack level {ack_level}");
+            assert_eq!(hold, Duration::from_secs(20), "ack level {ack_level}");
+        }
     }
 
     #[test]

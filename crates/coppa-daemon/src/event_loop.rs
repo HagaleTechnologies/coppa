@@ -548,6 +548,10 @@ struct SessionLink {
     /// (`peer_frame_codewords`); `None` when the waveform is unknown. It
     /// sizes the R1 window (`session_peer_data_hold_left`).
     last_peer_data_mode: Option<(LinkPhyMode, u8)>,
+    /// COP-405: the OFDM level this station answers that peer data at
+    /// (`session_reply_level` at the decode). It sizes the ACK term of the
+    /// R1 window.
+    last_peer_data_reply_level: Option<u8>,
     /// One warning per link for a payload that is not a reliable
     /// `TransportPdu`, i.e. a pre-0.3.0 peer (D3).
     warned_legacy_payload: bool,
@@ -4712,6 +4716,7 @@ impl EventLoop {
             established_at: clock_now(),
             last_peer_data: None,
             last_peer_data_mode: None,
+            last_peer_data_reply_level: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
             tx_level: level,
@@ -5045,7 +5050,10 @@ impl EventLoop {
     /// fragment was decoded. COP-389: the window follows the waveform that
     /// carried that data: one `floor_policy::ofdm_peer_data_hold` at the
     /// decoded frame's level and codeword count for OFDM data (about 5.73 s
-    /// for one level 2 codeword at the default turnaround), and one floor RTO
+    /// for one level 2 codeword at the default turnaround; COP-405: plus the
+    /// time this station's ACK outlasts that frame when it answers at a
+    /// slower level, so a level 1 station that decodes one level 8 codeword
+    /// with 1.5 s turnarounds holds about 4.76 s), and one floor RTO
     /// floor (`floor_rto_floor`, 20 s at the default turnaround) for floor
     /// data or an unknown waveform. COP-389 review round 1: while another
     /// OFDM frame is still being received (`rx_in_progress`), the hold also
@@ -5089,12 +5097,20 @@ impl EventLoop {
 
     /// COP-389 (SPEC §23): the R1 window the peer data recorded as `mode`
     /// starts on a floor-negotiated session; see
-    /// `session_peer_data_hold_left`.
+    /// `session_peer_data_hold_left`. COP-405: the OFDM window also counts
+    /// the time this station's ACK, keyed at the reply level recorded at the
+    /// decode (`last_peer_data_reply_level`, else `session_reply_level`),
+    /// outlasts the decoded frame: about 4.76 s, not 3.79 s, for a level 1
+    /// station that decodes one level 8 codeword with 1.5 s turnarounds.
     fn peer_data_window(&self, mode: Option<(LinkPhyMode, u8)>) -> Duration {
         match mode {
             Some((LinkPhyMode::Ofdm { level }, codewords)) => floor_policy::ofdm_peer_data_hold(
                 level,
                 codewords,
+                self.session_link
+                    .as_ref()
+                    .and_then(|l| l.last_peer_data_reply_level)
+                    .unwrap_or_else(|| self.session_reply_level()),
                 self.turnaround(),
                 &self.timing_profile(),
             ),
@@ -5203,6 +5219,16 @@ impl EventLoop {
             .map_or(Duration::ZERO, |(id, _)| {
                 Duration::from_secs_f64(id.len() as f64 / self.engine.config().sample_rate as f64)
             })
+    }
+
+    /// COP-405: the OFDM level `encode_session_frame` keys a reply to OFDM
+    /// peer data at: the pinned speed level, else the engine's level. The
+    /// one exception, the level 1 floor-recovery probe answered at level 1,
+    /// is already covered by the R1 window, because that decoded frame is
+    /// level 1 itself.
+    fn session_reply_level(&self) -> u8 {
+        self.manual_speed_level
+            .unwrap_or_else(|| self.engine.speed_level())
     }
 
     /// COP-202: the one encode path for session frames. The waveform is
@@ -10587,12 +10613,17 @@ impl EventLoop {
     /// validated floor fragment in `handle_floor_fragment`.
     ///
     /// COP-389: it also records the waveform that carried the data (`phy_rx`,
-    /// with `rx_codewords` on OFDM), which sizes the R1 window.
+    /// with `rx_codewords` on OFDM), which sizes the R1 window. COP-405: and
+    /// the level this station answers that data at (`session_reply_level`),
+    /// so a later level change cannot shrink a hold whose ACK already went
+    /// out.
     fn note_peer_data(&mut self) {
         let mode = self.phy_rx.map(|m| (m, self.rx_codewords));
+        let reply_level = self.session_reply_level();
         if let Some(link) = self.session_link.as_mut() {
             link.last_peer_data = Some(clock_now());
             link.last_peer_data_mode = mode;
+            link.last_peer_data_reply_level = Some(reply_level);
         }
     }
 
@@ -16033,7 +16064,8 @@ mod tests {
     async fn cop389_ofdm_peer_data_holds_local_sends_for_one_ofdm_response_window() {
         let (mut a, _, mut audio, _) = connected_pair(0).await;
         assert!(a.session_floor_negotiated());
-        let window = floor_policy::ofdm_peer_data_hold(2, 1, a.turnaround(), &a.timing_profile());
+        let window =
+            floor_policy::ofdm_peer_data_hold(2, 1, 2, a.turnaround(), &a.timing_profile());
         assert_eq!(window.as_millis(), 5730, "{window:?}");
         assert!(window < floor_policy::floor_rto_floor(a.turnaround()));
         let tick = Duration::from_millis(1);
@@ -16109,8 +16141,8 @@ mod tests {
 
         let (mut a, _, mut audio, _) = connected_pair(0).await;
         let ofdm = Some(LinkPhyMode::Ofdm { level: 2 });
-        let one = floor_policy::ofdm_peer_data_hold(2, 1, a.turnaround(), &a.timing_profile());
-        let four = floor_policy::ofdm_peer_data_hold(2, 4, a.turnaround(), &a.timing_profile());
+        let one = floor_policy::ofdm_peer_data_hold(2, 1, 2, a.turnaround(), &a.timing_profile());
+        let four = floor_policy::ofdm_peer_data_hold(2, 4, 2, a.turnaround(), &a.timing_profile());
         assert!(four > one);
         cop389_hear_peer_data_on(&mut a, &mut audio, ofdm, 4).await;
         assert_eq!(a.session_peer_data_hold_left(clock_now()), Some(four));
@@ -16153,6 +16185,114 @@ mod tests {
         let ofdm = Some(LinkPhyMode::Ofdm { level: 2 });
         cop389_hear_peer_data_on(&mut v1, &mut audio_v1, ofdm, 1).await;
         assert_eq!(v1.session_peer_data_hold_left(clock_now()), None);
+    }
+
+    /// COP-405: hand a floor-negotiated `connected_pair(1500)` station whose
+    /// reply level is 1 (the engine at `engine_level`, pinned to `pin`) a
+    /// one-codeword level 8 data frame, check it keys a 65,520-sample level 1
+    /// ACK and records reply level 1, and return the decode instant.
+    async fn cop405_hear_level8_data_at_reply_level_1(
+        a: &mut EventLoop,
+        audio: &mut coppa_audio::AudioRingConsumer,
+        engine_level: u8,
+        pin: Option<u8>,
+    ) -> Instant {
+        assert!(a.session_floor_negotiated());
+        a.engine.set_speed_level(engine_level).unwrap();
+        a.manual_speed_level = pin;
+        a.phy_rx = Some(LinkPhyMode::Ofdm { level: 8 });
+        a.rx_codewords = 1;
+        let pdu = cop383_peer_data(a, 0, b"peer data");
+        a.handle_mac_pdu(pdu).await;
+        let (heard, reply_level) = {
+            let link = a.session_link.as_ref().unwrap();
+            (
+                link.last_peer_data.unwrap(),
+                link.last_peer_data_reply_level,
+            )
+        };
+        let ack = read_all(audio);
+        assert_eq!(ack.len(), 65_520, "one level 1 codeword ({pin:?})");
+        assert_eq!(a.phy_tx, Some(LinkPhyMode::Ofdm { level: 1 }), "{pin:?}");
+        assert_eq!(reply_level, Some(1), "{pin:?}");
+        a.handle_ptt_change(false).await;
+        heard
+    }
+
+    /// COP-405 (ticket scenario 1): a level 1 coppad that decodes one level 8
+    /// codeword with 1.5 s turnarounds keys a 1.365 s ACK, so the peer's
+    /// next frame cannot start before 4.365 s after the decode. The R1 hold
+    /// counts the ACK's excess over the decoded frame and lasts 4.75875 s,
+    /// where COP-389's hold ended at 3.7875 s and the queued data keyed over
+    /// the peer's next frame. Both reply-level sources are covered: the
+    /// engine's own level and a pin.
+    #[tokio::test(start_paused = true)]
+    async fn cop405_slow_local_ack_holds_queued_data_until_the_peer_could_answer() {
+        let tick = Duration::from_millis(1);
+        let us = Duration::from_micros(1);
+        for (engine_level, pin) in [(1u8, None), (8, Some(1u8))] {
+            let (mut a, _, mut audio, _) = connected_pair(1500).await;
+            let heard =
+                cop405_hear_level8_data_at_reply_level_1(&mut a, &mut audio, engine_level, pin)
+                    .await;
+            let ta = a.turnaround();
+            assert_eq!(ta, Duration::from_millis(1500));
+            let mode = a.session_link.as_ref().unwrap().last_peer_data_mode;
+            assert_eq!(mode, Some((LinkPhyMode::Ofdm { level: 8 }, 1)));
+            let window = a.peer_data_window(mode);
+            assert!(
+                window.abs_diff(Duration::from_micros(4_758_750)) < us,
+                "{pin:?}: {window:?}"
+            );
+            let next_start = ta
+                + Duration::from_secs_f64(65_520.0 / 48_000.0)
+                + ta.max(floor_policy::PEER_SAFE_TURNAROUND);
+            assert!(
+                window >= next_start,
+                "{pin:?}: {window:?} vs {next_start:?}"
+            );
+
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: cop222_incompressible(40),
+            })
+            .await;
+            assert!(read_all(&mut audio).is_empty(), "{pin:?}: held at once");
+            let end = heard + window;
+            tokio::time::advance((end - tick).saturating_duration_since(clock_now())).await;
+            a.retry_held_tx_drain().await;
+            assert!(
+                read_all(&mut audio).is_empty(),
+                "{pin:?}: held 1 ms before the window ends"
+            );
+            tokio::time::advance(end.saturating_duration_since(clock_now())).await;
+            a.retry_held_tx_drain().await;
+            assert!(
+                !read_all(&mut audio).is_empty(),
+                "{pin:?}: the queued data keys when the window ends"
+            );
+        }
+    }
+
+    /// COP-405: the ACK level is recorded at the decode. Raising the engine
+    /// to level 8 after the level 1 ACK went out leaves the window at
+    /// 4.75875 s from the decode; a level read at each poll would drop it to
+    /// 3.7875 s.
+    #[tokio::test(start_paused = true)]
+    async fn cop405_hold_keeps_the_ack_level_stamped_at_the_decode() {
+        let (mut a, _, mut audio, _) = connected_pair(1500).await;
+        let heard = cop405_hear_level8_data_at_reply_level_1(&mut a, &mut audio, 1, None).await;
+        a.engine.set_speed_level(8).unwrap();
+        assert_eq!(a.session_reply_level(), 8);
+        let now = clock_now();
+        let left = a
+            .session_peer_data_hold_left(now)
+            .expect("still inside the hold");
+        let window = left + now.saturating_duration_since(heard);
+        assert!(
+            window.abs_diff(Duration::from_micros(4_758_750)) < Duration::from_micros(1),
+            "{window:?}"
+        );
     }
 
     /// COP-383 (R1 exceptions): during the hold coppad still keys ordinary
@@ -24538,6 +24678,7 @@ mod tests {
                 established_at: Instant::now(),
                 last_peer_data: None,
                 last_peer_data_mode: None,
+                last_peer_data_reply_level: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
                 tx_level: 2,
