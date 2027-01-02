@@ -10,8 +10,8 @@ sources:
   - crates/coppa-daemon/src/event_loop.rs
   - crates/coppa-protocol/src/modem/transceiver.rs
 verified:
-  commit: 1ac3273
-  date: 2026-11-11
+  commit: e3aba48
+  date: 2027-01-02
 links:
   - coppa-protocol
   - overview
