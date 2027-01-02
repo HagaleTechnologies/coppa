@@ -9,7 +9,7 @@ sources:
   - crates/coppa-daemon/src/event_loop/tests/link_interop.rs
   - docs/testing/link-interop.md
 verified:
-  commit: c858833
+  commit: e9c486e
   date: 2027-01-02
 links:
   - paused-clock-timers
@@ -47,6 +47,12 @@ are the traps.
   does not need. The spare before that frame's header decodes is thinnest
   at level 8 with 1.5 s turnarounds, as the LIMITATIONS COP-38 bullet and
   the interop record give (COP-397).
+- Expect a held Link to take turns (COP-385). When OFDM peer data arrives
+  while its own data waits, the Link keys one data frame in its ACK slot,
+  so a test that streams from one side sees the other side's data
+  interleave one frame at a time. coppad does not take turns (COP-408): a
+  coppad held by a streaming Link still waits for that backlog to drain.
+  See SPEC §23 R4 and the library-link bullet in LIMITATIONS.
 - Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with
   a level 1 to 4 one. Under the default `LevelDerived` band the faster Link
   runs `vhf_wide`, the two cannot decode each other, and the pair connects
