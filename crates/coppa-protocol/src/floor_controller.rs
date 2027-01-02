@@ -37,10 +37,17 @@ pub struct FloorController {
 }
 
 impl FloorController {
+    /// Whether expiring the next unanswered window would select the floor.
+    /// This query does not advance the controller or clear a recovery probe.
+    pub fn would_timeout_select_floor(&self, enabled: bool) -> bool {
+        self.floor || self.probe.is_some() || (enabled && self.unanswered >= 1)
+    }
+
     /// Expire one complete unanswered response window.
     pub fn timeout(&mut self, enabled: bool) {
+        let select_floor = self.would_timeout_select_floor(enabled);
         self.unanswered = self.unanswered.saturating_add(1);
-        if enabled && self.unanswered >= 2 {
+        if select_floor {
             self.floor = true;
         }
         if self.probe.take().is_some() {
@@ -598,6 +605,37 @@ mod tests {
             legacy.timeout(false);
         }
         assert_eq!(legacy.mode(2), LinkPhyMode::Ofdm { level: 2 });
+    }
+    #[test]
+    fn floor_timeout_prediction_matches_waveform() {
+        let mut c = FloorController::default();
+        assert!(!c.would_timeout_select_floor(true));
+        assert!(!c.would_timeout_select_floor(false));
+        let mut off = FloorController::default();
+        off.timeout(false);
+        assert!(!off.would_timeout_select_floor(false));
+        off.timeout(false);
+        assert_eq!(off.mode(2), LinkPhyMode::Ofdm { level: 2 });
+        c.timeout(true);
+        assert!(c.would_timeout_select_floor(true));
+        assert!(!c.would_timeout_select_floor(false));
+        assert_eq!(c.mode(2), LinkPhyMode::Ofdm { level: 2 });
+        c.timeout(true);
+        assert!(c.would_timeout_select_floor(true));
+        assert!(c.would_timeout_select_floor(false));
+        assert_eq!(c.mode(2), LinkPhyMode::Floor);
+        for seq in 0..5 {
+            c.prepare_data(seq);
+            c.acknowledged(seq, LinkPhyMode::Floor);
+        }
+        c.prepare_data(5);
+        assert_eq!(c.mode(2), LinkPhyMode::Ofdm { level: 1 });
+        assert!(c.would_timeout_select_floor(true));
+        assert!(c.would_timeout_select_floor(false));
+        assert_eq!(c.mode(2), LinkPhyMode::Ofdm { level: 1 });
+        c.timeout(false);
+        assert_eq!(c.mode(2), LinkPhyMode::Floor);
+        assert!(c.floor_active());
     }
     #[test]
     fn floor_five_ack_probe() {

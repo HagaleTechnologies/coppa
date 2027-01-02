@@ -21,6 +21,8 @@ struct Cable {
     b_out: Vec<f32>,
     drop_a: Vec<u64>,
     drop_b: Vec<u64>,
+    /// Erase this many of B's next R4 turn frames from their first block.
+    drop_b_turns: usize,
     damage_a: Vec<u64>,
     a_dropping: bool,
     b_dropping: bool,
@@ -44,6 +46,7 @@ impl Cable {
             b_out: vec![0.0; BLOCK],
             drop_a: Vec::new(),
             drop_b: Vec::new(),
+            drop_b_turns: 0,
             damage_a: Vec::new(),
             a_dropping: false,
             b_dropping: false,
@@ -111,7 +114,13 @@ impl Cable {
                 self.a_keep = None;
             }
         }
+        let b_turns = self.b.turns;
         self.b_out = Self::step(&mut self.b, now, &b_in, &self.drop_b, &mut self.b_dropping);
+        if self.b.turns > b_turns && self.drop_b_turns > 0 {
+            self.drop_b_turns -= 1;
+            self.b_dropping = true;
+            self.b_out.fill(0.0);
+        }
         self.t += TICK;
     }
 
@@ -5003,6 +5012,84 @@ fn cop385_declined_turn_spends_no_retry() {
     assert_eq!(cop298_queued(&link, FrameKind::Data), 0);
     assert_eq!(link.turns, 0);
     assert!(!link.turn_due);
+}
+
+#[test]
+fn cop409_turn_declines_floor_retry() {
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    let t0 = Instant::now();
+    cop298_in_flight(&mut link, t0);
+    link.floor.timeout(true);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    let heard = t0 + rto + link.yield_hold() + Duration::from_secs(1);
+    link.note_peer_data(heard, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert!(link.turn_due);
+    let before = cop298_transmits(&link);
+    link.queue_ack(None);
+    let mut tx = [0.0f32; BLOCK];
+    link.process(heard + Duration::from_secs(1), &[], &mut tx);
+    assert_eq!(link.frames_tx, 1, "the OFDM ACK keys");
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 0);
+    assert_eq!(cop298_transmits(&link), before);
+    assert_eq!(link.arq.as_ref().unwrap().tx.rto(), rto);
+    assert!(!link.floor.floor_active());
+    assert!(link.floor.would_timeout_select_floor(true));
+    assert_eq!(link.turns, 0);
+    assert!(!link.turn_due);
+    assert!(link.turn_reply_deadline.is_none());
+    assert!(link.fragment_tx.is_none());
+}
+
+#[test]
+fn cop409_two_lost_turns_stay_half_duplex() {
+    let mut c = floor_pair(4, true);
+    cop385_connect(&mut c);
+    let start = c.t;
+    c.a.send(&xorshift_bytes(8192)).unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(120), |a, _| a.frames_transmitted()
+            >= 10)
+    );
+    let f = c.b.frames_transmitted();
+    assert!(c.run_until(Duration::from_secs(60), |_, b| b.frames_transmitted() > f));
+    let b_data = cop385_b_data();
+    c.b.send(&b_data).unwrap();
+    let written = c.t;
+    c.drop_b_turns = 2;
+    let mut at_a = Vec::new();
+    let mut overlap = 0;
+    let mut floor_turns = 0;
+    let mut delivered_at = None;
+    while c.t - written < Duration::from_secs(400) && at_a.len() < b_data.len() {
+        if c.t - start >= Duration::from_secs(200) && c.a.pending_tx_bytes() < 4096 {
+            c.a.send(&xorshift_bytes(4096)).unwrap();
+        }
+        let turns = c.a.turns + c.b.turns;
+        cop385_tick(&mut c, false, start);
+        if c.a.is_transmitting() && c.b.is_transmitting() {
+            overlap += 1;
+        }
+        if c.a.turns + c.b.turns > turns
+            && (c.a.tx_mode == Some(LinkPhyMode::Floor) || c.b.tx_mode == Some(LinkPhyMode::Floor))
+        {
+            floor_turns += 1;
+        }
+        at_a.extend(Cable::recv_all(&mut c.a));
+        let _ = Cable::recv_all(&mut c.b);
+        assert!(at_a.len() <= b_data.len());
+        if at_a.len() == b_data.len() {
+            delivered_at = Some(c.t - written);
+        }
+    }
+    eprintln!("COP-409 two losses: delivered at {delivered_at:?}, overlap {overlap}, floor turns {floor_turns}");
+    assert_eq!(at_a, b_data);
+    assert_eq!(c.drop_b_turns, 0, "both R4 turn frames were erased");
+    assert_eq!(overlap, 0);
+    assert_eq!(floor_turns, 0);
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
 }
 
 /// A lost answer to a turn ends nothing before the R4 reply deadline, even
