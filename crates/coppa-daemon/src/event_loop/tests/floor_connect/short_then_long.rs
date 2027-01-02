@@ -79,6 +79,14 @@ fn station(
     (station, rx)
 }
 
+/// Folds A's R1 hold left now (zero when there is none) into `min`.
+fn fold_hold_left(station: &EventLoop, min: &mut Option<Duration>) {
+    let left = station
+        .session_peer_data_hold_left(clock_now())
+        .unwrap_or_default();
+    *min = Some(min.map_or(left, |m| m.min(left)));
+}
+
 /// The short-then-long exchange under `setup`, with the COP-397 checks:
 /// the short frame decodes as one codeword and the next as several, all at
 /// the session's level; A's hold is active on every tick until the long
@@ -143,6 +151,12 @@ async fn run(setup: Setup) -> Run {
     loop {
         let now = start.elapsed();
         let tick = clock_now();
+        // The hold before this tick's step: the 500 ms held-drain poll runs
+        // before the decode that may re-arm the hold, so this is the value
+        // a drain check sees on the tick a header decodes.
+        if wrote_long_and_answer && long_delivered_at.is_none() {
+            fold_hold_left(&a.station, &mut min_hold_left);
+        }
         step_stations(&mut a, &mut b, &mut clock).await;
         if !wrote_short && both_confirmed(&a.station, &b.station, HIGHER, LOWER) {
             wrote_short = true;
@@ -199,16 +213,21 @@ async fn run(setup: Setup) -> Run {
             }
         }
         if wrote_long_and_answer && long_delivered_at.is_none() {
-            let left = a
-                .station
-                .session_peer_data_hold_left(clock_now())
-                .unwrap_or_default();
-            min_hold_left = Some(min_hold_left.map_or(left, |m| m.min(left)));
+            fold_hold_left(&a.station, &mut min_hold_left);
         }
         if let Some(seq) = answer_seq {
             let link = a.station.session_link.as_ref().unwrap();
             if answer_keyed_at.is_none() && link.tx.next_seq() != seq {
                 answer_keyed_at = Some(now);
+                // The tick's start stands for the key-up only if the step
+                // ran no inline wait before it: the clock may move by the
+                // PTT pre-delay alone, never by a turnaround.
+                let stepped = clock_now().saturating_duration_since(tick);
+                assert!(
+                    stepped <= ptt_pre,
+                    "the answer's tick moved the clock {stepped:?}, past the {ptt_pre:?} \
+                     PTT pre-delay"
+                );
                 let heard = link.last_peer_data.expect("A decoded peer data");
                 answer_after_last_decode = Some((
                     tick.saturating_duration_since(heard),
@@ -324,7 +343,7 @@ async fn run(setup: Setup) -> Run {
 /// collision the in-progress extension of the hold (`rx_in_progress`)
 /// prevents. COP-397: level 2, the default 500 ms turnaround, zero PTT
 /// delays. Measured: frames of 1, 8, 8, 8, 8 and 4 codewords; smallest
-/// hold left about 1.0017 s (the 1 s `RX_IN_PROGRESS_SLACK` at each long
+/// hold left about 0.98 s (the 1 s `RX_IN_PROGRESS_SLACK` at each long
 /// frame's end); answer 13.02 s after the last decode against a 12.66 s
 /// window.
 #[tokio::test(start_paused = true)]
@@ -362,7 +381,7 @@ async fn cop389_hold_covers_a_longer_peer_frame_still_arriving() {
 /// turnaround, with zero PTT delays. The hold sized from the one-codeword
 /// frame must last until B's next frame's header decodes, about 0.2 s
 /// after its audio starts. Measured: frames of 1, 8, 8, 8 and 3
-/// codewords at level 8; smallest hold left 207.5 ms; answer 4.62 s after
+/// codewords at level 8; smallest hold left 187.5 ms; answer 4.62 s after
 /// the last decode against a 4.575 s window.
 #[tokio::test(start_paused = true)]
 async fn cop397_level_8_slow_turnarounds_hold_until_the_long_frame() {
@@ -383,7 +402,7 @@ async fn cop397_level_8_slow_turnarounds_hold_until_the_long_frame() {
 /// COP-397: as `cop397_level_8_slow_turnarounds_hold_until_the_long_frame`,
 /// with `DaemonConfig::default()`'s PTT delays (50 ms pre, 200 ms tail) at
 /// both stations. The pre-delays eat into the spare. Measured: the same
-/// frames; smallest hold left 107.5 ms; answer 5.07 s after the last
+/// frames; smallest hold left 87.5 ms; answer 5.07 s after the last
 /// decode against a 4.575 s window.
 #[tokio::test(start_paused = true)]
 async fn cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame() {

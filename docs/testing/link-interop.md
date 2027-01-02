@@ -129,15 +129,18 @@ Since COP-397 the guard runs through `short_then_long::run`
 (`crates/coppa-daemon/src/event_loop/tests/floor_connect/short_then_long.rs`). The helper also
 checks that the short frame decodes as one codeword and the next as several, that VK3ABC's hold
 is active on every tick until the long write is delivered, and that the answer then keys within
-one R1 window of the last decode plus 520 ms and the PTT pre-delay. Two more runs switch both
+one R1 window of the last decode plus 520 ms and the PTT pre-delay. The hold is sampled before
+and after each step, because the 500 ms held-drain poll runs before the decode that re-arms it.
+The answer's tick may move the clock by the PTT pre-delay only, so its start time is not read a
+turnaround early (see the wiki's paused-clock page). Two more runs switch both
 engines to level 8 once the session confirms and use 1.5 s turnarounds at both ends, the
 smallest spare inside the 1.5 s peer-turnaround allowance.
 
 | Run | Frames VK3ABC decoded (codewords) | Smallest hold left | Answer after the last decode (window) |
 |---|---|---|---|
-| level 2, 0.5 s turnarounds, no PTT delays (`cop389_hold_covers_a_longer_peer_frame_still_arriving`) | 1, 8, 8, 8, 8, 4 | 1.0017 s | 13.02 s (12.66 s) |
-| level 8, 1.5 s turnarounds, no PTT delays (`cop397_level_8_slow_turnarounds_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 207.5 ms | 4.62 s (4.575 s) |
-| level 8, 1.5 s turnarounds, default 50/200 ms PTT delays (`cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 107.5 ms | 5.07 s (4.575 s) |
+| level 2, 0.5 s turnarounds, no PTT delays (`cop389_hold_covers_a_longer_peer_frame_still_arriving`) | 1, 8, 8, 8, 8, 4 | 0.98 s | 13.02 s (12.66 s) |
+| level 8, 1.5 s turnarounds, no PTT delays (`cop397_level_8_slow_turnarounds_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 187.5 ms | 4.62 s (4.575 s) |
+| level 8, 1.5 s turnarounds, default 50/200 ms PTT delays (`cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 87.5 ms | 5.07 s (4.575 s) |
 
 At level 2 the smallest spare is the 1 s in-progress slack at each long frame's end. At level 8
 it is the gap between the end of the one-codeword frame's window and the next frame's header
