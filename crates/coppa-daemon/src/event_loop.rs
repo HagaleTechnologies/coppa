@@ -277,6 +277,52 @@ const RX_DRAIN_TICK: Duration = Duration::from_millis(5);
 /// maximum-size frame, about 9.5 s on `hf_standard`), so it can never hold
 /// local data past one floor response window.
 const RX_IN_PROGRESS_SLACK: Duration = Duration::from_secs(1);
+/// COP-407: the real-time audio and decode latency the R1 window after OFDM
+/// peer data leaves past the latest instant the peer's next frame header can
+/// decode (`ofdm_next_header_floor`). It must cover this station's audio
+/// output and the peer's input and decode of the ACK, then the peer's output
+/// and this station's input and decode of the next header, before the
+/// in-progress extension (`rx_in_progress`) can take over. 350 ms is the top
+/// of COP-236's 0.26 to 0.35 s real-time overhead measured on the black-box
+/// cable (see `SESSION_ACK_PROCESSING_ALLOWANCE`). That path includes the
+/// relay cable's own delay and a large frame's decode, so it stands in for a
+/// sound card and rig and does not measure one: the value is not calibrated
+/// against a real-time R1 exchange (docs/LIMITATIONS.md). `peer_data_window`
+/// adds both stations' PTT pre-delays on top.
+const R1_LATENCY_ALLOWANCE: Duration = Duration::from_millis(350);
+
+/// COP-407 (SPEC §23): the shortest R1 window after OFDM peer data that lasts
+/// until the peer's next frame header has decoded, plus `allowance`, for a
+/// peer whose turnaround is within `max(turnaround, 1.5 s)`
+/// (`floor_policy::PEER_SAFE_TURNAROUND`): `ack.delay`, this station's
+/// `turnaround`, `ack.copies` ACK codewords at `ack.level`, the peer's
+/// turnaround, the profile's header lead-in (`header_lead_in_s`, 0.19 s on
+/// `hf_standard`) and `allowance`. It does not depend on the decoded frame's
+/// airtime, so it only raises the window where that frame is short (high
+/// levels) and the turnaround long. `None` for an invalid ACK level or a
+/// degenerate profile; `EventLoop::peer_data_window` then keeps the shared
+/// window.
+fn ofdm_next_header_floor(
+    ack: floor_policy::PeerDataAck,
+    turnaround: Duration,
+    profile: &coppa_codec::ofdm::CoppaProfile,
+    allowance: Duration,
+) -> Option<Duration> {
+    let ack_airtime = Duration::from_secs_f64(
+        coppa_protocol::modem::airtime::multi_frame_airtime_s(ack.level, 1, profile)?,
+    );
+    let header_lead_in =
+        Duration::from_secs_f64(coppa_protocol::modem::airtime::header_lead_in_s(profile)?);
+    let copies = u32::from(ack.copies.max(1));
+    Some(
+        ack.delay
+            .saturating_add(turnaround)
+            .saturating_add(ack_airtime.saturating_mul(copies))
+            .saturating_add(turnaround.max(floor_policy::PEER_SAFE_TURNAROUND))
+            .saturating_add(header_lead_in)
+            .saturating_add(allowance),
+    )
+}
 
 /// COP-344: drop the permit `notify_one` stored on `wake` while no task was
 /// waiting, so the next `notified()` waits for a later call. The audio input
@@ -5087,10 +5133,12 @@ impl EventLoop {
     /// for one level 2 codeword at the default turnaround; COP-405: plus the
     /// time this station's ACK outlasts that frame when it answers at a
     /// slower level, so a level 1 station that decodes one level 8 codeword
-    /// with 1.5 s turnarounds holds about 4.76 s; COP-406: after an
-    /// outer-coded packet, both block-ACK copies and the wait for the burst's
-    /// end, about 6.12 s after that station decodes the last level 8 outer
-    /// packet), and one floor RTO
+    /// with 1.5 s turnarounds holds about 5.0 s at the default PTT pre-delay;
+    /// COP-406: after an outer-coded packet, both block-ACK copies and the
+    /// wait for the burst's end, about 6.37 s after that station decodes the
+    /// last level 8 outer packet; COP-407: never less than the time until the
+    /// peer's next header could decode plus a latency allowance, see
+    /// `peer_data_window`), and one floor RTO
     /// floor (`floor_rto_floor`, 20 s at the default turnaround) for floor
     /// data or an unknown waveform. COP-389 review round 1: while another
     /// OFDM frame is still being received (`rx_in_progress`), the hold also
@@ -5137,16 +5185,28 @@ impl EventLoop {
     /// `session_peer_data_hold_left`. COP-405: the OFDM window also counts
     /// the time this station's ACK, keyed at the reply level recorded at the
     /// decode (`last_peer_data_reply_level`, else `session_reply_level`),
-    /// outlasts the decoded frame: about 4.76 s, not 3.79 s, for a level 1
-    /// station that decodes one level 8 codeword with 1.5 s turnarounds.
+    /// outlasts the decoded frame: about 5.0 s, not 3.79 s, for a level 1
+    /// station that decodes one level 8 codeword with 1.5 s turnarounds and
+    /// the default 50 ms PTT pre-delay (with COP-407's floor below).
     /// COP-406: after an outer-coded packet (`last_peer_data_block_ack` is
     /// `Some`) the ACK term counts both block-ACK copies
     /// (`BLOCK_ACK_COPIES`) and the window adds the recorded wait for the
-    /// burst's end (`floor_policy::ofdm_peer_data_hold_acked`): about 6.12 s
-    /// for that level 1 station after the last level 8 outer packet.
+    /// burst's end (`floor_policy::ofdm_peer_data_hold_acked`): about 6.37 s
+    /// for that level 1 station after the last level 8 outer packet, at the
+    /// default pre-delay.
+    /// COP-407: the OFDM window never ends before the peer's next frame
+    /// header could decode (`ofdm_next_header_floor`) plus
+    /// `R1_LATENCY_ALLOWANCE` and both stations' PTT pre-delays (the peer's
+    /// taken as equal to this station's `ptt_pre_delay_ms`, read from the live
+    /// config), capped at `floor_policy::floor_rto_floor`. A level 8 coppad
+    /// with 1.5 s turnarounds and the default 50 ms pre-delay holds about
+    /// 4.03 s, not 3.79 s. At the default 500 ms turnaround and at levels 1
+    /// to 4 nothing changes.
     fn peer_data_window(&self, mode: Option<(LinkPhyMode, u8)>) -> Duration {
         match mode {
             Some((LinkPhyMode::Ofdm { level }, codewords)) => {
+                let turnaround = self.turnaround();
+                let profile = self.timing_profile();
                 let link = self.session_link.as_ref();
                 let block_ack = link.and_then(|l| l.last_peer_data_block_ack);
                 let ack = floor_policy::PeerDataAck {
@@ -5160,13 +5220,16 @@ impl EventLoop {
                     },
                     delay: block_ack.unwrap_or(Duration::ZERO),
                 };
-                floor_policy::ofdm_peer_data_hold_acked(
-                    level,
-                    codewords,
-                    ack,
-                    self.turnaround(),
-                    &self.timing_profile(),
-                )
+                let base = floor_policy::ofdm_peer_data_hold_acked(
+                    level, codewords, ack, turnaround, &profile,
+                );
+                let allowance = R1_LATENCY_ALLOWANCE.saturating_add(
+                    Duration::from_millis(self.config.radio.ptt_pre_delay_ms).saturating_mul(2),
+                );
+                ofdm_next_header_floor(ack, turnaround, &profile, allowance).map_or(base, |floor| {
+                    base.max(floor)
+                        .min(floor_policy::floor_rto_floor(turnaround))
+                })
             }
             _ => floor_policy::floor_rto_floor(self.turnaround()),
         }
@@ -16280,10 +16343,12 @@ mod tests {
     /// COP-405 (ticket scenario 1): a level 1 coppad that decodes one level 8
     /// codeword with 1.5 s turnarounds keys a 1.365 s ACK, so the peer's
     /// next frame cannot start before 4.365 s after the decode. The R1 hold
-    /// counts the ACK's excess over the decoded frame and lasts 4.75875 s,
-    /// where COP-389's hold ended at 3.7875 s and the queued data keyed over
-    /// the peer's next frame. Both reply-level sources are covered: the
-    /// engine's own level and a pin.
+    /// counts the ACK's excess over the decoded frame (4.75875 s), where
+    /// COP-389's hold ended at 3.7875 s and the queued data keyed over the
+    /// peer's next frame. COP-407: the window also lasts until that frame's
+    /// header could decode (0.19 s in) plus `R1_LATENCY_ALLOWANCE`, 4.905 s
+    /// with `connected_pair`'s zero PTT delays. Both reply-level sources are
+    /// covered: the engine's own level and a pin.
     #[tokio::test(start_paused = true)]
     async fn cop405_slow_local_ack_holds_queued_data_until_the_peer_could_answer() {
         let tick = Duration::from_millis(1);
@@ -16299,7 +16364,7 @@ mod tests {
             assert_eq!(mode, Some((LinkPhyMode::Ofdm { level: 8 }, 1)));
             let window = a.peer_data_window(mode);
             assert!(
-                window.abs_diff(Duration::from_micros(4_758_750)) < us,
+                window.abs_diff(Duration::from_micros(4_905_000)) < us,
                 "{pin:?}: {window:?}"
             );
             let next_start = ta
@@ -16334,8 +16399,8 @@ mod tests {
 
     /// COP-405: the ACK level is recorded at the decode. Raising the engine
     /// to level 8 after the level 1 ACK went out leaves the window at
-    /// 4.75875 s from the decode; a level read at each poll would drop it to
-    /// 3.7875 s.
+    /// 4.905 s from the decode (COP-407's floor with zero PTT delays; 4.75875 s
+    /// before it); a level read at each poll would drop it to 3.93375 s.
     #[tokio::test(start_paused = true)]
     async fn cop405_hold_keeps_the_ack_level_stamped_at_the_decode() {
         let (mut a, _, mut audio, _) = connected_pair(1500).await;
@@ -16348,7 +16413,7 @@ mod tests {
             .expect("still inside the hold");
         let window = left + now.saturating_duration_since(heard);
         assert!(
-            window.abs_diff(Duration::from_micros(4_758_750)) < Duration::from_micros(1),
+            window.abs_diff(Duration::from_micros(4_905_000)) < Duration::from_micros(1),
             "{window:?}"
         );
     }
@@ -16404,7 +16469,11 @@ mod tests {
     /// the queued data waits until the peer's next frame could have started.
     /// Before COP-406 a level 1 station hearing a level 8 burst held 4.76 s
     /// from the last decode and keyed 0.97 s into the peer's next frame, or,
-    /// with the tail erased, the moment its ACK's PTT released.
+    /// with the tail erased, the moment its ACK's PTT released. COP-407: the
+    /// pinned windows include the next-header floor (zero PTT delays):
+    /// 6.27 s after all twelve level 8 packets (6.12375 s before it) and
+    /// 8.6325 s after packets 1 to 6 (8.48625 s); level 2 to level 2 keeps
+    /// 7.095 s, above the floor.
     #[tokio::test(start_paused = true)]
     async fn cop406_outer_block_ack_holds_queued_data_until_the_peer_could_answer() {
         let tick = Duration::from_millis(1);
@@ -16412,8 +16481,8 @@ mod tests {
         let poll = Duration::from_millis(500);
         let mut level8_hold_ends = Vec::new();
         for (case, local_level, peer_level, packets, want_us) in [
-            ("all 12 packets", 1u8, 8u8, 12usize, 6_123_750u64),
-            ("packets 1 to 6", 1, 8, 6, 8_486_250),
+            ("all 12 packets", 1u8, 8u8, 12usize, 6_270_000u64),
+            ("packets 1 to 6", 1, 8, 6, 8_632_500),
             ("level 2 to level 2", 2, 2, 12, 7_095_000),
         ] {
             let (mut a, mut audio, frames) = cop406_outer_station(local_level, peer_level).await;
@@ -16518,8 +16587,10 @@ mod tests {
     /// COP-406 review round 1: the block ACK keys at the burst's end, at
     /// the engine level in force then, not at the level recorded at the
     /// decode. A level 8 station that drops to level 1 before its block ACK
-    /// keys sends two level 1 copies, and the hold counts those: 6.12375 s
-    /// from the last decode, not the 4.18125 s two level 8 copies give.
+    /// keys sends two level 1 copies, and the hold counts those: 6.27 s
+    /// from the last decode, not the 4.3275 s two level 8 copies give
+    /// (COP-407's floor with zero PTT delays; 6.12375 s and 4.18125 s before
+    /// it).
     #[tokio::test(start_paused = true)]
     async fn cop406_block_ack_hold_follows_the_level_the_ack_keys_at() {
         let us = Duration::from_micros(1);
@@ -16540,7 +16611,7 @@ mod tests {
         };
         assert!(
             a.peer_data_window(mode)
-                .abs_diff(Duration::from_micros(4_181_250))
+                .abs_diff(Duration::from_micros(4_327_500))
                 < us
         );
         a.engine.set_speed_level(1).unwrap();
@@ -16561,7 +16632,7 @@ mod tests {
         );
         let window = a.peer_data_window(mode);
         assert!(
-            window.abs_diff(Duration::from_micros(6_123_750)) < us,
+            window.abs_diff(Duration::from_micros(6_270_000)) < us,
             "{window:?}"
         );
         assert!(heard + window >= ack_end + floor_policy::PEER_SAFE_TURNAROUND);
@@ -16569,7 +16640,8 @@ mod tests {
 
     /// COP-406: plain `Data` after outer packets on the same outer-active
     /// session clears the block-ACK record, so its window is COP-405's
-    /// single-ACK window (4.75875 s for a level 1 station hearing level 8).
+    /// single-ACK window (4.905 s for a level 1 station hearing level 8, with
+    /// COP-407's floor and zero PTT delays; 4.75875 s before it).
     #[tokio::test(start_paused = true)]
     async fn cop406_plain_data_after_outer_packets_keeps_the_single_ack_window() {
         let (mut a, mut audio, frames) = cop406_outer_station(1, 8).await;
@@ -16594,9 +16666,122 @@ mod tests {
         assert_eq!(mode, Some((LinkPhyMode::Ofdm { level: 8 }, 1)));
         let window = a.peer_data_window(mode);
         assert!(
-            window.abs_diff(Duration::from_micros(4_758_750)) < Duration::from_micros(1),
+            window.abs_diff(Duration::from_micros(4_905_000)) < Duration::from_micros(1),
             "{window:?}"
         );
+    }
+
+    /// COP-407 (SPEC §23): coppad's OFDM R1 window is the shared
+    /// `ofdm_peer_data_hold_acked` value raised to `ofdm_next_header_floor`
+    /// (the time until the peer's next header could decode plus an
+    /// allowance) and capped at the floor RTO floor. On `hf_standard` with
+    /// 1.5 s turnarounds and a 450 ms allowance (350 ms plus two 50 ms
+    /// pre-delays) the floor raises only levels 5 to 8, where one codeword
+    /// is short; at 0.5 s, and on `hf_narrow` at either turnaround, the
+    /// shared value already covers it.
+    #[test]
+    fn cop407_next_header_floor_by_level_and_turnaround() {
+        let us = Duration::from_micros(1);
+        let window =
+            |level: u8, ta: Duration, profile: &coppa_codec::ofdm::CoppaProfile, allowance| {
+                let ack = floor_policy::PeerDataAck {
+                    level,
+                    copies: 1,
+                    delay: Duration::ZERO,
+                };
+                let base = floor_policy::ofdm_peer_data_hold_acked(level, 1, ack, ta, profile);
+                let window = ofdm_next_header_floor(ack, ta, profile, allowance)
+                    .map_or(base, |f| base.max(f).min(floor_policy::floor_rto_floor(ta)));
+                assert!(
+                    window >= base,
+                    "level {level}, {ta:?}: {window:?} < {base:?}"
+                );
+                assert!(
+                    window <= floor_policy::floor_rto_floor(ta),
+                    "level {level}, {ta:?}: {window:?}"
+                );
+                (base, window)
+            };
+        let standard = coppa_codec::ofdm::CoppaProfile::hf_standard();
+        let narrow = coppa_codec::ofdm::CoppaProfile::hf_narrow();
+        let allowance = Duration::from_millis(450);
+        let slow = Duration::from_millis(1500);
+        let fast = Duration::from_millis(500);
+
+        for level in 1..=8u8 {
+            let (base, got) = window(level, slow, &standard, allowance);
+            let want = match level {
+                1..=4 => base,
+                5 => Duration::from_micros(4_217_500),
+                6 | 7 => Duration::from_micros(4_138_750),
+                _ => Duration::from_micros(4_033_750),
+            };
+            assert!(
+                got.abs_diff(want) < us,
+                "hf_standard, level {level}, 1.5 s: {got:?} vs {want:?} (shared {base:?})"
+            );
+            let (base, got) = window(level, fast, &standard, allowance);
+            assert!(
+                got.abs_diff(base) < us,
+                "hf_standard, level {level}, 0.5 s: {got:?} vs shared {base:?}"
+            );
+            for ta in [fast, slow] {
+                let (base, got) = window(level, ta, &narrow, allowance);
+                assert!(
+                    got.abs_diff(base) < us,
+                    "hf_narrow, level {level}, {ta:?}: {got:?} vs shared {base:?}"
+                );
+            }
+        }
+
+        let bad = floor_policy::PeerDataAck {
+            level: 42,
+            copies: 1,
+            delay: Duration::ZERO,
+        };
+        assert_eq!(
+            ofdm_next_header_floor(bad, slow, &standard, allowance),
+            None
+        );
+        for level in 1..=8u8 {
+            let (_, got) = window(level, slow, &standard, Duration::from_secs(60));
+            assert_eq!(got, floor_policy::floor_rto_floor(slow), "level {level}");
+        }
+    }
+
+    /// COP-407: `peer_data_window` adds `R1_LATENCY_ALLOWANCE` and twice
+    /// this station's live `ptt_pre_delay_ms` to the next-header floor. A
+    /// level 8 `connected_pair(1500)` station holds 3.93375 s with no
+    /// pre-delay and 4.03375 s at 50 ms (3.7875 s before COP-407); at a
+    /// 500 ms turnaround the shared 3.7875 s window already covers the
+    /// floor, so the pre-delay changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn cop407_peer_data_window_keeps_the_latency_allowance_past_the_next_header() {
+        let us = Duration::from_micros(1);
+        let mode = Some((LinkPhyMode::Ofdm { level: 8 }, 1));
+        for (turnaround_ms, want_us) in [
+            (1500u64, [3_933_750u64, 4_033_750]),
+            (500, [3_787_500, 3_787_500]),
+        ] {
+            let (mut a, _, _, _) = connected_pair(turnaround_ms).await;
+            assert!(a.session_floor_negotiated());
+            a.engine.set_speed_level(8).unwrap();
+            a.manual_speed_level = None;
+            assert_eq!(a.session_reply_level(), 8);
+            assert_eq!(
+                a.session_link.as_ref().unwrap().last_peer_data_reply_level,
+                None
+            );
+            for (pre_ms, want) in [0u64, 50].into_iter().zip(want_us) {
+                a.config.radio.ptt_pre_delay_ms = pre_ms;
+                let window = a.peer_data_window(mode);
+                assert!(
+                    window.abs_diff(Duration::from_micros(want)) < us,
+                    "turnaround {turnaround_ms} ms, pre-delay {pre_ms} ms: {window:?} vs \
+                     {want} us"
+                );
+            }
+        }
     }
 
     /// COP-383 (R1 exceptions): during the hold coppad still keys ordinary

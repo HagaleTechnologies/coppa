@@ -84,6 +84,34 @@ pub fn multi_frame_airtime_s(level: u8, codewords: u8, profile: &CoppaProfile) -
     Some((total_syms * symbol_len) as f64 / profile.sample_rate as f64)
 }
 
+/// COP-407: seconds from the first sample of an OFDM frame on `profile`
+/// until a `StreamingReceiver` holds enough of it to decode the protected
+/// header: the HF RX band-pass group delay, the two preamble symbols, the
+/// probe symbol and the header symbols. `StreamingReceiver::in_progress`
+/// cannot report a frame sooner than this after the frame starts.
+/// 0.19 s on `hf_standard`, `hf_wide` and `hf_robust`, 0.5575 s on
+/// `hf_narrow`, 0.10625 s on `vhf_wide`. `None` for a profile with zero
+/// data carriers.
+///
+/// The group delay is the same `phy_mode == 0` gate the receiver applies to
+/// its own RX band-pass filter, read from that receiver's tap count, so this
+/// value cannot drift from the receiver's first sample requirement.
+pub fn header_lead_in_s(profile: &CoppaProfile) -> Option<f64> {
+    let data_per_sym = data_carriers_per_symbol(profile);
+    if data_per_sym == 0 {
+        return None;
+    }
+    let symbol_len = profile.fft_size + profile.cp_samples;
+    let header_syms = PROTECTED_HEADER_CODED_BITS.div_ceil(data_per_sym);
+    let group_delay = if profile.phy_mode == 0 {
+        (crate::modem::streaming::RX_BPF_TAPS - 1) / 2
+    } else {
+        0
+    };
+    let samples = group_delay + (PREAMBLE_SYMS + header_syms) * symbol_len;
+    Some(samples as f64 / profile.sample_rate as f64)
+}
+
 /// Largest codeword count whose full frame fits the airtime limit (minimum 1).
 pub fn max_codewords_within(level: u8, profile: &CoppaProfile, limit_s: f64) -> u8 {
     (1..=8)
@@ -115,6 +143,20 @@ mod tests {
         let profile = CoppaProfile::hf_standard();
         let t = frame_airtime_s(2, &profile).expect("level 2 is valid");
         assert!((t - 1.365).abs() < 1e-9, "expected ~1.365s, got {t}");
+    }
+
+    /// COP-407: on `hf_standard` the header lead-in is 300 samples of RX
+    /// band-pass group delay ((601 - 1) / 2) plus (3 + 4) symbols of 1260
+    /// samples (960 + 300), 9120 samples, which is 0.19 s at 48 kHz.
+    #[test]
+    fn header_lead_in_s_hf_standard_matches_hand_calc() {
+        let profile = CoppaProfile::hf_standard();
+        let t = header_lead_in_s(&profile).expect("hf_standard has data carriers");
+        assert!(
+            (t - 9120.0 / 48_000.0).abs() < 1e-12,
+            "expected 0.19 s, got {t}"
+        );
+        assert!((t - 0.19).abs() < 1e-12, "expected 0.19 s, got {t}");
     }
 
     #[test]
