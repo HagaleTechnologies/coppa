@@ -56,8 +56,11 @@ are the traps.
   so a test that streams from one side sees the other side's data
   interleave one frame at a time. If its due retry would switch to the
   floor, it sends the OFDM ACK and waits until R1 ends to retry (COP-409).
-  coppad does not take turns (COP-408): a
-  coppad held by a streaming Link still waits for that backlog to drain.
+  Since COP-408 coppad takes turns too on a floor-negotiated session, so
+  a test streaming from either side sees the other side's data interleave
+  one frame at a time. coppad's R1 hold also covers an OFDM frame still
+  arriving before any peer data decoded. On a v1 session coppad has no R1
+  hold and takes no turn, so a coppad held there still starves.
   See [SPEC §23](../../docs/SPEC.md#23-application-messages-on-a-session) R4 and the
   [library-link limitation](../../docs/LIMITATIONS.md).
 - Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with

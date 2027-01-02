@@ -17,6 +17,9 @@ that broke. Every failure message starts with the direction whose transfer broke
 | `event_loop::tests::link_interop::cop307_link_with_legacy_coppad_stays_fixed` | same | same | COP-307: a Link with adaptation on against coppad with its `legacy_session_acks` test switch (bare session ACKs, as before COP-305) keeps every data frame at level 2 with no floor. |
 | `event_loop::tests::link_interop::cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_lower` and `_coppad_higher` | same | same | COP-383: on a floor-negotiated session each side queues 600 bytes on the tick the session comes up, and OFDM is erased in both directions from 6 s after connection while floor audio passes. Both byte streams arrive exactly once and in order, both send buffers drain, and the original sessions stay established, with no further event, for 120 s after the last ACK. coppad is the lower callsign in one case and the higher in the other. |
 | `event_loop::tests::link_interop::cop385_link_takes_turns_against_a_streaming_coppad` | `crates/coppa-daemon/src/event_loop/tests/link_interop.rs` | ci-full `daemon-unit`; ci.yml `test-features` and the three `platform` jobs | COP-385 AC7: coppad's host writes 2,048 bytes at connection and every 30 s, and the Link writes 600 incompressible bytes 60 s after connection. On a floor-negotiated session and on a v1 one (the Link with `robust_floor = false`), coppad's host gets exactly the Link's 600 bytes, in order, within 120 s of the write; the Link retransmits nothing after the write, raises no `Disconnected` and ends `Connected`. |
+| `event_loop::tests::link_interop::cop408_coppad_gets_its_data_through_a_streaming_link` | `crates/coppa-daemon/src/event_loop/tests/link_interop.rs` | ci-full `daemon-unit`; ci.yml `test-features` and the three `platform` jobs | COP-408 AC1: on a floor-negotiated session the Link keeps its backlog at 4,096 bytes or more, and coppad's host writes 600 bytes on the connection tick and, in a second run, 60 s after it. In both runs the Link gets exactly those 600 bytes, in order, within 90 s of the write while its own backlog is still not empty; coppad takes at least one turn; neither side disconnects. The 60 s run also checks that the Link retransmits nothing and the two stations never transmit in the same 20 ms block after the write. |
+| `event_loop::tests::link_interop::cop408_lost_turn_frame_or_answer_is_retried` | same | same | COP-408 AC4: as the 60 s run above, with coppad's first turn frame muted on the cable in one run and the Link's answer to it muted in the other. The 600 bytes arrive exactly once within 120 s of the write, coppad retransmits its segment once and never twice, the Link retransmits nothing, no 20 ms block overlaps, and the Link ends `Connected`. |
+| `event_loop::tests::link_interop::cop408_full_backlogs_both_ways_share_a_floor_session` | same | same | COP-408 AC5: both sides keep 4,096 bytes or more queued for 300 s on a floor-negotiated session. Each direction delivers at least 2,000 bytes, coppad takes at least 20 turns, and the Link ends `Connected`. |
 | `event_loop::tests::floor_connect::cop383_two_daemons_deliver_once_through_ofdm_loss_lower_dials`, `_higher_dials` and `cop383_two_daemons_deliver_once_on_clean_cable` | `crates/coppa-daemon/src/event_loop.rs` | same | The same scenario between two coppads, with either callsign dialing, and the clean-cable control with the same two writes. |
 
 Both sides' builders are also pinned to the SPEC §21 vectors P04 to P07:
@@ -69,7 +72,7 @@ When an interop test goes red, the side whose vector test also fails disagrees w
 A simulated cable only: no noise, no fading, no lost CONNECT_CFM and no restart CONNECT_REQ.
 Simultaneous writes and a floor session are tested only in the COP-383 rows, on a noiseless
 cable with OFDM erased, not under fading or on the air, and not on an OFDM-only session, where
-the collision remains. Fairness under continuous peer load is untested. The C and Python
+the collision remains. Fairness under continuous peer load is tested only on the noiseless cable (the `cop385_*` and `cop408_*` rows), and a coppad held on a v1 session still starves. The C and Python
 bindings are not run against coppad.
 
 ## COP-383 results
@@ -174,9 +177,39 @@ to the last of its bytes at coppad's host.
 The Link is the held station here, and R4 needs nothing from the peer, so an unmodified coppad
 answers each turn frame with its ACK and keeps its own stream going. coppad exposes no
 retransmission counter to the rig, so its own retransmissions were not counted. The other
-pairing, a Link that streams while coppad holds 600 bytes, still delivered 0 of 600 bytes in
-360 s with R4, because coppad keys its ACK inline when data decodes and has no turn rule
-(COP-408).
+pairing, a Link that streams while coppad holds 600 bytes, delivered 0 of 600 bytes in 360 s
+until COP-408 gave coppad the same turns; see "COP-408 results" below.
+
+## COP-408 results
+
+2027-01-02, COP-408, in the `test` profile with default features, on the noiseless
+20 ms cable. The rig is coppad N0GW against a Link N1LIB on `HF_STANDARD` level 2 with 500 ms
+turnarounds and zero PTT delays; the Link dials, and the session negotiates `robust_floor` but
+not `multi_frame_ack`. The pair is two coppads, VK3ABC and W1AW, with VK3ABC dialing and both
+`robust_floor` and `multi_frame_ack` negotiated. The streaming station writes 4,096 more bytes
+whenever its backlog falls below 4,096; the held station's host writes 600 bytes. An overlap
+block is a 20 ms tick in which both stations played audio. Times are virtual, from the held
+station's write to the last of its bytes at the streamer. The "with turns" column is what the
+`cop408_*` tests printed for the shipped rule; the v1 row is from the planning prototype.
+
+| Case | Before COP-408 (`7a5f3c6`) | With turns |
+|---|---|---|
+| Rig, coppad writes on the connection tick | 0 of 600 bytes in 360 s | 64.12 s; 7 turns; no Link retransmission; 69 overlap blocks, all from both stations keying their first frame at connection, with or without turns |
+| Rig, coppad writes 60 s after connection | 0 of 600 bytes in 360 s | 56.98 s; 7 one-codeword turns; no Link retransmission; 0 overlap blocks |
+| Pair, VK3ABC streams | 0 of 600 bytes in 360 s | 16.74 s; 1 turn at W1AW; no retransmission at either station; 0 overlap blocks |
+| Pair, W1AW streams | 0 of 600 bytes in 360 s | 17.08 s; 1 turn at VK3ABC; 0 overlap blocks |
+| Rig, coppad's turn frame muted | not run | 66.50 s; coppad retransmitted once; 8 turns; no Link retransmission; 0 overlap blocks |
+| Rig, the Link's answer to the turn frame muted | not run | 66.50 s; coppad retransmitted once; 8 turns; no Link retransmission; 0 overlap blocks |
+| Rig, both backlogs full for 300 s | coppad to Link: nothing | coppad to Link 3,135 B, Link to coppad 3,325 B (10.5 and 11.1 B/s, against 25.3 B/s one way); 33 turns; no Link retransmission |
+| Rig, v1 session, coppad writes 60 s after connection | 0 of 600 bytes in 300 s | unchanged: 0 of 600 bytes, 0 turns; coppad applies no R1 on v1 |
+
+With the held station writing 4,096 incompressible bytes, its turn frames are 8 codewords long.
+Without COP-408's pre-data in-progress hold, VK3ABC streaming keyed its retry over W1AW's first
+long turn frame (88 overlap blocks; VK3ABC had decoded no peer data, so no R1 hold covered it).
+With it there were 0 overlap blocks and all 4,096 bytes arrived in 172.48 s (172.98 s with
+W1AW streaming). Two coppads with both backlogs full were not measured: the pair cable is full
+duplex, so it cannot show that case. Run the tests with
+`cargo test -p coppa-daemon --lib cop408 -- --nocapture`.
 
 ## How to run them
 
