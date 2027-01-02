@@ -63,7 +63,7 @@ struct Busy {
     held_turns: u32,
     /// The streamer's `turns` on that tick.
     streamer_turns: u32,
-    /// Overlap blocks from the held write to delivery.
+    /// Overlap blocks from the held write to the end of the run.
     overlaps: usize,
     /// The largest in-flight `transmit_count` either station reached after
     /// the write, as (held, streamer).
@@ -76,8 +76,14 @@ struct Busy {
 /// W1AW); the other streams from the connection on. The held host writes
 /// `held_write` 60 s after both ends confirm. Runs until those bytes reach
 /// the streamer's host and asserts that they arrive exactly once, in order,
-/// within `limit` of the write, with both ends still confirmed.
-async fn busy_pair(held_is_lower: bool, held_write: &[u8], limit: Duration) -> Busy {
+/// within `limit` of the write, with both ends still confirmed. With
+/// `id_on_turn_reply`, the run continues through the deferred ACK's playout.
+async fn busy_pair(
+    held_is_lower: bool,
+    held_write: &[u8],
+    limit: Duration,
+    id_on_turn_reply: bool,
+) -> Busy {
     let (mut a, mut a_host) = cop383_station(LOWER, 0);
     let (mut b, mut b_host) = cop383_station(HIGHER, 1);
     a.station
@@ -101,6 +107,8 @@ async fn busy_pair(held_is_lower: bool, held_write: &[u8], limit: Duration) -> B
     let mut air = Cop383Air::default();
     let mut connected_at: Option<Duration> = None;
     let mut written_at: Option<Duration> = None;
+    let mut delivered_after = None;
+    let mut reply_id_armed = false;
     let mut top_up_seed = 0x0408_0000_0000_1000u64;
     let mut overlaps = 0usize;
     let mut max_transmits = (0u8, 0u8);
@@ -123,6 +131,19 @@ async fn busy_pair(held_is_lower: bool, held_write: &[u8], limit: Duration) -> B
         } else {
             (&mut b, &mut a)
         };
+        // Make the ID due after the held station keys its turn, before the
+        // streamer hears it and keys the reply.
+        if id_on_turn_reply
+            && !reply_id_armed
+            && held
+                .station
+                .session_link
+                .as_ref()
+                .is_some_and(|l| l.turn.is_some())
+        {
+            streamer.station.last_id_time = None;
+            reply_id_armed = true;
+        }
         if connected_at.is_some()
             && streamer
                 .station
@@ -170,6 +191,18 @@ async fn busy_pair(held_is_lower: bool, held_write: &[u8], limit: Duration) -> B
             max_transmits.0 = max_transmits.0.max(in_flight_transmits(held));
             max_transmits.1 = max_transmits.1.max(in_flight_transmits(streamer));
             if streamer_data.len() == held_write.len() {
+                delivered_after.get_or_insert(now - written);
+            }
+            // Delivery precedes the reply. Keep moving audio until the
+            // held station has played its deferred ACK in the station-ID case.
+            let finished = !id_on_turn_reply
+                || (reply_id_armed
+                    && !held.is_transmitting
+                    && held.session_link.as_ref().is_some_and(|l| l.turn.is_none()));
+            if let Some(delivered_after) = delivered_after.filter(|_| finished) {
+                if id_on_turn_reply {
+                    assert!(streamer.last_id_time.is_some(), "the streamer keyed its ID");
+                }
                 let link =
                     |s: &EventLoop| s.session_link.as_ref().map(|l| (l.turns, l.backlog.len()));
                 let (held_turns, _) = link(held).expect("the held station keeps its link");
@@ -180,7 +213,7 @@ async fn busy_pair(held_is_lower: bool, held_write: &[u8], limit: Duration) -> B
                     "both ends stay confirmed"
                 );
                 return Busy {
-                    delivered_after: now - written,
+                    delivered_after,
                     streamer_backlog,
                     held_turns,
                     streamer_turns,
@@ -191,7 +224,7 @@ async fn busy_pair(held_is_lower: bool, held_write: &[u8], limit: Duration) -> B
             }
             assert!(
                 now - written <= limit,
-                "the held write was not delivered within {limit:?}: {} of {} bytes, held \
+                "the run did not finish within {limit:?}: {} of {} bytes, held \
                  station turns {:?}",
                 streamer_data.len(),
                 held_write.len(),
@@ -231,7 +264,7 @@ async fn cop408_busy_coppad_pair_lets_the_held_station_through() {
     let held_write = cop383_payload(0x0408_0000_0000_0600);
     for held_is_lower in [false, true] {
         let label = order(held_is_lower);
-        let run = busy_pair(held_is_lower, &held_write, Duration::from_secs(90)).await;
+        let run = busy_pair(held_is_lower, &held_write, Duration::from_secs(90), false).await;
         println!(
             "COP-408 busy pair ({label}): 600 B delivered {:?} after the write; held turns {}, \
              streamer turns {}; streamer backlog {} B; overlap blocks {}; max in-flight \
@@ -276,7 +309,7 @@ async fn cop408_long_turn_frames_are_not_keyed_over() {
     let held_write = xorshift_bytes(0x0408_0000_0000_4096, 4096);
     for held_is_lower in [false, true] {
         let label = order(held_is_lower);
-        let run = busy_pair(held_is_lower, &held_write, Duration::from_secs(240)).await;
+        let run = busy_pair(held_is_lower, &held_write, Duration::from_secs(240), false).await;
         println!(
             "COP-408 long turn frames ({label}): 4,096 B delivered {:?} after the write; held \
              turns {}, streamer turns {}; streamer backlog {} B; overlap blocks {}; max \
@@ -289,5 +322,21 @@ async fn cop408_long_turn_frames_are_not_keyed_over() {
             run.max_transmits
         );
         assert_eq!(run.overlaps, 0, "{label}: overlap blocks after the write");
+    }
+}
+
+/// The streamer can prepend an ID to the answer to a turn frame in the
+/// same key-up. The held station must let that answer finish.
+#[tokio::test(start_paused = true)]
+async fn cop408_station_id_does_not_release_the_deferred_ack() {
+    let held_write = cop383_payload(0x0408_0000_0000_0600);
+    for held_is_lower in [false, true] {
+        let run = busy_pair(held_is_lower, &held_write, Duration::from_secs(90), true).await;
+        assert_eq!(
+            run.overlaps,
+            0,
+            "{}: overlap blocks with a station ID",
+            order(held_is_lower)
+        );
     }
 }

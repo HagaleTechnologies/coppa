@@ -10880,12 +10880,11 @@ impl EventLoop {
             // the frame's session, address and payload validate, so an ACK,
             // a keepalive, a header-only decode or a frame for another SSID
             // refreshes only the COP-68 evidence above.
-            // COP-408 (R4): any frame from the peer answers a pending turn
-            // frame, so its deferred ACK keys now, before dispatch. Peer
-            // data that `handle_session_data` accepts is answered by its
-            // own ACK, which covers both; data it rejects releases the
-            // deferred ACK after dispatch below.
-            if !peer_data {
+            // COP-408 (R4): a station-ID beacon can precede the peer's
+            // answer in the same key-up, so it leaves the turn pending.
+            // Accepted peer data has its own ACK, which covers both.
+            // Rejected peer data releases the deferred ACK after dispatch.
+            if !peer_data && pdu.frame_type != MacFrameType::Beacon {
                 self.release_session_turn(false).await;
             }
         }
