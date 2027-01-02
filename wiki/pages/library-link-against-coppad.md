@@ -42,21 +42,17 @@ are the traps.
   take about 7.5 s a turn (SPEC §23; the interop record's COP-389 table).
   Since COP-405 coppad also adds the time its ACK outlasts the peer's frame
   when it answers at a slower level; the Link answers at the level it
-<<<<<<< HEAD
-  heard, so its window is unchanged.
+  heard, so its window is unchanged. coppad also keeps the hold open while
+  another OFDM frame is still arriving (`rx_in_progress`), which the Link
+  does not need. The spare before that frame's header decodes is thinnest
+  at level 8 with 1.5 s turnarounds, as the LIMITATIONS COP-38 bullet and
+  the interop record give (COP-397).
 - Expect a held Link to take turns (COP-385). When OFDM peer data arrives
   while its own data waits, the Link keys one data frame in its ACK slot,
   so a test that streams from one side sees the other side's data
   interleave one frame at a time. coppad does not take turns (COP-408): a
   coppad held by a streaming Link still waits for that backlog to drain.
   See SPEC §23 R4 and the library-link bullet in LIMITATIONS.
-=======
-  heard, so its window is unchanged. coppad also keeps the hold open while
-  another OFDM frame is still arriving (`rx_in_progress`), which the Link
-  does not need. The spare before that frame's header decodes is thinnest
-  at level 8 with 1.5 s turnarounds, as the LIMITATIONS COP-38 bullet and
-  the interop record give (COP-397).
->>>>>>> e9c486eb9ac936bd306cfb2222b69e426aeabbf7
 - Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with
   a level 1 to 4 one. Under the default `LevelDerived` band the faster Link
   runs `vhf_wide`, the two cannot decode each other, and the pair connects

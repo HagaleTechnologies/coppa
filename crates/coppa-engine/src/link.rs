@@ -111,6 +111,8 @@
 //!   waits, the link keys one own data frame in the reply slot instead of
 //!   its ACK, keys nothing until a peer frame decodes or the reply deadline
 //!   passes, then keys the ACK and holds again under R1 from that moment.
+//!   The retransmission slot stays paused until then, and a due retry is
+//!   charged only in the slot that keys it as the turn.
 //!   It is the one exception to R1's hold on own data, and it takes no turn
 //!   after floor-carried peer data, while its own floor controller is on
 //!   the floor, or during a fragment exchange.
@@ -947,6 +949,21 @@ impl Link {
         }
     }
 
+    /// COP-385 R4: whether a turn frame still waits for its answer. A reply
+    /// deadline that has passed releases the turn here, and R1 counts from
+    /// the release.
+    fn turn_reply_pending(&mut self, now: Instant) -> bool {
+        match self.turn_reply_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.turn_reply_deadline = None;
+                self.turn_released_at = Some(now);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// COP-385 R4: key one own data frame (a queued retry, else a new
     /// segment) in the reply slot and arm the reply deadline. Returns
     /// whether a frame keyed; the caller keys its reply otherwise.
@@ -955,6 +972,14 @@ impl Link {
             return false;
         }
         let before = self.frames_tx;
+        if !self.queue.iter().any(|f| f.kind == FrameKind::Data)
+            && self.arq.as_ref().is_some_and(|a| a.tx.in_flight() > 0)
+        {
+            // R1 keeps `run_retransmits` paused, so the due retry is charged
+            // here, where it keys at once. If its timeout hands the level to
+            // the floor, the retry still keys there, as it would unheld.
+            self.fire_retransmits(now);
+        }
         if let Some(idx) = self.queue.iter().position(|f| f.kind == FrameKind::Data) {
             if let Some(frame) = self.queue.remove(idx) {
                 self.key(frame, now);
@@ -2161,11 +2186,19 @@ impl Link {
         // COP-298 rule R1 (COP-384 on v1): while the peer's direction owns
         // the channel this station's slot (and any fragment exchange) neither
         // fires nor backs off, as an active fragment exchange already owns the
-        // slot below. COP-385 R4: while a turn is due, a due retry may be
-        // queued so the turn keys it.
-        if self.peer_data_hold(now) && !self.turn_due {
+        // slot below. COP-385 R4: nor while a turn frame waits for its
+        // answer; a turn charges its own retry in `take_turn`, in the slot
+        // that keys it, so a declined turn spends no retry.
+        if self.turn_reply_pending(now) || self.peer_data_hold(now) {
             return;
         }
+        self.fire_retransmits(now);
+    }
+
+    /// The retransmission slot past the R1 and R4 pauses: a due fragment
+    /// exchange or data retry is charged and queued, or an exhausted segment
+    /// ends the session. `run_retransmits` and an R4 turn call it.
+    fn fire_retransmits(&mut self, now: Instant) {
         // COP-298 rule R2 (COP-384 on v1): zero except on the yielding
         // station.
         let hold = self.yield_hold();
@@ -2323,12 +2356,8 @@ impl Link {
         // COP-385 R4: after a turn frame, key nothing until a peer frame
         // answers it (`on_peer_frame`) or its reply deadline passes; R1 then
         // counts from the release.
-        if let Some(deadline) = self.turn_reply_deadline {
-            if now < deadline {
-                return;
-            }
-            self.turn_reply_deadline = None;
-            self.turn_released_at = Some(now);
+        if self.turn_reply_pending(now) {
+            return;
         }
         if self.busy_wait_holds(now) {
             return;
@@ -2341,23 +2370,37 @@ impl Link {
             // A hold that would outlast the session timeout lets a queued
             // keepalive (the only Control frame an established session
             // queues) key instead of holding it until the session times out.
-            let reply = self.queue.iter().position(|f| {
+            let is_reply = |f: &QueuedFrame| {
                 matches!(
                     f.kind,
                     FrameKind::Ack | FrameKind::FragmentAck | FrameKind::Cfm
                 )
-            });
+            };
             // COP-385 R4: OFDM peer data arrived while own data waited. Key
             // one own data frame in this reply slot and keep the ACK queued.
-            if self.turn_due && reply.is_some_and(|i| self.queue[i].kind == FrameKind::Ack) {
+            if self.turn_due
+                && self
+                    .queue
+                    .iter()
+                    .find(|f| is_reply(f))
+                    .is_some_and(|f| f.kind == FrameKind::Ack)
+            {
                 if self.take_turn(now) {
                     return;
                 }
                 // No turn in this slot (the floor controller is on the
-                // floor, or nothing could key): the turn is forfeited, so
-                // R1 pauses the retransmission slot again.
+                // floor, or nothing could key): the turn is forfeited.
                 self.turn_due = false;
+                if !matches!(self.phase, Phase::Connected | Phase::Draining) {
+                    // The turn's retry found the segment exhausted and
+                    // ended the session; key its DISCONNECT as unheld.
+                    if let Some(frame) = self.queue.pop_front() {
+                        self.key(frame, now);
+                    }
+                    return;
+                }
             }
+            let reply = self.queue.iter().position(is_reply);
             let next = reply.or_else(|| {
                 self.queue
                     .iter()

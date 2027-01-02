@@ -4959,14 +4959,93 @@ fn cop385_overdue_retry_keys_as_the_turn() {
     assert!(link.peer_data_hold(heard));
     let before = cop298_transmits(&link);
     link.run_retransmits(heard);
-    assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
-    assert_eq!(cop298_queued(&link, FrameKind::Data), 1, "the retry queues");
+    assert_eq!(cop298_transmits(&link), before, "R1 still pauses the timer");
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 0);
     link.queue_ack(None);
     link.key_up(heard + Duration::from_secs(1));
     assert_eq!(link.frames_tx, 1);
+    assert_eq!(
+        cop298_transmits(&link),
+        before.map(|n| n + 1),
+        "the turn charges the retry it keys"
+    );
     assert_eq!(cop298_queued(&link, FrameKind::Data), 0, "the retry keys");
     assert_eq!(cop298_queued(&link, FrameKind::Ack), 1, "the ACK waits");
     assert_eq!(link.turns, 1);
+}
+
+/// A turn declined in its reply slot (here the floor controller is on the
+/// floor) spends no retry and backs off nothing. `process` runs the timers
+/// before `key_up`, so this drives both through it.
+#[test]
+fn cop385_declined_turn_spends_no_retry() {
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    let t0 = Instant::now();
+    cop298_in_flight(&mut link, t0);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    let heard = t0 + rto + link.yield_hold() + Duration::from_secs(1);
+    link.note_peer_data(heard, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert!(link.turn_due, "an overdue retry waits");
+    link.floor.received(LinkPhyMode::Floor);
+    assert!(link.floor.floor_active());
+    link.queue_ack(None);
+    let before = cop298_transmits(&link);
+    let mut tx = [0.0f32; BLOCK];
+    link.process(heard + Duration::from_secs(1), &[], &mut tx);
+    assert_eq!(link.frames_tx, 1, "one frame keys");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0, "the ACK keys");
+    assert_eq!(cop298_transmits(&link), before, "no retry is charged");
+    assert_eq!(
+        link.arq.as_ref().unwrap().tx.rto(),
+        rto,
+        "nothing backs off"
+    );
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 0);
+    assert_eq!(link.turns, 0);
+    assert!(!link.turn_due);
+}
+
+/// A lost answer to a turn ends nothing before the R4 reply deadline, even
+/// when the ARQ timeout expires first: here the lower callsign on v1 at
+/// level 4 with no retries allowed, driven through `process`.
+#[test]
+fn cop385_lost_answer_waits_out_the_reply_deadline() {
+    let mut config = LinkConfig::new("N0AAA");
+    config.engine.speed_level = 4;
+    config.engine.compression_enabled = false;
+    config.max_retransmit = 0;
+    let mut link = Link::new(config).unwrap();
+    let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+    session.negotiated = Some(LinkCapabilities::default());
+    session.state = session::SessionState::Established;
+    link.session = Some(session);
+    link.established();
+    let _ = events(&mut link);
+    assert_eq!(link.yield_hold(), Duration::ZERO);
+    link.backlog.extend(xorshift_bytes(100));
+    let t = Instant::now();
+    link.note_peer_data(t, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert!(link.turn_due);
+    link.queue_ack(None);
+    let mut tx = [0.0f32; BLOCK];
+    let keyed = t + Duration::from_secs(1);
+    link.process(keyed, &[], &mut tx);
+    assert_eq!(link.turns, 1, "the turn keys a new segment");
+    let deadline = keyed + cop385_deadline(&link);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    assert!(keyed + rto < deadline, "the ARQ timeout expires first");
+    let mut now = keyed;
+    while now + TICK < deadline {
+        now += TICK;
+        link.process(now, &[], &mut tx);
+        assert_eq!(link.state(), LinkState::Connected, "at {:?}", now - keyed);
+        assert_eq!(link.frames_tx, 1, "nothing keys at {:?}", now - keyed);
+    }
+    link.process(deadline, &[], &mut tx);
+    assert_eq!(link.state(), LinkState::Connected);
+    assert_eq!(link.frames_tx, 2, "the deferred ACK keys at the deadline");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+    assert_eq!(link.turn_released_at, Some(deadline));
 }
 
 #[test]
