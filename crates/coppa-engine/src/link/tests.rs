@@ -2791,7 +2791,7 @@ fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
 fn cop389_ofdm_window(link: &Link, level: u8) -> Duration {
     let profile =
         CoppaCore::select_ofdm_profile(level, link.core.cp_mode(), link.core.config().ofdm_band);
-    floor_policy::ofdm_peer_data_hold(level, 1, link.config.turnaround, &profile)
+    floor_policy::ofdm_peer_data_hold(level, 1, level, link.config.turnaround, &profile)
 }
 
 #[test]
@@ -3786,6 +3786,67 @@ fn cop389_floor_pair_asymmetric_turnarounds_stay_connected() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn cop405_link_acks_at_the_decoded_level_so_its_window_is_unchanged() {
+    // COP-405 gave `ofdm_peer_data_hold` an ACK term for a station that
+    // answers at a slower level than it heard. The Link answers on the
+    // waveform it received, passes the decoded level as `ack_level`, and so
+    // keeps its COP-389 window. This pins that assumption with a real cable
+    // run. The HF band is required: under the default `LevelDerived` band
+    // level 8 runs `vhf_wide`, the two Links cannot decode each other, and
+    // the measured mixed pair connected on the floor after 37.5 to 85.5 s.
+    let ta = Duration::from_millis(1500);
+    let hf = coppa_codec::ofdm::CoppaProfile::hf_standard();
+    for (la, lb) in [(8u8, 1u8), (1, 8)] {
+        let mut c = cop389_floor_pair(la, false);
+        for (link, level) in [(&mut c.a, la), (&mut c.b, lb)] {
+            let mut config = link.config().clone();
+            config.engine.speed_level = level;
+            config.engine.ofdm_band = crate::OfdmBand::Hf;
+            config.turnaround = ta;
+            *link = Link::new(config).unwrap();
+        }
+        c.a.set_listening(false);
+        c.b.set_listening(true);
+        let now = c.now();
+        c.a.connect("N0BBB", now).expect("connect");
+        assert!(
+            c.run_until(Duration::from_secs(60), |a, b| {
+                a.state() == LinkState::Connected && b.state() == LinkState::Connected
+            }),
+            "A L{la} B L{lb}: handshake did not complete"
+        );
+        assert!(c.a.floor_negotiated() && c.b.floor_negotiated());
+        cop384_assert_ofdm(&c.a, "connected");
+        cop384_assert_ofdm(&c.b, "connected");
+        c.a.events.clear();
+        c.b.events.clear();
+
+        let before = c.b.frames_transmitted();
+        c.a.send(&[0x5A; 20]).unwrap();
+        assert!(
+            c.run_until(Duration::from_secs(10), |_, b| b.frames_transmitted()
+                > before),
+            "A L{la} B L{lb}: B never answered the data"
+        );
+        assert_eq!(
+            c.b.phy_mode().0,
+            Some(LinkPhyMode::Ofdm { level: la }),
+            "A L{la} B L{lb}: B answers at the level it heard"
+        );
+        let airtime = coppa_protocol::modem::airtime::multi_frame_airtime_s(la, 1, &hf).unwrap();
+        assert_eq!(
+            c.b.tx_samples.len(),
+            (airtime * 48_000.0).round() as usize,
+            "A L{la} B L{lb}: a one-codeword ACK at level {la}"
+        );
+        let want = floor_policy::ofdm_peer_data_hold(la, 1, la, ta, &hf);
+        assert_eq!(c.b.peer_data_window(), want, "A L{la} B L{lb}");
+        let want_ms = if la == 8 { 3787 } else { 5730 };
+        assert_eq!(want.as_millis(), want_ms, "A L{la} B L{lb}");
     }
 }
 

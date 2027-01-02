@@ -40,6 +40,13 @@ are the traps.
   (`ofdm_peer_data_hold`, about 5.73 s at level 2) and 20 s only after
   floor data, so a request and its answer on a floor session still on OFDM
   take about 7.5 s a turn (SPEC §23; the interop record's COP-389 table).
+  Since COP-405 coppad also adds the time its ACK outlasts the peer's frame
+  when it answers at a slower level; the Link answers at the level it
+  heard, so its window is unchanged.
+- Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with
+  a level 1 to 4 one. Under the default `LevelDerived` band the faster Link
+  runs `vhf_wide`, the two cannot decode each other, and the pair connects
+  on the floor (COP-405 measured 37.5 to 85.5 s).
 - Match the profile on both ends. `LinkConfig::new` uses level 1 with
   compression off, and coppad's `HF_STANDARD` compresses text frames.
 - `PatVara::open` sends `LISTEN OFF`. A test where the Link dials sends
