@@ -9,8 +9,8 @@ sources:
   - crates/coppa-daemon/src/event_loop/tests/link_interop.rs
   - docs/testing/link-interop.md
 verified:
-  commit: 884468d
-  date: 2026-12-31
+  commit: c858833
+  date: 2027-01-02
 links:
   - paused-clock-timers
   - low-rate-floor
@@ -42,7 +42,11 @@ are the traps.
   take about 7.5 s a turn (SPEC §23; the interop record's COP-389 table).
   Since COP-405 coppad also adds the time its ACK outlasts the peer's frame
   when it answers at a slower level; the Link answers at the level it
-  heard, so its window is unchanged.
+  heard, so its window is unchanged. coppad also keeps the hold open while
+  another OFDM frame is still arriving (`rx_in_progress`), which the Link
+  does not need. The spare before that frame's header decodes is thinnest
+  at level 8 with 1.5 s turnarounds, as the LIMITATIONS COP-38 bullet and
+  the interop record give (COP-397).
 - Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with
   a level 1 to 4 one. Under the default `LevelDerived` band the faster Link
   runs `vhf_wide`, the two cannot decode each other, and the pair connects
