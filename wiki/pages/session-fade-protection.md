@@ -10,8 +10,8 @@ sources:
   - crates/coppa-daemon/src/event_loop.rs
   - crates/coppa-protocol/src/modem/transceiver.rs
 verified:
-  commit: 1ac3273
-  date: 2026-11-11
+  commit: e3aba48
+  date: 2027-01-02
 links:
   - coppa-protocol
   - overview
@@ -29,6 +29,8 @@ An ACK belongs after the full burst, even if packet six completes decoding.
 The receiver also holds its queued host traffic until the burst ends. The
 first decoded packet starts that hold, so a wholly undecoded burst remains
 vulnerable to a collision. Two ACK copies reduce the ACK-loss weak point.
+On a floor-negotiated session the R1 hold counts both copies and the wait
+for the burst's end (SPEC §23, COP-406).
 
 The TX-duration guard can send a plain frame inside a protected session.
 `link.fade_protection` still reports the negotiated mode. `fade_hold` is a
