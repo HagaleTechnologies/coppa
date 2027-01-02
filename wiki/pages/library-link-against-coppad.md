@@ -9,7 +9,7 @@ sources:
   - crates/coppa-daemon/src/event_loop/tests/link_interop.rs
   - docs/testing/link-interop.md
 verified:
-  commit: c858833
+  commit: e9c486e
   date: 2027-01-02
 links:
   - paused-clock-timers
