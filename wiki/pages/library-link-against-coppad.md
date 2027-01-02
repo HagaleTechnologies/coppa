@@ -9,7 +9,7 @@ sources:
   - crates/coppa-daemon/src/event_loop/tests/link_interop.rs
   - docs/testing/link-interop.md
 verified:
-  commit: e9c486e
+  commit: c574510
   date: 2027-01-02
 links:
   - paused-clock-timers
@@ -46,7 +46,11 @@ are the traps.
   another OFDM frame is still arriving (`rx_in_progress`), which the Link
   does not need. The spare before that frame's header decodes is thinnest
   at level 8 with 1.5 s turnarounds, as the LIMITATIONS COP-38 bullet and
-  the interop record give (COP-397).
+  the interop record give (COP-397). Since COP-407 coppad's OFDM window
+  also keeps a 350 ms latency allowance past the peer's next header
+  decode (SPEC §23 gives the floor); the Link's window does not, so a
+  coppad/Link pair at level 5 to 8 with 1.5 s turnarounds holds longer on
+  the coppad side.
 - Expect a held Link to take turns (COP-385). When OFDM peer data arrives
   while its own data waits, the Link keys one data frame in its ACK slot,
   so a test that streams from one side sees the other side's data

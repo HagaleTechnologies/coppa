@@ -135,17 +135,26 @@ and after each step, because the 500 ms held-drain poll runs before the decode t
 The answer's tick may move the clock by the PTT pre-delay only, so its start time is not read a
 turnaround early (see the wiki's paused-clock page). Two more runs switch both
 engines to level 8 once the session confirms and use 1.5 s turnarounds at both ends, the
-smallest spare inside the 1.5 s peer-turnaround allowance.
+smallest spare inside the 1.5 s peer-turnaround allowance. Since COP-407 coppad's OFDM window also
+lasts until the peer's next header could decode plus a 350 ms latency allowance
+(`R1_LATENCY_ALLOWANCE`) and twice the PTT pre-delay, so both level 8 runs keep about 0.33 s past
+that header decode (187.5 ms and 87.5 ms before COP-407), and two COP-407 runs give W1AW a 1.8 s
+turnaround against VK3ABC's 1.5 s, the ticket's slow-peer probe.
 
 | Run | Frames VK3ABC decoded (codewords) | Smallest hold left | Answer after the last decode (window) |
 |---|---|---|---|
 | level 2, 0.5 s turnarounds, no PTT delays (`cop389_hold_covers_a_longer_peer_frame_still_arriving`) | 1, 8, 8, 8, 8, 4 | 0.98 s | 13.02 s (12.66 s) |
-| level 8, 1.5 s turnarounds, no PTT delays (`cop397_level_8_slow_turnarounds_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 187.5 ms | 4.62 s (4.575 s) |
-| level 8, 1.5 s turnarounds, default 50/200 ms PTT delays (`cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 87.5 ms | 5.07 s (4.575 s) |
+| level 8, 1.5 s turnarounds, no PTT delays (`cop397_level_8_slow_turnarounds_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 333.75 ms | 4.62 s (4.575 s) |
+| level 8, 1.5 s turnarounds, default 50/200 ms PTT delays (`cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 333.75 ms | 5.07 s (4.575 s) |
+| level 8, 1.5 s local and 1.8 s peer turnarounds, no PTT delays (`cop407_level_8_slower_peer_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 33.75 ms | 4.82 s (4.575 s) |
+| level 8, 1.5 s local and 1.8 s peer turnarounds, default 50/200 ms PTT delays (`cop407_level_8_slower_peer_default_ptt_hold_until_the_long_frame`) | 1, 8, 8, 8, 3 | 33.75 ms | 4.77 s (4.575 s) |
 
 At level 2 the smallest spare is the 1 s in-progress slack at each long frame's end. At level 8
 it is the gap between the end of the one-codeword frame's window and the next frame's header
-decode, about 0.2 s after that frame's audio starts. Run them with
+decode, about 0.2 s after that frame's audio starts; since COP-407 that gap is the 350 ms
+allowance less the harness's sampling. Before COP-407 the 1.8 s peer let VK3ABC's hold lapse with
+no PTT delays, and with the default delays VK3ABC keyed its answer while the long frame was still
+arriving. Run them with
 `cargo test -p coppa-daemon --lib short_then_long -- --nocapture`.
 
 ## COP-385 results
