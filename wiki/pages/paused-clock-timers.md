@@ -8,9 +8,10 @@ sources:
   - crates/coppa-daemon/src/event_loop.rs
   - crates/coppa-daemon/src/audio_output.rs
   - crates/coppa-daemon/clippy.toml
+  - crates/coppa-daemon/src/event_loop/tests/chat.rs
 verified:
-  commit: 9498632
-  date: 2026-11-24
+  commit: d33ea9a
+  date: 2027-01-02
 links:
   - overview
 ---
@@ -26,7 +27,10 @@ already maps tokio elapsed time onto that base. Converting the base too
 would count virtual time twice.
 
 In paused tests, move timers with `tokio::time::advance`, never
-`std::thread::sleep`. On an unpaused runtime the clocks agree.
+`std::thread::sleep`. On a runtime that has never paused the clocks agree.
+Tokio keeps the advanced time on `resume()`: its clock ticks on from the
+advanced instant, so after a scoped pause it stays ahead of the std clock
+by every advance so far.
 
 COP-239 moved the default-feature tests that let a session RTO pass with a
 real sleep onto `start_paused` and `advance_past_session_rto`. A converted
@@ -58,6 +62,19 @@ done
 
 The quota calculation falls back to two CPUs for an unlimited cgroup.
 On an unthrottled host, set `COPIES` to eight times `nproc` instead.
+
+A test that reads a real WebSocket cannot run paused. A paused clock
+auto-advances while the runtime waits on real TCP, so `next_of`'s 5 s and
+the host-event 3 s deadlines fire at once. COP-396 still needs virtual time
+in the websocket chat tests, because on a floor-negotiated session the R1
+peer-data hold (SPEC §23) keeps a station's answer unkeyed for about 5.7 s
+to 19 s after it decodes peer data. `pump_until_idle_advancing_clock` in
+`crates/coppa-daemon/src/event_loop/tests/chat.rs` scopes the pause to one
+call: `pause`, `advance` the hold left plus 5 ms, then `resume` at once. It
+advances only for a station with queued bytes that could send. It releases
+PTT, decodes audio and reads sockets with the clock running, after the
+resume. `an_older_peer_that_does_not_answer_times_out` uses the same scoped
+pause for its 120 s file timeout.
 
 COP-216 runs `host_data_while_connecting_is_not_transmitted` and
 `host_data_without_a_session_is_not_transmitted` on a paused clock. Neither

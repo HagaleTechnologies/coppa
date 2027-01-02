@@ -867,7 +867,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:ac55e9a491ae6027d27dfac4144563d21d15a1631df66483e997affe7d3dae54",
+      "hash": "sha256:a8cf0f8c9b2a5ce914078da38fb6c040d594978e93f000bd2fa100dffb45ebec",
       "id": "paused-clock-timers",
       "kind": "gotcha",
       "links": [
@@ -879,12 +879,13 @@
       "sources": [
         "crates/coppa-daemon/src/event_loop.rs",
         "crates/coppa-daemon/src/audio_output.rs",
-        "crates/coppa-daemon/clippy.toml"
+        "crates/coppa-daemon/clippy.toml",
+        "crates/coppa-daemon/src/event_loop/tests/chat.rs"
       ],
       "status": "current",
       "title": "What will bite you when a paused-clock test drives the daemon's timers?",
-      "verified_commit": "9498632",
-      "verified_date": "2026-11-24",
+      "verified_commit": "d33ea9a",
+      "verified_date": "2027-01-02",
       "visibility": "public"
     },
     {
