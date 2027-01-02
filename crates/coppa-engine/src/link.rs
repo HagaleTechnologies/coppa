@@ -2349,11 +2349,14 @@ impl Link {
             });
             // COP-385 R4: OFDM peer data arrived while own data waited. Key
             // one own data frame in this reply slot and keep the ACK queued.
-            if self.turn_due
-                && reply.is_some_and(|i| self.queue[i].kind == FrameKind::Ack)
-                && self.take_turn(now)
-            {
-                return;
+            if self.turn_due && reply.is_some_and(|i| self.queue[i].kind == FrameKind::Ack) {
+                if self.take_turn(now) {
+                    return;
+                }
+                // No turn in this slot (the floor controller is on the
+                // floor, or nothing could key): the turn is forfeited, so
+                // R1 pauses the retransmission slot again.
+                self.turn_due = false;
             }
             let next = reply.or_else(|| {
                 self.queue

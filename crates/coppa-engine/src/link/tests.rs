@@ -4909,6 +4909,7 @@ fn cop385_no_turn_without_waiting_data() {
         assert_eq!(link.frames_tx, 1, "{case}: one frame keys");
         assert_eq!(cop298_queued(&link, FrameKind::Ack), 0, "{case}: the ACK");
         assert_eq!(link.turns, 0, "{case}: no turn");
+        assert!(!link.turn_due, "{case}: no turn stays due");
     };
     let t0 = Instant::now();
     let later = t0 + Duration::from_secs(2);
