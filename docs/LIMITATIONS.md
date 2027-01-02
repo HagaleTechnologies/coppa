@@ -728,6 +728,19 @@ stall scenario does (`docs/testing/bpq-session.md`).
   only; no aarch64 host or Pi has run them, and no CPU change is claimed. See
   `docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md`.
 
+- **COP-403 efficiency ceilings that stay above current cost.** COP-403
+  re-recorded the eight rows of `crates/coppa-bench/efficiency-ceilings.toml`
+  whose recorded CPU ratio or allocation count differed from the measured
+  median by more than 1.5x. The other rows keep recordings within 1.5x of the
+  current cost, so their limits sit up to about 3x above it: at `d33ea9a` the
+  `hf-decode-l1` release allocation limit is 2.9x its count (489 against 166)
+  and the `hf-decode-l6-watterson` CPU limit is 2.7x its median (6.8164
+  against 2.5405). No test flags a baseline that has fallen out of date, so a
+  change that makes a row cheaper must re-record it by hand. The counts are
+  Linux x86-64 recordings; macOS and Windows run the same allocation limits,
+  checked only by the CI platform job. See
+  `docs/benchmarks/2027-01-02-cop-403-efficiency-ceilings.md`.
+
 - **COP-291 decoder speed on ARM is unmeasured.** The LDPC decoder's
   failing level 4 decode takes 0.254-0.267 of the pre-COP-291 time, and its
   aarch64 code has 30 vector float compares and no per-lane branches. Both

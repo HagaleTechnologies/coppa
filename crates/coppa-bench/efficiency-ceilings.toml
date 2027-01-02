@@ -55,23 +55,26 @@ release_alloc_limit = 489
 linux_x86_64_cpu_ratio_baseline = 0.7383
 linux_x86_64_cpu_ratio_limit = 1.4766
 
+# COP-403 re-recorded every column of the two rows below on 2027-01-02,
+# on top of d33ea9a; their 0329926 figures were more than 1.5x the
+# measured ones (docs/benchmarks/2027-01-02-cop-403-efficiency-ceilings.md).
 [workload.hf-decode-l4]
-test_alloc_baseline = 253
-ci_alloc_baseline = 253
-release_alloc_baseline = 197
-debug_alloc_limit = 505
-release_alloc_limit = 393
-linux_x86_64_cpu_ratio_baseline = 1.2378
-linux_x86_64_cpu_ratio_limit = 2.4756
+test_alloc_baseline = 175
+ci_alloc_baseline = 175
+release_alloc_baseline = 118
+debug_alloc_limit = 349
+release_alloc_limit = 235
+linux_x86_64_cpu_ratio_baseline = 1.1017
+linux_x86_64_cpu_ratio_limit = 2.2034
 
 [workload.hf-decode-l8]
-test_alloc_baseline = 217
-ci_alloc_baseline = 217
-release_alloc_baseline = 161
-debug_alloc_limit = 433
-release_alloc_limit = 321
-linux_x86_64_cpu_ratio_baseline = 2.4671
-linux_x86_64_cpu_ratio_limit = 4.9342
+test_alloc_baseline = 139
+ci_alloc_baseline = 139
+release_alloc_baseline = 82
+debug_alloc_limit = 277
+release_alloc_limit = 163
+linux_x86_64_cpu_ratio_baseline = 2.0761
+linux_x86_64_cpu_ratio_limit = 4.1522
 
 [workload.hf-encode-l6-8cw]
 test_alloc_baseline = 121
@@ -109,23 +112,26 @@ release_alloc_limit = 43
 linux_x86_64_cpu_ratio_baseline = 0.6457
 linux_x86_64_cpu_ratio_limit = 1.2914
 
+# COP-403 re-recorded every column of the two rows below on 2027-01-02,
+# on top of d33ea9a; their 0329926 figures were more than 1.5x the
+# measured ones (docs/benchmarks/2027-01-02-cop-403-efficiency-ceilings.md).
 [workload.vhf-decode-l5]
-test_alloc_baseline = 216
-ci_alloc_baseline = 216
-release_alloc_baseline = 166
-debug_alloc_limit = 431
-release_alloc_limit = 331
-linux_x86_64_cpu_ratio_baseline = 3.2584
-linux_x86_64_cpu_ratio_limit = 6.5168
+test_alloc_baseline = 154
+ci_alloc_baseline = 154
+release_alloc_baseline = 103
+debug_alloc_limit = 307
+release_alloc_limit = 205
+linux_x86_64_cpu_ratio_baseline = 2.9348
+linux_x86_64_cpu_ratio_limit = 5.8696
 
 [workload.vhf-decode-l9]
-test_alloc_baseline = 204
-ci_alloc_baseline = 204
-release_alloc_baseline = 154
-debug_alloc_limit = 407
-release_alloc_limit = 307
-linux_x86_64_cpu_ratio_baseline = 5.4291
-linux_x86_64_cpu_ratio_limit = 10.8582
+test_alloc_baseline = 142
+ci_alloc_baseline = 142
+release_alloc_baseline = 91
+debug_alloc_limit = 283
+release_alloc_limit = 181
+linux_x86_64_cpu_ratio_baseline = 4.1496
+linux_x86_64_cpu_ratio_limit = 8.2992
 
 [workload.vhf-decode-l9-8cw]
 test_alloc_baseline = 374
@@ -262,32 +268,35 @@ release_alloc_limit = 27
 linux_x86_64_cpu_ratio_baseline = 0.0772
 linux_x86_64_cpu_ratio_limit = 0.1544
 
+# COP-403 re-recorded every column of the three rows below on 2027-01-02,
+# on top of d33ea9a; their 0329926 figures were more than 1.5x the
+# measured ones (docs/benchmarks/2027-01-02-cop-403-efficiency-ceilings.md).
 [workload.engine-construction]
-test_alloc_baseline = 802
-ci_alloc_baseline = 802
-release_alloc_baseline = 690
-debug_alloc_limit = 1603
-release_alloc_limit = 1379
-linux_x86_64_cpu_ratio_baseline = 2.9034
-linux_x86_64_cpu_ratio_limit = 5.8068
+test_alloc_baseline = 166
+ci_alloc_baseline = 166
+release_alloc_baseline = 166
+debug_alloc_limit = 331
+release_alloc_limit = 331
+linux_x86_64_cpu_ratio_baseline = 0.1903
+linux_x86_64_cpu_ratio_limit = 0.3806
 
 [workload.hf-decode-l4-watterson]
-test_alloc_baseline = 255
-ci_alloc_baseline = 255
-release_alloc_baseline = 199
-debug_alloc_limit = 509
-release_alloc_limit = 397
-linux_x86_64_cpu_ratio_baseline = 1.3068
-linux_x86_64_cpu_ratio_limit = 2.6136
+test_alloc_baseline = 177
+ci_alloc_baseline = 177
+release_alloc_baseline = 120
+debug_alloc_limit = 353
+release_alloc_limit = 239
+linux_x86_64_cpu_ratio_baseline = 1.0649
+linux_x86_64_cpu_ratio_limit = 2.1298
 
 [workload.hf-decode-l4-awgn]
-test_alloc_baseline = 255
-ci_alloc_baseline = 255
-release_alloc_baseline = 199
-debug_alloc_limit = 509
-release_alloc_limit = 397
-linux_x86_64_cpu_ratio_baseline = 1.1214
-linux_x86_64_cpu_ratio_limit = 2.2428
+test_alloc_baseline = 177
+ci_alloc_baseline = 177
+release_alloc_baseline = 120
+debug_alloc_limit = 353
+release_alloc_limit = 239
+linux_x86_64_cpu_ratio_baseline = 1.0793
+linux_x86_64_cpu_ratio_limit = 2.1586
 
 # COP-291 re-recorded this row on 2026-12-28 at 2a24419 after the LDPC decoder
 # restructure (docs/benchmarks/2026-12-28-cop-291-ldpc-decoder-cpu.md).
@@ -300,14 +309,17 @@ release_alloc_limit = 823
 linux_x86_64_cpu_ratio_baseline = 3.4082
 linux_x86_64_cpu_ratio_limit = 6.8164
 
+# COP-403 re-recorded every column of the row below on 2027-01-02,
+# on top of d33ea9a; its 0329926 figures were more than 1.5x the
+# measured ones (docs/benchmarks/2027-01-02-cop-403-efficiency-ceilings.md).
 [workload.hf-decode-l6-awgn]
-test_alloc_baseline = 237
-ci_alloc_baseline = 237
-release_alloc_baseline = 181
-debug_alloc_limit = 473
-release_alloc_limit = 361
-linux_x86_64_cpu_ratio_baseline = 1.7077
-linux_x86_64_cpu_ratio_limit = 3.4154
+test_alloc_baseline = 153
+ci_alloc_baseline = 153
+release_alloc_baseline = 96
+debug_alloc_limit = 305
+release_alloc_limit = 191
+linux_x86_64_cpu_ratio_baseline = 1.3660
+linux_x86_64_cpu_ratio_limit = 2.7320
 
 # COP-402 re-recorded the CPU ratio of the row below on 2027-01-01, on top of
 # 5de39bb, after COP-288's 12 kHz receiver
