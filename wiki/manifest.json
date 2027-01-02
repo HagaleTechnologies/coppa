@@ -967,7 +967,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:9ed367ebfd0e4a521c80775f5a60f3db8e072fa7065eeb9c0102ee16b9804f16",
+      "hash": "sha256:9c9676a1d2b23572cba34fb113df727aa63a40ab6c865d403c427219dac29424",
       "id": "session-fade-protection",
       "kind": "gotcha",
       "links": [
@@ -986,8 +986,8 @@
       ],
       "status": "current",
       "title": "What will bite you about session fade protection?",
-      "verified_commit": "1ac3273",
-      "verified_date": "2026-11-11",
+      "verified_commit": "e3aba48",
+      "verified_date": "2027-01-02",
       "visibility": "public"
     },
     {
