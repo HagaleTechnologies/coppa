@@ -16,6 +16,7 @@ that broke. Every failure message starts with the direction whose transfer broke
 | `event_loop::tests::link_interop::cop307_link_and_coppad_climb_both_ways` | same | same | COP-307: a Link with `adaptive_speed_level` on and coppad with `session.adaptive_speed_level` on, both at HF_STANDARD level 2 with matching compression and turnaround, send 2,048 seeded bytes each way, one direction at a time (exact delivery and zero pending bytes before the reverse, 300 virtual seconds per direction). Each receiver's data starts at level 2 and later arrives above 2; neither side falls back to the floor or ends the session. |
 | `event_loop::tests::link_interop::cop307_link_with_legacy_coppad_stays_fixed` | same | same | COP-307: a Link with adaptation on against coppad with its `legacy_session_acks` test switch (bare session ACKs, as before COP-305) keeps every data frame at level 2 with no floor. |
 | `event_loop::tests::link_interop::cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_lower` and `_coppad_higher` | same | same | COP-383: on a floor-negotiated session each side queues 600 bytes on the tick the session comes up, and OFDM is erased in both directions from 6 s after connection while floor audio passes. Both byte streams arrive exactly once and in order, both send buffers drain, and the original sessions stay established, with no further event, for 120 s after the last ACK. coppad is the lower callsign in one case and the higher in the other. |
+| `event_loop::tests::link_interop::cop385_link_takes_turns_against_a_streaming_coppad` | `crates/coppa-daemon/src/event_loop/tests/link_interop.rs` | ci-full `daemon-unit`; ci.yml `test-features` and the three `platform` jobs | COP-385 AC7: coppad's host writes 2,048 bytes at connection and every 30 s, and the Link writes 600 incompressible bytes 60 s after connection. On a floor-negotiated session and on a v1 one (the Link with `robust_floor = false`), coppad's host gets exactly the Link's 600 bytes, in order, within 120 s of the write; the Link retransmits nothing after the write, raises no `Disconnected` and ends `Connected`. |
 | `event_loop::tests::floor_connect::cop383_two_daemons_deliver_once_through_ofdm_loss_lower_dials`, `_higher_dials` and `cop383_two_daemons_deliver_once_on_clean_cable` | `crates/coppa-daemon/src/event_loop.rs` | same | The same scenario between two coppads, with either callsign dialing, and the clean-cable control with the same two writes. |
 
 Both sides' builders are also pinned to the SPEC §21 vectors P04 to P07:
@@ -124,6 +125,27 @@ multi-codeword frames, and VK3ABC answers the short frame. Before the guard the 
 hold (`rx_in_progress`) the long frame was delivered at 65 s and the answer keyed at 77.5 s,
 after the long frame's own R1 window (the adaptive level climbs from 1 during the bulk drain,
 which is why five multi-codeword frames carry the write).
+
+## COP-385 results
+
+2027-01-02, `cargo test -p coppa-daemon --lib cop385 -- --nocapture` in the `test` profile with
+default features. coppad N0GW and a Link N1LIB on `HF_STANDARD` at the default level, default
+500 ms turnaround, zero PTT delays, the noiseless 20 ms cable. coppad's host writes 2,048 bytes
+on the connection tick and 2,048 more every 30 s, so its backlog never drains. 60 s after the
+connection the Link writes 600 incompressible bytes. Times are virtual, from the Link's write
+to the last of its bytes at coppad's host.
+
+| Session | Before COP-385 (c858833) | With R4 | Link retransmissions after the write |
+|---|---|---|---|
+| floor-negotiated | 0 of 600 bytes in 360 s | 57.92 s | 0 |
+| v1 (Link `robust_floor = false`) | 0 of 600 bytes in 360 s | 48.62 s | 0 |
+
+The Link is the held station here, and R4 needs nothing from the peer, so an unmodified coppad
+answers each turn frame with its ACK and keeps its own stream going. coppad exposes no
+retransmission counter to the rig, so its own retransmissions were not counted. The other
+pairing, a Link that streams while coppad holds 600 bytes, still delivered 0 of 600 bytes in
+360 s with R4, because coppad keys its ACK inline when data decodes and has no turn rule
+(COP-408).
 
 ## How to run them
 

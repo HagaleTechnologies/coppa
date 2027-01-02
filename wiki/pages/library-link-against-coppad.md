@@ -43,6 +43,12 @@ are the traps.
   Since COP-405 coppad also adds the time its ACK outlasts the peer's frame
   when it answers at a slower level; the Link answers at the level it
   heard, so its window is unchanged.
+- Expect a held Link to take turns (COP-385). When OFDM peer data arrives
+  while its own data waits, the Link keys one data frame in its ACK slot,
+  so a test that streams from one side sees the other side's data
+  interleave one frame at a time. coppad does not take turns (COP-408): a
+  coppad held by a streaming Link still waits for that backlog to drain.
+  See SPEC §23 R4 and the library-link bullet in LIMITATIONS.
 - Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with
   a level 1 to 4 one. Under the default `LevelDerived` band the faster Link
   runs `vhf_wide`, the two cannot decode each other, and the pair connects

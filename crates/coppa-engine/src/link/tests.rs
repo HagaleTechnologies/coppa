@@ -4520,3 +4520,465 @@ fn cop307_hold_covers_a_peer_below_the_start_level() {
         link.hold_window()
     );
 }
+
+// ── COP-385: a held link takes one-frame turns (rule R4) ──
+
+/// The level `level` pair of `floor_pair`, with the streamer in `a`: N0AAA
+/// calls and streams when `lower_streams`, N0BBB otherwise. `b` listens.
+fn cop385_pair(level: u8, robust_floor: bool, lower_streams: bool) -> Cable {
+    let mut c = if lower_streams {
+        Cable::pair()
+    } else {
+        Cable::new(LinkConfig::new("N0BBB"), LinkConfig::new("N0AAA"))
+    };
+    for link in [&mut c.a, &mut c.b] {
+        let mut config = link.config().clone();
+        config.engine.speed_level = level;
+        config.engine.compression_enabled = false;
+        config.robust_floor = robust_floor;
+        *link = Link::new(config).unwrap();
+    }
+    c.b.set_listening(true);
+    c
+}
+
+/// `a` calls `b`; both reach `Connected` and their `Connected` events are
+/// drained.
+fn cop385_connect(c: &mut Cable) {
+    let a_call = c.a.config().callsign.clone();
+    let b_call = c.b.config().callsign.clone();
+    let now = c.now();
+    c.a.connect(&b_call, now).expect("connect");
+    assert!(
+        c.run_until(Duration::from_secs(60), |a, b| {
+            a.state() == LinkState::Connected && b.state() == LinkState::Connected
+        }),
+        "handshake did not complete"
+    );
+    assert_eq!(events(&mut c.a), [connected(&b_call)]);
+    assert_eq!(events(&mut c.b), [connected(&a_call)]);
+}
+
+/// One cable tick (OFDM erased when `erase_ofdm`) that asserts neither link
+/// raised an event.
+fn cop385_tick(c: &mut Cable, erase_ofdm: bool, start: Duration) {
+    if erase_ofdm {
+        tick_erasing_ofdm(c);
+    } else {
+        c.tick();
+    }
+    let secs = (c.t - start).as_secs_f64();
+    let ea = events(&mut c.a);
+    assert!(ea.is_empty(), "A at {secs:.2}s: {ea:?}");
+    let eb = events(&mut c.b);
+    assert!(eb.is_empty(), "B at {secs:.2}s: {eb:?}");
+}
+
+/// B's 600 incompressible bytes.
+fn cop385_b_data() -> Vec<u8> {
+    xorshift_bytes(600).iter().map(|b| b ^ 0xA5).collect()
+}
+
+struct Cop385Run {
+    /// B's bytes delivered at A.
+    at_a: Vec<u8>,
+    /// From B's write to its last byte at A, once all 600 arrived.
+    took: Option<Duration>,
+    /// Each side's `frames_retransmitted` rise since B's write.
+    a_retx: u64,
+    b_retx: u64,
+    /// A's `pending_tx_bytes()` at the end.
+    a_pending: usize,
+}
+
+/// A connects, writes 8,192 bytes at once and 8,192 more every 30 s; B
+/// writes its 600 bytes `b_at` after the connection. Ticks (erasing OFDM
+/// from the first tick after the connection when `erase_ofdm`) until all
+/// of B's bytes are at A or `limit` after the connection passes.
+fn cop385_streaming_peer(
+    c: &mut Cable,
+    erase_ofdm: bool,
+    b_at: Duration,
+    limit: Duration,
+) -> Cop385Run {
+    cop385_connect(c);
+    let start = c.t;
+    let b_data = cop385_b_data();
+    let mut a_next = start;
+    let mut written: Option<(Duration, u64, u64)> = None;
+    let mut at_a = Vec::new();
+    let mut at_b = 0usize;
+    let mut took = None;
+    while c.t - start < limit {
+        if c.t >= a_next {
+            c.a.send(&xorshift_bytes(8192)).unwrap();
+            a_next += Duration::from_secs(30);
+        }
+        if written.is_none() && c.t - start >= b_at {
+            c.b.send(&b_data).unwrap();
+            written = Some((
+                c.t,
+                c.a.stats().frames_retransmitted,
+                c.b.stats().frames_retransmitted,
+            ));
+        }
+        cop385_tick(c, erase_ofdm, start);
+        at_a.extend(Cable::recv_all(&mut c.a));
+        at_b += Cable::recv_all(&mut c.b).len();
+        assert!(at_a.len() <= 600, "a byte of B's arrived twice");
+        if at_a.len() == 600 {
+            took = written.map(|(w, _, _)| c.t - w);
+            break;
+        }
+    }
+    let (_, a0, b0) = written.expect("B never wrote");
+    let name = c.a.config().callsign.clone();
+    eprintln!(
+        "COP-385 {name} streams, B at {:?}, erase {erase_ofdm}: B's bytes at A {}/600 \
+         after {took:?}; A's bytes at B {at_b}; turns A {} B {}",
+        b_at,
+        at_a.len(),
+        c.a.turns,
+        c.b.turns
+    );
+    Cop385Run {
+        at_a,
+        took,
+        a_retx: c.a.stats().frames_retransmitted - a0,
+        b_retx: c.b.stats().frames_retransmitted - b0,
+        a_pending: c.a.pending_tx_bytes(),
+    }
+}
+
+#[test]
+fn cop385_held_link_gets_its_data_through_a_full_peer_backlog() {
+    // At c858833 (before R4) the held station delivered 0 of 600 bytes in
+    // 30 minutes with the same traffic.
+    for robust_floor in [true, false] {
+        for lower_streams in [true, false] {
+            for b_at in [Duration::ZERO, Duration::from_secs(120)] {
+                let case =
+                    format!("floor {robust_floor}, N0AAA streams {lower_streams}, B at {b_at:?}");
+                let mut c = cop385_pair(4, robust_floor, lower_streams);
+                let run =
+                    cop385_streaming_peer(&mut c, false, b_at, b_at + Duration::from_secs(90));
+                assert_eq!(run.at_a, cop385_b_data(), "{case}: B's bytes at A");
+                let took = run.took.expect("B's bytes arrived");
+                assert!(took <= Duration::from_secs(90), "{case}: took {took:?}");
+                assert!(run.a_pending > 0, "{case}: A's backlog drained first");
+                assert_eq!(c.a.state(), LinkState::Connected, "{case}");
+                assert_eq!(c.b.state(), LinkState::Connected, "{case}");
+                if b_at > Duration::ZERO {
+                    assert_eq!(run.a_retx, 0, "{case}: A retransmitted");
+                    assert_eq!(run.b_retx, 0, "{case}: B retransmitted");
+                    assert!(c.b.turns >= 1, "{case}: B took no turn");
+                }
+            }
+        }
+    }
+}
+
+/// Both links write 4,096 bytes at the connection and every 30 s for
+/// 600 s; returns the bytes delivered A to B and B to A.
+fn cop385_both_full(c: &mut Cable) -> (usize, usize) {
+    cop385_connect(c);
+    let start = c.t;
+    let mut next = start;
+    let (mut a_to_b, mut b_to_a) = (0usize, 0usize);
+    while c.t - start < Duration::from_secs(600) {
+        if c.t >= next {
+            c.a.send(&xorshift_bytes(4096)).unwrap();
+            c.b.send(&xorshift_bytes(4096)).unwrap();
+            next += Duration::from_secs(30);
+        }
+        cop385_tick(c, false, start);
+        a_to_b += Cable::recv_all(&mut c.b).len();
+        b_to_a += Cable::recv_all(&mut c.a).len();
+    }
+    (a_to_b, b_to_a)
+}
+
+#[test]
+fn cop385_full_backlogs_both_ways_share_the_channel() {
+    // At c858833 the B-to-A direction delivered 0 bytes in 600 s on both
+    // pairs.
+    for robust_floor in [true, false] {
+        let mut c = floor_pair(4, robust_floor);
+        let (a_to_b, b_to_a) = cop385_both_full(&mut c);
+        eprintln!(
+            "COP-385 both full, floor {robust_floor}: A->B {:.1} B/s, B->A {:.1} B/s, \
+             turns A {} B {}, retx A {} B {}",
+            a_to_b as f64 / 600.0,
+            b_to_a as f64 / 600.0,
+            c.a.turns,
+            c.b.turns,
+            c.a.stats().frames_retransmitted,
+            c.b.stats().frames_retransmitted
+        );
+        let total = a_to_b + b_to_a;
+        for (dir, bytes) in [("A->B", a_to_b), ("B->A", b_to_a)] {
+            assert!(bytes >= 9000, "floor {robust_floor}: {dir} {bytes} B");
+            assert!(
+                bytes * 10 >= total * 4,
+                "floor {robust_floor}: {dir} {bytes} of {total} B"
+            );
+        }
+        assert!(
+            c.a.turns.max(c.b.turns) >= 20,
+            "floor {robust_floor}: turns A {} B {}",
+            c.a.turns,
+            c.b.turns
+        );
+        assert_eq!(c.a.state(), LinkState::Connected);
+        assert_eq!(c.b.state(), LinkState::Connected);
+    }
+}
+
+#[test]
+fn cop385_floor_carried_peer_data_takes_no_turn() {
+    let mut c = floor_pair(4, true);
+    let run = cop385_streaming_peer(
+        &mut c,
+        true,
+        Duration::from_secs(120),
+        Duration::from_secs(400),
+    );
+    assert_eq!(c.a.turns, 0, "A took a turn after floor-carried data");
+    assert_eq!(c.b.turns, 0, "B took a turn after floor-carried data");
+    assert_eq!(c.b.last_peer_data_mode, Some(LinkPhyMode::Floor));
+    let b_data = cop385_b_data();
+    assert!(
+        b_data.starts_with(&run.at_a),
+        "B's bytes at A are not a prefix of B's data"
+    );
+    assert_eq!(c.a.state(), LinkState::Connected);
+    assert_eq!(c.b.state(), LinkState::Connected);
+}
+
+/// N0AAA streams 8,192 bytes; once N0BBB keys an ACK after N0AAA's tenth
+/// frame, N0BBB writes 600 bytes and the cable drops its turn frame
+/// (`lose_turn`) or N0AAA's answer to it.
+fn cop385_lose(robust_floor: bool, lose_turn: bool) {
+    let case = format!("floor {robust_floor}, lose turn {lose_turn}");
+    let mut c = floor_pair(4, robust_floor);
+    cop385_connect(&mut c);
+    let start = c.t;
+    c.a.send(&xorshift_bytes(8192)).unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(120), |a, _| a.frames_transmitted()
+            >= 10),
+        "{case}: A did not key 10 frames"
+    );
+    let f = c.b.frames_transmitted();
+    assert!(
+        c.run_until(Duration::from_secs(60), |_, b| b.frames_transmitted() > f),
+        "{case}: B did not answer"
+    );
+    let b_data = cop385_b_data();
+    c.b.send(&b_data).unwrap();
+    let written = c.t;
+    let b0 = c.b.stats().frames_retransmitted;
+    if lose_turn {
+        c.drop_b = vec![c.b.frames_transmitted()];
+    }
+    let mut answer_armed = lose_turn;
+    let mut at_a = Vec::new();
+    while at_a.len() < 600 && c.t - written < Duration::from_secs(300) {
+        if c.t - start >= Duration::from_secs(200) && c.a.pending_tx_bytes() < 4096 {
+            c.a.send(&xorshift_bytes(4096)).unwrap();
+        }
+        cop385_tick(&mut c, false, start);
+        if !answer_armed
+            && c.b.is_transmitting()
+            && c.b.arq.as_ref().is_some_and(|q| q.tx.in_flight() > 0)
+        {
+            c.drop_a = vec![c.a.frames_transmitted()];
+            answer_armed = true;
+        }
+        at_a.extend(Cable::recv_all(&mut c.a));
+        let _ = Cable::recv_all(&mut c.b);
+        assert!(at_a.len() <= 600, "{case}: a byte of B's arrived twice");
+    }
+    let took = c.t - written;
+    let b_retx = c.b.stats().frames_retransmitted - b0;
+    eprintln!(
+        "COP-385 {case}: B's bytes at A {}/600 after {took:?}, B retx {b_retx}",
+        at_a.len()
+    );
+    assert_eq!(at_a, b_data, "{case}: B's bytes at A");
+    assert!(took <= Duration::from_secs(120), "{case}: took {took:?}");
+    assert!(
+        (1..=2).contains(&b_retx),
+        "{case}: B retransmitted {b_retx}"
+    );
+    assert_eq!(c.a.state(), LinkState::Connected, "{case}");
+    assert_eq!(c.b.state(), LinkState::Connected, "{case}");
+}
+
+#[test]
+fn cop385_lost_turn_frame_or_answer_is_retried() {
+    for robust_floor in [true, false] {
+        for lose_turn in [true, false] {
+            cop385_lose(robust_floor, lose_turn);
+        }
+    }
+}
+
+/// The R4 reply deadline after a level 4 OFDM turn frame on `link`'s own
+/// profile selection.
+fn cop385_deadline(link: &Link) -> Duration {
+    let profile =
+        CoppaCore::select_ofdm_profile(4, link.core.cp_mode(), link.core.config().ofdm_band);
+    floor_policy::ofdm_peer_data_hold(4, 1, 1, link.config.turnaround, &profile)
+}
+
+/// A `cop298_link` with 100 bytes waiting that decoded OFDM peer data at
+/// `t`, queued its ACK and keyed its turn at `t + 1 s`.
+fn cop385_turned(t: Instant) -> Link {
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    assert!(!link.floor.floor_active());
+    link.backlog.extend(xorshift_bytes(100));
+    link.note_peer_data(t, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert!(link.turn_due);
+    link.queue_ack(None);
+    link.key_up(t + Duration::from_secs(1));
+    link.tx_samples.clear();
+    link
+}
+
+#[test]
+fn cop385_turn_keys_own_data_in_the_reply_slot() {
+    let t = Instant::now();
+    let link = cop385_turned(t);
+    assert_eq!(link.frames_tx, 1, "one frame keys");
+    assert_eq!(
+        link.arq.as_ref().unwrap().tx.in_flight(),
+        1,
+        "a new segment"
+    );
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 1, "the ACK waits");
+    assert!(!link.turn_due);
+    let deadline = cop385_deadline(&link);
+    assert_eq!(
+        link.turn_reply_deadline,
+        Some(t + Duration::from_secs(1) + deadline)
+    );
+    assert_eq!(link.turns, 1);
+}
+
+#[test]
+fn cop385_turn_waits_for_the_peer_or_the_deadline() {
+    let t = Instant::now();
+    let mut link = cop385_turned(t);
+    let deadline = t + Duration::from_secs(1) + cop385_deadline(&link);
+    link.key_up(deadline - Duration::from_millis(1));
+    assert_eq!(link.frames_tx, 1, "nothing keys before the deadline");
+    link.key_up(deadline);
+    assert_eq!(link.frames_tx, 2, "the deferred ACK keys at the deadline");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+    assert_eq!(link.turn_reply_deadline, None);
+    assert_eq!(link.turn_released_at, Some(deadline));
+    let window = link.peer_data_window();
+    assert!(link.peer_data_hold(deadline + window - Duration::from_millis(1)));
+    assert!(!link.peer_data_hold(deadline + window));
+}
+
+#[test]
+fn cop385_peer_frame_releases_the_deferred_reply() {
+    let t = Instant::now();
+    let mut link = cop385_turned(t);
+    let t2 = t + Duration::from_secs(3);
+    link.on_peer_frame(t2);
+    link.last_decode = Some(t2);
+    assert_eq!(link.turn_reply_deadline, None);
+    assert_eq!(link.turn_released_at, Some(t2));
+    link.key_up(t2 + link.config.turnaround);
+    assert_eq!(link.frames_tx, 2, "the deferred ACK keys");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 0);
+    let window = link.peer_data_window();
+    assert!(link.peer_data_hold(t2 + window - Duration::from_millis(1)));
+    assert!(!link.peer_data_hold(t2 + window));
+}
+
+#[test]
+fn cop385_no_turn_without_waiting_data() {
+    let ofdm = Some(LinkPhyMode::Ofdm { level: 4 });
+    let check = |mut link: Link, at: Instant, case: &str| {
+        link.queue_ack(None);
+        link.key_up(at);
+        assert_eq!(link.frames_tx, 1, "{case}: one frame keys");
+        assert_eq!(cop298_queued(&link, FrameKind::Ack), 0, "{case}: the ACK");
+        assert_eq!(link.turns, 0, "{case}: no turn");
+    };
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(2);
+
+    // Nothing in flight and an empty backlog.
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    link.note_peer_data(t0, ofdm);
+    assert!(!link.turn_due);
+    check(link, later, "empty backlog");
+
+    // A segment in flight whose retry is not yet due.
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    cop298_in_flight(&mut link, t0);
+    link.backlog.extend(xorshift_bytes(100));
+    link.note_peer_data(t0 + Duration::from_secs(1), ofdm);
+    assert!(!link.turn_due);
+    check(link, later, "retry not due");
+
+    // OFDM peer data, then floor-carried peer data.
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    link.backlog.extend(xorshift_bytes(100));
+    link.note_peer_data(t0, ofdm);
+    assert!(link.turn_due);
+    link.note_peer_data(t0 + Duration::from_secs(1), Some(LinkPhyMode::Floor));
+    assert!(!link.turn_due);
+    check(link, later, "floor data");
+
+    // A turn due while this station's floor controller is on the floor.
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    link.backlog.extend(xorshift_bytes(100));
+    link.note_peer_data(t0, ofdm);
+    assert!(link.turn_due);
+    link.floor.received(LinkPhyMode::Floor);
+    assert!(link.floor.floor_active());
+    check(link, later, "floor active");
+}
+
+#[test]
+fn cop385_overdue_retry_keys_as_the_turn() {
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    let t0 = Instant::now();
+    cop298_in_flight(&mut link, t0);
+    let rto = link.arq.as_ref().unwrap().tx.rto();
+    let heard = t0 + rto + link.yield_hold() + Duration::from_secs(1);
+    link.note_peer_data(heard, Some(LinkPhyMode::Ofdm { level: 4 }));
+    assert!(link.turn_due, "an overdue retry waits");
+    assert!(link.peer_data_hold(heard));
+    let before = cop298_transmits(&link);
+    link.run_retransmits(heard);
+    assert_eq!(cop298_transmits(&link), before.map(|n| n + 1));
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 1, "the retry queues");
+    link.queue_ack(None);
+    link.key_up(heard + Duration::from_secs(1));
+    assert_eq!(link.frames_tx, 1);
+    assert_eq!(cop298_queued(&link, FrameKind::Data), 0, "the retry keys");
+    assert_eq!(cop298_queued(&link, FrameKind::Ack), 1, "the ACK waits");
+    assert_eq!(link.turns, 1);
+}
+
+#[test]
+fn cop385_session_reset_clears_turn_state() {
+    let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
+    let t = Instant::now();
+    link.turn_due = true;
+    link.turn_reply_deadline = Some(t);
+    link.turn_released_at = Some(t);
+    link.turns = 3;
+    link.reset_session_state();
+    assert!(!link.turn_due);
+    assert_eq!(link.turn_reply_deadline, None);
+    assert_eq!(link.turn_released_at, None);
+    assert_eq!(link.turns, 0);
+}

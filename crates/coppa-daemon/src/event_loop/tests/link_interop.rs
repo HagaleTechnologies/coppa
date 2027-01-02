@@ -823,3 +823,95 @@ async fn cop389_mixed_pair_ping_pong_turn_time() {
     cop389_mixed_ping_pong("N0GW", "N1LIB").await;
     cop389_mixed_ping_pong("W1AW", "N1LIB").await;
 }
+
+/// COP-385 AC7: coppad's host writes 2,048 bytes at the connection and every
+/// 30 s; 60 s after the connection the Link writes 600 bytes. The Link takes
+/// R4 turns, so its bytes cross though coppad's backlog never drains. On a
+/// v1 session when `floor` is false. At c858833 both variants delivered 0 of
+/// 600 bytes in 360 s.
+async fn cop385_link_turns_against_streaming_coppad(floor: bool) {
+    let mut rig = Rig::new();
+    if !floor {
+        let mut config = rig.link.config().clone();
+        config.robust_floor = false;
+        rig.link = Link::new(config).unwrap();
+    }
+    let dir = format!("link to coppad (floor {floor})");
+    rig.link.connect("N0GW", clock_now()).unwrap();
+    let dial = tokio::time::Instant::now();
+    while !(rig
+        .link_events
+        .iter()
+        .any(|e| matches!(e, LinkEvent::Connected { .. }))
+        && rig.host_status.iter().any(|s| s == "CONNECTED N1LIB"))
+    {
+        assert!(
+            dial.elapsed() <= Duration::from_secs(60),
+            "{dir}: the session did not come up; link events {:?}",
+            rig.link_events
+        );
+        rig.tick().await;
+    }
+    let start = tokio::time::Instant::now();
+    let data: Vec<u8> = (0..600u32)
+        .map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8)
+        .collect();
+    let mut next_top = Duration::ZERO;
+    let mut written: Option<(tokio::time::Instant, u64)> = None;
+    while rig.host_data.len() < data.len() && start.elapsed() < Duration::from_secs(180) {
+        if start.elapsed() >= next_top {
+            let bulk: Vec<u8> = (0..2048u32)
+                .map(|i| (i.wrapping_mul(53) ^ 0x5A) as u8)
+                .collect();
+            rig.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: bulk,
+                })
+                .await;
+            next_top += Duration::from_secs(30);
+        }
+        if written.is_none() && start.elapsed() >= Duration::from_secs(60) {
+            rig.link.send(&data).unwrap();
+            written = Some((
+                tokio::time::Instant::now(),
+                rig.link.stats().frames_retransmitted,
+            ));
+        }
+        rig.tick().await;
+        assert!(
+            data.starts_with(&rig.host_data),
+            "{dir}: bytes out of order or twice"
+        );
+    }
+    let (at, retx) = written.expect("the Link wrote");
+    let took = at.elapsed();
+    println!(
+        "COP-385 Link held by streaming coppad (floor {floor}): {}/600 at coppad's host \
+         {took:?} after the write; Link retx {}, link received {} B",
+        rig.host_data.len(),
+        rig.link.stats().frames_retransmitted - retx,
+        rig.link_received.len()
+    );
+    assert_eq!(rig.host_data, data, "{dir}: the bytes differ");
+    assert!(took <= Duration::from_secs(120), "{dir}: took {took:?}");
+    assert_eq!(
+        rig.link.stats().frames_retransmitted,
+        retx,
+        "{dir}: the Link retransmitted"
+    );
+    assert!(
+        !rig.link_events
+            .iter()
+            .any(|e| matches!(e, LinkEvent::Disconnected { .. })),
+        "{dir}: no disconnect: {:?}",
+        rig.link_events
+    );
+    assert_eq!(rig.link.state(), LinkState::Connected, "{dir}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cop385_link_takes_turns_against_a_streaming_coppad() {
+    cop385_link_turns_against_streaming_coppad(true).await;
+    cop385_link_turns_against_streaming_coppad(false).await;
+}

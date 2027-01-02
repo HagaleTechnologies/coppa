@@ -107,6 +107,13 @@
 //!   backlog holds data, unless the next data retry could come after the
 //!   session timeout. A v1 session keeps its keepalive schedule outside the
 //!   R1 hold.
+//! - R4 (both, COP-385): when peer data decodes on OFDM while own data
+//!   waits, the link keys one own data frame in the reply slot instead of
+//!   its ACK, keys nothing until a peer frame decodes or the reply deadline
+//!   passes, then keys the ACK and holds again under R1 from that moment.
+//!   It is the one exception to R1's hold on own data, and it takes no turn
+//!   after floor-carried peer data, while its own floor controller is on
+//!   the floor, or during a fragment exchange.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -558,6 +565,17 @@ pub struct Link {
     /// stamped (`None` when unknown). It sizes the R1 window on a
     /// floor-negotiated session; see [`Link::peer_data_window`].
     last_peer_data_mode: Option<LinkPhyMode>,
+    /// COP-385 R4: OFDM peer data was decoded while own data waited; the
+    /// next reply slot keys one own data frame instead of the ACK.
+    turn_due: bool,
+    /// COP-385 R4: while set, nothing keys until a frame from the peer is
+    /// decoded or this deadline passes; then the deferred ACK keys.
+    turn_reply_deadline: Option<Instant>,
+    /// COP-385 R4: when the last turn was released; R1 counts from the
+    /// later of this and `last_peer_data`.
+    turn_released_at: Option<Instant>,
+    /// COP-385 R4: turn frames keyed this session (tests read it).
+    turns: u32,
     /// When the in-flight data frame was last keyed.
     data_keyed_at: Option<Instant>,
     /// When the last frame was decoded (any station's).
@@ -631,6 +649,10 @@ impl Link {
             last_peer_frame: None,
             last_peer_data: None,
             last_peer_data_mode: None,
+            turn_due: false,
+            turn_reply_deadline: None,
+            turn_released_at: None,
+            turns: 0,
             data_keyed_at: None,
             last_decode: None,
             fragment_tx: None,
@@ -869,12 +891,99 @@ impl Link {
     /// level 1, 4.6 s at level 4) on a v1 one. The link then keys only
     /// replies and pauses its own retransmission slot, so two stations with
     /// data queued serialize their directions instead of keying over each
-    /// other on the half-duplex channel.
+    /// other on the half-duplex channel. COP-385: the hold counts from the
+    /// later of the peer's last data and the release of the last R4 turn
+    /// ([`Self::hold_start`]).
     fn peer_data_hold(&self, now: Instant) -> bool {
         matches!(self.phase, Phase::Connected | Phase::Draining)
             && self
-                .last_peer_data
+                .hold_start()
                 .is_some_and(|t| now.saturating_duration_since(t) < self.peer_data_window())
+    }
+
+    /// COP-385 R4: where the R1 hold counts from, the later of the peer's
+    /// last data and the release of the last turn. `last_peer_data` itself
+    /// is left alone because the idle rule reads it.
+    fn hold_start(&self) -> Option<Instant> {
+        match (self.last_peer_data, self.turn_released_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// COP-385 R4: whether own data waits for the channel. The link can cut
+    /// a new segment (nothing in flight, bytes in the backlog), or its
+    /// in-flight segment's retry, including any R2 yield, is already due. A
+    /// segment in flight whose retry is not yet due does not count, and
+    /// neither does a fragment exchange.
+    fn own_data_waits(&self, now: Instant) -> bool {
+        let Some(arq) = self.arq.as_ref() else {
+            return false;
+        };
+        if self.fragment_tx.is_some() {
+            return false;
+        }
+        if arq.tx.in_flight() == 0 {
+            return !self.backlog.is_empty();
+        }
+        let due = arq.tx.rto() + self.yield_hold();
+        self.data_keyed_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= due)
+    }
+
+    /// Stamp a decoded peer data frame or floor fragment carried on `mode`
+    /// (R1), and arm an R4 turn when it came on OFDM while own data waits.
+    fn note_peer_data(&mut self, now: Instant, mode: Option<LinkPhyMode>) {
+        self.last_peer_data = Some(now);
+        self.last_peer_data_mode = mode;
+        self.turn_due = matches!(mode, Some(LinkPhyMode::Ofdm { .. })) && self.own_data_waits(now);
+    }
+
+    /// COP-385 R4: any frame decoded from the peer answers an outstanding
+    /// turn frame, so the deferred reply may key and R1 counts from here.
+    fn on_peer_frame(&mut self, now: Instant) {
+        if self.turn_reply_deadline.take().is_some() {
+            self.turn_released_at = Some(now);
+        }
+    }
+
+    /// COP-385 R4: key one own data frame (a queued retry, else a new
+    /// segment) in the reply slot and arm the reply deadline. Returns
+    /// whether a frame keyed; the caller keys its reply otherwise.
+    fn take_turn(&mut self, now: Instant) -> bool {
+        if self.floor.floor_active() || self.fragment_tx.is_some() {
+            return false;
+        }
+        let before = self.frames_tx;
+        if let Some(idx) = self.queue.iter().position(|f| f.kind == FrameKind::Data) {
+            if let Some(frame) = self.queue.remove(idx) {
+                self.key(frame, now);
+            }
+        } else if self.arq.as_ref().is_some_and(|a| a.tx.in_flight() == 0)
+            && !self.backlog.is_empty()
+        {
+            self.key_new_chunk(now);
+        }
+        if self.frames_tx == before {
+            return false;
+        }
+        // The slowest answer a peer may send is an ACK at level 1 (a coppad
+        // answering on its floor level), so wait for that before keying the
+        // deferred reply over it.
+        let window = match self.tx_mode {
+            Some(LinkPhyMode::Ofdm { level }) => {
+                let profile = CoppaCore::select_ofdm_profile(
+                    level,
+                    self.core.cp_mode(),
+                    self.core.config().ofdm_band,
+                );
+                floor_policy::ofdm_peer_data_hold(level, 1, 1, self.config.turnaround, &profile)
+            }
+            _ => floor_policy::floor_rto_floor(self.config.turnaround),
+        };
+        self.turn_reply_deadline = Some(now + window);
+        self.turns += 1;
+        true
     }
 
     /// Whether the R1 hold would outlast the session: with nothing more
@@ -885,7 +994,7 @@ impl Link {
     /// only a `session_timeout` no longer than the hold window plus one
     /// turnaround (20.5 s at the floor defaults) can make this true.
     fn hold_outlasts_session(&self, now: Instant) -> bool {
-        let (Some(heard), Some(s)) = (self.last_peer_data, self.session.as_ref()) else {
+        let (Some(heard), Some(s)) = (self.hold_start(), self.session.as_ref()) else {
             return false;
         };
         let hold_left = self
@@ -1049,6 +1158,10 @@ impl Link {
         self.last_peer_frame = None;
         self.last_peer_data = None;
         self.last_peer_data_mode = None;
+        self.turn_due = false;
+        self.turn_reply_deadline = None;
+        self.turn_released_at = None;
+        self.turns = 0;
         self.data_keyed_at = None;
         self.fragment_tx = None;
         self.fragment_rx.reset();
@@ -1332,6 +1445,8 @@ impl Link {
                 // from the peer, even one the filter below drops, shows it is
                 // alive (ADR-015).
                 self.last_peer_frame = Some(now);
+                // COP-385 R4: any peer frame answers an outstanding turn.
+                self.on_peer_frame(now);
             }
             let connected = matches!(self.phase, Phase::Connected | Phase::Draining);
             let valid = match pdu.frame_type {
@@ -1501,16 +1616,14 @@ impl Link {
                             }
                         }
                     }
-                    self.last_peer_data = Some(now);
-                    self.last_peer_data_mode = self.rx_mode;
+                    self.note_peer_data(now, self.rx_mode);
                     self.deliver_segment(segment, &pdu.payload, advice);
                 }
             }
             MacFrameType::FloorFragment
                 if from_peer && matches!(self.phase, Phase::Connected | Phase::Draining) =>
             {
-                self.last_peer_data = Some(now);
-                self.last_peer_data_mode = Some(LinkPhyMode::Floor);
+                self.note_peer_data(now, Some(LinkPhyMode::Floor));
                 self.on_floor_fragment(&pdu);
             }
             MacFrameType::FloorFragmentAck
@@ -2048,8 +2161,9 @@ impl Link {
         // COP-298 rule R1 (COP-384 on v1): while the peer's direction owns
         // the channel this station's slot (and any fragment exchange) neither
         // fires nor backs off, as an active fragment exchange already owns the
-        // slot below.
-        if self.peer_data_hold(now) {
+        // slot below. COP-385 R4: while a turn is due, a due retry may be
+        // queued so the turn keys it.
+        if self.peer_data_hold(now) && !self.turn_due {
             return;
         }
         // COP-298 rule R2 (COP-384 on v1): zero except on the yielding
@@ -2206,6 +2320,16 @@ impl Link {
         {
             return;
         }
+        // COP-385 R4: after a turn frame, key nothing until a peer frame
+        // answers it (`on_peer_frame`) or its reply deadline passes; R1 then
+        // counts from the release.
+        if let Some(deadline) = self.turn_reply_deadline {
+            if now < deadline {
+                return;
+            }
+            self.turn_reply_deadline = None;
+            self.turn_released_at = Some(now);
+        }
         if self.busy_wait_holds(now) {
             return;
         }
@@ -2223,6 +2347,14 @@ impl Link {
                     FrameKind::Ack | FrameKind::FragmentAck | FrameKind::Cfm
                 )
             });
+            // COP-385 R4: OFDM peer data arrived while own data waited. Key
+            // one own data frame in this reply slot and keep the ACK queued.
+            if self.turn_due
+                && reply.is_some_and(|i| self.queue[i].kind == FrameKind::Ack)
+                && self.take_turn(now)
+            {
+                return;
+            }
             let next = reply.or_else(|| {
                 self.queue
                     .iter()
@@ -2363,6 +2495,11 @@ impl Link {
                 }
                 self.tx_samples.extend_from_slice(&samples);
                 self.frames_tx += 1;
+                if matches!(frame.kind, FrameKind::Data | FrameKind::Fragment) {
+                    // COP-385 R4: own data keyed, in a turn or not; the turn
+                    // is spent.
+                    self.turn_due = false;
+                }
                 if let Some(s) = self.session.as_mut() {
                     s.touch(now);
                 }
