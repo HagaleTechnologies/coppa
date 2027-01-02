@@ -112,7 +112,7 @@ Two lib tests hold the recorded figures in
 - `cargo test -p coppa-bench --lib efficiency_allocations_within_ceilings`
   (every profile and platform, part of the ordinary lib suite) fails when a
   workload's allocation events exceed `2 x baseline - 1` and names it, for
-  example `hf-decode-l4: allocation events 506 exceed limit 505 (debug, linux x86_64)`.
+  example `hf-decode-l4: allocation events 350 exceed limit 349 (debug, linux x86_64)`.
   A workload over its limit is measured once more before the test fails,
   because a process-wide codec cache shared with other test threads can make
   one run rebuild a plan; a real regression repeats. The baselines were
