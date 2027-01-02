@@ -689,3 +689,136 @@ async fn cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_lower() {
 async fn cop383_daemon_and_link_deliver_once_through_ofdm_loss_coppad_higher() {
     cop383_mixed_pair("W1AW", "N1LIB").await;
 }
+
+/// COP-389 (AC6): coppad on `coppad` and a library Link on `link`, the Link
+/// dialing, on a clean floor-negotiated session that stays on OFDM. The
+/// Link writes a 30-byte request on the tick both ends are established;
+/// each side writes its 30-byte answer on the tick the other's message
+/// reaches it, for three turns (three answers: coppad, the Link, coppad).
+/// Each turn, from the message's arrival to its answer's arrival, must fit
+/// the answering side's R1 window plus the 500 ms held-drain poll, one
+/// block and one answer on the air (a level 2 frame and a turnaround, under
+/// 2.5 s), and the exchange must finish within 30 s, as AC1 bounds two
+/// coppads. With the flat 20 s hold each turn took about 21.5 s.
+async fn cop389_mixed_ping_pong(coppad: &str, link: &str) {
+    const TURNS: usize = 3;
+    let mut rig = Rig::with_calls(coppad, link);
+    let connected_line = format!("CONNECTED {link}");
+    rig.link.connect(coppad, clock_now()).unwrap();
+    rig.step_until(link, "the session", Duration::from_secs(60), false, |r| {
+        r.link.state() == LinkState::Connected && r.host_status.iter().any(|s| s == &connected_line)
+    })
+    .await;
+    let caps = rig
+        .station
+        .session_link
+        .as_ref()
+        .and_then(|l| rig.station.session_mgr.get(l.session_id))
+        .and_then(|s| s.negotiated.clone())
+        .expect("negotiated capabilities");
+    assert!(caps.robust_floor, "the floor is negotiated: {caps:?}");
+    // Message `i` (0..=TURNS): even ones from the Link, odd ones from coppad.
+    let message = |i: usize| cop383_payload(0x0389_7777_0000_0000 + i as u64)[..30].to_vec();
+    let turnaround = rig.station.turnaround();
+    let start = tokio::time::Instant::now();
+    rig.link.send(&message(0)).unwrap();
+    let mut arrived: Vec<Duration> = Vec::new();
+    let mut windows: Vec<Duration> = Vec::new();
+    for i in 0..=TURNS {
+        let from_link = i % 2 == 0;
+        let expected: Vec<u8> = (0..=i)
+            .filter(|j| j % 2 == i % 2)
+            .flat_map(message)
+            .collect();
+        let dir = if from_link {
+            "link to coppad"
+        } else {
+            "coppad to link"
+        };
+        rig.step_until(dir, "the message", Duration::from_secs(30), false, |r| {
+            let got = if from_link {
+                &r.host_data
+            } else {
+                &r.link_received
+            };
+            assert!(
+                expected.starts_with(got),
+                "{dir}: bytes out of order or twice"
+            );
+            *got == expected
+        })
+        .await;
+        arrived.push(start.elapsed());
+        if i == TURNS {
+            break;
+        }
+        // Answer on the arrival tick, sizing the answering side's window.
+        if from_link {
+            let mode = rig
+                .station
+                .session_link
+                .as_ref()
+                .unwrap()
+                .last_peer_data_mode;
+            assert!(
+                matches!(mode, Some((LinkPhyMode::Ofdm { .. }, 1))),
+                "coppad decoded the request on OFDM as one codeword: {mode:?}"
+            );
+            windows.push(rig.station.peer_data_window(mode));
+            rig.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: message(i + 1),
+                })
+                .await;
+        } else {
+            let Some(LinkPhyMode::Ofdm { level }) = rig.link.phy_mode().1 else {
+                panic!(
+                    "the Link decoded the answer on OFDM: {:?}",
+                    rig.link.phy_mode()
+                );
+            };
+            windows.push(floor_policy::ofdm_peer_data_hold(
+                level,
+                1,
+                turnaround,
+                &coppa_codec::ofdm::CoppaProfile::hf_standard(),
+            ));
+            rig.link.send(&message(i + 1)).unwrap();
+        }
+    }
+    let turns: Vec<Duration> = arrived.windows(2).map(|w| w[1] - w[0]).collect();
+    println!(
+        "COP-389 mixed ping-pong ({coppad} coppad, {link} Link): arrivals {arrived:?}; \
+         turns {turns:?}; windows {windows:?}"
+    );
+    for (k, (turn, window)) in turns.iter().zip(&windows).enumerate() {
+        assert!(
+            *window < Duration::from_secs(8),
+            "turn {k}: an OFDM window, not the floor's: {window:?}"
+        );
+        assert!(
+            *turn <= *window + Duration::from_millis(520) + Duration::from_millis(2_500),
+            "turn {k} took {turn:?}, past its {window:?} window"
+        );
+    }
+    let total = arrived[TURNS];
+    assert!(
+        total <= Duration::from_secs(30),
+        "three turns took {total:?}, not within 30 s"
+    );
+    assert!(
+        !rig.link_events
+            .iter()
+            .any(|e| matches!(e, LinkEvent::Disconnected { .. })),
+        "no disconnect: {:?}",
+        rig.link_events
+    );
+}
+
+/// COP-389 AC6, both callsign orders.
+#[tokio::test(start_paused = true)]
+async fn cop389_mixed_pair_ping_pong_turn_time() {
+    cop389_mixed_ping_pong("N0GW", "N1LIB").await;
+    cop389_mixed_ping_pong("W1AW", "N1LIB").await;
+}

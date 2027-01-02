@@ -41,6 +41,9 @@ pub mod morse;
 pub mod profiles;
 
 pub use config::{EngineConfig, OfdmBand, HF_MAX_SPEED_LEVEL, HF_NARROW_MAX_SPEED_LEVEL};
+/// COP-389: the OFDM frame currently being received, read through
+/// [`ReceiveHalf::in_progress`] and [`CoppaCore::rx_in_progress`].
+pub use coppa_protocol::modem::streaming::InProgressFrame;
 /// COP-278: failed-frame reports from the streaming receiver, read through
 /// [`ReceiveHalf::take_failed_frames`] and [`CoppaCore::take_failed_frames`].
 pub use coppa_protocol::modem::streaming::{FailedFrame, FrameFailureKind};

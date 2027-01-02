@@ -33,7 +33,13 @@ are the traps.
   `cop383_*` cable tests queue 600 bytes each way and erase OFDM 6 s after
   connecting, for two coppads and for coppad with a Link, in both callsign
   orders. Those runs take hundreds of virtual seconds because one direction
-  waits out the other's 20 s data hold. The interop record lists them.
+  waits out the other's 20 s data hold after floor data. The interop record
+  lists them.
+- Expect the R1 hold to follow the waveform. Since COP-389 both adapters
+  hold for one OFDM response window after peer data decoded on OFDM
+  (`ofdm_peer_data_hold`, about 5.73 s at level 2) and 20 s only after
+  floor data, so a request and its answer on a floor session still on OFDM
+  take about 7.5 s a turn (SPEC §23; the interop record's COP-389 table).
 - Match the profile on both ends. `LinkConfig::new` uses level 1 with
   compression off, and coppad's `HF_STANDARD` compresses text frames.
 - `PatVara::open` sends `LISTEN OFF`. A test where the Link dials sends

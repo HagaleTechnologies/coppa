@@ -96,6 +96,35 @@ threads. Before the COP-383 rules, temporary planning probes of the same cable d
 so the cable cases guard compatibility. The direct timing tests are the proof of each rule:
 each fails when its rule is switched off.
 
+## COP-389 results
+
+2027-01-01, `cargo test -p coppa-daemon --lib cop389 -- --nocapture` in the `test` profile with
+default features. Level 2 on `HF_STANDARD`, default 500 ms turnaround, zero PTT delays, the
+noiseless 20 ms cable, a floor-negotiated session that stays on OFDM, 30-byte incompressible
+messages, each host answering on the tick the other's message arrives. A turn is one answer,
+from the message's arrival to the answer's arrival. Times are virtual.
+
+| Test | R1 window | Answer keyed after the decode | Per turn | Request and three answers |
+|---|---|---|---|---|
+| two coppads, before COP-389 (research baseline, 20 s hold) | 20 s | 19.62 s | 21.50 s | about 66 s |
+| two coppads, no floor negotiated (research baseline) | none | | 3.42 s | |
+| two coppads (`cop389_ping_pong_answers_within_one_ofdm_response_window`) | 5.73 s | 6.10 to 6.12 s | 7.48 to 7.50 s | 24.02 s |
+| coppad (N0GW or W1AW) and a Link (N1LIB) (`cop389_mixed_pair_ping_pong_turn_time`) | 5.73 s | | 6.88 to 7.62 s | 23.38 s |
+
+The answer keys at the first 500 ms held-drain poll after the window ends, so coppad's answers
+key 0.37 to 0.39 s after it. The Link's turn is the longest of the mixed three (7.62 s): it keys
+on its own 20 ms tick once the window ends, and coppad then decodes a full level 2 frame. The
+first request of each run takes about 1.5 to 1.9 s, as no peer data has been heard yet. Both
+callsign orders of the mixed pair measured the same times.
+
+The review-round guard `cop389_hold_covers_a_longer_peer_frame_still_arriving` runs on the same
+cable: W1AW sends a one-codeword frame, gets its ACK, then drains a 4,096-byte write as
+multi-codeword frames, and VK3ABC answers the short frame. Before the guard the answer keyed
+15.5 s into the run, over the still-arriving long frame; with the in-progress extension of the
+hold (`rx_in_progress`) the long frame was delivered at 65 s and the answer keyed at 77.5 s,
+after the long frame's own R1 window (the adaptive level climbs from 1 during the bulk drain,
+which is why five multi-codeword frames carry the write).
+
 ## How to run them
 
 ```bash

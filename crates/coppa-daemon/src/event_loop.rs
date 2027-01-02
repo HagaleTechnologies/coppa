@@ -7,7 +7,9 @@
 
 use anyhow::Result;
 use coppa_audio::{AudioRingConsumer, AudioRingProducer};
-use coppa_engine::{CoppaCore, EngineError, FailedFrame, OfdmBand, StreamFrame, TransmitHalf};
+use coppa_engine::{
+    CoppaCore, EngineError, FailedFrame, InProgressFrame, OfdmBand, StreamFrame, TransmitHalf,
+};
 use coppa_host::vara::{
     queue_data, queue_response, DataQueued, Queued, RigCommand, VaraCommand, VaraResponse,
     COMMAND_QUEUE_DEPTH, DATA_QUEUE_DEPTH,
@@ -186,6 +188,21 @@ pub fn max_kiss_datagram_len(level: u8) -> usize {
         .saturating_sub(MacPdu::HEADER_SIZE)
 }
 
+/// COP-389: the codeword count an OFDM frame whose decoded payload is
+/// `decoded_len` bytes at `level` used at most: the fewest codewords whose
+/// budget holds the decoded payload, or [`MAX_CODEWORDS`] when none does or
+/// the level is unknown. The sender counts the encoded frame, which is never
+/// longer than the decoded one (a compressed frame is sent only when it is
+/// shorter, COP-274), so this never under-counts; it sizes the R1 window
+/// after OFDM peer data.
+fn peer_frame_codewords(level: u8, decoded_len: usize) -> u8 {
+    (1..=MAX_CODEWORDS)
+        .find(|&cw| {
+            max_multi_payload_for_level(level, cw).is_some_and(|budget| decoded_len <= budget)
+        })
+        .unwrap_or(MAX_CODEWORDS)
+}
+
 fn kiss_datagram_codewords(len: usize, level: u8) -> Option<u8> {
     if !(1..=8).contains(&level) {
         return None;
@@ -250,6 +267,16 @@ const SESSION_ACK_PROCESSING_ALLOWANCE: Duration = Duration::from_secs(1);
 /// and `run_tx_encode_job` (COP-258). 5 ms is far below the 8,192-sample
 /// production ring's 170 ms hold, so the loop can drain many times per job.
 const RX_DRAIN_TICK: Duration = Duration::from_millis(5);
+/// COP-389: slack past an in-progress peer frame's remaining airtime before
+/// the R1 peer-data hold anchored to it ends. It covers the audio still
+/// queued behind the decode that reported the frame (the input ring's 170 ms
+/// plus one pipeline block in the pair harness) and the polls between the
+/// last sample arriving and its decode job running, with the same margin
+/// `SESSION_ACK_PROCESSING_ALLOWANCE` holds over its measured path. The
+/// deadline it widens is bounded by the frame's own airtime (at most one
+/// maximum-size frame, about 9.5 s on `hf_standard`), so it can never hold
+/// local data past one floor response window.
+const RX_IN_PROGRESS_SLACK: Duration = Duration::from_secs(1);
 
 /// COP-344: drop the permit `notify_one` stored on `wake` while no task was
 /// waiting, so the next `notified()` waits for a later call. The audio input
@@ -516,6 +543,11 @@ struct SessionLink {
     /// `SESSION_PEER_HOLD_BOUND` after it, so a peer still in its fade hold
     /// keeps the session.
     last_peer_data: Option<Instant>,
+    /// COP-389: the waveform of the frame that carried the peer data
+    /// `last_peer_data` stamped, with the frame's codeword count on OFDM
+    /// (`peer_frame_codewords`); `None` when the waveform is unknown. It
+    /// sizes the R1 window (`session_peer_data_hold_left`).
+    last_peer_data_mode: Option<(LinkPhyMode, u8)>,
     /// One warning per link for a payload that is not a reliable
     /// `TransportPdu`, i.e. a pre-0.3.0 peer (D3).
     warned_legacy_payload: bool,
@@ -1092,7 +1124,7 @@ enum WaitCut {
 }
 
 /// What one receive decode job found (COP-278 added `failed` and
-/// `samples_pushed` for the recording log).
+/// `samples_pushed` for the recording log; COP-389 added `in_progress`).
 #[derive(Default)]
 struct RxDecodeResult {
     frames: Vec<StreamFrame>,
@@ -1101,6 +1133,10 @@ struct RxDecodeResult {
     /// The receiver's sample count after the job; `None` when no receive
     /// half was available and nothing was decoded.
     samples_pushed: Option<u64>,
+    /// COP-389: the OFDM frame still being received when the job returned
+    /// (its preamble start and remaining airtime), or `None` when the
+    /// receiver finished the job idle.
+    in_progress: Option<InProgressFrame>,
 }
 
 /// CRC-32 (zlib/ISO-HDLC) of a payload, as the recording log writes it
@@ -1309,6 +1345,11 @@ pub struct EventLoop {
     /// so hosts never see it: they see `rx_reported`.
     phy_tx: Option<LinkPhyMode>,
     phy_rx: Option<LinkPhyMode>,
+    /// COP-389: the codeword count of the OFDM frame being dispatched, an
+    /// upper bound from its decoded length (`peer_frame_codewords`), set with
+    /// `phy_rx` at the OFDM dispatch site. `note_peer_data` records it with
+    /// the waveform.
+    rx_codewords: u8,
     /// COP-210: the waveform of the last session frame a session handler
     /// accepted, the RX half of `phy_mode()`. Frames for other stations,
     /// stale ACKs and replayed handshakes leave it alone.
@@ -1494,6 +1535,17 @@ pub struct EventLoop {
     /// sooner goes out while the peer is deaf. `None` until the first decode;
     /// enforced by `wait_for_rx_turnaround`.
     rx_turnaround_until: Option<tokio::time::Instant>,
+    /// COP-389: the OFDM frame currently being received, as (its preamble
+    /// start, the instant its last sample is expected to have arrived). While
+    /// a frame is arriving, the R1 peer-data hold stays active until that
+    /// instant — a peer with `multi_frame_ack` can follow a short frame with
+    /// a longer one, and the hold sized from the last decoded frame would
+    /// otherwise lapse mid-reception and key local data over it. The deadline
+    /// is anchored when a candidate is first reported and never extended for
+    /// the same start (its requirement is final once its header decoded, so
+    /// the remaining airtime only shrinks), so a receiver whose pushes stop
+    /// (squelched input) cannot wedge the hold open.
+    rx_in_progress: Option<(u64, Instant)>,
     /// Time of the last station-ID frame actually sent, or `None` if none
     /// has been sent yet. Compared against `[station_id] id_interval_secs`
     /// in `id_due`; `None` makes an ID due, so the first transmission after
@@ -1748,6 +1800,7 @@ impl EventLoop {
             floor: FloorController::default(),
             phy_tx: None,
             phy_rx: None,
+            rx_codewords: 1,
             rx_reported: None,
             #[cfg(feature = "websocket")]
             last_pushed_phy_mode: None,
@@ -1810,6 +1863,7 @@ impl EventLoop {
             tx_frame_count: 0,
             max_frames_per_turn: 4,
             rx_turnaround_until: None,
+            rx_in_progress: None,
             last_id_time: None,
             last_beacon_time: clock_now(),
             pending_busy_wait_audio: Vec::new(),
@@ -4657,6 +4711,7 @@ impl EventLoop {
             last_peer_evidence: clock_now(),
             established_at: clock_now(),
             last_peer_data: None,
+            last_peer_data_mode: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
             tx_level: level,
@@ -4986,9 +5041,17 @@ impl EventLoop {
     /// COP-383 (COP-298 rule R1, SPEC §23): the time left on the peer-data
     /// hold. On a floor-negotiated session that is established, or draining
     /// before a host DISCONNECT, the peer's stop-and-wait direction owns the
-    /// channel for one floor RTO floor (`floor_rto_floor`, 20 s at the
-    /// default turnaround) after its last valid data frame or floor fragment
-    /// was decoded. Meanwhile this station keys only replies (ACKs, block
+    /// channel for one R1 window after its last valid data frame or floor
+    /// fragment was decoded. COP-389: the window follows the waveform that
+    /// carried that data: one `floor_policy::ofdm_peer_data_hold` at the
+    /// decoded frame's level and codeword count for OFDM data (about 5.73 s
+    /// for one level 2 codeword at the default turnaround), and one floor RTO
+    /// floor (`floor_rto_floor`, 20 s at the default turnaround) for floor
+    /// data or an unknown waveform. COP-389 review round 1: while another
+    /// OFDM frame is still being received (`rx_in_progress`), the hold also
+    /// covers the rest of that frame's airtime — a `multi_frame_ack` peer can
+    /// follow a short frame with a longer one, which a hold sized from the
+    /// last decoded frame would otherwise key over. Meanwhile this station keys only replies (ACKs, block
     /// ACKs, fragment progress replies, a drained DISCONNECT) and holds its
     /// own new data, retries and fragment continuations, so two stations
     /// with data queued serialize their directions. `None` without a hold;
@@ -5008,9 +5071,35 @@ impl EventLoop {
             return None;
         }
         let heard = link.last_peer_data?;
-        let left = floor_policy::floor_rto_floor(self.turnaround())
+        let left = self
+            .peer_data_window(link.last_peer_data_mode)
             .saturating_sub(now.saturating_duration_since(heard));
+        let left = left.max(self.rx_in_progress_left(now));
         (left > Duration::ZERO).then_some(left)
+    }
+
+    /// COP-389 review round 1: the time left on the in-progress-receive
+    /// extension of the R1 peer-data hold, zero when no OFDM frame is
+    /// arriving. See `rx_in_progress` for how the deadline is anchored.
+    fn rx_in_progress_left(&self, now: Instant) -> Duration {
+        self.rx_in_progress.map_or(Duration::ZERO, |(_, until)| {
+            until.saturating_duration_since(now)
+        })
+    }
+
+    /// COP-389 (SPEC §23): the R1 window the peer data recorded as `mode`
+    /// starts on a floor-negotiated session; see
+    /// `session_peer_data_hold_left`.
+    fn peer_data_window(&self, mode: Option<(LinkPhyMode, u8)>) -> Duration {
+        match mode {
+            Some((LinkPhyMode::Ofdm { level }, codewords)) => floor_policy::ofdm_peer_data_hold(
+                level,
+                codewords,
+                self.turnaround(),
+                &self.timing_profile(),
+            ),
+            _ => floor_policy::floor_rto_floor(self.turnaround()),
+        }
     }
 
     /// COP-383: whether the R1 peer-data hold is active at `now`.
@@ -7892,9 +7981,10 @@ impl EventLoop {
             let floor = rx.push_floor_samples(&chunk);
             let failed = rx.take_failed_frames();
             let samples_pushed = rx.samples_pushed();
-            (rx, frames, floor, failed, samples_pushed)
+            let in_progress = rx.in_progress();
+            (rx, frames, floor, failed, samples_pushed, in_progress)
         });
-        let (rx, frames, floor, failed, samples_pushed) = loop {
+        let (rx, frames, floor, failed, samples_pushed, in_progress) = loop {
             match tokio::time::timeout(RX_DRAIN_TICK, &mut job).await {
                 Ok(Ok(done)) => break done,
                 Ok(Err(err)) => std::panic::resume_unwind(err.into_panic()),
@@ -7907,6 +7997,7 @@ impl EventLoop {
             floor,
             failed,
             samples_pushed: Some(samples_pushed),
+            in_progress,
         }
     }
 
@@ -8235,6 +8326,23 @@ impl EventLoop {
         // COP-278: logged before dispatch, so they precede any roll a
         // dispatched frame triggers.
         self.record_decode_results(&result);
+        // COP-389: an OFDM frame still arriving keeps the R1 peer-data hold
+        // active until its last sample is expected (`rx_in_progress`). The
+        // deadline is anchored at first sight of a candidate and never
+        // extended for the same start: its sample requirement is final once
+        // the header decoded, so the remaining airtime only shrinks as audio
+        // advances, and only a different preamble start (a new frame) can
+        // push it later.
+        self.rx_in_progress = match result.in_progress {
+            Some(frame) => {
+                let deadline = clock_now() + frame.remaining + RX_IN_PROGRESS_SLACK;
+                match self.rx_in_progress {
+                    Some((start, at)) if start == frame.start => Some((start, at)),
+                    _ => Some((frame.start, deadline)),
+                }
+            }
+            None => None,
+        };
         let RxDecodeResult {
             frames,
             floor: floor_payloads,
@@ -8416,6 +8524,8 @@ impl EventLoop {
                         self.phy_rx = Some(LinkPhyMode::Ofdm {
                             level: frame.speed_level,
                         });
+                        self.rx_codewords =
+                            peer_frame_codewords(frame.speed_level, decoded_bytes.len());
                         // COP-305: the session ACK answering this frame
                         // carries its recommendation.
                         self.rx_suggestion = Some(recommended_level);
@@ -10475,9 +10585,14 @@ impl EventLoop {
     /// payload check out: `Data` in `handle_session_data` (a valid duplicate
     /// included), `OuterData` in `handle_session_outer_data`, and each
     /// validated floor fragment in `handle_floor_fragment`.
+    ///
+    /// COP-389: it also records the waveform that carried the data (`phy_rx`,
+    /// with `rx_codewords` on OFDM), which sizes the R1 window.
     fn note_peer_data(&mut self) {
+        let mode = self.phy_rx.map(|m| (m, self.rx_codewords));
         if let Some(link) = self.session_link.as_mut() {
             link.last_peer_data = Some(clock_now());
+            link.last_peer_data_mode = mode;
         }
     }
 
@@ -15675,6 +15790,9 @@ mod tests {
         seq: u8,
     ) {
         let pdu = cop383_peer_data(station, seq, b"peer data");
+        // COP-389: handed in without a decode, the frame's waveform is not
+        // known, so its R1 window is the floor RTO floor.
+        station.phy_rx = None;
         station.handle_mac_pdu(pdu).await;
         take_leg(audio, "the ACK, keyed during the hold");
         station.handle_ptt_change(false).await;
@@ -15887,6 +16005,154 @@ mod tests {
             Some(2),
             "a continuation is not an attempt"
         );
+    }
+
+    /// COP-389: hand `station` its peer's valid data frame as if the frame
+    /// was just decoded on `mode` with `codewords` codewords, and take the
+    /// ACK it keys in reply.
+    async fn cop389_hear_peer_data_on(
+        station: &mut EventLoop,
+        audio: &mut coppa_audio::AudioRingConsumer,
+        mode: Option<LinkPhyMode>,
+        codewords: u8,
+    ) {
+        let pdu = cop383_peer_data(station, 0, b"peer data");
+        station.phy_rx = mode;
+        station.rx_codewords = codewords;
+        station.handle_mac_pdu(pdu).await;
+        take_leg(audio, "the ACK, keyed during the hold");
+        station.handle_ptt_change(false).await;
+    }
+
+    /// COP-389 (R1, SPEC §23): on a floor-negotiated session still on OFDM,
+    /// peer data decoded on OFDM holds fresh local data and the retry slot
+    /// for one OFDM response window (`ofdm_peer_data_hold`, about 5.73 s at
+    /// level 2), not the 20 s floor RTO floor. The ACK keys at once, and the
+    /// first poll at the boundary resumes the held data and the retry.
+    #[tokio::test(start_paused = true)]
+    async fn cop389_ofdm_peer_data_holds_local_sends_for_one_ofdm_response_window() {
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        assert!(a.session_floor_negotiated());
+        let window = floor_policy::ofdm_peer_data_hold(2, 1, a.turnaround(), &a.timing_profile());
+        assert_eq!(window.as_millis(), 5730, "{window:?}");
+        assert!(window < floor_policy::floor_rto_floor(a.turnaround()));
+        let tick = Duration::from_millis(1);
+
+        let ofdm = Some(LinkPhyMode::Ofdm { level: 2 });
+        cop389_hear_peer_data_on(&mut a, &mut audio, ofdm, 1).await;
+        assert_eq!(
+            a.session_link.as_ref().unwrap().last_peer_data_mode,
+            Some((LinkPhyMode::Ofdm { level: 2 }, 1))
+        );
+        assert_eq!(a.session_peer_data_hold_left(clock_now()), Some(window));
+
+        // Fresh local data is held, with the held-drain poll armed.
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: cop222_incompressible(252),
+        })
+        .await;
+        assert!(read_all(&mut audio).is_empty(), "no data keys in the hold");
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 0);
+        assert!(
+            a.session_tx_held_by_frequency_gate,
+            "the held poll is armed"
+        );
+        tokio::time::advance(window - tick).await;
+        a.retry_held_tx_drain().await;
+        assert!(read_all(&mut audio).is_empty(), "held before the boundary");
+        tokio::time::advance(tick).await;
+        a.retry_held_tx_drain().await;
+        take_leg(&mut audio, "the held data, resumed one OFDM window later");
+        a.handle_ptt_change(false).await;
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 1);
+
+        // The retry slot: peer data heard after the RTO and any yield are
+        // spent holds the overdue retry, without backoff or a spent
+        // attempt, until one window after that decode.
+        let (seq, rto) = {
+            let link = a.session_link.as_ref().unwrap();
+            (link.tx.send_base(), link.tx.rto())
+        };
+        tokio::time::advance(rto + a.session_yield_hold() + Duration::from_secs(1)).await;
+        cop389_hear_peer_data_on(&mut a, &mut audio, ofdm, 1).await;
+        tokio::time::advance(window - tick).await;
+        a.check_session_retransmits().await;
+        assert!(read_all(&mut audio).is_empty(), "no retry in the hold");
+        {
+            let link = a.session_link.as_ref().unwrap();
+            assert_eq!(link.tx.transmit_count(seq), Some(1));
+            assert_eq!(link.tx.rto(), rto, "the held slot does not back off");
+        }
+        tokio::time::advance(tick).await;
+        a.check_session_retransmits().await;
+        take_leg(&mut audio, "the retry at the window's end");
+        a.handle_ptt_change(false).await;
+        assert_eq!(
+            a.session_link.as_ref().unwrap().tx.transmit_count(seq),
+            Some(2)
+        );
+    }
+
+    /// COP-389: the OFDM window grows with the decoded frame's codeword
+    /// count (an upper bound from its decoded length) and stops at the floor
+    /// RTO floor.
+    #[tokio::test(start_paused = true)]
+    async fn cop389_ofdm_peer_data_hold_scales_with_peer_frame_codewords() {
+        assert_eq!(peer_frame_codewords(2, 30), 1);
+        let per_cw = max_payload_for_level(2).unwrap();
+        assert_eq!(peer_frame_codewords(2, per_cw), 1);
+        assert_eq!(peer_frame_codewords(2, per_cw + 1), 2);
+        assert_eq!(peer_frame_codewords(2, 4 * per_cw), 4);
+        assert_eq!(peer_frame_codewords(2, 100 * per_cw), MAX_CODEWORDS);
+        assert_eq!(peer_frame_codewords(42, 30), MAX_CODEWORDS);
+
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        let ofdm = Some(LinkPhyMode::Ofdm { level: 2 });
+        let one = floor_policy::ofdm_peer_data_hold(2, 1, a.turnaround(), &a.timing_profile());
+        let four = floor_policy::ofdm_peer_data_hold(2, 4, a.turnaround(), &a.timing_profile());
+        assert!(four > one);
+        cop389_hear_peer_data_on(&mut a, &mut audio, ofdm, 4).await;
+        assert_eq!(a.session_peer_data_hold_left(clock_now()), Some(four));
+        cop389_hear_peer_data_on(&mut a, &mut audio, ofdm, MAX_CODEWORDS).await;
+        assert_eq!(
+            a.session_peer_data_hold_left(clock_now()),
+            Some(floor_policy::floor_rto_floor(a.turnaround())),
+            "an 8-codeword frame's window stops at the floor RTO floor"
+        );
+    }
+
+    /// COP-389: peer data decoded on the floor, or on an unknown waveform,
+    /// keeps the full floor RTO floor; an OFDM-only session holds nothing.
+    #[tokio::test(start_paused = true)]
+    async fn cop389_floor_peer_data_keeps_the_full_floor_window() {
+        for mode in [Some(LinkPhyMode::Floor), None] {
+            let (mut a, _, mut audio, _) = connected_pair(0).await;
+            // `connected_pair(0)` runs at a 0 ms turnaround: 19 s here, 20 s
+            // at the default 500 ms.
+            let hold = floor_policy::floor_rto_floor(a.turnaround());
+            assert_eq!(hold, Duration::from_secs(19));
+            cop389_hear_peer_data_on(&mut a, &mut audio, mode, 1).await;
+            let (heard, recorded) = {
+                let link = a.session_link.as_ref().unwrap();
+                (link.last_peer_data.unwrap(), link.last_peer_data_mode)
+            };
+            assert_eq!(recorded, mode.map(|m| (m, 1)));
+            assert_eq!(a.peer_data_window(recorded), hold, "{mode:?}");
+            let now = clock_now();
+            assert_eq!(
+                a.session_peer_data_hold_left(now),
+                Some(hold - now.saturating_duration_since(heard)),
+                "{mode:?}"
+            );
+            assert!(a.session_peer_data_hold(heard + hold - Duration::from_millis(1)));
+            assert!(!a.session_peer_data_hold(heard + hold), "{mode:?}");
+        }
+
+        let (mut v1, _, mut audio_v1, _) = connected_ofdm_pair(0).await;
+        let ofdm = Some(LinkPhyMode::Ofdm { level: 2 });
+        cop389_hear_peer_data_on(&mut v1, &mut audio_v1, ofdm, 1).await;
+        assert_eq!(v1.session_peer_data_hold_left(clock_now()), None);
     }
 
     /// COP-383 (R1 exceptions): during the hold coppad still keys ordinary
@@ -24271,6 +24537,7 @@ mod tests {
                 last_peer_evidence: Instant::now(),
                 established_at: Instant::now(),
                 last_peer_data: None,
+                last_peer_data_mode: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
                 tx_level: 2,
@@ -37080,6 +37347,358 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn cop383_two_daemons_deliver_once_on_clean_cable() {
             cop383_daemon_pair(true, false, Duration::from_secs(300)).await;
+        }
+
+        /// COP-389 (AC1): a turn-based exchange between two coppads on a
+        /// floor-negotiated session that stays on OFDM. VK3ABC dials W1AW and
+        /// writes a 30-byte request on the tick the session confirms; each
+        /// host writes its 30-byte answer on the tick the other's message
+        /// reaches it, for three turns (three answers, the research's unit:
+        /// 21.5 s per turn with the flat 20 s hold). Each answer's data frame
+        /// must key within one R1 window of the message's decode at the
+        /// answering station (plus the 500 ms held-drain poll and one
+        /// block), and the exchange, first request to third answer
+        /// delivered, must finish within 30 s (about 66 s with the 20 s
+        /// hold).
+        #[tokio::test(start_paused = true)]
+        async fn cop389_ping_pong_answers_within_one_ofdm_response_window() {
+            const LOWER: &str = "VK3ABC";
+            const HIGHER: &str = "W1AW";
+            const TURNS: usize = 3;
+            const LEN: usize = 30;
+            let (mut a, mut a_host) = cop383_station(LOWER, 0);
+            let (mut b, mut b_host) = cop383_station(HIGHER, 1);
+            a.station
+                .handle_host_event(HostEvent::ConnectRequest {
+                    client_id: 1,
+                    source: LOWER.into(),
+                    destination: HIGHER.into(),
+                })
+                .await;
+            // Message `i` (0-based, 0..=TURNS): even ones are VK3ABC's, odd
+            // ones W1AW's; each is 30 incompressible bytes.
+            let message = |i: usize| -> Vec<u8> {
+                cop383_payload(0x0389_0000_0000_0001 + i as u64)[..LEN].to_vec()
+            };
+            let drain = |rx: &mut mpsc::UnboundedReceiver<HostResponse>, data: &mut Vec<u8>| {
+                while let Ok(resp) = rx.try_recv() {
+                    if let HostResponse::DataOut { data: d, .. } = resp {
+                        data.extend_from_slice(&d);
+                    }
+                }
+            };
+            let (mut a_data, mut b_data) = (Vec::new(), Vec::new());
+            let start = tokio::time::Instant::now();
+            let mut clock = PairClock::new(start);
+            let (mut tx_a, mut tx_b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            let mut air = Cop383Air::default();
+            let mut connected_at: Option<Duration> = None;
+            // The message written last: its index, the writer (0 VK3ABC,
+            // 1 W1AW), the writer's next sequence number when it was
+            // written, and, for an answer, when the message it answers was
+            // decoded at the writer and that decode's R1 window.
+            type Written = (usize, usize, u8, Option<(Duration, Duration)>);
+            let mut written: Option<Written> = None;
+            let mut keyed_answers: Vec<(Duration, Duration)> = Vec::new();
+            let mut written_at: Vec<Duration> = Vec::new();
+            let mut done_at: Option<Duration> = None;
+            loop {
+                let now = start.elapsed();
+                step_stations(&mut a, &mut b, &mut clock).await;
+                // The answering station keyed its answer's data frame.
+                if let Some((i, writer, seq, Some((decoded, window)))) = written {
+                    let station = if writer == 0 { &a.station } else { &b.station };
+                    if station.session_link.as_ref().unwrap().tx.next_seq() != seq
+                        && keyed_answers.len() < i
+                    {
+                        keyed_answers.push((now - decoded, window));
+                    }
+                }
+                if connected_at.is_none() && both_confirmed(&a.station, &b.station, HIGHER, LOWER) {
+                    connected_at = Some(now);
+                    for station in [&a.station, &b.station] {
+                        let caps = station
+                            .session_link
+                            .as_ref()
+                            .and_then(|l| station.session_mgr.get(l.session_id))
+                            .and_then(|s| s.negotiated.clone())
+                            .expect("negotiated capabilities");
+                        assert!(caps.robust_floor, "the floor is negotiated: {caps:?}");
+                    }
+                    let seq = a.station.session_link.as_ref().unwrap().tx.next_seq();
+                    a.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: message(0),
+                        })
+                        .await;
+                    written = Some((0, 0, seq, None));
+                    written_at.push(now);
+                }
+                cop383_move_block(&mut a, &mut b, &mut tx_a, &mut tx_b, false, &mut air);
+                drain(&mut a_host, &mut a_data);
+                drain(&mut b_host, &mut b_data);
+                for station in [&a.station, &b.station] {
+                    assert_ne!(
+                        station.phy_tx,
+                        Some(LinkPhyMode::Floor),
+                        "the session stays on OFDM at {now:?}"
+                    );
+                }
+                // The message in flight reached the other host: answer it
+                // on this tick, or finish after the last reply.
+                if let Some((i, writer, _, _)) = written {
+                    let (reader, reader_data) = if writer == 0 {
+                        (&mut b.station, &b_data)
+                    } else {
+                        (&mut a.station, &a_data)
+                    };
+                    let expected: Vec<u8> = (0..=i)
+                        .filter(|j| j % 2 == (i % 2))
+                        .flat_map(message)
+                        .collect();
+                    assert!(
+                        expected.starts_with(reader_data),
+                        "message bytes arrived out of order or twice"
+                    );
+                    if *reader_data == expected {
+                        if i == TURNS {
+                            done_at = Some(now);
+                        } else {
+                            let link = reader.session_link.as_ref().unwrap();
+                            let mode = link.last_peer_data_mode;
+                            assert!(
+                                matches!(mode, Some((LinkPhyMode::Ofdm { .. }, 1))),
+                                "the request was decoded on OFDM as one codeword: {mode:?}"
+                            );
+                            let window = reader.peer_data_window(mode);
+                            let seq = link.tx.next_seq();
+                            reader
+                                .handle_host_event(HostEvent::DataReceived {
+                                    client_id: 1,
+                                    data: message(i + 1),
+                                })
+                                .await;
+                            written = Some((i + 1, 1 - writer, seq, Some((now, window))));
+                            written_at.push(now);
+                        }
+                    }
+                }
+                if done_at.is_some() {
+                    break;
+                }
+                let first = written_at.first().copied();
+                assert!(
+                    first.is_none_or(|f| now <= f + Duration::from_secs(60)),
+                    "the exchange did not finish in 60 s: {} answers keyed {keyed_answers:?}",
+                    keyed_answers.len()
+                );
+                assert!(
+                    now <= Duration::from_secs(120),
+                    "not connected and done within 120 s"
+                );
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            let first = written_at[0];
+            let total = done_at.unwrap() - first;
+            println!(
+                "COP-389 coppad ping-pong: connected at {connected_at:?}; messages written at \
+                 {written_at:?}; answers keyed (after the decode, window) {keyed_answers:?}; \
+                 {TURNS} turns in {total:?}"
+            );
+            assert_eq!(keyed_answers.len(), TURNS, "every answer keyed");
+            for (i, (after, window)) in keyed_answers.iter().enumerate() {
+                assert!(
+                    *window < Duration::from_secs(8),
+                    "answer {i}: an OFDM window, not the floor's: {window:?}"
+                );
+                assert!(
+                    *after <= *window + Duration::from_millis(520),
+                    "answer {i} keyed {after:?} after the decode, past its {window:?} window"
+                );
+            }
+            assert!(
+                total <= Duration::from_secs(30),
+                "three turns took {total:?}, not within 30 s"
+            );
+        }
+
+        /// COP-389 review round 1: the R1 window sized from the last decoded
+        /// peer frame must not lapse while a LONGER peer frame is still
+        /// arriving. B (W1AW) sends a one-codeword frame, gets its ACK, and
+        /// then drains a newly queued multi-codeword frame — exactly the
+        /// exchange the flat 20 s hold used to cover. A (VK3ABC) has its
+        /// answer queued from the short frame's decode; keying it over B's
+        /// still-arriving frame is the collision the in-progress extension of
+        /// the hold (`rx_in_progress`) prevents.
+        #[tokio::test(start_paused = true)]
+        async fn cop389_hold_covers_a_longer_peer_frame_still_arriving() {
+            const LOWER: &str = "VK3ABC";
+            const HIGHER: &str = "W1AW";
+            let (mut a, mut a_host) = cop383_station(LOWER, 0);
+            let (mut b, mut b_host) = cop383_station(HIGHER, 1);
+            a.station
+                .handle_host_event(HostEvent::ConnectRequest {
+                    client_id: 1,
+                    source: LOWER.into(),
+                    destination: HIGHER.into(),
+                })
+                .await;
+            let short: Vec<u8> = cop383_payload(0x0389_0000_0000_0010)[..30].to_vec();
+            // An incompressible SESSION_MAX_CHUNK_BYTES stream (the drain
+            // cuts it as one multi-codeword frame, 5 codewords at level 2).
+            let long = {
+                let mut x = 0x0389_0000_0000_0011u64;
+                (0..SESSION_MAX_CHUNK_BYTES)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x >> 24) as u8
+                    })
+                    .collect::<Vec<u8>>()
+            };
+            let answer: Vec<u8> = cop383_payload(0x0389_0000_0000_0012)[..30].to_vec();
+            let drain = |rx: &mut mpsc::UnboundedReceiver<HostResponse>, data: &mut Vec<u8>| {
+                while let Ok(resp) = rx.try_recv() {
+                    if let HostResponse::DataOut { data: d, .. } = resp {
+                        data.extend_from_slice(&d);
+                    }
+                }
+            };
+            let (mut a_data, mut b_data) = (Vec::new(), Vec::new());
+            let start = tokio::time::Instant::now();
+            let mut clock = PairClock::new(start);
+            let (mut tx_a, mut tx_b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            let mut air = Cop383Air::default();
+            let mut wrote_short = false;
+            let mut wrote_long_and_answer = false;
+            // A's answer's sequence number when its host wrote it, when A
+            // keyed it, and when B's multi-codeword frame was delivered at A.
+            let mut answer_seq: Option<u8> = None;
+            let mut answer_keyed_at: Option<Duration> = None;
+            let mut long_delivered_at: Option<Duration> = None;
+            loop {
+                let now = start.elapsed();
+                step_stations(&mut a, &mut b, &mut clock).await;
+                if !wrote_short && both_confirmed(&a.station, &b.station, HIGHER, LOWER) {
+                    wrote_short = true;
+                    let caps = b
+                        .station
+                        .session_link
+                        .as_ref()
+                        .and_then(|l| b.station.session_mgr.get(l.session_id))
+                        .and_then(|s| s.negotiated.clone())
+                        .expect("negotiated capabilities");
+                    assert!(
+                        caps.robust_floor && caps.multi_frame_ack,
+                        "the floor and multi-codeword frames are negotiated: {caps:?}"
+                    );
+                    b.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: short.clone(),
+                        })
+                        .await;
+                }
+                // The short message reached A's host: A's host answers it
+                // (its R1 window is armed from that decode) and B's host
+                // queues the long write, which B drains once the short
+                // frame's ACK arrives.
+                if wrote_short && !wrote_long_and_answer && a_data.len() >= short.len() {
+                    wrote_long_and_answer = true;
+                    answer_seq = Some(a.station.session_link.as_ref().unwrap().tx.next_seq());
+                    a.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: answer.clone(),
+                        })
+                        .await;
+                    b.station
+                        .handle_host_event(HostEvent::DataReceived {
+                            client_id: 1,
+                            data: long.clone(),
+                        })
+                        .await;
+                }
+                if let Some(seq) = answer_seq {
+                    if answer_keyed_at.is_none()
+                        && a.station.session_link.as_ref().unwrap().tx.next_seq() != seq
+                    {
+                        answer_keyed_at = Some(now);
+                    }
+                }
+                if long_delivered_at.is_none() && a_data.len() >= short.len() + long.len() {
+                    long_delivered_at = Some(now);
+                }
+                cop383_move_block(&mut a, &mut b, &mut tx_a, &mut tx_b, false, &mut air);
+                drain(&mut a_host, &mut a_data);
+                drain(&mut b_host, &mut b_data);
+                for station in [&a.station, &b.station] {
+                    assert_ne!(
+                        station.phy_tx,
+                        Some(LinkPhyMode::Floor),
+                        "the session stays on OFDM at {now:?}"
+                    );
+                }
+                assert!(
+                    a_data.len() <= short.len() + long.len(),
+                    "A's host received duplicated bytes at {now:?}"
+                );
+                assert!(
+                    b_data.len() <= answer.len(),
+                    "B's host received duplicated bytes at {now:?}"
+                );
+                if let Some(keyed) = answer_keyed_at {
+                    assert!(
+                        long_delivered_at.is_some_and(|delivered| keyed >= delivered),
+                        "A keyed its answer at {keyed:?} while B's multi-codeword frame \
+                         (delivered {long_delivered_at:?}) was still arriving"
+                    );
+                }
+                if answer_keyed_at.is_some()
+                    && b_data.len() >= answer.len()
+                    && a.station
+                        .session_link
+                        .as_ref()
+                        .is_some_and(|l| l.tx.in_flight() == 0 && !l.has_backlog())
+                {
+                    break;
+                }
+                assert!(
+                    now <= Duration::from_secs(150),
+                    "the exchange did not finish in 150 s: answer keyed \
+                     {answer_keyed_at:?}, long delivered {long_delivered_at:?}"
+                );
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(wrote_short && wrote_long_and_answer, "the exchange ran");
+            assert_eq!(
+                a_data,
+                [short, long].concat(),
+                "A got both writes, exactly once"
+            );
+            assert_eq!(b_data, answer, "B got the answer, exactly once");
+            let keyed = answer_keyed_at.expect("A keyed its answer");
+            let delivered = long_delivered_at.expect("B's long frame was delivered");
+            assert!(
+                keyed >= delivered,
+                "the answer keyed only after the long frame"
+            );
+            // The long frame really was multi-codeword: its decode re-stamped
+            // the R1 entry with several codewords.
+            let mode = a.station.session_link.as_ref().unwrap().last_peer_data_mode;
+            assert!(
+                matches!(&mode, Some((LinkPhyMode::Ofdm { .. }, cw)) if *cw >= 3),
+                "the last peer data was a multi-codeword OFDM frame: {mode:?}"
+            );
+            println!(
+                "COP-389 in-progress hold: long frame delivered at {delivered:?}, answer keyed \
+                 at {keyed:?} (last peer data {mode:?})"
+            );
+            assert!(both_confirmed(&a.station, &b.station, HIGHER, LOWER));
         }
 
         /// COP-202 AC7: two daemons at -6 dB connect over the floor, then a
