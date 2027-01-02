@@ -117,6 +117,12 @@ async fn run(setup: Setup) -> Run {
         setup,
         setup.peer_turnaround_ms.unwrap_or(setup.turnaround_ms),
     );
+    // COP-408 (D7): these tests pin R1 window sizing, which still guards
+    // the wait before every turn and every hold after a release. With R4 on,
+    // A keys its answer as a turn on the first long frame's decode instead
+    // of after the long write; `cop408_answer_takes_a_turn_after_the_first_long_frame`
+    // covers that.
+    a.station.legacy_no_turns = true;
     a.station
         .handle_host_event(HostEvent::ConnectRequest {
             client_id: 1,
@@ -492,4 +498,255 @@ async fn cop407_level_8_slower_peer_default_ptt_hold_until_the_long_frame() {
     .await;
     assert_eq!(run.ptt_pre, Duration::from_millis(50));
     run.print("level 8, 1.5 s local and 1.8 s peer turnarounds, PTT 50/200 ms");
+}
+
+/// COP-408 AC7: the short-then-long exchange of `run` with R4 on at both
+/// stations, under each of the five `Setup`s the tests above use. A's
+/// answer now keys as a turn, in the slot of its ACK to B's first
+/// multi-codeword frame, so it keys no earlier than the tick that frame is
+/// delivered at A, and never over it. Asserted from the answer write to
+/// the end: no overlap block (a 20 ms block in which both stations played
+/// audio), B never retransmits, each host gets each write exactly once, and
+/// A takes exactly one turn. Measured: in every setup A keyed its answer
+/// on the tick the first long frame decoded, with 0 overlap blocks and one
+/// turn; the exchange was done at 71.86 s (level 2, 0.5 s), 37.08 s and
+/// 37.78 s (level 8, 1.5 s, PTT 0/0 and 50/200), and 39.18 s and 39.88 s
+/// (level 8, 1.5/1.8 s, PTT 0/0 and 50/200).
+#[tokio::test(start_paused = true)]
+async fn cop408_answer_takes_a_turn_after_the_first_long_frame() {
+    let setups = [
+        (
+            "level 2, 0.5 s turnarounds, PTT 0/0 ms",
+            Setup {
+                level: None,
+                turnaround_ms: 500,
+                peer_turnaround_ms: None,
+                ptt: Some((0, 0)),
+            },
+        ),
+        (
+            "level 8, 1.5 s turnarounds, PTT 0/0 ms",
+            Setup {
+                level: Some(8),
+                turnaround_ms: 1500,
+                peer_turnaround_ms: None,
+                ptt: Some((0, 0)),
+            },
+        ),
+        (
+            "level 8, 1.5 s turnarounds, PTT 50/200 ms",
+            Setup {
+                level: Some(8),
+                turnaround_ms: 1500,
+                peer_turnaround_ms: None,
+                ptt: None,
+            },
+        ),
+        (
+            "level 8, 1.5 s local and 1.8 s peer turnarounds, PTT 0/0 ms",
+            Setup {
+                level: Some(8),
+                turnaround_ms: 1500,
+                peer_turnaround_ms: Some(1800),
+                ptt: Some((0, 0)),
+            },
+        ),
+        (
+            "level 8, 1.5 s local and 1.8 s peer turnarounds, PTT 50/200 ms",
+            Setup {
+                level: Some(8),
+                turnaround_ms: 1500,
+                peer_turnaround_ms: Some(1800),
+                ptt: None,
+            },
+        ),
+    ];
+    for (label, setup) in setups {
+        run_with_turns(label, setup).await;
+    }
+}
+
+/// One `cop408_answer_takes_a_turn_after_the_first_long_frame` exchange:
+/// `run`'s traffic with R4 on at both stations and the AC7 checks.
+async fn run_with_turns(label: &str, setup: Setup) {
+    const LOWER: &str = "VK3ABC";
+    const HIGHER: &str = "W1AW";
+    let (mut a, mut a_host) = station(LOWER, 0, setup, setup.turnaround_ms);
+    let (mut b, mut b_host) = station(
+        HIGHER,
+        1,
+        setup,
+        setup.peer_turnaround_ms.unwrap_or(setup.turnaround_ms),
+    );
+    assert!(!a.station.legacy_no_turns && !b.station.legacy_no_turns);
+    a.station
+        .handle_host_event(HostEvent::ConnectRequest {
+            client_id: 1,
+            source: LOWER.into(),
+            destination: HIGHER.into(),
+        })
+        .await;
+    let short: Vec<u8> = cop383_payload(0x0389_0000_0000_0010)[..30].to_vec();
+    let long = {
+        let mut x = 0x0389_0000_0000_0011u64;
+        (0..SESSION_MAX_CHUNK_BYTES)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    let answer: Vec<u8> = cop383_payload(0x0389_0000_0000_0012)[..30].to_vec();
+    let drain = |rx: &mut mpsc::UnboundedReceiver<HostResponse>, data: &mut Vec<u8>| {
+        while let Ok(resp) = rx.try_recv() {
+            if let HostResponse::DataOut { data: d, .. } = resp {
+                data.extend_from_slice(&d);
+            }
+        }
+    };
+    let in_flight_transmits = |station: &EventLoop| {
+        station
+            .session_link
+            .as_ref()
+            .filter(|l| l.tx.in_flight() > 0)
+            .and_then(|l| l.tx.transmit_count(l.tx.send_base()))
+            .unwrap_or(0)
+    };
+    let (mut a_data, mut b_data) = (Vec::new(), Vec::new());
+    let start = tokio::time::Instant::now();
+    let mut clock = PairClock::new(start);
+    let (mut tx_a, mut tx_b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut air = Cop383Air::default();
+    let mut wrote_short = false;
+    let mut wrote_long_and_answer = false;
+    let mut answer_seq: Option<u8> = None;
+    let mut answer_keyed_at: Option<Duration> = None;
+    // The tick B's first multi-codeword data frame decoded at A.
+    let mut first_long_at: Option<Duration> = None;
+    let mut seen_peer_data: Option<Instant> = None;
+    let mut overlaps = 0usize;
+    let mut max_b_transmits = 0u8;
+    loop {
+        let now = start.elapsed();
+        step_stations(&mut a, &mut b, &mut clock).await;
+        if !wrote_short && both_confirmed(&a.station, &b.station, HIGHER, LOWER) {
+            wrote_short = true;
+            if let Some(l) = setup.level {
+                a.station.engine.set_speed_level(l).unwrap();
+                b.station.engine.set_speed_level(l).unwrap();
+            }
+            b.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: short.clone(),
+                })
+                .await;
+        }
+        if wrote_short && !wrote_long_and_answer && a_data.len() >= short.len() {
+            wrote_long_and_answer = true;
+            answer_seq = Some(a.station.session_link.as_ref().unwrap().tx.next_seq());
+            a.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: answer.clone(),
+                })
+                .await;
+            b.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: long.clone(),
+                })
+                .await;
+        }
+        if let Some(link) = a.station.session_link.as_ref() {
+            if link.last_peer_data != seen_peer_data {
+                seen_peer_data = link.last_peer_data;
+                if first_long_at.is_none()
+                    && wrote_long_and_answer
+                    && link.last_peer_data_mode.is_some_and(|(_, cw)| cw >= 2)
+                {
+                    first_long_at = Some(now);
+                }
+            }
+        }
+        if let Some(seq) = answer_seq {
+            let link = a.station.session_link.as_ref().unwrap();
+            if answer_keyed_at.is_none() && link.tx.next_seq() != seq {
+                answer_keyed_at = Some(now);
+            }
+        }
+        cop383_move_block(&mut a, &mut b, &mut tx_a, &mut tx_b, false, &mut air);
+        drain(&mut a_host, &mut a_data);
+        drain(&mut b_host, &mut b_data);
+        if wrote_long_and_answer {
+            if tx_a.iter().any(|&x| x != 0.0) && tx_b.iter().any(|&x| x != 0.0) {
+                overlaps += 1;
+            }
+            max_b_transmits = max_b_transmits.max(in_flight_transmits(&b.station));
+        }
+        assert!(
+            a_data.len() <= short.len() + long.len(),
+            "{label}: A's host received duplicated bytes at {now:?}"
+        );
+        assert!(
+            b_data.len() <= answer.len(),
+            "{label}: B's host received duplicated bytes at {now:?}"
+        );
+        if let Some(keyed) = answer_keyed_at {
+            assert!(
+                first_long_at.is_some_and(|long_at| keyed >= long_at),
+                "{label}: A keyed its answer at {keyed:?}, before B's first multi-codeword \
+                 frame was delivered (at {first_long_at:?})"
+            );
+        }
+        let idle = |s: &EventLoop| {
+            s.session_link
+                .as_ref()
+                .is_some_and(|l| l.tx.in_flight() == 0 && !l.has_backlog())
+        };
+        if answer_keyed_at.is_some()
+            && b_data.len() >= answer.len()
+            && a_data.len() >= short.len() + long.len()
+            && idle(&a.station)
+            && idle(&b.station)
+        {
+            let turns = a.station.session_link.as_ref().map_or(0, |l| l.turns);
+            println!(
+                "COP-408 short then long with turns ({label}): first long frame at {:?}, \
+                 answer keyed at {:?}, done at {now:?}; A turns {turns}; overlap blocks \
+                 {overlaps}; B's largest in-flight transmit count {max_b_transmits}",
+                first_long_at, answer_keyed_at
+            );
+            assert_eq!(turns, 1, "{label}: A took one turn");
+            break;
+        }
+        assert!(
+            now <= Duration::from_secs(150),
+            "{label}: the exchange did not finish in 150 s: answer keyed {answer_keyed_at:?}, \
+             first long frame {first_long_at:?}, A got {} of {} bytes, B got {} of {}",
+            a_data.len(),
+            short.len() + long.len(),
+            b_data.len(),
+            answer.len()
+        );
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        a_data,
+        [short, long].concat(),
+        "{label}: A got both writes, exactly once"
+    );
+    assert_eq!(b_data, answer, "{label}: B got the answer, exactly once");
+    assert_eq!(
+        overlaps, 0,
+        "{label}: overlap blocks from the answer write on"
+    );
+    assert!(
+        max_b_transmits <= 1,
+        "{label}: B retransmitted (in-flight transmit count {max_b_transmits})"
+    );
+    assert!(both_confirmed(&a.station, &b.station, HIGHER, LOWER));
 }

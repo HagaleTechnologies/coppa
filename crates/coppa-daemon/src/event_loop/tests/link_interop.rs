@@ -39,6 +39,15 @@ struct Rig {
     erased_ofdm: [usize; 2],
     /// COP-383: non-silent floor blocks the eraser passed, per direction.
     passed_floor: [usize; 2],
+    /// COP-408: while `mute[0]` is set coppad's block never reaches the
+    /// Link, and while `mute[1]` is set the Link's block never reaches
+    /// coppad. Each sender still keys; only the cable loses the block.
+    mute: [bool; 2],
+    /// COP-408: non-silent blocks `mute` silenced, per direction.
+    muted: [usize; 2],
+    /// COP-408: blocks in which both stations played non-silent audio,
+    /// counted before the eraser or `mute` touch either block.
+    overlap: usize,
     start: tokio::time::Instant,
     next_fast_poll: Duration,
     next_slow_poll: Duration,
@@ -85,6 +94,9 @@ impl Rig {
             erase_from: None,
             erased_ofdm: [0; 2],
             passed_floor: [0; 2],
+            mute: [false; 2],
+            muted: [0; 2],
+            overlap: 0,
             start: tokio::time::Instant::now(),
             next_fast_poll: Duration::from_millis(500),
             next_slow_poll: Duration::from_secs(5),
@@ -117,6 +129,7 @@ impl Rig {
         st.flush_pending_audio_out();
         let n = self.air_out.read(&mut self.heard);
         self.heard[n..].fill(0.0);
+        let coppad_live = self.heard.iter().any(|&x| x != 0.0);
         let erasing = self
             .erase_from
             .is_some_and(|from| tokio::time::Instant::now() >= from);
@@ -128,8 +141,15 @@ impl Rig {
                 self.heard.fill(0.0);
             }
         }
+        if self.mute[0] && self.heard.iter().any(|&x| x != 0.0) {
+            self.muted[0] += 1;
+            self.heard.fill(0.0);
+        }
         self.link
             .process(clock_now(), &self.heard, &mut self.played);
+        if coppad_live && self.played.iter().any(|&x| x != 0.0) {
+            self.overlap += 1;
+        }
         if erasing && self.played.iter().any(|&x| x != 0.0) {
             if self.link.phy_mode().0 == Some(LinkPhyMode::Floor) {
                 self.passed_floor[1] += 1;
@@ -137,6 +157,10 @@ impl Rig {
                 self.erased_ofdm[1] += 1;
                 self.played.fill(0.0);
             }
+        }
+        if self.mute[1] && self.played.iter().any(|&x| x != 0.0) {
+            self.muted[1] += 1;
+            self.played.fill(0.0);
         }
         while let Some(event) = self.link.poll_event() {
             self.link_events.push(event);
@@ -914,4 +938,280 @@ async fn cop385_link_turns_against_streaming_coppad(floor: bool) {
 async fn cop385_link_takes_turns_against_a_streaming_coppad() {
     cop385_link_turns_against_streaming_coppad(true).await;
     cop385_link_turns_against_streaming_coppad(false).await;
+}
+
+/// COP-408: `len` bytes of a compressible filler, continuing a stream that
+/// already holds `offset` bytes, so the receiver's copy can be checked
+/// against the prefix that was sent.
+fn cop408_filler(offset: usize, len: usize, mul: u32, xor: u8) -> Vec<u8> {
+    (offset..offset + len)
+        .map(|i| ((i as u32).wrapping_mul(mul) as u8) ^ xor)
+        .collect()
+}
+
+/// COP-408: whether coppad's session with the Link is still established.
+fn cop408_coppad_established(rig: &Rig) -> bool {
+    rig.station
+        .session_link
+        .as_ref()
+        .and_then(|l| rig.station.session_mgr.get(l.session_id))
+        .is_some_and(|s| s.is_established())
+}
+
+/// COP-408 AC4: which block the cable loses around coppad's first turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cop408Mute {
+    /// A clean cable.
+    Nothing,
+    /// coppad's turn frame, until coppad's PTT releases.
+    TurnFrame,
+    /// The Link's next key-up after coppad's turn frame ends, until the
+    /// Link stops transmitting.
+    Answer,
+}
+
+/// COP-408: what one held-coppad run measured from the host write on.
+struct Cop408Run {
+    /// Link retransmissions after the write.
+    link_retx: u64,
+    /// Overlap blocks after the write.
+    overlap: usize,
+    /// The highest `transmit_count` coppad's in-flight segment reached
+    /// after the write.
+    max_count: u8,
+}
+
+/// COP-408 AC1 and AC4: the Link dials coppad on the floor-negotiated Rig
+/// and keeps its backlog at 4,096 bytes or more from the connection on.
+/// `write_at` after the connection coppad's host writes 600 bytes. The run
+/// stops when they reach the Link, and fails 360 s after the connection.
+/// The bytes must arrive in order and once, within `bound` of the write,
+/// while the Link's backlog still holds bytes, with both sides still
+/// connected and coppad having taken a turn.
+async fn cop408_held_coppad(write_at: Duration, mute: Cop408Mute, bound: Duration) -> Cop408Run {
+    let mut rig = Rig::new();
+    let dir = format!(
+        "coppad to link (write at +{} s, mute {mute:?})",
+        write_at.as_secs()
+    );
+    cop307_connect(&mut rig).await;
+    let start = tokio::time::Instant::now();
+    let data: Vec<u8> = (0..600u32)
+        .map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8)
+        .collect();
+    let mut link_sent: Vec<u8> = Vec::new();
+    let mut written: Option<(tokio::time::Instant, u64, usize)> = None;
+    let mut max_count = 0u8;
+    // AC4: 0 waits for the first turn, 1 waits for the muted span to start
+    // or end, 2 is done.
+    let mut stage = 0;
+    while rig.link_received.len() < data.len() {
+        assert!(
+            start.elapsed() <= Duration::from_secs(360),
+            "{dir}: {} of 600 bytes in 360 s; coppad turns {:?}; link events {:?}",
+            rig.link_received.len(),
+            rig.station.session_link.as_ref().map(|l| l.turns),
+            rig.link_events
+        );
+        if rig.link.pending_tx_bytes() < 4096 {
+            let more = cop408_filler(link_sent.len(), 4096, 29, 0x3C);
+            rig.link.send(&more).unwrap();
+            link_sent.extend_from_slice(&more);
+        }
+        if written.is_none() && start.elapsed() >= write_at {
+            rig.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: data.clone(),
+                })
+                .await;
+            written = Some((
+                tokio::time::Instant::now(),
+                rig.link.stats().frames_retransmitted,
+                rig.overlap,
+            ));
+        }
+        rig.tick().await;
+        assert!(
+            data.starts_with(&rig.link_received),
+            "{dir}: bytes out of order or twice"
+        );
+        assert!(
+            link_sent.starts_with(&rig.host_data),
+            "link to coppad: the Link's bytes out of order or twice ({dir})"
+        );
+        assert!(
+            !rig.link_events
+                .iter()
+                .any(|e| matches!(e, LinkEvent::Disconnected { .. })),
+            "{dir}: the session ended: {:?}",
+            rig.link_events
+        );
+        let Some(link) = rig.station.session_link.as_ref() else {
+            panic!("{dir}: coppad dropped its session link");
+        };
+        if written.is_some() && link.tx.in_flight() > 0 {
+            let count = link.tx.transmit_count(link.tx.send_base()).unwrap_or(0);
+            max_count = max_count.max(count);
+        }
+        let turned = link.turns >= 1;
+        match (mute, stage) {
+            (Cop408Mute::TurnFrame, 0) if turned => {
+                assert!(
+                    rig.station.is_transmitting,
+                    "{dir}: the turn frame is keying"
+                );
+                rig.mute[0] = true;
+                stage = 1;
+            }
+            (Cop408Mute::TurnFrame, 1) if !rig.station.is_transmitting => {
+                rig.mute[0] = false;
+                stage = 2;
+            }
+            (Cop408Mute::Answer, 0) if turned && !rig.station.is_transmitting => {
+                rig.mute[1] = true;
+                stage = 1;
+            }
+            (Cop408Mute::Answer, 1) if rig.muted[1] > 0 && !rig.link.is_transmitting() => {
+                rig.mute[1] = false;
+                stage = 2;
+            }
+            _ => {}
+        }
+    }
+    let (at, retx, overlap) = written.expect("coppad's host wrote");
+    let took = at.elapsed();
+    let turns = rig.station.session_link.as_ref().map_or(0, |l| l.turns);
+    let run = Cop408Run {
+        link_retx: rig.link.stats().frames_retransmitted - retx,
+        overlap: rig.overlap - overlap,
+        max_count,
+    };
+    println!(
+        "COP-408 coppad held by a streaming Link (write at +{} s, mute {mute:?}): \
+         600/600 at the Link {took:?} after the write; coppad turns {turns}, \
+         max transmit_count {max_count}; Link retx {}, Link backlog {} B; \
+         overlap blocks after the write {}; muted blocks {:?}; coppad's host got {} B",
+        write_at.as_secs(),
+        run.link_retx,
+        rig.link.pending_tx_bytes(),
+        run.overlap,
+        rig.muted,
+        rig.host_data.len()
+    );
+    if mute != Cop408Mute::Nothing {
+        assert_eq!(stage, 2, "{dir}: the muted span ended");
+    }
+    assert_eq!(rig.link_received, data, "{dir}: the bytes differ");
+    assert!(took <= bound, "{dir}: took {took:?}, bound {bound:?}");
+    assert!(
+        rig.link.pending_tx_bytes() > 0,
+        "{dir}: the Link's backlog drained first"
+    );
+    assert_eq!(rig.link.state(), LinkState::Connected, "{dir}");
+    assert!(
+        cop408_coppad_established(&rig),
+        "{dir}: coppad's session is established"
+    );
+    assert!(turns >= 1, "{dir}: coppad took a turn");
+    run
+}
+
+/// COP-408 AC1 (ticket scenario 1): a coppad held by a library Link that
+/// keeps its backlog full gets its 600 bytes through by taking R4 turns,
+/// whether its host writes at the connection or 60 s after it. At 7a5f3c6
+/// both runs delivered 0 of 600 bytes in 360 s.
+#[tokio::test(start_paused = true)]
+async fn cop408_coppad_gets_its_data_through_a_streaming_link() {
+    let bound = Duration::from_secs(90);
+    // D9: the +0 run has a start-up collision (both stations key their
+    // first frame at once) that predates COP-408, so overlap is not
+    // asserted there.
+    cop408_held_coppad(Duration::ZERO, Cop408Mute::Nothing, bound).await;
+    let run = cop408_held_coppad(Duration::from_secs(60), Cop408Mute::Nothing, bound).await;
+    assert_eq!(run.link_retx, 0, "the Link retransmitted after the write");
+    assert_eq!(run.overlap, 0, "overlap blocks after the write");
+}
+
+/// COP-408 AC4: losing coppad's turn frame, or the Link's answer to it,
+/// costs one coppad retransmission and nothing else: the deferred ACK keys
+/// at its deadline, the Link never retransmits and nothing overlaps.
+#[tokio::test(start_paused = true)]
+async fn cop408_lost_turn_frame_or_answer_is_retried() {
+    for mute in [Cop408Mute::TurnFrame, Cop408Mute::Answer] {
+        let run = cop408_held_coppad(Duration::from_secs(60), mute, Duration::from_secs(120)).await;
+        assert_eq!(
+            run.max_count, 2,
+            "{mute:?}: coppad retransmitted exactly once"
+        );
+        assert_eq!(run.link_retx, 0, "{mute:?}: the Link retransmitted");
+        assert_eq!(run.overlap, 0, "{mute:?}: overlap blocks after the write");
+    }
+}
+
+/// COP-408 AC5: coppad and the Link both keep their backlogs at 4,096 bytes
+/// or more for 300 s on a floor-negotiated session. Turns share the channel:
+/// each direction delivers at least 2,000 bytes. At 7a5f3c6 coppad's
+/// direction got nothing.
+#[tokio::test(start_paused = true)]
+async fn cop408_full_backlogs_both_ways_share_a_floor_session() {
+    let mut rig = Rig::new();
+    cop307_connect(&mut rig).await;
+    let start = tokio::time::Instant::now();
+    let mut link_sent: Vec<u8> = Vec::new();
+    let mut coppad_sent: Vec<u8> = Vec::new();
+    while start.elapsed() < Duration::from_secs(300) {
+        if rig.link.pending_tx_bytes() < 4096 {
+            let more = cop408_filler(link_sent.len(), 4096, 29, 0x3C);
+            rig.link.send(&more).unwrap();
+            link_sent.extend_from_slice(&more);
+        }
+        if rig.station.buffered_tx_bytes() < 4096 {
+            let more = cop408_filler(coppad_sent.len(), 4096, 53, 0x5A);
+            rig.station
+                .handle_host_event(HostEvent::DataReceived {
+                    client_id: 1,
+                    data: more.clone(),
+                })
+                .await;
+            coppad_sent.extend_from_slice(&more);
+        }
+        rig.tick().await;
+        assert!(
+            coppad_sent.starts_with(&rig.link_received),
+            "coppad to link: bytes out of order or twice"
+        );
+        assert!(
+            link_sent.starts_with(&rig.host_data),
+            "link to coppad: bytes out of order or twice"
+        );
+        assert!(
+            !rig.link_events
+                .iter()
+                .any(|e| matches!(e, LinkEvent::Disconnected { .. })),
+            "the session ended: {:?}",
+            rig.link_events
+        );
+    }
+    let turns = rig.station.session_link.as_ref().map_or(0, |l| l.turns);
+    println!(
+        "COP-408 both backlogs full for 300 s: coppad to Link {} B, Link to coppad {} B; \
+         coppad turns {turns}; Link retx {}; overlap blocks {}",
+        rig.link_received.len(),
+        rig.host_data.len(),
+        rig.link.stats().frames_retransmitted,
+        rig.overlap
+    );
+    assert!(
+        rig.link_received.len() >= 2000,
+        "coppad to link: {} B in 300 s",
+        rig.link_received.len()
+    );
+    assert!(
+        rig.host_data.len() >= 2000,
+        "link to coppad: {} B in 300 s",
+        rig.host_data.len()
+    );
+    assert!(turns >= 20, "coppad took {turns} turns");
+    assert_eq!(rig.link.state(), LinkState::Connected);
 }

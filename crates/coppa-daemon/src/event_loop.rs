@@ -638,6 +638,34 @@ struct SessionLink {
     block_ack_ready: bool,
     warned_burst_too_long: bool,
     rx_ack_pair_until: Option<Instant>,
+    /// COP-408 (R4): when this station's last session data frame (a new
+    /// segment or a retry) keyed, stamped by `set_session_segment_floor`.
+    /// It decides whether an in-flight segment's retry is already due when
+    /// peer data arrives (`session_turn_applies`).
+    data_keyed_at: Option<Instant>,
+    /// COP-408 (R4): the ACK this station deferred to key one own data frame
+    /// in its slot (`take_session_turn`). While it is `Some` the R1 hold
+    /// lasts until `release_session_turn` keys it.
+    turn: Option<DeferredAck>,
+    /// COP-408 (R4): when the last turn released. R1 counts from the later
+    /// of this and `last_peer_data`.
+    turn_released_at: Option<Instant>,
+    /// COP-408 (R4): how many turns this link has taken.
+    turns: u32,
+}
+
+/// COP-408 (R4, SPEC §23): the ACK a held coppad deferred to key one own
+/// data frame in its reply slot, keyed once any peer frame decodes or the
+/// deadline passes.
+struct DeferredAck {
+    /// When the ACK keys if no peer frame has decoded by then: the turn
+    /// frame's key-up plus `ofdm_peer_data_hold` at its level and codeword
+    /// count, plus any prepended station ID.
+    deadline: Instant,
+    /// The encoded MAC `Ack` frame, built at the decode.
+    ack: Vec<u8>,
+    /// The waveform the answered data arrived on, for `encode_session_frame`.
+    rx_mode: Option<LinkPhyMode>,
 }
 
 /// COP-38 (D3): one session data frame. The ACK fields stay zero so a
@@ -1469,6 +1497,19 @@ pub struct EventLoop {
     /// send bare session ACKs (AC4).
     #[cfg(test)]
     legacy_session_acks: bool,
+    /// COP-408 test switch: behave like a coppad built before COP-408 and
+    /// take no R4 turn, so tests that pin R1 window sizing keep their traffic.
+    #[cfg(test)]
+    legacy_no_turns: bool,
+    /// COP-408 (R4): set while `take_session_turn` keys a turn frame, so the
+    /// R1 gates in `drain_session_link` and `check_session_retransmits` let
+    /// that one frame through.
+    taking_turn: bool,
+    /// COP-408 (R4): the station-ID samples prepended to the last session
+    /// data key-up (`set_session_segment_floor`); `None` until one keys.
+    /// `take_session_turn` clears it first, so `Some` afterwards means the
+    /// turn frame keyed.
+    turn_id_samples: Option<usize>,
     /// COP-305 test record: the suggestion every data-segment session ACK
     /// carried, in order (AC5, AC8).
     #[cfg(test)]
@@ -1891,6 +1932,10 @@ impl EventLoop {
             rx_suggestion: None,
             #[cfg(test)]
             legacy_session_acks: false,
+            #[cfg(test)]
+            legacy_no_turns: false,
+            taking_turn: false,
+            turn_id_samples: None,
             #[cfg(test)]
             session_ack_log: Vec::new(),
             vara_responses: None,
@@ -4224,6 +4269,16 @@ impl EventLoop {
     }
 
     async fn handle_session_outer_data(&mut self, pdu: MacPdu, level: u8) {
+        // COP-408 (R4): decoded OFDM outer data reaches this handler without
+        // `handle_mac_pdu`. No turn is taken on an outer-coded session, so a
+        // pending one only releases here, keying its deferred ACK.
+        if self
+            .session_link
+            .as_ref()
+            .is_some_and(|l| pdu.src == l.remote)
+        {
+            self.release_session_turn(false).await;
+        }
         let Some(id) = self.session_id_for_frame(&pdu) else {
             return;
         };
@@ -4359,7 +4414,8 @@ impl EventLoop {
         // data before a probe is prepared or bytes are cut. The held-drain
         // poll resumes it once the hold ends, with no further host write,
         // and a draining session stays alive through the bounded hold.
-        if ready && self.session_peer_data_hold(clock_now()) {
+        // COP-408 (R4): a turn (`taking_turn`) keys its one frame through.
+        if ready && !self.taking_turn && self.session_peer_data_hold(clock_now()) {
             self.session_tx_held_by_frequency_gate = true;
             if let Some(session_id) = self.session_link.as_ref().map(|l| l.session_id) {
                 self.touch_draining_session(session_id);
@@ -4628,6 +4684,13 @@ impl EventLoop {
         if keyed == 0 {
             return;
         }
+        // COP-408 (R4): every session data key-up passes through here, so
+        // stamp when it keyed (a retry's due time) and the station ID it
+        // carried (a turn's reply deadline).
+        if let Some(link) = self.session_link.as_mut() {
+            link.data_keyed_at = Some(clock_now());
+        }
+        self.turn_id_samples = Some(keyed.saturating_sub(frame_len));
         if mode == LinkPhyMode::Floor {
             let sr = self.engine.config().sample_rate as f64;
             let own_id = Duration::from_secs_f64(keyed.saturating_sub(frame_len) as f64 / sr);
@@ -4811,6 +4874,10 @@ impl EventLoop {
             block_ack_ready: false,
             warned_burst_too_long: false,
             rx_ack_pair_until: None,
+            data_keyed_at: None,
+            turn: None,
+            turn_released_at: None,
+            turns: 0,
         });
     }
 
@@ -5149,6 +5216,14 @@ impl EventLoop {
     /// own new data, retries and fragment continuations, so two stations
     /// with data queued serialize their directions. `None` without a hold;
     /// an OFDM-only session never holds.
+    ///
+    /// COP-408 (R4): while a turn frame waits for its answer (`link.turn`),
+    /// the hold lasts until the turn releases, at least 1 ms, so no data,
+    /// retry or keepalive keys over the answer. After a release the window
+    /// counts from the later of `last_peer_data` and `turn_released_at`.
+    /// Before any peer data decoded, the hold still covers an OFDM frame
+    /// that is arriving (`rx_in_progress`), so a peer's long first turn
+    /// frame is not keyed over.
     fn session_peer_data_hold_left(&self, now: Instant) -> Option<Duration> {
         let link = self.session_link.as_ref()?;
         let session = self.session_mgr.get(link.session_id)?;
@@ -5163,11 +5238,21 @@ impl EventLoop {
         if !session.is_established() && !draining {
             return None;
         }
-        let heard = link.last_peer_data?;
+        if let Some(turn) = link.turn.as_ref() {
+            return Some(
+                turn.deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1)),
+            );
+        }
+        let in_progress = self.rx_in_progress_left(now);
+        let Some(heard) = link.last_peer_data.max(link.turn_released_at) else {
+            return (in_progress > Duration::ZERO).then_some(in_progress);
+        };
         let left = self
             .peer_data_window(link.last_peer_data_mode)
             .saturating_sub(now.saturating_duration_since(heard));
-        let left = left.max(self.rx_in_progress_left(now));
+        let left = left.max(in_progress);
         (left > Duration::ZERO).then_some(left)
     }
 
@@ -5516,6 +5601,19 @@ impl EventLoop {
     /// evidence tears the session down (`fail_session_link`).
     async fn check_session_retransmits(&mut self) {
         self.flush_block_ack().await;
+        // COP-408 (R4): a turn whose answer never decoded releases its
+        // deferred ACK once the reply deadline passes, but not over an OFDM
+        // frame still arriving (a late answer, say behind a station ID).
+        if !self.taking_turn
+            && self
+                .session_link
+                .as_ref()
+                .and_then(|l| l.turn.as_ref())
+                .is_some_and(|turn| clock_now() >= turn.deadline)
+            && self.rx_in_progress_left(clock_now()).is_zero()
+        {
+            self.release_session_turn(false).await;
+        }
         if self.session_link.as_ref().is_some_and(|l| {
             l.block_ack_at.is_some() || l.rx_ack_pair_until.is_some_and(|until| clock_now() < until)
         }) {
@@ -5550,7 +5648,8 @@ impl EventLoop {
         // neither fires nor backs off, and an active fragment exchange
         // neither re-keys nor continues. A held drain stays alive through
         // the bounded hold; its ordinary stall timeout resumes afterwards.
-        if self.session_peer_data_hold(now) {
+        // COP-408 (R4): a turn (`taking_turn`) keys its due retry through.
+        if !self.taking_turn && self.session_peer_data_hold(now) {
             if let Some(session_id) = self
                 .session_link
                 .as_ref()
@@ -8912,6 +9011,9 @@ impl EventLoop {
                 if !self.floor_fragment_peer(&pdu) {
                     continue;
                 }
+                // COP-408 (R4): a fragment from the peer answers a pending
+                // turn frame; the deferred ACK keys first.
+                self.release_session_turn(false).await;
                 if pdu.frame_type == MacFrameType::FloorFragment {
                     self.handle_floor_fragment(pdu).await;
                 } else {
@@ -10737,6 +10839,10 @@ impl EventLoop {
     /// (`last_peer_data_block_ack`), so the data sizes a one-copy ACK window;
     /// `handle_session_outer_data` sets the record again right after calling
     /// it.
+    ///
+    /// COP-408 (R4): `last_peer_data` is not the only R1 anchor. After a
+    /// turn releases, the window counts from `turn_released_at` when that is
+    /// later, while `last_peer_data` still drives the idle rule.
     fn note_peer_data(&mut self) {
         let mode = self.phy_rx.map(|m| (m, self.rx_codewords));
         let reply_level = self.session_reply_level();
@@ -10754,17 +10860,33 @@ impl EventLoop {
         // Connect-series alike. A one-way-faded link where only the peer's
         // 30 s keepalives get through stays held, which is the intended
         // IONOS behavior. PDUs from other callsigns are not evidence.
-        if self
+        let from_peer = self
             .session_link
             .as_ref()
-            .is_some_and(|l| pdu.src == l.remote)
-        {
+            .is_some_and(|l| pdu.src == l.remote);
+        let peer_data = from_peer && pdu.frame_type == MacFrameType::Data;
+        // COP-408 (R4): the turn count while a turn is pending before peer
+        // data dispatches; unchanged afterwards means no new turn replaced
+        // it, so a turn still pending then was not answered.
+        let turn_before = self
+            .session_link
+            .as_ref()
+            .filter(|l| peer_data && l.turn.is_some())
+            .map(|l| l.turns);
+        if from_peer {
             self.note_peer_evidence();
             // COP-383: peer data (which also starts the R1 hold) is noted
             // by `handle_session_data` and `handle_session_outer_data` once
             // the frame's session, address and payload validate, so an ACK,
             // a keepalive, a header-only decode or a frame for another SSID
             // refreshes only the COP-68 evidence above.
+            // COP-408 (R4): a station-ID beacon can precede the peer's
+            // answer in the same key-up, so it leaves the turn pending.
+            // Accepted peer data has its own ACK, which covers both.
+            // Rejected peer data releases the deferred ACK after dispatch.
+            if !peer_data && pdu.frame_type != MacFrameType::Beacon {
+                self.release_session_turn(false).await;
+            }
         }
         match pdu.frame_type {
             MacFrameType::ConnectReq => self.handle_incoming_connect(pdu).await,
@@ -10782,6 +10904,11 @@ impl EventLoop {
             MacFrameType::Datagram => self.handle_kiss_datagram_rx(pdu),
             _ => {
                 tracing::debug!(frame_type = ?pdu.frame_type, "Unhandled MAC frame type");
+            }
+        }
+        if let Some(turns) = turn_before {
+            if self.session_link.as_ref().is_some_and(|l| l.turns == turns) {
+                self.release_session_turn(false).await;
             }
         }
     }
@@ -11211,12 +11338,149 @@ impl EventLoop {
         }
     }
 
+    /// COP-408 (R4, SPEC §23): whether OFDM peer data just decoded on a
+    /// floor-negotiated session lets this held station take a turn: R1 is
+    /// active, the data came on OFDM while off the floor (`was_floor` is the
+    /// floor state before the decode), the session is not outer-coded
+    /// (`rs12-6`), nothing is keying, and no turn, fragment exchange or
+    /// block ACK is pending. Own data must wait: nothing in flight with
+    /// bytes to cut, or the in-flight segment's retry, with any R2 yield,
+    /// already due, within its budget and not bound for the floor.
+    fn session_turn_applies(&self, rx_mode: Option<LinkPhyMode>, was_floor: bool) -> bool {
+        #[cfg(test)]
+        if self.legacy_no_turns {
+            return false;
+        }
+        if self.is_transmitting || was_floor || self.floor.floor_active() {
+            return false;
+        }
+        if !matches!(rx_mode, Some(LinkPhyMode::Ofdm { .. })) {
+            return false;
+        }
+        if self.session_fade_mode() == "rs12-6" {
+            return false;
+        }
+        let now = clock_now();
+        if !self.session_peer_data_hold(now) {
+            return false;
+        }
+        let floor_retry = self
+            .floor
+            .would_timeout_select_floor(self.session_floor_negotiated() && self.floor_enabled());
+        let yield_hold = self.session_yield_hold();
+        let Some(link) = self.session_link.as_ref() else {
+            return false;
+        };
+        if link.turn.is_some() || link.fragment_tx.is_some() || link.block_ack_at.is_some() {
+            return false;
+        }
+        if link.tx.in_flight() == 0 {
+            return link.has_backlog() && link.tx.can_send();
+        }
+        let due = link.tx.rto() + yield_hold;
+        link.data_keyed_at
+            .is_some_and(|keyed| now.saturating_duration_since(keyed) >= due)
+            && link
+                .tx
+                .transmit_count(link.tx.send_base())
+                .is_some_and(|count| count <= link.tx.max_retransmit())
+            && !floor_retry
+    }
+
+    /// COP-408 (R4): key one own data frame in the reply slot of the peer
+    /// data just decoded (the in-flight segment's due retry, else a new
+    /// segment at the session's normal codeword cap) and defer `ack` until
+    /// the peer answers or the reply deadline passes
+    /// (`release_session_turn`). Returns whether a frame keyed; the caller
+    /// keys `ack` inline otherwise.
+    async fn take_session_turn(&mut self, ack: &[u8], rx_mode: Option<LinkPhyMode>) -> bool {
+        self.turn_id_samples = None;
+        self.taking_turn = true;
+        if self
+            .session_link
+            .as_ref()
+            .is_some_and(|l| l.tx.in_flight() > 0)
+        {
+            Box::pin(self.check_session_retransmits()).await;
+        } else {
+            Box::pin(self.drain_session_link()).await;
+        }
+        self.taking_turn = false;
+        let Some(id_samples) = self.turn_id_samples else {
+            return false;
+        };
+        let level = match self.phy_tx {
+            Some(LinkPhyMode::Ofdm { level }) => level,
+            _ => self.engine.speed_level(),
+        };
+        let codewords = self
+            .session_link
+            .as_ref()
+            .map_or(1, |l| l.tx_codewords.max(1));
+        let id =
+            Duration::from_secs_f64(id_samples as f64 / self.engine.config().sample_rate as f64);
+        let hold = floor_policy::ofdm_peer_data_hold(
+            level,
+            codewords,
+            1,
+            self.turnaround(),
+            &self.timing_profile(),
+        );
+        let deadline = clock_now() + hold + id;
+        let Some(link) = self.session_link.as_mut() else {
+            return false;
+        };
+        link.turn = Some(DeferredAck {
+            deadline,
+            ack: ack.to_vec(),
+            rx_mode,
+        });
+        link.turns = link.turns.saturating_add(1);
+        tracing::debug!(
+            turns = link.turns,
+            ?deadline,
+            "Took an R4 turn; ACK deferred"
+        );
+        true
+    }
+
+    /// COP-408 (R4): end a pending turn. R1 counts from now. The deferred
+    /// ACK keys unless `answered_by_data`: the peer frame that released the
+    /// turn is data, and its own ACK answers both. No-op without a turn.
+    async fn release_session_turn(&mut self, answered_by_data: bool) {
+        let Some(link) = self.session_link.as_mut() else {
+            return;
+        };
+        let Some(turn) = link.turn.take() else {
+            return;
+        };
+        link.turn_released_at = Some(clock_now());
+        if answered_by_data {
+            return;
+        }
+        match self.encode_session_frame(&turn.ack, turn.rx_mode).await {
+            Ok((samples, mode)) => {
+                let frames = self.monitor_tx(&turn.ack, mode);
+                if Box::pin(self.transmit_frames_keyed(&samples, frames)).await > 0 {
+                    self.phy_tx = Some(mode);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "Failed to encode deferred session ACK"),
+        }
+    }
+
     /// COP-38 (D8): a session data frame. Its `Reliable` segment goes
     /// through the link's `ArqRx`, which delivers each new segment to the
     /// host once and in order; every reliable frame, a duplicate included,
     /// is ACKed, because a duplicate means our last ACK was lost. A payload
     /// that is not a reliable `TransportPdu` (a pre-0.3.0 peer) is dropped
     /// without `DataOut` and without an ACK.
+    ///
+    /// COP-408 (R4): on a floor-negotiated session, when OFDM peer data
+    /// decodes while this station's own data waits under R1
+    /// (`session_turn_applies`), the ACK is not keyed here: one own data
+    /// frame keys in its slot instead (`take_session_turn`), and the ACK
+    /// keys once the peer answers or the reply deadline passes.
     ///
     /// COP-43: the session a pending host DISCONNECT is draining keeps
     /// receiving too. Its link is still up and the peer may be draining its
@@ -11281,6 +11545,16 @@ impl EventLoop {
         };
         // COP-210: the delivery path accepted the segment.
         self.note_validated_rx();
+        // COP-408 (R4): the ACK keyed for this data, inline or deferred by
+        // a new turn, covers a pending turn's deferred ACK too.
+        self.release_session_turn(true).await;
+        // COP-408 (R4): a held station whose own data waits keys one data
+        // frame in this reply slot and defers the ACK.
+        if self.session_turn_applies(rx_mode, was_floor)
+            && self.take_session_turn(&ack, rx_mode).await
+        {
+            return;
+        }
         let probe = LinkPhyMode::Ofdm { level: 1 };
         let encoded = if was_floor && rx_mode == Some(probe) && self.floor_enabled() {
             self.encode_session_mode(&ack, probe)
@@ -11440,6 +11714,10 @@ impl EventLoop {
             .is_some_and(|l| pdu.src == l.remote)
         {
             self.note_peer_evidence();
+            // COP-408 (R4): a decoded OFDM or floor ACK reaches this handler
+            // without `handle_mac_pdu`, and answers a pending turn frame:
+            // the deferred ACK keys before the peer ACK is processed.
+            self.release_session_turn(false).await;
         }
         let session_id = self.session_id_for_frame(&pdu);
         let Some(session) = session_id.and_then(|id| self.session_mgr.get_mut(id)) else {
@@ -16220,14 +16498,17 @@ mod tests {
         a.handle_ptt_change(false).await;
         assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 1);
 
-        // The retry slot: peer data heard after the RTO and any yield are
-        // spent holds the overdue retry, without backoff or a spent
-        // attempt, until one window after that decode.
+        // The retry slot: peer data heard 1 s before the RTO and any yield
+        // are spent holds the retry that comes due inside the hold, without
+        // backoff or a spent attempt, until one window after that decode.
+        // COP-408 (D7): heard after the retry is already due, the retry
+        // keys at once as an R4 turn instead
+        // (`cop408_overdue_retry_keys_as_the_turn`).
         let (seq, rto) = {
             let link = a.session_link.as_ref().unwrap();
             (link.tx.send_base(), link.tx.rto())
         };
-        tokio::time::advance(rto + a.session_yield_hold() + Duration::from_secs(1)).await;
+        tokio::time::advance(rto + a.session_yield_hold() - Duration::from_secs(1)).await;
         cop389_hear_peer_data_on(&mut a, &mut audio, ofdm, 1).await;
         tokio::time::advance(window - tick).await;
         a.check_session_retransmits().await;
@@ -16245,6 +16526,368 @@ mod tests {
             a.session_link.as_ref().unwrap().tx.transmit_count(seq),
             Some(2)
         );
+    }
+
+    /// COP-408: hand `station` its peer's valid data frame `seq`, decoded on
+    /// level 2 OFDM with one codeword, and return the one leg it keys.
+    async fn cop408_hear_peer_data(
+        station: &mut EventLoop,
+        audio: &mut coppa_audio::AudioRingConsumer,
+        seq: u8,
+        what: &str,
+    ) -> Vec<f32> {
+        let pdu = cop383_peer_data(station, seq, b"peer data");
+        station.phy_rx = Some(LinkPhyMode::Ofdm { level: 2 });
+        station.rx_codewords = 1;
+        station.handle_mac_pdu(pdu).await;
+        let leg = take_leg(audio, what);
+        station.handle_ptt_change(false).await;
+        leg
+    }
+
+    /// COP-408: a floor-negotiated station that heard peer data (its ACK
+    /// leg's length returned), then took 252 host bytes under R1 and heard
+    /// peer data again, so it took a turn. Returns the ACK leg length, the
+    /// turn leg length and the instants before and after the turn's decode.
+    async fn cop408_station_in_a_turn() -> (
+        EventLoop,
+        coppa_audio::AudioRingConsumer,
+        usize,
+        usize,
+        (Instant, Instant),
+    ) {
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        assert!(a.session_floor_negotiated());
+        let ack_len = cop408_hear_peer_data(&mut a, &mut audio, 0, "the inline ACK")
+            .await
+            .len();
+        assert_eq!(a.session_link.as_ref().unwrap().turns, 0);
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: cop222_incompressible(252),
+        })
+        .await;
+        assert!(read_all(&mut audio).is_empty(), "R1 holds the write");
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 0);
+        let before = clock_now();
+        let turn_len = cop408_hear_peer_data(&mut a, &mut audio, 1, "the turn frame")
+            .await
+            .len();
+        let after = clock_now();
+        (a, audio, ack_len, turn_len, (before, after))
+    }
+
+    /// COP-408 (R4, SPEC §23): peer data decoded on OFDM while own data
+    /// waits under R1 keys one data frame in the ACK's slot, defers the ACK
+    /// and arms the reply deadline (`ofdm_peer_data_hold` at the turn
+    /// frame's level and codeword count with a level 1 answer). The turn
+    /// leg is the data frame alone: its retry, byte-identical at the same
+    /// codeword count, keys a leg of the same length.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_turn_keys_own_data_in_the_ack_slot() {
+        let (mut a, mut audio, ack_len, turn_len, (before, after)) =
+            cop408_station_in_a_turn().await;
+        let (seq, codewords, deadline) = {
+            let link = a.session_link.as_ref().unwrap();
+            assert_eq!(link.tx.in_flight(), 1, "the turn frame is a data frame");
+            assert_eq!(link.turns, 1);
+            let turn = link.turn.as_ref().expect("the ACK is deferred");
+            (link.tx.send_base(), link.tx_codewords, turn.deadline)
+        };
+        assert_eq!(a.turn_id_samples, Some(0), "no station ID keyed");
+        let expected =
+            floor_policy::ofdm_peer_data_hold(2, codewords, 1, a.turnaround(), &a.timing_profile());
+        assert!(
+            deadline >= before + expected && deadline <= after + expected,
+            "deadline {:?} after the decode, expected {expected:?}",
+            deadline.saturating_duration_since(before)
+        );
+        assert_eq!(
+            a.session_peer_data_hold_left(clock_now()),
+            Some(deadline.saturating_duration_since(clock_now())),
+            "R1 holds until the turn releases"
+        );
+
+        // The deadline releases the ACK, a one-codeword leg.
+        tokio::time::advance(deadline.saturating_duration_since(clock_now())).await;
+        a.check_session_retransmits().await;
+        assert_eq!(take_leg(&mut audio, "the deferred ACK").len(), ack_len);
+        a.handle_ptt_change(false).await;
+
+        // The unanswered turn frame's retry is the same frame alone.
+        let rto = a.session_link.as_ref().unwrap().tx.rto();
+        tokio::time::advance(rto + a.session_yield_hold() + Duration::from_secs(30)).await;
+        a.check_session_retransmits().await;
+        assert_eq!(take_leg(&mut audio, "the retry").len(), turn_len);
+        a.handle_ptt_change(false).await;
+        assert_eq!(
+            a.session_link.as_ref().unwrap().tx.transmit_count(seq),
+            Some(2)
+        );
+    }
+
+    /// COP-408: the peer's MAC `Ack` for every segment `station` has sent.
+    fn cop408_peer_ack(station: &EventLoop) -> MacPdu {
+        let link = station.session_link.as_ref().expect("a session link");
+        let mut peer = ArqRx::new(SESSION_ARQ_WINDOW);
+        for seq in 0..link.tx.next_seq() {
+            peer.receive(seq, Vec::new());
+        }
+        let (ack_num, bitmap) = peer.ack_info();
+        MacPdu::new(
+            MacFrameType::Ack,
+            link.local.clone(),
+            link.remote.clone(),
+            link.ssid,
+            TransportPdu::new_ack(0, ack_num, bitmap).to_bytes(),
+        )
+    }
+
+    /// COP-408 (R4): any frame decoded from the peer releases the turn. A
+    /// peer `Ack` keys the deferred ACK before the peer ACK is processed,
+    /// and R1 then counts one full window from the release. Both routes an
+    /// ACK takes count: `handle_mac_pdu`, and the OFDM and floor decode
+    /// paths, which call `handle_session_ack_at_level` directly.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_peer_frame_releases_the_deferred_ack() {
+        for direct in [false, true] {
+            let (mut a, mut audio, ack_len, _, _) = cop408_station_in_a_turn().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let released = clock_now();
+            let pdu = cop408_peer_ack(&a);
+            if direct {
+                a.handle_session_ack_at_level(pdu, 2).await;
+            } else {
+                a.handle_mac_pdu(pdu).await;
+            }
+            assert_eq!(
+                take_leg(&mut audio, "the deferred ACK, one leg").len(),
+                ack_len,
+                "direct {direct}"
+            );
+            a.handle_ptt_change(false).await;
+            assert!(read_all(&mut audio).is_empty(), "nothing else keys");
+            let mode = {
+                let link = a.session_link.as_ref().unwrap();
+                assert!(link.turn.is_none(), "direct {direct}");
+                assert_eq!(link.turn_released_at, Some(released));
+                assert_eq!(link.tx.in_flight(), 0, "the peer ACK freed the turn frame");
+                link.last_peer_data_mode
+            };
+            assert_eq!(
+                a.session_peer_data_hold_left(released),
+                Some(a.peer_data_window(mode)),
+                "R1 counts from the release (direct {direct})"
+            );
+        }
+    }
+
+    /// COP-408 (R4): peer data that `handle_session_data` rejects (here, a
+    /// frame for another SSID) earns no ACK of its own, so it releases the
+    /// turn with the deferred ACK keyed.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_rejected_peer_data_releases_the_deferred_ack() {
+        let (mut a, mut audio, ack_len, _, _) = cop408_station_in_a_turn().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut pdu = cop383_peer_data(&a, 2, b"peer data");
+        pdu.ssid = pdu.ssid.wrapping_add(1) & 0x0F;
+        a.phy_rx = Some(LinkPhyMode::Ofdm { level: 2 });
+        a.rx_codewords = 1;
+        a.handle_mac_pdu(pdu).await;
+        assert_eq!(take_leg(&mut audio, "the deferred ACK").len(), ack_len);
+        a.handle_ptt_change(false).await;
+        let link = a.session_link.as_ref().unwrap();
+        assert!(link.turn.is_none());
+        assert_eq!(link.turns, 1);
+    }
+
+    /// COP-408 (R4): with no answer, the deferred ACK keys on the first
+    /// retransmit poll at the reply deadline, not before, and not while an
+    /// OFDM frame is still arriving.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_deadline_releases_the_deferred_ack() {
+        let (mut a, mut audio, ack_len, _, _) = cop408_station_in_a_turn().await;
+        let deadline = a
+            .session_link
+            .as_ref()
+            .and_then(|l| l.turn.as_ref())
+            .map(|t| t.deadline)
+            .unwrap();
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(deadline.saturating_duration_since(clock_now()) - tick).await;
+        a.check_session_retransmits().await;
+        assert!(read_all(&mut audio).is_empty(), "held before the deadline");
+        assert!(a.session_link.as_ref().unwrap().turn.is_some());
+        // A frame still arriving at the deadline is not keyed over.
+        tokio::time::advance(tick).await;
+        let arriving = Duration::from_millis(500);
+        a.rx_in_progress = Some((7, clock_now() + arriving));
+        a.check_session_retransmits().await;
+        assert!(
+            read_all(&mut audio).is_empty(),
+            "held over an arriving frame"
+        );
+        assert!(a.session_link.as_ref().unwrap().turn.is_some());
+        tokio::time::advance(arriving).await;
+        a.check_session_retransmits().await;
+        assert_eq!(take_leg(&mut audio, "the deferred ACK").len(), ack_len);
+        a.handle_ptt_change(false).await;
+        let link = a.session_link.as_ref().unwrap();
+        assert!(link.turn.is_none());
+        assert_eq!(link.turn_released_at, Some(deadline + arriving));
+    }
+
+    /// COP-408 (R4): peer data decoded while a turn is pending answers it;
+    /// the new data's own ACK covers both, so exactly one ACK leg keys.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_peer_data_during_a_turn_is_answered_once() {
+        let (mut a, mut audio, ack_len, _, _) = cop408_station_in_a_turn().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let leg = cop408_hear_peer_data(&mut a, &mut audio, 2, "one ACK").await;
+        assert_eq!(leg.len(), ack_len, "exactly one ACK leg");
+        assert!(read_all(&mut audio).is_empty());
+        let link = a.session_link.as_ref().unwrap();
+        assert!(link.turn.is_none());
+        assert_eq!(link.turns, 1, "the in-flight retry is not due: no turn");
+        assert_eq!(link.tx.in_flight(), 1);
+    }
+
+    /// COP-408 (R4): no turn without waiting own data, on the floor, while
+    /// the floor controller is active or when the due retry would go to the
+    /// floor. The ACK keys inline and `turns` stays 0.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_no_turn_without_waiting_data() {
+        // Nothing queued.
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        let ack_len = cop408_hear_peer_data(&mut a, &mut audio, 0, "ACK")
+            .await
+            .len();
+        let leg = cop408_hear_peer_data(&mut a, &mut audio, 1, "ACK").await;
+        assert_eq!(leg.len(), ack_len, "nothing queued");
+        assert_eq!(a.session_link.as_ref().unwrap().turns, 0);
+
+        // A segment in flight whose retry is not yet due.
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"own".to_vec(),
+        })
+        .await;
+        let hold = a.session_peer_data_hold_left(clock_now()).unwrap();
+        tokio::time::advance(hold).await;
+        a.retry_held_tx_drain().await;
+        take_leg(&mut audio, "the held data");
+        a.handle_ptt_change(false).await;
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 1);
+        let leg = cop408_hear_peer_data(&mut a, &mut audio, 2, "ACK").await;
+        assert_eq!(leg.len(), ack_len, "retry not due");
+        assert_eq!(a.session_link.as_ref().unwrap().turns, 0);
+
+        // Data decoded on the floor waveform, with bytes waiting.
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        cop408_hear_peer_data(&mut a, &mut audio, 0, "ACK").await;
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"own".to_vec(),
+        })
+        .await;
+        assert!(read_all(&mut audio).is_empty());
+        let pdu = cop383_peer_data(&a, 1, b"peer data");
+        a.phy_rx = Some(LinkPhyMode::Floor);
+        a.handle_mac_pdu(pdu).await;
+        take_leg(&mut audio, "the floor ACK");
+        a.handle_ptt_change(false).await;
+        assert_eq!(a.session_link.as_ref().unwrap().turns, 0, "floor data");
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 0);
+
+        // The floor controller active.
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        cop408_hear_peer_data(&mut a, &mut audio, 0, "ACK").await;
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"own".to_vec(),
+        })
+        .await;
+        assert!(read_all(&mut audio).is_empty());
+        a.floor.timeout(true);
+        a.floor.timeout(true);
+        assert!(a.floor.floor_active());
+        cop408_hear_peer_data(&mut a, &mut audio, 1, "ACK").await;
+        assert_eq!(a.session_link.as_ref().unwrap().turns, 0, "floor active");
+        assert_eq!(a.session_link.as_ref().unwrap().tx.in_flight(), 0);
+
+        // A due retry the next timeout would send on the floor.
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: b"own".to_vec(),
+        })
+        .await;
+        take_leg(&mut audio, "own data");
+        a.handle_ptt_change(false).await;
+        a.floor.timeout(true);
+        assert!(a.floor.would_timeout_select_floor(true));
+        assert!(!a.floor.floor_active());
+        let rto = a.session_link.as_ref().unwrap().tx.rto();
+        tokio::time::advance(rto + a.session_yield_hold() + Duration::from_secs(1)).await;
+        let leg = cop408_hear_peer_data(&mut a, &mut audio, 0, "ACK").await;
+        assert_eq!(
+            a.session_link.as_ref().unwrap().turns,
+            0,
+            "floor-bound retry"
+        );
+        let link = a.session_link.as_ref().unwrap();
+        assert_eq!(link.tx.transmit_count(link.tx.send_base()), Some(1));
+        assert!(!leg.is_empty());
+    }
+
+    /// COP-408 (R4, D7): the COP-389 retry timing. Peer data heard after the
+    /// in-flight segment's retry (and any R2 yield) came due keys that retry
+    /// as the turn: its attempt count rises to 2 and no ACK keys.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_overdue_retry_keys_as_the_turn() {
+        let (mut a, _, mut audio, _) = connected_pair(0).await;
+        let ack_len = cop408_hear_peer_data(&mut a, &mut audio, 0, "ACK")
+            .await
+            .len();
+        let hold = a.session_peer_data_hold_left(clock_now()).unwrap();
+        a.handle_host_event(HostEvent::DataReceived {
+            client_id: 1,
+            data: cop222_incompressible(252),
+        })
+        .await;
+        tokio::time::advance(hold).await;
+        a.retry_held_tx_drain().await;
+        let data_len = take_leg(&mut audio, "the held data").len();
+        a.handle_ptt_change(false).await;
+        let (seq, rto) = {
+            let link = a.session_link.as_ref().unwrap();
+            (link.tx.send_base(), link.tx.rto())
+        };
+        tokio::time::advance(rto + a.session_yield_hold() + Duration::from_secs(1)).await;
+        let leg = cop408_hear_peer_data(&mut a, &mut audio, 1, "the retry").await;
+        assert_eq!(leg.len(), data_len, "the leg is the retry alone");
+        assert_ne!(leg.len(), ack_len);
+        let link = a.session_link.as_ref().unwrap();
+        assert_eq!(link.tx.transmit_count(seq), Some(2));
+        assert_eq!(link.turns, 1);
+        assert!(link.turn.is_some(), "the ACK is deferred");
+    }
+
+    /// COP-408 (D5): before any peer data decoded, R1 still covers an OFDM
+    /// frame that is arriving, and holds nothing without one.
+    #[tokio::test(start_paused = true)]
+    async fn cop408_hold_before_any_peer_data_covers_an_arriving_frame() {
+        let (mut a, _, _, _) = connected_pair(0).await;
+        {
+            let link = a.session_link.as_ref().unwrap();
+            assert!(link.last_peer_data.is_none() && link.turn_released_at.is_none());
+        }
+        assert_eq!(a.session_peer_data_hold_left(clock_now()), None);
+        let arriving = Duration::from_secs(2);
+        a.rx_in_progress = Some((2, clock_now() + arriving));
+        assert_eq!(a.session_peer_data_hold_left(clock_now()), Some(arriving));
+        a.rx_in_progress = None;
+        assert_eq!(a.session_peer_data_hold_left(clock_now()), None);
     }
 
     /// COP-389: the OFDM window grows with the decoded frame's codeword
@@ -25183,6 +25826,10 @@ mod tests {
                 block_ack_ready: false,
                 warned_burst_too_long: false,
                 rx_ack_pair_until: None,
+                data_keyed_at: None,
+                turn: None,
+                turn_released_at: None,
+                turns: 0,
             }
         }
 
@@ -36341,6 +36988,7 @@ mod tests {
 
         mod session_rate;
         mod short_then_long;
+        mod turns;
 
         const TRIALS: usize = 10;
         const SEED_BASE: u64 = 0x1691_0000;
