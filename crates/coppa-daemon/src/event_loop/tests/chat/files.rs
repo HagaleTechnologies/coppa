@@ -47,37 +47,6 @@ fn sha_hex(bytes: &[u8]) -> String {
     app_file::sha256_hex(&app_file::sha256(bytes))
 }
 
-/// COP-383: a chat pair whose session negotiated no floor (both speed
-/// levels pinned before the handshake, as `connected_ofdm_pair` does). On a
-/// floor-negotiated session the R1 peer-data hold (SPEC §23) delays each
-/// answer to the peer's data by about 20 s, and these tests run the file
-/// protocol's turns on the real clock with 5 s waits. The hold itself is
-/// tested by the `cop383_*` tests in `event_loop.rs`.
-async fn connected_ofdm_chat_pair() -> ChatPair {
-    let (mut a, mut b, mut a_out, mut b_out) = unconnected_pair(
-        0,
-        |c| c.host.websocket_enabled = true,
-        |c| c.host.websocket_enabled = true,
-    );
-    for station in [&mut a, &mut b] {
-        station.manual_speed_level = Some(station.engine.speed_level());
-    }
-    let a_dash = attach_dashboard(&mut a).await;
-    let b_dash = attach_dashboard(&mut b).await;
-    handshake_pair(&mut a, &mut b, &mut a_out, &mut b_out).await;
-    assert!(!a.session_floor_negotiated() && !b.session_floor_negotiated());
-    ChatPair {
-        a,
-        b,
-        a_out,
-        b_out,
-        a_dash,
-        b_dash,
-        to_a: VecDeque::new(),
-        to_b: VecDeque::new(),
-    }
-}
-
 /// Offer `data` as `name` from `dash`'s client to `station`'s peer.
 async fn offer(
     dash: &mut Dashboard,
@@ -175,7 +144,7 @@ async fn offered(p: &mut ChatPair, data: &[u8]) -> (u64, u64) {
 /// Gherkin scenario 1: a file is accepted and arrives whole.
 #[tokio::test]
 async fn a_file_is_accepted_and_arrives_whole() {
-    let mut p = connected_ofdm_chat_pair().await;
+    let mut p = connected_chat_pair().await;
     let mut observer = open_client(p.a_dash.port).await;
     let data = noise(3_000, 0xC0_28_00_01);
     let reply = offer(&mut p.a_dash, &mut p.a, "report.txt", &data, 20).await;
@@ -204,7 +173,7 @@ async fn a_file_is_accepted_and_arrives_whole() {
     assert_eq!(reply["type"], "ack", "{reply}");
     for _ in 0..80 {
         assert_eq!(p.a.buffered_tx_bytes(), 0, "file bytes stay out of BUFFER");
-        if pump_until_idle(&mut p, 1).await == 0 {
+        if pump_until_idle_advancing_clock(&mut p, 1).await == 0 {
             break;
         }
     }
@@ -253,7 +222,7 @@ async fn a_file_is_accepted_and_arrives_whole() {
 /// Gherkin scenario 2: a declined file sends no data.
 #[tokio::test]
 async fn a_declined_file_sends_no_data() {
-    let mut p = connected_ofdm_chat_pair().await;
+    let mut p = connected_chat_pair().await;
     let data = noise(3_000, 2);
     let (_, b_id) = offered(&mut p, &data).await;
     let reply = answer(&mut p.b_dash, &mut p.b, "file_decline", b_id, 6).await;
@@ -265,14 +234,15 @@ async fn a_declined_file_sends_no_data() {
     assert!(!queued_file_records(p.a.session_link.as_ref().unwrap())
         .iter()
         .any(|r| matches!(r, FileRecord::Data { .. })));
-    let frame = take_leg(&mut p.b_out, "B's DECLINE");
-    p.b.handle_ptt_change(false).await;
-    unstick_decoder(&mut p.a);
-    p.a.decode_and_dispatch_audio(&frame).await;
-    let ack = take_leg(&mut p.a_out, "A's ACK");
-    p.a.handle_ptt_change(false).await;
-    unstick_decoder(&mut p.b);
-    p.b.decode_and_dispatch_audio(&ack).await;
+    // COP-396: B just decoded A's OFFER, so R1 holds B's DECLINE until
+    // the relay moves the clock past the hold.
+    let moved = pump_until_idle_advancing_clock(&mut p, 20).await;
+    assert!(moved > 0, "B's DECLINE and A's ACK moved over the air");
+    assert_eq!(
+        p.b.session_link.as_ref().unwrap().tx.in_flight(),
+        0,
+        "A acknowledged B's DECLINE"
+    );
 
     let there = next_of(&mut p.a_dash.ws, &["file_state"]).await;
     assert_eq!(there["state"], "declined");
@@ -288,10 +258,12 @@ async fn a_declined_file_sends_no_data() {
 /// Gherkin scenario 3: an older peer that does not answer times out, and
 /// chat still works both ways. The clock is paused only around the 120 s
 /// advance: a paused clock auto-advances while the WebSocket client waits
-/// on real TCP, which would fire `next_of`'s 5 s timeout early.
+/// on real TCP, which would fire `next_of`'s 5 s timeout early. B's answer
+/// follows A's chat, so it relays with `pump_until_idle_advancing_clock`,
+/// which scopes its own pause to each R1 hold advance.
 #[tokio::test]
 async fn an_older_peer_that_does_not_answer_times_out() {
-    let mut p = connected_ofdm_chat_pair().await;
+    let mut p = connected_chat_pair().await;
     p.b.legacy_app_records = true;
     let reply = offer(&mut p.a_dash, &mut p.a, "report.txt", &noise(100, 3), 20).await;
     assert_eq!(reply["type"], "ack", "{reply}");
@@ -322,7 +294,7 @@ async fn an_older_peer_that_does_not_answer_times_out() {
 
     let reply = request_chat(&mut p.b_dash, &mut p.b, "yes", 31).await;
     assert_eq!(reply["type"], "ack");
-    pump_until_idle(&mut p, 20).await;
+    pump_until_idle_advancing_clock(&mut p, 20).await;
     let got = next_of(&mut p.a_dash.ws, &["chat"]).await;
     assert_eq!(got["direction"], "in");
     assert_eq!(got["text"], "yes");
@@ -378,7 +350,7 @@ fn file_transfer_code_has_no_filesystem_calls() {
 /// same reason.
 #[tokio::test]
 async fn a_session_that_ends_mid_transfer_fails_on_both_stations() {
-    let mut p = connected_ofdm_chat_pair().await;
+    let mut p = connected_chat_pair().await;
     let data = noise(3_000, 5);
     let (_, b_id) = offered(&mut p, &data).await;
     let reply = answer(&mut p.b_dash, &mut p.b, "file_accept", b_id, 5).await;
@@ -386,7 +358,7 @@ async fn a_session_that_ends_mid_transfer_fails_on_both_stations() {
     // Until A has seen some, but not all, bytes acknowledged.
     let mut partial = false;
     for _ in 0..20 {
-        pump_until_idle(&mut p, 1).await;
+        pump_until_idle_advancing_clock(&mut p, 1).await;
         let acked =
             p.a.session_link
                 .as_ref()
@@ -806,7 +778,7 @@ async fn chat_limit_counts_only_chat_messages() {
 /// AC9: one transfer each way completes together.
 #[tokio::test]
 async fn one_transfer_each_way_completes_together() {
-    let mut p = connected_ofdm_chat_pair().await;
+    let mut p = connected_chat_pair().await;
     let a_file = noise(600, 12);
     let b_file = noise(600, 13);
     let reply = offer(&mut p.a_dash, &mut p.a, "a.bin", &a_file, 1).await;
@@ -836,7 +808,7 @@ async fn one_transfer_each_way_completes_together() {
         answer(&mut p.a_dash, &mut p.a, "file_accept", a_id, 4).await["type"],
         "ack"
     );
-    pump_until_idle(&mut p, 60).await;
+    pump_until_idle_advancing_clock(&mut p, 60).await;
     for (dash, expected) in [(&mut p.a_dash, &b_file), (&mut p.b_dash, &a_file)] {
         let msgs = drain_ws(&mut dash.ws, 300).await;
         let complete = of_type(&msgs, "file_complete");

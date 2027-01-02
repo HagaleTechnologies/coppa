@@ -105,8 +105,16 @@ pub(super) async fn connected_chat_pair_configured(
     }
 }
 
+/// COP-396: the default chat pair, whose session negotiated the floor at
+/// both ends, so the R1 peer-data hold (SPEC §23) applies as it does for
+/// the sessions operators run.
 pub(super) async fn connected_chat_pair() -> ChatPair {
-    connected_chat_pair_configured(|_| {}, |_| {}).await
+    let p = connected_chat_pair_configured(|_| {}, |_| {}).await;
+    assert!(
+        p.a.session_floor_negotiated() && p.b.session_floor_negotiated(),
+        "the default chat pair negotiates the floor at both ends"
+    );
+    p
 }
 
 pub(super) async fn send_json(ws: &mut WsClient, json: &str) {
@@ -300,6 +308,64 @@ pub(super) async fn pump_until_idle(p: &mut ChatPair, max_rounds: usize) -> usiz
         }
     }
     max_rounds
+}
+
+/// COP-396: `pump_until_idle` one round at a time, for at most `max_rounds`
+/// rounds, moving tokio's clock past the R1 peer-data hold (SPEC §23) when
+/// that hold is all that keeps a station's queued data unkeyed. Returns the
+/// rounds that moved audio, like `pump_until_idle`.
+///
+/// On a floor-negotiated session a station that just decoded its peer's
+/// data keys only replies until the hold ends, so a hand-pumped relay that
+/// never moves the clock cannot see its answer (a file ACCEPT or DECLINE, a
+/// reply chat, the next file DATA after an ACCEPT). Each round first drains
+/// whatever can key now. When nothing moved, the clock is paused, advanced
+/// the longest hold still holding queued data plus 5 ms (the margin
+/// `advance_past_session_rto` uses), and resumed at once: tokio keeps the
+/// advanced time after `resume`, and a paused clock would auto-advance
+/// through the WebSocket and host-event deadlines, so no audio, socket or
+/// channel work runs while paused. The retry round then releases PTT at
+/// both stations, which re-runs `drain_session_link` against the expired
+/// hold. A round that moves nothing after the advance ends the pump, so a
+/// hold with no send able to proceed cannot spin.
+pub(super) async fn pump_until_idle_advancing_clock(p: &mut ChatPair, max_rounds: usize) -> usize {
+    let mut moved = 0;
+    for _ in 0..max_rounds {
+        if pump_until_idle(p, 1).await > 0 {
+            moved += 1;
+            continue;
+        }
+        let Some(hold) = held_send_left(p) else {
+            return moved;
+        };
+        tokio::time::pause();
+        tokio::time::advance(hold + Duration::from_millis(5)).await;
+        tokio::time::resume();
+        if pump_until_idle(p, 1).await == 0 {
+            return moved;
+        }
+        moved += 1;
+    }
+    moved
+}
+
+/// COP-396: the longest R1 peer-data hold left on a station whose session
+/// link has queued bytes it could otherwise send now (the fresh-data
+/// readiness check in `drain_session_link`). `None` when no hold is keeping
+/// queued data back: a hold with nothing queued, such as the passive one
+/// after the last ACK or an unanswered offer, is not a pending send.
+fn held_send_left(p: &ChatPair) -> Option<Duration> {
+    let now = clock_now();
+    [&p.a, &p.b]
+        .into_iter()
+        .filter(|station| {
+            station
+                .session_link
+                .as_ref()
+                .is_some_and(|l| l.has_backlog() && l.tx.can_send())
+        })
+        .filter_map(|station| station.session_peer_data_hold_left(now))
+        .max()
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
