@@ -50,18 +50,12 @@ are the traps.
 - Expect a held Link to take turns (COP-385). When OFDM peer data arrives
   while its own data waits, the Link keys one data frame in its ACK slot,
   so a test that streams from one side sees the other side's data
-<<<<<<< HEAD
   interleave one frame at a time. If its due retry would switch to the
   floor, it sends the OFDM ACK and waits until R1 ends to retry (COP-409).
   coppad does not take turns (COP-408): a
   coppad held by a streaming Link still waits for that backlog to drain.
   See [SPEC §23](../../docs/SPEC.md#23-application-messages-on-a-session) R4 and the
   [library-link limitation](../../docs/LIMITATIONS.md).
-=======
-  interleave one frame at a time. coppad does not take turns (COP-408): a
-  coppad held by a streaming Link still waits for that backlog to drain.
-  See SPEC §23 R4 and the library-link bullet in LIMITATIONS.
->>>>>>> c574510110bd14f5f83f2b79d1d2e6af3694d8cf
 - Pin `ofdm_band = OfdmBand::Hf` when a test mixes a level 5 to 9 Link with
   a level 1 to 4 one. Under the default `LevelDerived` band the faster Link
   runs `vhf_wide`, the two cannot decode each other, and the pair connects
