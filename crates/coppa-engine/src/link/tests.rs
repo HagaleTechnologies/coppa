@@ -28,6 +28,11 @@ struct Cable {
     b_dropping: bool,
     /// Samples of A's damaged frame still to pass intact, while one plays.
     a_keep: Option<usize>,
+    /// Samples each station keyed on the last tick, as `Link::process`
+    /// returned them, before any drop or erasure silenced them. Non-zero on
+    /// a frame's final block, where `is_transmitting()` is already false.
+    a_active: usize,
+    b_active: usize,
 }
 
 impl Cable {
@@ -51,6 +56,8 @@ impl Cable {
             a_dropping: false,
             b_dropping: false,
             a_keep: None,
+            a_active: 0,
+            b_active: 0,
         }
     }
 
@@ -65,14 +72,15 @@ impl Cable {
         self.base + self.t
     }
 
-    /// Run one station for one tick, applying its drop list.
+    /// Run one station for one tick, applying its drop list. Returns the
+    /// block to play and the samples the station keyed, before the drop.
     fn step(
         link: &mut Link,
         now: Instant,
         rx: &[f32],
         drops: &[u64],
         dropping: &mut bool,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, usize) {
         let before = link.frames_transmitted();
         let mut out = vec![0.0; BLOCK];
         let active = link.process(now, rx, &mut out);
@@ -85,7 +93,7 @@ impl Cable {
                 *dropping = false;
             }
         }
-        out
+        (out, active)
     }
 
     fn tick(&mut self) {
@@ -97,7 +105,8 @@ impl Cable {
             c.process(now, &b_in, &mut out);
         }
         let a_before = self.a.frames_transmitted();
-        self.a_out = Self::step(&mut self.a, now, &a_in, &self.drop_a, &mut self.a_dropping);
+        (self.a_out, self.a_active) =
+            Self::step(&mut self.a, now, &a_in, &self.drop_a, &mut self.a_dropping);
         if self.a.frames_transmitted() > a_before && self.damage_a.contains(&a_before) {
             // The frame is longer than one block, so `tx_samples` still holds
             // all of it right after `process`.
@@ -115,7 +124,8 @@ impl Cable {
             }
         }
         let b_turns = self.b.turns;
-        self.b_out = Self::step(&mut self.b, now, &b_in, &self.drop_b, &mut self.b_dropping);
+        (self.b_out, self.b_active) =
+            Self::step(&mut self.b, now, &b_in, &self.drop_b, &mut self.b_dropping);
         if self.b.turns > b_turns && self.drop_b_turns > 0 {
             self.drop_b_turns -= 1;
             self.b_dropping = true;
@@ -5042,6 +5052,39 @@ fn cop409_turn_declines_floor_retry() {
     assert!(link.fragment_tx.is_none());
 }
 
+/// The overlap count in `cop409_two_lost_turns_stay_half_duplex` reads the
+/// cable's keyed-sample counts. They report a frame's final block, after
+/// which `is_transmitting()` is already false, and a frame the cable drops.
+#[test]
+fn cop409_cable_counts_a_dropped_frames_final_block() {
+    let mut c = Cable::pair();
+    c.drop_a = vec![0];
+    let now = c.now();
+    c.a.connect("N0BBB", now).expect("connect");
+    let mut blocks = 0;
+    let mut last = None;
+    for _ in 0..500 {
+        c.tick();
+        if c.a.frames_transmitted() == 0 {
+            assert_eq!(c.a_active, 0);
+            continue;
+        }
+        assert!(c.a_out.iter().all(|&x| x == 0.0), "the cable drops frame 0");
+        blocks += 1;
+        if !c.a.is_transmitting() {
+            last = Some(c.a_active);
+            break;
+        }
+        assert_eq!(c.a_active, BLOCK);
+    }
+    assert!(blocks > 1, "the request spans more than one block");
+    let last = last.expect("the request ended");
+    assert!(
+        (1..=BLOCK).contains(&last),
+        "the final block reports {last} keyed samples"
+    );
+}
+
 #[test]
 fn cop409_two_lost_turns_stay_half_duplex() {
     let mut c = floor_pair(4, true);
@@ -5068,7 +5111,10 @@ fn cop409_two_lost_turns_stay_half_duplex() {
         }
         let turns = c.a.turns + c.b.turns;
         cop385_tick(&mut c, false, start);
-        if c.a.is_transmitting() && c.b.is_transmitting() {
+        // Count keyed samples, not `is_transmitting()`: that reads false
+        // after a frame's final block, so a tick where either station ends
+        // a frame would go uncounted. An erased turn frame still counts.
+        if c.a_active > 0 && c.b_active > 0 {
             overlap += 1;
         }
         if c.a.turns + c.b.turns > turns
