@@ -10,7 +10,7 @@ sources:
   - crates/coppa-daemon/clippy.toml
   - crates/coppa-daemon/src/event_loop/tests/chat.rs
 verified:
-  commit: d33ea9a
+  commit: c858833
   date: 2027-01-02
 links:
   - overview
@@ -75,6 +75,15 @@ advances only for a station with queued bytes that could send. It releases
 PTT, decodes audio and reads sockets with the clock running, after the
 resume. `an_older_peer_that_does_not_answer_times_out` uses the same scoped
 pause for its 120 s file timeout.
+
+In the daemon-pair harness a station's RX-to-TX turnaround wait
+(`wait_for_rx_turnaround`) sleeps inline. The paused clock therefore jumps
+by the whole turnaround inside one `step_stations` call, while no audio
+moves and the other station is not stepped. A time taken at the top of the
+tick reads one turnaround early for anything keyed after that wait. Time a
+key-up with the daemon's own stamps (`last_peer_data`) or with `clock_now()`
+after the step. COP-397's planning probe first read the peer's burst 1.5 s
+early this way.
 
 COP-216 runs `host_data_while_connecting_is_not_transmitted` and
 `host_data_without_a_session_is_not_transmitted` on a paused clock. Neither
