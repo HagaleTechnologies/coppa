@@ -55,7 +55,9 @@ const CODED_BLOCK_LEN: usize = 1944;
 /// profiles (`phy_mode == 0`) — mirrors the constant baked into both of those
 /// (`coppa_dsp::fir::design_bandpass(601, ..)`). Needed here only to compute that
 /// filter's group delay; see [`StreamingReceiver::header_peek`]'s doc.
-const RX_BPF_TAPS: usize = 601;
+/// `crate::modem::airtime::header_lead_in_s` reads it too (COP-407), so a
+/// caller's header lead-in cannot drift from this receiver's own requirement.
+pub(crate) const RX_BPF_TAPS: usize = 601;
 
 /// Total OFDM symbols one frame occupies on air: 3 preamble symbols, the
 /// protected header, and a payload region of `codewords` back-to-back
@@ -1966,5 +1968,38 @@ mod tests {
             );
             assert_eq!(with_reuse[0].payload[..payload.len()], payload[..]);
         }
+    }
+
+    /// COP-407: `airtime::header_lead_in_s` is this receiver's own header
+    /// requirement, the `need` a headerless candidate starts with (the RX
+    /// band-pass group delay plus the preamble, probe and header symbols),
+    /// on every profile constructor. `in_progress` cannot report a frame
+    /// sooner than this after the frame starts, so coppad's R1 floor reads it.
+    #[test]
+    fn cop407_header_lead_in_matches_the_receivers_header_requirement() {
+        use crate::modem::airtime::header_lead_in_s;
+        let profiles = [
+            ("hf_standard", CoppaProfile::hf_standard()),
+            ("hf_robust", CoppaProfile::hf_robust()),
+            ("hf_narrow", CoppaProfile::hf_narrow()),
+            ("hf_wide", CoppaProfile::hf_wide()),
+            ("hf_standard_short_cp", CoppaProfile::hf_standard_short_cp()),
+            ("vhf_narrow", CoppaProfile::vhf_narrow()),
+            ("vhf_wide", CoppaProfile::vhf_wide()),
+        ];
+        for (name, profile) in profiles {
+            let rx = StreamingReceiver::new(profile.clone(), 1);
+            let need = rx.rx_group_delay + (3 + rx.header_syms) * rx.symbol_len;
+            let expected = need as f64 / profile.sample_rate as f64;
+            let lead_in = header_lead_in_s(&profile).expect("profile has data carriers");
+            assert!(
+                (lead_in - expected).abs() < 1e-12,
+                "{name}: header_lead_in_s = {lead_in}, receiver needs {need} samples = {expected} s"
+            );
+        }
+        let standard = header_lead_in_s(&CoppaProfile::hf_standard()).unwrap();
+        assert!((standard - 0.19).abs() < 1e-12, "hf_standard: {standard}");
+        let narrow = header_lead_in_s(&CoppaProfile::hf_narrow()).unwrap();
+        assert!((narrow - 0.5575).abs() < 1e-12, "hf_narrow: {narrow}");
     }
 }

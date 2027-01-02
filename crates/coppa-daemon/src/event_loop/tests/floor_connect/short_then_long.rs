@@ -3,6 +3,9 @@
 //! answer queued. The R1 peer-data hold sized from the short frame must last
 //! until the long frame's header decodes; from then on the in-progress
 //! extension of the hold (`rx_in_progress`) covers the rest of that frame.
+//! COP-407: on coppad the hold also keeps `R1_LATENCY_ALLOWANCE` past that
+//! header decode, which lets a peer a little slower than the 1.5 s
+//! allowance through on the noiseless cable.
 //!
 //! `run` plays the exchange on two `HF_STANDARD` daemons on the noiseless
 //! cable and checks the COP-397 scenario step by step. VK3ABC (A) dials
@@ -17,8 +20,12 @@ struct Setup {
     /// Speed level both engines switch to once the session confirms;
     /// `None` keeps `HF_STANDARD`'s level 2.
     level: Option<u8>,
-    /// `[radio] turnaround_ms` at both stations.
+    /// `[radio] turnaround_ms` at VK3ABC, and at W1AW unless
+    /// `peer_turnaround_ms` is set.
     turnaround_ms: u64,
+    /// W1AW's `[radio] turnaround_ms`; `None` uses `turnaround_ms`
+    /// (COP-407).
+    peer_turnaround_ms: Option<u64>,
     /// `[radio] ptt_pre_delay_ms` and `ptt_tail_delay_ms` at both
     /// stations; `None` keeps `DaemonConfig::default()`'s.
     ptt: Option<(u64, u64)>,
@@ -57,18 +64,19 @@ impl Run {
     }
 }
 
-/// An `HF_STANDARD` daemon on a noiseless cable with `setup`'s turnaround
-/// and PTT delays, its host output captured. `cop383_station` without its
-/// 500 ms turnaround pin.
+/// An `HF_STANDARD` daemon on a noiseless cable with `turnaround_ms` and
+/// `setup`'s PTT delays, its host output captured. `cop383_station`
+/// without its 500 ms turnaround pin.
 fn station(
     callsign: &str,
     direction: u8,
     setup: Setup,
+    turnaround_ms: u64,
 ) -> (FloorStation, mpsc::UnboundedReceiver<HostResponse>) {
     let mut config = DaemonConfig::default();
     config.engine.callsign = callsign.to_string();
     config.engine.profile = "HF_STANDARD".into();
-    config.radio.turnaround_ms = setup.turnaround_ms;
+    config.radio.turnaround_ms = turnaround_ms;
     if let Some((pre, tail)) = setup.ptt {
         config.radio.ptt_pre_delay_ms = pre;
         config.radio.ptt_tail_delay_ms = tail;
@@ -102,8 +110,13 @@ async fn run(setup: Setup) -> Run {
         DaemonConfig::default().radio.ptt_pre_delay_ms,
         |(pre, _)| pre,
     ));
-    let (mut a, mut a_host) = station(LOWER, 0, setup);
-    let (mut b, mut b_host) = station(HIGHER, 1, setup);
+    let (mut a, mut a_host) = station(LOWER, 0, setup, setup.turnaround_ms);
+    let (mut b, mut b_host) = station(
+        HIGHER,
+        1,
+        setup,
+        setup.peer_turnaround_ms.unwrap_or(setup.turnaround_ms),
+    );
     a.station
         .handle_host_event(HostEvent::ConnectRequest {
             client_id: 1,
@@ -351,6 +364,7 @@ async fn cop389_hold_covers_a_longer_peer_frame_still_arriving() {
     let run = run(Setup {
         level: None,
         turnaround_ms: 500,
+        peer_turnaround_ms: None,
         ptt: Some((0, 0)),
     })
     .await;
@@ -380,30 +394,37 @@ async fn cop389_hold_covers_a_longer_peer_frame_still_arriving() {
 /// (one codeword is 0.394 s of air) and both stations use a 1.5 s
 /// turnaround, with zero PTT delays. The hold sized from the one-codeword
 /// frame must last until B's next frame's header decodes, about 0.2 s
-/// after its audio starts. Measured: frames of 1, 8, 8, 8 and 3
-/// codewords at level 8; smallest hold left 187.5 ms; answer 4.62 s after
-/// the last decode against a 4.575 s window.
+/// after its audio starts. COP-407: and past it by `R1_LATENCY_ALLOWANCE`
+/// (350 ms with no pre-delay), the room a real radio's audio and decode
+/// latency needs; the assertion allows 50 ms for the harness's 20 ms
+/// sampling. Measured: frames of 1, 8, 8, 8 and 3 codewords at level 8;
+/// smallest hold left 333.75 ms (187.5 ms before COP-407); answer 4.62 s
+/// after the last decode against a 4.575 s window.
 #[tokio::test(start_paused = true)]
 async fn cop397_level_8_slow_turnarounds_hold_until_the_long_frame() {
     let run = run(Setup {
         level: Some(8),
         turnaround_ms: 1500,
+        peer_turnaround_ms: None,
         ptt: Some((0, 0)),
     })
     .await;
     assert!(
-        run.min_hold_left >= Duration::from_millis(150),
-        "the smallest hold left was {:?}",
-        run.min_hold_left
+        run.min_hold_left + Duration::from_millis(50) >= R1_LATENCY_ALLOWANCE,
+        "the smallest hold left was {:?}, more than 50 ms short of the {:?} latency allowance",
+        run.min_hold_left,
+        R1_LATENCY_ALLOWANCE
     );
     run.print("level 8, 1.5 s turnarounds, PTT 0/0 ms");
 }
 
 /// COP-397: as `cop397_level_8_slow_turnarounds_hold_until_the_long_frame`,
 /// with `DaemonConfig::default()`'s PTT delays (50 ms pre, 200 ms tail) at
-/// both stations. The pre-delays eat into the spare. Measured: the same
-/// frames; smallest hold left 87.5 ms; answer 5.07 s after the last
-/// decode against a 4.575 s window.
+/// both stations. The pre-delays eat into the spare. COP-407: the window
+/// adds both pre-delays to `R1_LATENCY_ALLOWANCE`, so the spare past the
+/// next header decode is the same as with no PTT delays. Measured: the
+/// same frames; smallest hold left 333.75 ms (87.5 ms before COP-407);
+/// answer 5.07 s after the last decode against a 4.575 s window.
 #[tokio::test(start_paused = true)]
 async fn cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame() {
     let radio = DaemonConfig::default().radio;
@@ -415,13 +436,60 @@ async fn cop397_level_8_slow_turnarounds_default_ptt_hold_until_the_long_frame()
     let run = run(Setup {
         level: Some(8),
         turnaround_ms: 1500,
+        peer_turnaround_ms: None,
         ptt: None,
     })
     .await;
     assert!(
-        run.min_hold_left >= Duration::from_millis(50),
-        "the smallest hold left was {:?}",
-        run.min_hold_left
+        run.min_hold_left + Duration::from_millis(50) >= R1_LATENCY_ALLOWANCE,
+        "the smallest hold left was {:?}, more than 50 ms short of the {:?} latency allowance",
+        run.min_hold_left,
+        R1_LATENCY_ALLOWANCE
     );
     run.print("level 8, 1.5 s turnarounds, PTT 50/200 ms");
+}
+
+/// COP-407: the ticket's slow-peer probe. As
+/// `cop397_level_8_slow_turnarounds_hold_until_the_long_frame` (level 8,
+/// zero PTT delays), but W1AW turns around in 1.8 s against VK3ABC's
+/// 1.5 s, outside the 1.5 s peer allowance. The latency allowance in the
+/// window absorbs the extra 0.3 s on the noiseless cable, so A's hold
+/// still lasts until B's next header decodes and A keys its answer only
+/// after the long write is delivered (`run` asserts both). Before COP-407
+/// the hold lapsed for about 0.1 s before that header decoded. Measured:
+/// smallest hold left 33.75 ms.
+#[tokio::test(start_paused = true)]
+async fn cop407_level_8_slower_peer_hold_until_the_long_frame() {
+    let run = run(Setup {
+        level: Some(8),
+        turnaround_ms: 1500,
+        peer_turnaround_ms: Some(1800),
+        ptt: Some((0, 0)),
+    })
+    .await;
+    assert_eq!(run.ptt_pre, Duration::ZERO);
+    run.print("level 8, 1.5 s local and 1.8 s peer turnarounds, PTT 0/0 ms");
+}
+
+/// COP-407: as `cop407_level_8_slower_peer_hold_until_the_long_frame`,
+/// with `DaemonConfig::default()`'s PTT delays (50 ms pre, 200 ms tail) at
+/// both stations. Before COP-407, A keyed its answer while B's long frame
+/// was still arriving. Measured: smallest hold left 33.75 ms.
+#[tokio::test(start_paused = true)]
+async fn cop407_level_8_slower_peer_default_ptt_hold_until_the_long_frame() {
+    let radio = DaemonConfig::default().radio;
+    assert_eq!(
+        (radio.ptt_pre_delay_ms, radio.ptt_tail_delay_ms),
+        (50, 200),
+        "the default PTT delays this test is named for"
+    );
+    let run = run(Setup {
+        level: Some(8),
+        turnaround_ms: 1500,
+        peer_turnaround_ms: Some(1800),
+        ptt: None,
+    })
+    .await;
+    assert_eq!(run.ptt_pre, Duration::from_millis(50));
+    run.print("level 8, 1.5 s local and 1.8 s peer turnarounds, PTT 50/200 ms");
 }
