@@ -20,14 +20,15 @@ repo consumes it directly for FFT and filtering (see [[coppa-dsp-skimmer-interfa
 
 ## How it works
 
-The crate provides six modules:
+The crate provides three public modules:
 - `fft::FftProcessor` — FFT/IFFT via `rustfft`-backed helpers with plan caching
 - `fir` — windowed-sinc FIR design (`design_bandpass`, `design_hilbert`) and
   filtering (`Fir`, `StreamingFir`, `DecimatingFir`)
-- `filter::RrcFilter` — root-raised-cosine FIR pulse shaping
-- `agc::AdaptiveAgc` — block-adaptive, asymmetric attack/release
-- `carrier_recovery::CostasLoop` — Costas carrier recovery
-- `timing_recovery::GardnerTimingRecovery` — Gardner timing recovery
+- `agc::AdaptiveAgc` — block-adaptive, asymmetric attack/release. No modem
+  stage uses it; `coppa-channel` applies it as a test impairment
+
+COP-314 (crate version 0.23.0) deleted three legacy single-carrier modules
+that no production path used; `CHANGELOG.md` names them.
 
 The 601-tap bandpasses on the waveform's TX/RX paths and the test SSB filter
 are built from `design_bandpass` inside `coppa-codec`, `coppa-protocol` and
@@ -56,6 +57,15 @@ CPU's FFT kernels and can be 0, so size scratch from it. `FftProcessor` holds
 no scratch itself and stays `Send + Sync`. `coppa-codec`'s `CoppaModem` keeps
 these buffers per modem; the counts are in
 `docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`.
+
+`StreamingFir` and `DecimatingFir` keep the buffer that holds `history ++ x`
+between calls, and `DecimatingFir` also keeps its polyphase copy (COP-347), so
+a steady chunk size allocates nothing after the first call. Each buffer is
+cleared before it is stored, so a clone or a `{:?}` print carries no samples,
+and its capacity stays at the largest chunk seen. `coppa-codec`'s
+`SyncDetector::push` keeps its three per-push buffers the same way, which makes
+idle streaming receive allocation-free
+(`docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md`).
 
 All operations are on `f32` or `Complex<f32>`. There is no internal state shared
 across threads; callers own and pass their own state structs.

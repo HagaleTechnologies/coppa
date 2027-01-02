@@ -6,7 +6,7 @@ Design decisions for coppa, one file per decision. Process and owner calls live 
 | ADR | Title | Status | Decided | Relations |
 |-----|-------|--------|---------|-----------|
 | [ADR-001](001-workspace-layout.md) | Workspace Layout | Accepted | 2026-07 | Carries inline updates (COP-75) |
-| [ADR-002](002-fec-strategy.md) | FEC Strategy | Superseded by ADR-005 | 2026-07 | ADR-005 replaced its LDPC family; its convolutional code is on no transmit or receive path |
+| [ADR-002](002-fec-strategy.md) | FEC Strategy | Superseded by ADR-005 | 2026-07 | ADR-005 replaced its LDPC family; COP-314 deleted its convolutional code |
 | [ADR-003](003-phase1-waveform-break.md) | Phase 1 waveform break — carrier offset, Newman preamble, TX conditioning, streaming sync, two-stage CFO | Accepted, partly superseded | 2026-07 | ADR-004 corrects its root-cause speculation on the Watterson-fading regression; [ADR-012 (COP-128)](012-cop128-cfo-hypothesis-search.md) widens its ±50 Hz CFO acquisition range |
 | [ADR-004](004-strongest-path-timing.md) | Strongest-path (not first-path) sync timing anchor for HF multipath | Accepted | 2026-07 | Corrects part of ADR-003 |
 | [ADR-005](005-nr-bg2-ldpc.md) | NR BG2 mother code + circular-buffer rate matching + layered NMS decoder | Accepted | 2026-07 | Supersedes ADR-002; ADR-006 records it at phase level |

@@ -17,7 +17,7 @@ amend.
 - PAPR clipping uses per-speed-level targets (6.0 dB at BPSK up to 14.0 dB at 64QAM, tuned in `SPEED_LEVELS`); the old flat/too-aggressive clipping this line used to describe was fixed well before Phase 1. **The levels 9/10 (64-QAM) LDPC-non-convergence-at-high-SNR issue this bullet used to describe is FIXED** by Task 4's NR BG2 mother code + level 10's rate-7/8→5/6 change. For old level 9 (64-QAM 2/3, now level 8) the evidence is COP-24's SSB-filtered AWGN sweep (`BENCHMARKS.md`'s "COP-24" section: every shipped HF level 0/50 from 18 to 60 dB). Old level 10 (64-QAM 5/6, now level 9 and VHF-only) decodes on `hf_standard` without the SSB filter (0/100 at 24 dB in the COP-70 manual sweep) but never clears 10% FER through it, which COP-24 attributes to band-edge attenuation. `coppa-bench`'s `waterfall_bracket_level_*` tests guard each level's unfiltered AWGN waterfall on every push. This bullet used to cite a `test_snr_fer_monte_carlo` run showing zero frame errors at every level; that run could not fail (COP-70): it used a full-band noise convention ~9 dB optimistic against the 3 kHz one, swept only above every level's waterfall, asserted nothing, and never ran in CI. That test is now an `#[ignore]`d manual sweep through `run_scenario` that straddles each waterfall and asserts on Wilson bounds
 - The Phase 2 Task 4 alpha-calibration process itself is a cautionary tale worth keeping in mind for future LDPC-parameter tuning: a normalized-min-sum scale picked from a sweep at **one** speed level (level 2) measurably improved that level's isolated FER but broke real convergence (100% frame loss, even on a clean channel) for level 10's very different operating point (highest rate, least redundancy, heaviest known-pad pinning at small payloads) — caught by `tests/phase_c_loopback.rs`'s existing tests, not by the new codec's own unit tests, which didn't happen to exercise that combination. Any future alpha/decoder-parameter change should be validated across the *whole* speed ladder (and payload-size extremes), not a single representative level, before being adopted as the shipped default
 - Daemon hardware audio requires the `cpal-backend` feature; without it the daemon runs but moves no audio
-- **PTT release on exit (COP-31) covers graceful exits, unwinds and restarts, plus an in-loop backstop (`max_tx_duration_s` + 2 s) and, for rigctld/GPIO/CM108 PTT, an out-of-process guardian (`[radio] ptt_guardian`) that releases PTT if `coppad` dies keyed.** Not covered: a cgroup-wide SIGKILL or `pkill -9 coppad` (both kill the guardian too), power loss, serial PTT (the unused line is driven low at open since COP-318; release still relies on the OS dropping DTR/RTS on close; not hardware-verified), TCI PTT (no guardian), a fully wedged event loop, and a second Ctrl-C in `coppa tx`/`coppa tune`, which exits without releasing PTT (the first one releases it, COP-86). A second stop signal to `coppad` releases PTT itself and exits 130 (COP-85); if that release cannot finish within 2 s (for example, a blocking rigctld call), `coppad` exits without it and only the guardian releases PTT. With COP-316, a rig can remain keyed until the backend accepts a release, and blocking PTT calls can delay the daemon's 500 ms retry timer. Failed key-downs also block this loop while the backend times out and while one immediate best-effort release runs; subsequent release retries remain scheduled on this loop. Each retry runs on the event loop, so against a rigctld that accepts connections but never answers, every attempt holds the loop for the 2 s read time-out and RX decode and host commands run only in the 500 ms gaps until a release is accepted. See `docs/OPERATING.md`'s "PTT safety when coppad stops". The process-level tests that prove these paths, `crates/coppa-daemon/tests/ptt_release.rs`, are compiled out under `cpal-backend`, so in CI only the `no-audio` group of `ci-full.yml`'s full-suite job runs them (`tools/ci/run-full-tests.sh`); `ci.yml` does not. Since COP-321, coppad refuses a `max_tx_duration_s` outside 1-3600 and PTT delays that fill it, and caps each pre-delay at the keyed interval's deadline; `coppa tx` and `coppa tune` still key for their whole lead and tail with no limit (follow-up COP-334, "coppa tx and coppa tune should refuse a PTT lead or tail that would key the rig for minutes, so that a typo cannot key a silent carrier from the CLI").
+- **PTT release on exit (COP-31) covers graceful exits, unwinds and restarts, plus an in-loop backstop (`max_tx_duration_s` + 2 s) and, for rigctld/GPIO/CM108 PTT, an out-of-process guardian (`[radio] ptt_guardian`) that releases PTT if `coppad` dies keyed.** Not covered: a cgroup-wide SIGKILL or `pkill -9 coppad` (both kill the guardian too), power loss, serial PTT (the unused line is driven low at open since COP-318; release still relies on the OS dropping DTR/RTS on close; not hardware-verified), TCI PTT (no guardian; a stop while the TCI link is down makes only one best-effort unkey connection, COP-395), a fully wedged event loop, and a second Ctrl-C in `coppa tx`/`coppa tune`, which exits without releasing PTT (the first one releases it, COP-86). A second stop signal to `coppad` releases PTT itself and exits 130 (COP-85); if that release cannot finish within 2 s (for example, a blocking rigctld call), `coppad` exits without it and only the guardian releases PTT. With COP-316, a rig can remain keyed until the backend accepts a release, and blocking PTT calls can delay the daemon's 500 ms retry timer. Failed key-downs also block this loop while the backend times out and while one immediate best-effort release runs; subsequent release retries remain scheduled on this loop. Each retry runs on the event loop, so against a rigctld that accepts connections but never answers, every attempt holds the loop for the 2 s read time-out and RX decode and host commands run only in the 500 ms gaps until a release is accepted. See `docs/OPERATING.md`'s "PTT safety when coppad stops". The process-level tests that prove these paths, `crates/coppa-daemon/tests/ptt_release.rs`, are compiled out under `cpal-backend`, so in CI only the `no-audio` group of `ci-full.yml`'s full-suite job runs them (`tools/ci/run-full-tests.sh`); `ci.yml` does not. Since COP-321, coppad refuses a `max_tx_duration_s` outside 1-3600 and PTT delays that fill it, and caps each pre-delay at the keyed interval's deadline; `coppa tx` and `coppa tune` still key for their whole lead and tail with no limit (follow-up COP-334, "coppa tx and coppa tune should refuse a PTT lead or tail that would key the rig for minutes, so that a typo cannot key a silent carrier from the CLI").
   **COP-334 update:** `coppa tx` and `coppa tune` now refuse a PTT lead or tail above 5000 ms, from a flag, a `COPPA_PTT_*` variable or `coppad.toml`, before they contact rigctld or key. A longer delay that coppad accepts under its own rule therefore stops the CLI unless a flag or variable in range overrides it. An accepted lead and tail still run in full, and `-o` rendering ignores both. The CLI still has no total key-down limit of its own: the longest keyed time is the audio plus at most 10 s, and `tune` audio is capped at 120 s.
   **COP-333 update:** `coppa tx` and `coppa tune` now read `[radio] max_tx_duration_s` from the file (default 30; no flag or variable). Before they contact rigctld or key, they refuse a value outside 1-3600, a lead and tail that fill it, and a transmission whose lead, audio and tail add up to more than it. While keyed, they cut the lead and tail at the limit and release PTT with an error if audio is still playing there. A `coppa tune --duration` above about 29.75 s therefore needs a larger `max_tx_duration_s`. The limit is checked inside the process, so a second Ctrl-C, a PTT call that blocks, or a killed process still leaves release to the rig, as above. Checked only against a fake rigctld and ALSA's null device, not a real rig or sound card.
 - **The packet receivers have no frame length cap (COP-317, COP-331).** The AFSK and G3RUH HDLC receivers collect bits until the next flag, so a frame of any length heard on air is decoded and forwarded to KISS and AGWPE clients, and the receive buffer grows with it. Since COP-331 the digipeater does not repeat a frame longer than 1024 bytes without FCS: it logs one warning and does not key PTT. Before COP-331 such a repeat was keyed, and one longer than 30 s of airtime was cut mid-frame.
@@ -685,11 +685,48 @@ stall scenario does (`docs/testing/bpq-session.md`).
   the RX band-pass output, the encoder above the modem, header FEC and the TX
   conditioning chain, and the turbo-retry path. A level 6 frame with 8
   codewords still makes 121 encode and 489 decode events. The idle streaming
-  receiver's per-chunk allocations are COP-347, and FX.25 receive is COP-348
+  receiver's per-chunk allocations are gone (COP-347, below), and FX.25
+  receive has its own bullet below (COP-348)
   (`docs/benchmarks/2026-12-28-cop-290-per-frame-allocations.md`). COP-283's
   `coppa-bench efficiency` now records every frame row's count with CPU time,
   and `efficiency_allocations_within_ceilings` fails at twice a recorded count;
   aarch64 counts and Pi CPU figures are still unmeasured.
+
+- **COP-348 FX.25 receive allocations.** A fresh AFSK demodulator receiving
+  eight 100-byte FX.25 frames makes 507 allocation events in the `cargo test`
+  profile (budget 1 200 in `coppa-bench/tests/alloc_per_frame.rs`, ceiling
+  1 013 in the `afsk-fx25-rx` efficiency row), down from 84 189. Eight blocks
+  needing 16 or 32 corrected symbols make 423 and 513, down from 75 693 and
+  149 943. What remains is bounded per block, not per bit. Each of the six
+  lanes still decodes every block, and each successful decode allocates the
+  frame's bytes plus two small buffers in the check parser. Each lane keeps up
+  to 1 912 bytes of parser scratch after its first FX.25 block. No test pins
+  the delivery order of two frames whose blocks end on the same bit; the
+  receiver keeps start order by construction. Counts were taken on x86-64
+  only; no aarch64 host or Pi has run them. On x86-64 with glibc the CPU
+  change was within run-to-run noise (cpu_ratio 0.56 before, about 0.52
+  after). COP-402 re-recorded the CPU ceilings of the four older AFSK receive
+  rows on COP-288's receiver
+  (`docs/benchmarks/2027-01-01-cop-402-afsk-cpu-ceilings.md`). Their
+  allocation baselines still date from `0329926` (13, 273, 277 and 571
+  recorded; 18, 286, 297 and 585 measured at `5de39bb`), under their limits.
+  See `docs/benchmarks/2027-01-01-cop-348-fx25-receive-allocations.md`.
+
+- **COP-347 idle streaming receive allocations.** `StreamingReceiver::push_samples`
+  fed -26 dBFS noise makes no heap allocation in steady state on `hf_standard`
+  and `vhf_wide`, at 100, 960 and 4,096-sample chunks. Before, it made 6
+  allocation events per push on HF and 3 on VHF (3,000 and 1,500 per 10 s at
+  960 samples). `coppa-bench/tests/alloc_per_frame.rs` guards the receiver and
+  `CoppaCore::push_samples`, and the `hf-stream-idle`, `vhf-stream-idle` and
+  `link-idle-*` efficiency rows now cap at zero. `StreamingFir`,
+  `DecimatingFir` and `SyncDetector` keep the capacity of the largest chunk
+  pushed, with no shrink: about 13 KB per receiver at 960 samples, and about
+  0.58 MB after one 48,000-sample push (computed). Input that opens a sync
+  plateau, such as a frame or a preamble-like signal, still allocates while it
+  is confirmed and decoded. `hf_narrow` keeps growing its sample ring until
+  about 52 s of audio, so it is not guarded. The counts were taken on x86-64
+  only; no aarch64 host or Pi has run them, and no CPU change is claimed. See
+  `docs/benchmarks/2027-01-01-cop-347-idle-stream-allocations.md`.
 
 - **COP-291 decoder speed on ARM is unmeasured.** The LDPC decoder's
   failing level 4 decode takes 0.254-0.267 of the pre-COP-291 time, and its
@@ -1212,6 +1249,12 @@ The TCI PDF does not state byte order; the implementation assumes little-endian.
 Only float32 mono audio and one receiver are supported. Whether the radio
 unkeys when a keyed client disconnects is unknown. PTT confirmation and fresh
 FREQ reads can each block the daemon event loop for up to 1 s, as rigctld does.
+If coppad stops while the link is down and the lost session may have keyed the
+radio, it makes one connection attempt that sends `TRX:0,false;`, and waits at
+most 5 s for it (COP-395). An unreachable or unresponsive server, a wait that
+runs out (for example, behind a reconnect already in progress), or a forced
+exit (a second stop signal, `kill -9`) can still leave the radio keyed. The
+attempt has not been tried against a real radio program.
 If the server confirms 8000 or 12000 Hz instead of the requested 48000 Hz,
 coppad resamples without checking that the profile's carriers fit below half
 that rate, so a profile with carriers above 4 or 6 kHz loses them.
@@ -1290,9 +1333,25 @@ receiver's recommendation carried on each session ACK (SPEC §18.3,
   releases before 0.22.0 ignore it rests on SPEC §18.4's parse rule
   (`TransportPdu::from_bytes` keeps trailing bytes as payload) and on the
   current readers using only `ack_num` and `ack_bitmap`.
-- **The library `Link` does not adapt (COP-307).** It ignores the byte and
-  sends bare ACKs, so a session between coppad and a `Link` keeps a fixed
-  level in both directions.
+- **The library `Link` adapts only when opted in, and was accepted on a
+  clean cable only (COP-307, 2027-01-01).** `LinkConfig::adaptive_speed_level`
+  (C: `coppa_link_config_v2_t.adaptive_speed_level`) is off by default, as
+  coppad's flag is, because COP-368's daemon bench missed its fading
+  threshold. Its acceptance tests run two Links, and a Link against coppad,
+  on noiseless virtual cables; no fading, noise or on-air run measured it. A
+  Link's session ACKs to OFDM data carry the recommendation whether or not it
+  adapts, so an adaptive coppad now adapts against any 0.24.0 Link. A Link
+  never changes its OFDM profile: the ladder is the configured level's
+  profile (levels 1-8 on HF; 1-4 or 5-9 on a level-derived band). The
+  retry step-down and the level-1 ACK allowance above apply to it too, and
+  an engaged v1 session, or one whose peer has sent data below the starting
+  level, holds for the peer's data at the ladder's slowest level. A segment
+  cut full at a high level cannot retry below the lowest level whose budget
+  holds it (level 4 for a full level-4, 7 or 8 segment on HF). On a session
+  without the robust floor, a fade that needs a lower level can therefore
+  exhaust the retries where a link fixed at that lower level would not. The
+  Link has no fade hold and never re-cuts an in-flight segment. `Link::tx_speed_level` reports transmit levels only; the receive
+  level is in `Link::stats`.
 
 ## COP-275 channel monitor
 
@@ -1336,3 +1395,18 @@ every coppa MAC frame the station decodes or keys. The message is described in
   The streaming receiver's sync prefilter still passes 250–2850 Hz, so narrow reception collects extra noise. The profile disables the
   low-rate floor, short CP and RS fade protection; the library `Link` refuses
   it because its timers assume wide HF.
+- **COP-359 narrow handshake holds.** An HF_NARROW answerer keeps a pending
+  call for the caller's `CONNECT_CFM` longer than the flat 30 s handshake
+  timeout (see `docs/OPERATING.md`, "Narrow segments (HF_NARROW)"). The cost is
+  a longer half-open wait. When the caller never confirms, the answerer reports
+  `CANCELPENDING` 41.1 s after `PENDING` at default delays, 51.1 s with a 5 s
+  `ptt_pre_delay_ms` and 58.1 s with 8 s, against 30-35 s on other profiles,
+  and it answers no other station until then. The window assumes the caller's
+  confirmation fits in one narrow frame plus a station ID, and it counts the
+  answerer's own PTT delays for the caller too, so a caller with a longer
+  `ptt_pre_delay_ms` than the answerer's can confirm too late. These figures come
+  from two in-process coppads on a virtual clock and a clean audio cable.
+  Successful handshakes were also run at 15 dB AWGN and with pre-delays up to
+  10 s. Watterson paths, on-air timing and a `ptt_pre_delay_ms` above 10 s were
+  not run. The scanner dwell advice in `docs/BPQ.md` is sized for the flat
+  35 s and was not re-measured for HF_NARROW.

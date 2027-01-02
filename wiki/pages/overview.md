@@ -29,7 +29,7 @@ waveform definition is `docs/SPEC.md`; operator documentation is
 
 - `crates/coppa-dsp/` — pure DSP primitives (FFT, filters, AGC); see [[coppa-dsp]]
 - `crates/coppa-codec/` — modulation (BPSK/QPSK/8PSK/16-64QAM), OFDM, streaming `SyncDetector`
-- `crates/coppa-protocol/` — framing, FEC (convolutional + NR BG2 LDPC), ARQ/IR-HARQ, compression; see [[coppa-protocol]]
+- `crates/coppa-protocol/` — framing, FEC (NR BG2 LDPC), ARQ/IR-HARQ, compression; see [[coppa-protocol]]
 - `crates/coppa-channel/` — channel models for testing (AWGN, Watterson HF fading, ssb_filter)
 - `crates/coppa-audio/` — CPAL real-time audio (feature-gated) + WAV I/O; see [[cpal-feature-gate]]
 - `crates/coppa-radio/` — rigctld CAT control + real serial (DTR/RTS) and Linux GPIO PTT (Phase 4)

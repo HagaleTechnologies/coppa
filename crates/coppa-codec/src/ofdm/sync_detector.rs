@@ -311,6 +311,13 @@ pub struct SyncDetector {
     /// Total raw samples ever pushed.
     total_pushed: u64,
 
+    /// COP-347: per-push buffers (decimated input, delayed and quadrature
+    /// components), reused so a steady chunk size allocates nothing. Each is
+    /// empty between calls to `push`.
+    push_decimated: Vec<f32>,
+    push_delayed: Vec<f32>,
+    push_quadrature: Vec<f32>,
+
     /// Test-only (COP-294 AC4): when set, confirmation uses
     /// `pre_cop294_hypothesis_search`, a copy of the pre-COP-294 real-part
     /// selection, so a test can compare both on the same platform.
@@ -366,6 +373,9 @@ impl SyncDetector {
             confirm_scratch: None,
             pending: VecDeque::new(),
             total_pushed: 0,
+            push_decimated: Vec::new(),
+            push_delayed: Vec::new(),
+            push_quadrature: Vec::new(),
             #[cfg(test)]
             pre_cop294_reference: false,
         }
@@ -447,7 +457,16 @@ impl SyncDetector {
 
         // Stage 1 runs on the decimated band-pass copy when a pre-filter is
         // installed, and on the input itself otherwise.
-        let mut decimated = Vec::new();
+        // COP-347: the three buffers are moved out of `self` for the call,
+        // because `ingest_analytic_sample` borrows `self` mutably, and moved
+        // back empty at the end. `take` leaves an empty `Vec`, which does not
+        // allocate.
+        let mut decimated = std::mem::take(&mut self.push_decimated);
+        let mut delayed = std::mem::take(&mut self.push_delayed);
+        let mut quadrature = std::mem::take(&mut self.push_quadrature);
+        decimated.clear();
+        delayed.clear();
+        quadrature.clear();
         let front: &[f32] = match self.coarse.prefilter.as_mut() {
             Some(fir) => {
                 fir.process(samples, &mut decimated);
@@ -456,15 +475,20 @@ impl SyncDetector {
             None => samples,
         };
 
-        let mut delayed = Vec::with_capacity(front.len());
         self.delay.process(front, &mut delayed);
-        let mut quadrature = Vec::with_capacity(front.len());
         self.hilbert.process(front, &mut quadrature);
 
         for k in 0..front.len() {
             let z = Complex32::new(delayed[k], quadrature[k]);
             self.ingest_analytic_sample(z, &mut out);
         }
+
+        decimated.clear();
+        delayed.clear();
+        quadrature.clear();
+        self.push_decimated = decimated;
+        self.push_delayed = delayed;
+        self.push_quadrature = quadrature;
 
         self.evict_history();
 
@@ -2897,6 +2921,64 @@ mod tests {
                 assert!(
                     (a.confirm_xcorr - b.confirm_xcorr).abs() < 1e-6,
                     "chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    /// COP-347: `push` reuses its buffers, so chunks that shrink and grow
+    /// through one detector must give exactly the candidates of one push.
+    #[test]
+    fn detector_reusing_its_buffers_matches_a_single_push() {
+        let profile = CoppaProfile::hf_standard();
+        let frame = test_frame(&profile);
+        let frame_power = coppa_channel::mean_power(&frame);
+        let sym = profile.fft_size + profile.cp_samples;
+        let mut clean = vec![0.0f32; 4 * sym];
+        clean.extend_from_slice(&frame[..(6 * sym).min(frame.len())]);
+        clean.extend(std::iter::repeat_n(0.0f32, 4 * sym));
+        // 20 dB: the detector without the prefilter needs about 10 dB more
+        // SNR on full-band noise than the prefiltered one.
+        let noisy = coppa_channel::awgn_ref_seeded(&clean, 20.0, frame_power, 48_000.0, 5);
+        for prefiltered in [false, true] {
+            let make = || {
+                if prefiltered {
+                    SyncDetector::new_prefiltered(profile.clone(), 1)
+                } else {
+                    SyncDetector::new(profile.clone(), 1)
+                }
+            };
+            let whole = make().push(&noisy);
+            assert!(!whole.is_empty(), "prefiltered {prefiltered}: no candidate");
+            let mut detector = make();
+            let mut got = Vec::new();
+            let mut pos = 0;
+            for &size in [4_800usize, 1, 960, 37, 4_096, 100].iter().cycle() {
+                if pos >= noisy.len() {
+                    break;
+                }
+                let end = (pos + size).min(noisy.len());
+                got.extend(detector.push(&noisy[pos..end]));
+                assert!(
+                    detector.push_decimated.is_empty()
+                        && detector.push_delayed.is_empty()
+                        && detector.push_quadrature.is_empty(),
+                    "prefiltered {prefiltered}: push kept samples"
+                );
+                pos = end;
+            }
+            assert_eq!(got.len(), whole.len(), "prefiltered {prefiltered}");
+            for (a, b) in got.iter().zip(&whole) {
+                assert_eq!(a.frame_start, b.frame_start, "prefiltered {prefiltered}");
+                assert_eq!(
+                    a.cfo_hz.to_bits(),
+                    b.cfo_hz.to_bits(),
+                    "prefiltered {prefiltered}"
+                );
+                assert_eq!(
+                    a.confirm_xcorr.to_bits(),
+                    b.confirm_xcorr.to_bits(),
+                    "prefiltered {prefiltered}"
                 );
             }
         }

@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 mod support;
-use support::fake_tci::{Event, FakeTci};
+use support::fake_tci::{Event, FakeTci, Record};
 use support::{connect, stays_false, wait_until, Daemon, TempDir};
 
 fn config(fake: &FakeTci, extra_radio: &str) -> String {
@@ -46,6 +46,15 @@ fn text_events(fake: &FakeTci) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+/// One line per record without TX samples, for failure messages.
+fn summary(events: &[Record]) -> String {
+    events
+        .iter()
+        .filter(|r| !matches!(r.event, Event::TxBlock(..) | Event::ChronoSent(_)))
+        .map(|r| format!("#{} {:?}", r.connection, r.event))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 #[test]
 fn an_unreachable_tci_server_stops_coppad_at_startup() {
@@ -374,6 +383,115 @@ fn a_dropped_tci_connection_fails_the_transmission_and_unkeys_first_on_reconnect
     assert!(daemon.try_exit().is_none(), "{}", daemon.output());
     assert!(
         !daemon.output().contains("Audio device lost"),
+        "{}",
+        daemon.output()
+    );
+}
+/// COP-395: SIGTERM while the TCI link is down after a keyed loss. coppad
+/// makes one final connection that only unkeys, stays alive through its
+/// unkey and Close, then exits 0. Before the fix it exited at once and the
+/// radio stayed keyed.
+#[cfg(unix)]
+#[test]
+fn sigterm_during_keyed_tci_backoff_waits_for_the_unkey() {
+    use support::send_signal;
+    let fake = FakeTci::start();
+    fake.drop_after_tx_blocks(5);
+    let mut daemon = Daemon::start("tci-stop", &config(&fake, ""), Duration::from_secs(30));
+    // Every reconnect after the loss fails before its upgrade.
+    fake.refuse_connections(true);
+    let mut cmd = connect(daemon.vara_ports().0);
+    cmd.write_all(b"TUNE 20\r").unwrap();
+    let count = |fake: &FakeTci, kind: fn(&Event) -> bool| {
+        fake.events().iter().filter(|r| kind(&r.event)).count()
+    };
+    assert!(
+        wait_until(Duration::from_secs(15), || count(&fake, |e| matches!(
+            e,
+            Event::Dropped
+        )) == 1),
+        "{}",
+        daemon.output()
+    );
+    assert!(
+        text_events(&fake).iter().any(|t| t == "trx:0,true,tci"),
+        "the radio was never keyed: {}",
+        summary(&fake.events())
+    );
+    // Three refused reconnects leave the client in its 2 s backoff.
+    assert!(
+        wait_until(Duration::from_secs(10), || count(&fake, |e| matches!(
+            e,
+            Event::Refused
+        )) >= 3),
+        "{}\n{}",
+        summary(&fake.events()),
+        daemon.output()
+    );
+    fake.hold_upgrades();
+    fake.refuse_connections(false);
+    send_signal("-TERM", &daemon.pid().to_string());
+    assert!(
+        wait_until(Duration::from_secs(5), || count(&fake, |e| matches!(
+            e,
+            Event::Accepted
+        )) >= 1),
+        "no final connection after SIGTERM: {}\n{}",
+        summary(&fake.events()),
+        daemon.output()
+    );
+    assert!(
+        daemon.try_exit().is_none(),
+        "coppad exited before its final unkey: {}\n{}",
+        summary(&fake.events()),
+        daemon.output()
+    );
+    fake.release_upgrades();
+    let status = daemon.wait_exit(Duration::from_secs(15));
+    let events = fake.events();
+    assert!(
+        status.success(),
+        "{status:?}\n{}\n{}",
+        summary(&events),
+        daemon.output()
+    );
+    let accepted: Vec<_> = events
+        .iter()
+        .filter(|r| matches!(r.event, Event::Accepted))
+        .collect();
+    assert_eq!(
+        accepted.len(),
+        1,
+        "{}\n{}",
+        summary(&events),
+        daemon.output()
+    );
+    let last: Vec<_> = events
+        .iter()
+        .filter(|r| r.connection == accepted[0].connection)
+        .map(|r| &r.event)
+        .collect();
+    let texts: Vec<_> = last
+        .iter()
+        .filter_map(|e| match e {
+            Event::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !texts.is_empty() && texts.iter().all(|t| *t == "trx:0,false"),
+        "the final connection sent more than an unkey: {last:?}\n{}",
+        daemon.output()
+    );
+    assert!(
+        last.iter().any(|e| matches!(e, Event::Closed)),
+        "the final connection ended without a Close: {last:?}\n{}",
+        daemon.output()
+    );
+    assert!(
+        daemon
+            .output()
+            .contains("sent transmit off on a final connection"),
         "{}",
         daemon.output()
     );

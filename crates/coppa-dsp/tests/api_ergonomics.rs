@@ -2,11 +2,8 @@
 //! public types.
 
 use coppa_dsp::agc::AdaptiveAgc;
-use coppa_dsp::carrier_recovery::CostasLoop;
 use coppa_dsp::fft::FftProcessor;
-use coppa_dsp::filter::RrcFilter;
 use coppa_dsp::fir::{DecimatingFir, Fir, StreamingFir};
-use coppa_dsp::timing_recovery::GardnerTimingRecovery;
 use coppa_dsp::{Complex, Complex32};
 
 fn assert_debug_clone<T: std::fmt::Debug + Clone>() {}
@@ -14,13 +11,10 @@ fn assert_debug_clone<T: std::fmt::Debug + Clone>() {}
 #[test]
 fn every_public_struct_is_debug_and_clone() {
     assert_debug_clone::<AdaptiveAgc>();
-    assert_debug_clone::<CostasLoop>();
     assert_debug_clone::<FftProcessor>();
-    assert_debug_clone::<RrcFilter>();
     assert_debug_clone::<StreamingFir>();
     assert_debug_clone::<Fir>();
     assert_debug_clone::<DecimatingFir>();
-    assert_debug_clone::<GardnerTimingRecovery>();
 }
 
 fn assert_auto_traits<

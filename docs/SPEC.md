@@ -867,7 +867,7 @@ it is defined for `vhf_wide` only. HF engines expose levels 1-8 through
 
 ### 6.1 Per-mapper bit conventions (`coppa-codec`)
 
-- **BPSK** (`BpskMapper`, `crates/coppa-codec/src/bpsk.rs:13-40`): bit `0` →
+- **BPSK** (`BpskMapper`, `crates/coppa-codec/src/bpsk.rs:6-64`): bit `0` →
   `+1`, bit `1` → `-1`.
 - **QPSK** (`QpskMapper`, `crates/coppa-codec/src/qpsk.rs:31-49`): 2 bits
   `(b0, b1)` map to `SCALE*(1-2*b1, 1-2*b0)` with
@@ -958,7 +958,7 @@ the non-exact-division remainder branch.
 docs/LIMITATIONS.md states the old `coppa-protocol::fec::interleaver`
 was deleted as dead code in Phase 3 Task 9. This spec confirms that by
 direct inspection: `crates/coppa-protocol/src/fec/` contains only
-`convolutional.rs`, `ldpc/`, `mod.rs`, and `scrambler.rs` — **no**
+`ldpc/`, `mod.rs`, `outer_rs.rs` and `scrambler.rs` — **no**
 `interleaver.rs`. The interleaving described in §7.1–§7.2 lives entirely in
 `coppa-codec`, not `coppa-protocol`.
 
@@ -1830,13 +1830,11 @@ traffic is always MAC-framed, and bare transport PDUs shorter than 14 bytes
 ### 16.4 Out of scope
 
 These are not part of the OFDM link wire format and an implementer MUST NOT
-expect them on the air: the legacy `coppa_protocol::frame::Frame`
-(`[Preamble][Sync][Length][MAC PDU][CRC-16]`, used only by tests and a fuzz
-target, `crates/coppa-protocol/src/frame.rs`); `AppPdu` outside the two
-places that carry it, §23's session stream 1 records and the broadcast-file
-application (§15.7; the module comments at `mac.rs:4` and `transport.rs:2-4`
-that show an `[App PDU]` inside every transport PDU are stale, a stream 0
-payload is opaque host bytes); the
+expect them on the air: `AppPdu` outside the two places that carry it,
+§23's session stream 1 records and the broadcast-file application (§15.7;
+the module comments at `mac.rs:4` and `transport.rs:2-4` that show an
+`[App PDU]` inside every transport PDU are stale, a stream 0 payload is
+opaque host bytes); the
 AX.25 codec and the AFSK 1200 TNC (`docs/TNC.md`); and the host interfaces
 (VARA-style TCP, KISS, WebSocket, ARDOP), which are local APIs, not
 over-the-air formats. Raw sessionless data (ARQ off) is host bytes with no
@@ -2035,16 +2033,19 @@ retransmission is byte-identical to its first transmission (§19.4).
 
 An `Ack` PDU MAY carry one payload byte: the receiver's recommended speed
 level for the peer's next transmissions (`new_ack_with_rate`,
-`transport.rs:124`). coppad 0.22.0 and later put it on every session ACK
-that answers an OFDM frame, taken from that frame's
+`transport.rs:124`). Both reference session senders put it on every
+session ACK that answers an OFDM frame, taken from that frame's
 `StreamFrame::recommended_level`, and send no byte when answering a floor
-frame (`session_ack_frame`). The sessionless ACK carries it as before. A
-receiver reads the first payload byte of any `Ack` as advice
-(`suggested_rate`, `transport.rs:229`), clamps it into its own speed-level
-ladder, and MUST NOT treat a missing byte as a recommendation. Receivers
-that ignore the byte (coppad before 0.22.0, the library `Link`) stay
-compatible because `TransportPdu::from_bytes` keeps trailing bytes as
-payload (§18.4).
+frame or a reassembled or repeated floor fragment: coppad 0.22.0 and later
+(`session_ack_frame` in `event_loop.rs`) and the library `Link` 0.24.0 and
+later (`session_ack_frame` in `link.rs`, whether or not the Link adapts its
+own level). The sessionless ACK carries it as before. A receiver reads the
+first payload byte of any `Ack` as advice (`suggested_rate`,
+`transport.rs:229`), clamps it into its own speed-level ladder, and MUST NOT
+treat a missing byte as a recommendation. Receivers that ignore the byte
+(coppad before 0.22.0, the library `Link` before 0.24.0 or with
+`LinkConfig::adaptive_speed_level` off) stay compatible because
+`TransportPdu::from_bytes` keeps trailing bytes as payload (§18.4).
 
 ### 18.4 Parse rules
 
@@ -2308,7 +2309,12 @@ like every session frame (§20.2).
 
 **Timing (informative).** The reference initiator and responder remove a
 session still in `Connecting` or `Accepting` after 30 s
-(`HANDSHAKE_TIMEOUT_SECS`, `session.rs:197`). coppad as initiator does not
+(`HANDSHAKE_TIMEOUT_SECS`, `session.rs:197`). On HF_NARROW, coppad holds a
+`Connecting` session from the key-up of its last `ConnectReq`, and an
+`Accepting` session from the key-up of its `ConnectAck`, for its narrow answer
+window plus one turnaround and 1 s, and never less than 30 s (COP-279,
+COP-359). The window covers the longest level 1 reply with both station IDs,
+and counts the local PTT delays for both stations. coppad as initiator does not
 retry a lost `ConnectCfm`: it is already `Established`, and the responder
 stays in `Accepting` until that timeout (ADR-010, "Limits";
 `docs/LIMITATIONS.md`). The library `Link` as initiator re-sends its cached

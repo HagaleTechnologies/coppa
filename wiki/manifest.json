@@ -22,7 +22,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:e1f9af198f5bfa8f12218958f0a458017d7dabea314eae28ba3c61ed1890cb4b",
+      "hash": "sha256:f293ba37dee445f3cd86c3114bf31412112d359127747d1b5a69dce08633493b",
       "id": "adr-002-fec-strategy",
       "kind": "decision-digest",
       "links": [
@@ -384,7 +384,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:607a3ff975db02897e0ecdb18202dc3fb382802c5de0844b91d5a6412c2f9ac6",
+      "hash": "sha256:225bdb9cd91230622e3cc24c5238a5b378dbe8adaf35ec89f9a2229eae0c659c",
       "id": "coppa-dsp",
       "kind": "subsystem",
       "links": [
@@ -446,7 +446,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:591e1e6483a2ba3c7f0cbf7178e288a6d1e764aadb791f3b83c9ef388e1b8664",
+      "hash": "sha256:ab2e54e5fd45e03155e45564e1276dd43db25a0909a31bb57934a9c36ab26b29",
       "id": "coppa-protocol",
       "kind": "subsystem",
       "links": [
@@ -848,7 +848,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:13c9ab0863a6b69d115041c381dcaf3fa186860bb96fc50f0695506c8dca6ce3",
+      "hash": "sha256:a541d2a4f3042e8b979dafb4294af3aa877ba75ef4679fa704f38273455b9db7",
       "id": "overview",
       "kind": "overview",
       "links": [],
@@ -861,7 +861,7 @@
         "AGENTS.md"
       ],
       "status": "current",
-      "title": "Coppa \u2014 what is this and where do things live?",
+      "title": "Coppa — what is this and where do things live?",
       "verified_commit": "d04f6f3",
       "verified_date": "2026-11-11",
       "visibility": "public"
@@ -990,7 +990,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:1d21efd2f42900eabc06d7637d2df7bbc620c658859c0835730ee8d45d816255",
+      "hash": "sha256:6bbe5079a3dbcb18741f101af7c29b1c9ba1037930d81a2b1435d3f2e26e1f30",
       "id": "session-speed-adaptation",
       "kind": "gotcha",
       "links": [
@@ -1009,12 +1009,14 @@
         "crates/coppa-ml/src/session_rate.rs",
         "crates/coppa-daemon/src/event_loop.rs",
         "BENCHMARKS.md",
-        "crates/coppa-bench/src/session_rate.rs"
+        "crates/coppa-bench/src/session_rate.rs",
+        "crates/coppa-engine/src/link.rs",
+        "crates/coppa-ffi/src/lib.rs"
       ],
       "status": "current",
       "title": "What will bite you about connected-session speed adaptation?",
-      "verified_commit": "2ca31c366aeb70cf971cf38acc47866f59491d94",
-      "verified_date": "2026-12-30",
+      "verified_commit": "35c1eb0e82382781bc3f01c276853c31aa50ba72",
+      "verified_date": "2027-01-01",
       "visibility": "public"
     },
     {
@@ -1040,7 +1042,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:c5b81a3e786b86e03686b2f7d6f773c0a55c725d1dedf44f4e333e1d24463afa",
+      "hash": "sha256:6931854e79932fcd5cbad87f7921107aadb9058bb1b64798a4a7cae8701149fe",
       "id": "tci-radio-link",
       "kind": "gotcha",
       "links": [
@@ -1068,7 +1070,7 @@
       "visibility": "public"
     },
     {
-      "hash": "sha256:2502ecf49d99203242f4f8fbcb1b90bc7c23132f6c03ba57f14c8657c6c4cbb5",
+      "hash": "sha256:8de32d43b607b940f657a7ade9e9fa2505120170f037c0ecde11fee3972d88ed",
       "id": "tnc-direwolf-benchmark",
       "kind": "gotcha",
       "links": [
@@ -1081,14 +1083,16 @@
         "tools/tnc-bench/run.sh",
         "crates/coppa-bench/src/afsk_direwolf.rs",
         "crates/coppa-codec/src/afsk.rs",
+        "crates/coppa-codec/src/fx25.rs",
+        "crates/coppa-bench/tests/alloc_per_frame.rs",
         "docs/testing/tnc-direwolf-wa8lmf.md",
         "docs/testing/tnc-fx25-direwolf.md",
         "tools/fx25-interop/run.sh"
       ],
       "status": "current",
       "title": "What will bite you when measuring coppa's TNC against Direwolf?",
-      "verified_commit": "eb48839",
-      "verified_date": "2026-12-28",
+      "verified_commit": "05fda01",
+      "verified_date": "2027-01-01",
       "visibility": "public"
     },
     {

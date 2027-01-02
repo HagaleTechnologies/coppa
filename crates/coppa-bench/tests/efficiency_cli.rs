@@ -203,6 +203,7 @@ fn efficiency_reports_all_workloads() {
         "afsk-rx-idle",
         "afsk-rx-gaps",
         "afsk-rx-back-to-back",
+        "afsk-fx25-rx",
         "afsk-tx",
         "engine-construction",
         "hf-decode-l4-watterson",
@@ -220,7 +221,7 @@ fn efficiency_reports_all_workloads() {
     ] {
         assert!(ids.iter().any(|i| i == id), "no {id} row in {stdout}");
     }
-    assert_eq!(ids.len(), 38, "the complete in-process matrix");
+    assert_eq!(ids.len(), 39, "the complete in-process matrix");
     let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len(), "one row per workload");
 }

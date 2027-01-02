@@ -47,18 +47,18 @@ gen_nr_bg2       (tools/gen_nr_bg2, no internal dependencies)     code generator
 #### DSP Primitives (`coppa-dsp`)
 - FFT/IFFT via rustfft (`FftProcessor`)
 - FIR design and filtering: the windowed-sinc bandpass the OFDM TX/RX conditioning uses (`design_bandpass`), a Hilbert design, and a streaming FIR
-- Older single-carrier primitives (AGC, a matched pulse-shaping filter, carrier and symbol-timing recovery) that only the legacy `BpskModem` uses; `benches/throughput.rs` also uses the AGC and the pulse-shaping filter directly. See [Legacy code not on the data path](#legacy-code-not-on-the-data-path)
+- Block-adaptive AGC (`AdaptiveAgc`). No modem stage uses it. `coppa-channel` applies it as its `agc` impairment, which the `coppa-bench` transfer presets use, and `benches/throughput.rs` measures it
 - Every `CoppaProfile` runs at 48 kHz. `crates/coppa-audio/src/resampler.rs` bridges hardware and engine sample rates: when the sound card's rate differs from the engine's 48 kHz, `ResamplingSource` and `ResamplingSink` convert using `rubato` 4 (FFT resampler, 1024-sample chunks, 1 sub-chunk), and `coppad` accepts the configured `[audio] sample_rate` as a hardware preference; `coppa rx --input` still rejects a WAV file whose rate differs from the engine's
 
 #### Codec Layer (`coppa-codec`)
 - **Constellation mappers** with hard and soft (LLR) demapping: `BpskMapper`, `QpskMapper`, `Psk8Mapper`, `Qam16Mapper`, `Qam64Mapper` (SPEC §6.1). These map bits to OFDM carrier values. None of them is a standalone modem
 - **Coppa OFDM stack** (`ofdm/`): `CoppaProfile`, `CoppaModem` (frame modulation, demodulation and TX conditioning), the streaming `SyncDetector`, `CoppaPilotPattern`, `CoppaHeader` with Golay(24,12) + CRC-16 header FEC, the delay-domain channel estimator and Kalman tracker, `BlockInterleaver` and `CrossFrameInterleaver`
 - **AFSK 1200** (Bell 202) modem for the AX.25 TNC mode
-- **Traits**: `ConstellationMapper` is what the transceiver uses. `Modem`, `FecCodec` and `ChannelEstimator` are defined as extension points; the production path does not go through them
+- **Traits**: `ConstellationMapper` is what the transceiver uses. `FecCodec` and `ChannelEstimator` are defined as extension points; the production path does not go through them
 
 #### Protocol Layer (`coppa-protocol`)
 - **Transceiver** (`modem/`): `CoppaTransceiver`, the encode/decode pipeline below; `StreamingReceiver`, the continuous RX front end; the speed-level table; frame airtime calculation
-- **FEC** (`fec/`): one shared NR BG2 LDPC mother code (`NrLdpc`, Zc = 176) with circular-buffer rate matching and a layered normalized min-sum decoder (SPEC §5); the PRBS payload scrambler. The legacy codecs in `fec/` are listed under Legacy
+- **FEC** (`fec/`): one shared NR BG2 LDPC mother code (`NrLdpc`, Zc = 176) with circular-buffer rate matching and a layered normalized min-sum decoder (SPEC §5); the PRBS payload scrambler. The legacy 802.11 QC-LDPC codes in `fec/ldpc/codes.rs` are listed under Legacy
 - **ARQ**: selective-repeat `ArqTx`/`ArqRx` carried in `TransportPdu`s, plus `rv_for_attempt` for IR-HARQ redundancy-version cycling (not called by any production path; see the gaps list)
 - **MAC, transport, application PDUs** and the **session** state machine (connect, data, disconnect, callsigns)
 - **CP negotiation** (`cp_negotiator`): the propose/confirm/switched handshake that moves both stations between long and short cyclic prefix
@@ -216,12 +216,9 @@ The speed ladder has nine wire levels. HF tops out at level 8 (`HF_MAX_SPEED_LEV
 
 ## Legacy code not on the data path
 
-These components still compile and have tests, but no production TX or RX path calls them. Do not use them to understand how Coppa transmits.
+These components still compile and have tests, but no production TX or RX path calls them. Do not use them to understand how Coppa transmits. COP-314 (crate version 0.23.0) deleted the rest of this list; `CHANGELOG.md` names each removed item.
 
-- **`coppa_codec::BpskModem`**: a single-carrier BPSK modem with AGC, RRC pulse shaping, a Costas-loop carrier recovery, Gardner timing recovery and a 1 kHz carrier. Its only caller outside its own file is `benches/throughput.rs`. The `coppa-dsp` carrier recovery (`CostasLoop`), timing recovery (`GardnerTimingRecovery`), `RrcFilter` and `AdaptiveAgc` are used only by `BpskModem` and that benchmark. `examples/bpsk_loopback.rs` does not use it: it runs `CoppaCore` at level 1, which is BPSK on OFDM carriers.
-- **`coppa_protocol::fec::convolutional`**: a rate-1/2 K=7 convolutional code with a soft Viterbi decoder. Callers: `benches/throughput.rs`.
 - **`coppa_protocol::fec::ldpc::codes`**: the six-rate IEEE 802.11 QC-LDPC codes (Z = 81, N = 1944), with `LdpcCodec`, `LdpcEncoder` and `LdpcDecoder`. They are used only by `coppa-protocol` examples, `coppa-bench` examples and the harness's `transfer` module, and by unit tests. The module's `CodeRate` enum survives as a label returned by `speed_level_components`; `CoppaTransceiver` ignores it (SPEC §12).
-- **`coppa_protocol::frame`**: the pre-OFDM frame (`[Preamble][Sync][Length][MAC PDU][CRC-16]`), re-exported as `coppa_protocol::Frame`. Callers: its own tests, `tests/proptest_roundtrip.rs`.
 - **The generic OFDM stack** in `coppa-codec/src/ofdm/mod.rs` (`OfdmProfile`, `OfdmModulator`, `OfdmDemodulator`, `equalizer::LinearInterpolationEstimator`): a single-symbol teaching example (SPEC §0.2). Outside `coppa-codec`, only `tests/integration_test.rs` uses it, and only `OfdmProfile`, `OfdmModulator` and `OfdmDemodulator`; `LinearInterpolationEstimator` is called only by `equalizer.rs`'s own tests. Its training symbols in `ofdm/frame.rs` (`SignalField`, `generate_sts`, `generate_lts`) are called only by that file's tests; the same file's `CoppaHeader` is on the production path.
 
 ## Current Status
@@ -309,12 +306,12 @@ coppa/
 ├── BENCHMARKS.md                 # Simulated performance measurements
 ├── coppad.toml.example           # Annotated daemon configuration
 ├── crates/
-│   ├── coppa-dsp/                # FFT, FIR, legacy single-carrier primitives
-│   ├── coppa-codec/              # Constellation mappers, AFSK 1200, legacy BpskModem
+│   ├── coppa-dsp/                # FFT, FIR, AGC
+│   ├── coppa-codec/              # Constellation mappers, AFSK 1200
 │   │   └── src/ofdm/             # CoppaModem, SyncDetector, header FEC, channel estimation, interleavers
 │   ├── coppa-protocol/           # CoppaTransceiver, ARQ, sessions, compression, CP negotiation, AX.25
 │   │   ├── src/modem/            # CoppaTransceiver, StreamingReceiver, speed levels, airtime
-│   │   └── src/fec/              # NR BG2 LDPC, scrambler, legacy codecs
+│   │   └── src/fec/              # NR BG2 LDPC, scrambler, legacy 802.11 QC-LDPC codes
 │   ├── coppa-channel/            # AWGN, Watterson, SSB filter, CFO/SCO impairments (test and bench only)
 │   ├── coppa-audio/              # CPAL and WAV backends, ring buffers, loopback, VOX
 │   ├── coppa-radio/              # rigctld CAT, serial/GPIO/CM108/VOX PTT

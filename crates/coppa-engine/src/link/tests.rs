@@ -668,29 +668,29 @@ fn peer_frames_must_match_session_ssid() {
     b.set_listening(true);
     a.connect("N0BBB", now).unwrap();
     let req = MacPdu::from_bytes(&a.queue.pop_front().unwrap().bytes).unwrap();
-    b.handle_pdu(req.clone(), now);
+    b.handle_pdu(req.clone(), now, None);
     let mut foreign_req = req.clone();
     foreign_req.ssid = 1;
-    b.handle_pdu(foreign_req, now);
+    b.handle_pdu(foreign_req, now, None);
     assert_eq!(
         b.session.as_ref().unwrap().ssid,
         0,
         "foreign REQ replaced session"
     );
     // A repeat on the same SSID still gets a fresh ACK.
-    b.handle_pdu(req, now);
+    b.handle_pdu(req, now, None);
     let ack = MacPdu::from_bytes(&b.queue.pop_front().unwrap().bytes).unwrap();
-    a.handle_pdu(ack, now);
+    a.handle_pdu(ack, now, None);
     let cfm = MacPdu::from_bytes(&a.queue.pop_front().unwrap().bytes).unwrap();
-    b.handle_pdu(cfm, now);
+    b.handle_pdu(cfm, now, None);
     assert_eq!(b.state(), LinkState::Connected);
 
     let data = session_data_frame(a.session.as_ref().unwrap(), 0, b"hello");
     let mut foreign_data = MacPdu::from_bytes(&data).unwrap();
     foreign_data.ssid = 1;
-    b.handle_pdu(foreign_data, now);
+    b.handle_pdu(foreign_data, now, None);
     assert_eq!(b.received_len(), 0, "foreign DATA delivered");
-    b.handle_pdu(MacPdu::from_bytes(&data).unwrap(), now);
+    b.handle_pdu(MacPdu::from_bytes(&data).unwrap(), now, None);
     assert_eq!(Cable::recv_all(&mut b), b"hello");
 
     // Put the matching segment in flight so a wrong-SSID ACK could discard it.
@@ -700,28 +700,32 @@ fn peer_frames_must_match_session_ssid() {
         .tx
         .send(b"hello".to_vec(), now)
         .unwrap();
-    let ack = session_ack_frame(b.session.as_ref().unwrap(), &b.arq.as_ref().unwrap().rx);
+    let ack = session_ack_frame(
+        b.session.as_ref().unwrap(),
+        &b.arq.as_ref().unwrap().rx,
+        None,
+    );
     let mut foreign_ack = MacPdu::from_bytes(&ack).unwrap();
     foreign_ack.ssid = 1;
-    a.handle_pdu(foreign_ack, now);
+    a.handle_pdu(foreign_ack, now, None);
     assert_eq!(
         a.arq.as_ref().unwrap().tx.in_flight(),
         1,
         "foreign ACK accepted"
     );
-    a.handle_pdu(MacPdu::from_bytes(&ack).unwrap(), now);
+    a.handle_pdu(MacPdu::from_bytes(&ack).unwrap(), now, None);
     assert_eq!(a.arq.as_ref().unwrap().tx.in_flight(), 0);
 
     let mut disconnect = b.session.as_mut().unwrap().disconnect(now).unwrap();
     disconnect.ssid = 1;
-    a.handle_pdu(disconnect.clone(), now);
+    a.handle_pdu(disconnect.clone(), now, None);
     assert_eq!(
         a.state(),
         LinkState::Connected,
         "foreign DISCONNECT accepted"
     );
     disconnect.ssid = 0;
-    a.handle_pdu(disconnect, now);
+    a.handle_pdu(disconnect, now, None);
     assert_eq!(a.state(), LinkState::Idle);
 }
 
@@ -834,6 +838,7 @@ fn floor_rto_covers_configured_turnaround() {
     link.floor.received(LinkPhyMode::Floor);
     assert!(link.key(
         QueuedFrame {
+            level: None,
             kind: FrameKind::Data,
             bytes: vec![0; 21],
             mode: None,
@@ -1002,7 +1007,7 @@ fn floor_chunks_fit_compressed_ofdm_and_recovery_probe() {
             link.session = Some(session);
             link.established();
             link.backlog.extend(0x80..0x93);
-            let take = link.fit_chunk_len(0);
+            let take = link.fit_chunk_len(0, link.core.speed_level());
             let chunk: Vec<_> = link.backlog.iter().take(take).copied().collect();
             let frame = session_data_frame(link.session.as_ref().unwrap(), 0, &chunk);
             assert!(frame.len() <= 40);
@@ -1086,7 +1091,7 @@ fn floor_probe_chunk_fits_level_one_after_compression() {
         link.floor.mode(link.core.speed_level()),
         LinkPhyMode::Ofdm { level: 1 }
     );
-    let take = link.fit_chunk_len(seq);
+    let take = link.fit_chunk_len(seq, link.core.speed_level());
     assert!(take >= 1);
     let chunk: Vec<u8> = link.backlog.iter().take(take).copied().collect();
     let frame = session_data_frame(link.session.as_ref().unwrap(), seq, &chunk);
@@ -1101,6 +1106,7 @@ fn floor_probe_chunk_fits_level_one_after_compression() {
     );
     assert!(link.key(
         QueuedFrame {
+            level: None,
             kind: FrameKind::Data,
             bytes: frame,
             mode: None,
@@ -1324,7 +1330,7 @@ fn floor_chunk_cut_follows_controller_and_fragment_capability() {
         }
         link.backlog.extend(xorshift_bytes(400));
         assert_eq!(
-            link.fit_chunk_len(0),
+            link.fit_chunk_len(0, link.core.speed_level()),
             expected,
             "robust_floor {}, floor_fragments {}, on floor {on_floor}",
             caps.robust_floor,
@@ -1341,6 +1347,7 @@ fn floor_oversized_data_without_fragments_keys_ofdm() {
     assert!(frame.len() > coppa_protocol::modem::floor::MAX_PAYLOAD);
     assert!(link.key(
         QueuedFrame {
+            level: None,
             kind: FrameKind::Data,
             bytes: frame,
             mode: None,
@@ -1546,7 +1553,11 @@ fn cop274_incompressible_backlog_fills_the_optimistic_chunk() {
             expected,
             budget - MacPdu::HEADER_SIZE - TRANSPORT_HEADER_SIZE - 1
         );
-        assert_eq!(link.fit_chunk_len(seq), expected, "level {level}");
+        assert_eq!(
+            link.fit_chunk_len(seq, link.core.speed_level()),
+            expected,
+            "level {level}"
+        );
     }
 }
 
@@ -1850,7 +1861,7 @@ fn builders_emit_spec_21_vectors() {
     );
     rx.receive(0, b"HELLO".to_vec());
     assert_eq!(
-        hex(&session_ack_frame(&callee, &rx)),
+        hex(&session_ack_frame(&callee, &rx, None)),
         "1158b7810830005dc0570000000002000100000000"
     );
     assert_eq!(
@@ -1859,7 +1870,7 @@ fn builders_emit_spec_21_vectors() {
     );
     rx.receive(1, b"73".to_vec());
     assert_eq!(
-        hex(&session_ack_frame(&callee, &rx)),
+        hex(&session_ack_frame(&callee, &rx, None)),
         "1158b7810830005dc0570000000002000200000000"
     );
 }
@@ -2301,7 +2312,7 @@ fn busy_channel_does_not_hold_replies() {
         a.connect("N0BBB", b.now()).expect("connect");
         let req = a.req_frame.clone().expect("req");
         let now = b.now();
-        b.link.handle_pdu(pdu(&req), now);
+        b.link.handle_pdu(pdu(&req), now, None);
         assert_eq!(b.link.state(), LinkState::Connecting);
         assert_eq!(b.tick(), BLOCK, "CONNECT_ACK keyed at the turnaround");
         assert!(b.link.channel_busy());
@@ -2318,9 +2329,9 @@ fn busy_channel_does_not_hold_replies() {
         let now = a.now();
         a.link.connect("N0BBB", now).expect("connect");
         let req = a.link.req_frame.clone().expect("req");
-        b.handle_pdu(pdu(&req), now);
+        b.handle_pdu(pdu(&req), now, None);
         let ack = b.queue.pop_front().expect("CONNECT_ACK").bytes;
-        a.link.handle_pdu(pdu(&ack), now);
+        a.link.handle_pdu(pdu(&ack), now, None);
         assert_eq!(a.link.state(), LinkState::Connected);
         assert_eq!(a.tick(), BLOCK, "CONNECT_CFM keyed while busy");
         assert!(a.link.queue.is_empty(), "the CONNECT_CFM left the queue");
@@ -2332,7 +2343,7 @@ fn busy_channel_does_not_hold_replies() {
         let seq = b.arq.as_ref().map_or(0, |q| q.tx.next_seq());
         let data = session_data_frame(b.session.as_ref().expect("session"), seq, b"hi");
         let now = a.now();
-        a.link.handle_pdu(pdu(&data), now);
+        a.link.handle_pdu(pdu(&data), now, None);
         assert!(a
             .link
             .queue
@@ -2358,7 +2369,7 @@ fn busy_channel_does_not_hold_replies() {
         })
         .expect("b");
         b.set_listening(true);
-        b.handle_pdu(pdu(&s.link.req_frame.clone().expect("req")), now);
+        b.handle_pdu(pdu(&s.link.req_frame.clone().expect("req")), now, None);
         let ack = b.queue.pop_front().expect("CONNECT_ACK").bytes;
         let turnaround = s.link.config().turnaround;
         loop {
@@ -2382,7 +2393,7 @@ fn busy_channel_does_not_hold_replies() {
             );
         }
         let now = s.now();
-        s.link.handle_pdu(pdu(&ack), now);
+        s.link.handle_pdu(pdu(&ack), now, None);
         assert!(s.link.queue.iter().all(|f| f.kind != FrameKind::Req));
         assert_eq!(s.tick(), BLOCK, "CONNECT_CFM keyed while busy");
         assert!(s.link.channel_busy());
@@ -2695,6 +2706,7 @@ fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
     link.backlog.extend(xorshift_bytes(100));
     let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
     link.queue.push_back(QueuedFrame {
+        level: None,
         kind: FrameKind::Data,
         mode: None,
         bytes: data,
@@ -2702,12 +2714,13 @@ fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
     });
     let keepalive = link.session.as_mut().unwrap().keepalive(heard).unwrap();
     link.queue.push_back(QueuedFrame {
+        level: None,
         kind: FrameKind::Control,
         mode: None,
         bytes: keepalive.to_bytes(),
         retransmit: false,
     });
-    link.queue_ack();
+    link.queue_ack(None);
     assert!(link.peer_data_hold(heard));
 
     // Only the reply keys, though it is queued behind data and a keepalive.
@@ -2726,6 +2739,7 @@ fn cop298_peer_data_holds_own_data_and_pauses_the_slot() {
     // A queued fragment progress reply or CONNECT_CFM keys too.
     for kind in [FrameKind::FragmentAck, FrameKind::Cfm] {
         link.queue.push_back(QueuedFrame {
+            level: None,
             kind,
             mode: None,
             bytes: keepalive.to_bytes(),
@@ -2802,6 +2816,7 @@ fn cop389_ofdm_peer_data_hold_is_one_response_window() {
     link.backlog.extend(xorshift_bytes(100));
     let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
     link.queue.push_back(QueuedFrame {
+        level: None,
         kind: FrameKind::Data,
         mode: None,
         bytes: data,
@@ -2809,12 +2824,13 @@ fn cop389_ofdm_peer_data_hold_is_one_response_window() {
     });
     let keepalive = link.session.as_mut().unwrap().keepalive(heard).unwrap();
     link.queue.push_back(QueuedFrame {
+        level: None,
         kind: FrameKind::Control,
         mode: None,
         bytes: keepalive.to_bytes(),
         retransmit: false,
     });
-    link.queue_ack();
+    link.queue_ack(None);
     let now = heard + Duration::from_secs(1);
     link.key_up(now);
     assert_eq!(link.frames_tx, 1, "the ACK keys");
@@ -3127,6 +3143,7 @@ fn cop298_peer_data_hold_does_not_expire_a_short_session_timeout() {
             session.touch(heard);
             link.last_peer_data = Some(heard);
             link.queue.push_back(QueuedFrame {
+                level: None,
                 kind,
                 mode: None,
                 bytes,
@@ -3456,12 +3473,13 @@ fn cop384_v1_peer_data_holds_own_data() {
         link.backlog.extend(xorshift_bytes(100));
         let data = session_data_frame(link.session.as_ref().unwrap(), 0, &[0x5A; 20]);
         link.queue.push_back(QueuedFrame {
+            level: None,
             kind: FrameKind::Data,
             mode: None,
             bytes: data,
             retransmit: true,
         });
-        link.queue_ack();
+        link.queue_ack(None);
         assert!(link.peer_data_hold(heard), "level {level}: no hold");
 
         // AC4: the ACK keys at the normal turnaround, ahead of local data.
@@ -3653,6 +3671,7 @@ fn cop384_v1_hold_allows_keepalive_before_short_timeout() {
             link.last_peer_data = Some(heard);
             for (kind, bytes) in [(FrameKind::Data, data), (FrameKind::Control, keepalive)] {
                 link.queue.push_back(QueuedFrame {
+                    level: None,
                     kind,
                     mode: None,
                     bytes,
@@ -3797,4 +3816,646 @@ fn cop384_v1_two_way_asymmetric_turnarounds() {
             }
         }
     }
+}
+
+// ── session speed adaptation (COP-307) ─────────────────────────────────
+
+/// Two HF_STANDARD links at level 2, compression off, floor off (as
+/// [`Cable::new`]); B listens. `adapt` sets each end's
+/// [`LinkConfig::adaptive_speed_level`].
+fn cop307_pair(a_adapt: bool, b_adapt: bool) -> Cable {
+    let mut cable = Cable::new(
+        cop307_config("N0AAA", a_adapt),
+        cop307_config("N0BBB", b_adapt),
+    );
+    cable.b.set_listening(true);
+    cable
+}
+
+fn cop307_config(call: &str, adapt: bool) -> LinkConfig {
+    let mut config = LinkConfig::new(call);
+    config.engine = EngineConfig::from_profile(&crate::profiles::HF_STANDARD);
+    config.engine.speed_level = 2;
+    config.engine.compression_enabled = false;
+    config.adaptive_speed_level = adapt;
+    config
+}
+
+/// Seeded incompressible bytes (xorshift, seed `0x0307_beef`).
+fn cop307_bytes(len: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) as u8
+        })
+        .collect()
+}
+
+/// Send `data` from A and run until B holds all of it and A has nothing
+/// pending, within `limit`. Returns the PHY level B decoded each delivered
+/// data frame at, checking at each delivery that A's
+/// [`Link::tx_speed_level`] names the level of the frame B just decoded, and
+/// that neither end ever keys the floor.
+fn cop307_deliver(c: &mut Cable, data: &[u8], limit: Duration) -> Vec<u8> {
+    c.a.send(data).expect("send");
+    let end = c.t + limit;
+    let mut held = c.b.received_len();
+    let mut levels = Vec::new();
+    while c.t < end {
+        c.tick();
+        assert_ne!(
+            c.a.phy_mode().0,
+            Some(LinkPhyMode::Floor),
+            "A keyed the floor"
+        );
+        assert_ne!(
+            c.b.phy_mode().0,
+            Some(LinkPhyMode::Floor),
+            "B keyed the floor"
+        );
+        if c.b.received_len() > held {
+            held = c.b.received_len();
+            let Some(LinkPhyMode::Ofdm { level }) = c.b.phy_mode().1 else {
+                panic!("data did not arrive on OFDM: {:?}", c.b.phy_mode());
+            };
+            assert_eq!(
+                c.a.tx_speed_level(),
+                level,
+                "A's TX level must name the data frame B decoded"
+            );
+            levels.push(level);
+        }
+        if held == data.len() && c.a.pending_tx_bytes() == 0 {
+            assert_eq!(Cable::recv_all(&mut c.b), data, "the bytes differ");
+            return levels;
+        }
+    }
+    panic!(
+        "data not delivered: B holds {} of {}, A pending {}",
+        c.b.received_len(),
+        data.len(),
+        c.a.pending_tx_bytes()
+    );
+}
+
+/// The decoded advice byte on a queued ACK frame, `None` for a bare ACK.
+fn ack_advice(frame: &QueuedFrame) -> Option<u8> {
+    let mac = MacPdu::from_bytes(&frame.bytes).expect("ACK MAC");
+    assert_eq!(mac.frame_type, MacFrameType::Ack);
+    let t = TransportPdu::from_bytes(&mac.payload).expect("ACK transport");
+    assert_eq!(t.transport_type, TransportType::Ack);
+    assert!(
+        t.payload.len() <= 1,
+        "an ACK carries at most one advice byte"
+    );
+    t.suggested_rate()
+}
+
+/// AC1/AC2: two opt-in links at level 2 on a clean cable climb.
+#[test]
+fn cop307_link_climbs_on_clean_cable() {
+    let mut c = cop307_pair(true, true);
+    assert_eq!(c.a.tx_speed_level(), 2);
+    c.connect();
+    assert_eq!(c.a.tx_speed_level(), 2, "handshake frames are not data");
+    let data = cop307_bytes(20_000, 0x0307_beef);
+    let levels = cop307_deliver(&mut c, &data, Duration::from_secs(1200));
+    assert_eq!(
+        levels.first(),
+        Some(&2),
+        "the first data frame is at level 2"
+    );
+    assert!(
+        levels.iter().skip(1).any(|&l| l > 2),
+        "later data frames climb above level 2: {levels:?}"
+    );
+    assert!(c.a.tx_speed_level() > 2);
+    assert_eq!(
+        c.a.stats().frames_retransmitted,
+        0,
+        "a clean cable retries nothing"
+    );
+    // B only ACKs: its TX level stays at the configured level.
+    assert_eq!(c.b.tx_speed_level(), 2);
+    let max = *levels.iter().max().unwrap();
+    assert!(max <= 8, "HF ladder tops out at 8");
+}
+
+/// AC3: a fixed sender keeps every OFDM data frame, retries included, at its
+/// configured level although its adaptive peer sends higher advice.
+#[test]
+fn cop307_disabled_link_pins_ofdm_data() {
+    for explicit in [false, true] {
+        let mut a = if explicit {
+            cop307_config("N0AAA", false)
+        } else {
+            let mut a = cop307_config("N0AAA", true);
+            a.adaptive_speed_level = LinkConfig::new("N0AAA").adaptive_speed_level;
+            a
+        };
+        a.engine.speed_level = 2;
+        let mut c = Cable::new(a, cop307_config("N0BBB", true));
+        c.b.set_listening(true);
+        // Frame 2 is A's first data frame: lose it, so a retry keys.
+        c.drop_a = vec![2];
+        c.connect();
+        assert!(c.a.arq.as_ref().unwrap().rate.is_none());
+        let mut advised = Vec::new();
+        let data = cop307_bytes(3000, 0x1234_5678);
+        c.a.send(&data).unwrap();
+        let end = c.t + Duration::from_secs(400);
+        let mut held = 0;
+        let mut levels = Vec::new();
+        while c.t < end && !(held == data.len() && c.a.pending_tx_bytes() == 0) {
+            c.tick();
+            advised.extend(
+                c.b.queue
+                    .iter()
+                    .filter(|f| f.kind == FrameKind::Ack)
+                    .map(ack_advice),
+            );
+            if c.b.received_len() > held {
+                held = c.b.received_len();
+                levels.push(c.b.phy_mode().1);
+            }
+        }
+        assert_eq!(Cable::recv_all(&mut c.b), data);
+        assert!(c.a.stats().frames_retransmitted >= 1, "a retry keyed");
+        assert!(
+            levels
+                .iter()
+                .all(|m| *m == Some(LinkPhyMode::Ofdm { level: 2 })),
+            "every data frame at level 2: {levels:?}"
+        );
+        assert!(
+            advised.iter().any(|a| a.is_some_and(|l| l > 2)),
+            "B advised a higher level: {advised:?}"
+        );
+        assert_eq!(c.a.tx_speed_level(), 2);
+    }
+}
+
+/// AC4: an ACK to an OFDM data frame carries that frame's decoded
+/// recommendation, even with local adaptation off; a newer ACK replaces a
+/// pending one with its own frame's advice.
+#[test]
+fn cop307_ack_carries_its_ofdm_frame_recommendation() {
+    // Through `receive`: an independent decoder of A's audio names the
+    // recommendation B must echo.
+    let mut c = cop307_pair(false, false);
+    c.connect();
+    let mut probe = CoppaCore::with_config(c.b.config().engine.clone());
+    c.a.send(&cop307_bytes(200, 7)).unwrap();
+    let mut decoded = Vec::new();
+    let mut echoed = Vec::new();
+    let end = c.t + Duration::from_secs(120);
+    while c.t < end && !(c.b.received_len() == 200 && c.a.pending_tx_bytes() == 0) {
+        let heard = c.a_out.clone();
+        let before = c.b.frames_received();
+        c.tick();
+        for f in probe.push_samples(&heard) {
+            if f.payload.is_ok() {
+                decoded.push(f.recommended_level);
+            }
+        }
+        if c.b.frames_received() > before {
+            if let Some(ack) = c.b.queue.iter().find(|f| f.kind == FrameKind::Ack) {
+                assert!(matches!(ack.mode, Some(LinkPhyMode::Ofdm { .. })));
+                echoed.push(ack_advice(ack).expect("an OFDM ACK carries advice"));
+            }
+        }
+    }
+    assert!(!echoed.is_empty(), "B queued ACKs");
+    assert_eq!(
+        echoed[..],
+        decoded[decoded.len() - echoed.len()..],
+        "each ACK echoes its own frame's recommendation"
+    );
+
+    // Per frame: a newer ACK replaces a pending one with its own advice.
+    let mut link = cop307_established(false, LinkCapabilities::default());
+    let now = Instant::now();
+    let data = |seq: u8| {
+        let s = link_peer_session();
+        MacPdu::from_bytes(&session_data_frame(&s, seq, b"x")).unwrap()
+    };
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    link.handle_pdu(data(0), now, Some(7));
+    let acks: Vec<_> = link
+        .queue
+        .iter()
+        .filter(|f| f.kind == FrameKind::Ack)
+        .collect();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(ack_advice(acks[0]), Some(7));
+    link.handle_pdu(data(1), now, Some(3));
+    let acks: Vec<_> = link
+        .queue
+        .iter()
+        .filter(|f| f.kind == FrameKind::Ack)
+        .collect();
+    assert_eq!(acks.len(), 1, "one ACK covers everything received");
+    assert_eq!(ack_advice(acks[0]), Some(3), "no stale advice");
+    let mac = MacPdu::from_bytes(&acks[0].bytes).unwrap();
+    let t = TransportPdu::from_bytes(&mac.payload).unwrap();
+    assert_eq!((t.ack_num, t.payload.len()), (2, 1));
+}
+
+/// N0BBB's side of the session `cop307_established` opens, to build the
+/// peer's frames.
+fn link_peer_session() -> Session {
+    Session::new(
+        0,
+        Callsign::new("N0BBB").unwrap(),
+        Callsign::new("N0AAA").unwrap(),
+        0,
+        LinkCapabilities::default(),
+        Instant::now(),
+    )
+}
+
+/// An HF_STANDARD link N0AAA at level 2 (compression off) with an
+/// established session to N0BBB that negotiated `caps`.
+fn cop307_established(adapt: bool, caps: LinkCapabilities) -> Link {
+    let mut link = Link::new(cop307_config("N0AAA", adapt)).unwrap();
+    let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+    session.negotiated = Some(caps);
+    link.session = Some(session);
+    link.established();
+    link
+}
+
+/// AC4: floor data and fragment completion get the bare ACK; the legacy
+/// 7-byte transport ACK vector stays valid (`builders_emit_spec_21_vectors`).
+#[test]
+fn cop307_floor_data_and_fragment_acks_are_bare() {
+    let mut link = cop307_established(true, floor_caps(true));
+    let s = link_peer_session();
+    link.rx_mode = Some(LinkPhyMode::Floor);
+    link.handle_pdu(
+        MacPdu::from_bytes(&session_data_frame(&s, 0, b"hi")).unwrap(),
+        Instant::now(),
+        None,
+    );
+    let ack = link
+        .queue
+        .iter()
+        .find(|f| f.kind == FrameKind::Ack)
+        .unwrap();
+    assert_eq!(ack_advice(ack), None);
+    let mac = MacPdu::from_bytes(&ack.bytes).unwrap();
+    assert_eq!(
+        mac.payload.len(),
+        TRANSPORT_HEADER_SIZE,
+        "the 7-byte bare ACK"
+    );
+
+    // A repeated final fragment of the delivered segment is re-ACKed bare.
+    let data = xorshift_bytes(150);
+    let mut c = floor_pair(4, true);
+    c.connect();
+    c.a.send(&data).unwrap();
+    assert!(c.run_until(Duration::from_secs(30), |_, b| b.received_len() == 150));
+    let mut floor_acks = 0;
+    let end = c.t + Duration::from_secs(200);
+    while c.t < end {
+        tick_erasing_ofdm(&mut c);
+        for f in c.b.queue.iter().filter(|f| f.kind == FrameKind::Ack) {
+            if f.mode == Some(LinkPhyMode::Floor) {
+                assert_eq!(ack_advice(f), None, "a floor ACK carries no advice");
+                floor_acks += 1;
+            }
+        }
+    }
+    assert!(floor_acks > 0, "B re-ACKed the fragment on the floor");
+    assert_eq!(c.a.pending_tx_bytes(), 0);
+}
+
+/// A peer ACK PDU to `cop307_established`'s link.
+fn peer_ack(ack_num: u8, advice: Option<u8>) -> MacPdu {
+    let s = link_peer_session();
+    let t = match advice {
+        Some(l) => TransportPdu::new_ack_with_rate(0, ack_num, 0, l),
+        None => TransportPdu::new_ack(0, ack_num, 0),
+    };
+    MacPdu::new(
+        MacFrameType::Ack,
+        s.remote.clone(),
+        s.local.clone(),
+        0,
+        t.to_bytes(),
+    )
+}
+
+fn rate_of(link: &Link) -> &SessionRateControl {
+    link.arq.as_ref().unwrap().rate.as_ref().unwrap()
+}
+
+/// AC5: only an in-window ACK from the peer that newly acknowledges the
+/// in-flight segment drives the controller.
+#[test]
+fn cop307_only_new_valid_ack_changes_rate() {
+    let mut link = cop307_established(true, LinkCapabilities::default());
+    let now = Instant::now();
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    // No flight: an ACK changes nothing.
+    link.handle_pdu(peer_ack(0, Some(8)), now, None);
+    assert!(!rate_of(&link).is_engaged(), "no flight");
+    link.backlog.extend(b"hello".iter().copied());
+    link.key_new_chunk(now);
+    assert_eq!(link.arq.as_ref().unwrap().tx.in_flight(), 1);
+    // Wrong callsign.
+    let mut foreign = peer_ack(1, Some(8));
+    foreign.src = Callsign::new("N0XXX").unwrap();
+    link.handle_pdu(foreign, now, None);
+    // Wrong SSID.
+    let mut ssid = peer_ack(1, Some(8));
+    ssid.ssid = 3;
+    link.handle_pdu(ssid, now, None);
+    // Not an ACK transport.
+    let s = link_peer_session();
+    let mut wrong = MacPdu::from_bytes(&session_data_frame(&s, 0, b"x")).unwrap();
+    wrong.frame_type = MacFrameType::Ack;
+    link.handle_pdu(wrong, now, None);
+    // Malformed transport.
+    let mut malformed = peer_ack(1, Some(8));
+    malformed.payload.truncate(3);
+    link.handle_pdu(malformed, now, None);
+    // Beyond the window, and stale (acknowledges nothing new).
+    link.handle_pdu(peer_ack(2, Some(8)), now, None);
+    link.handle_pdu(peer_ack(0, Some(8)), now, None);
+    assert!(!rate_of(&link).is_engaged(), "no valid new ACK yet");
+    assert_eq!(link.arq.as_ref().unwrap().tx.in_flight(), 1);
+    // The real ACK engages and raises one step.
+    link.handle_pdu(peer_ack(1, Some(8)), now, None);
+    assert_eq!(rate_of(&link).level(), Some(3));
+    // A duplicate after it changes nothing.
+    link.handle_pdu(peer_ack(1, Some(8)), now, None);
+    assert_eq!(rate_of(&link).level(), Some(3));
+    assert_eq!(link.data_level(), 3);
+}
+
+/// AC5: bare ACKs and unanswered windows before engagement leave the rate
+/// fixed on an opted-in link.
+#[test]
+fn cop307_legacy_ack_keeps_rate_fixed() {
+    let mut link = cop307_established(true, LinkCapabilities::default());
+    let base = Instant::now();
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    let mut out = vec![0.0; 8 * 48_000];
+    for i in 0..3u8 {
+        link.backlog.extend(b"hello".iter().copied());
+        let t = base + Duration::from_secs(u64::from(i) * 100);
+        link.key_new_chunk(t);
+        // An unanswered window first: the retry is queued.
+        link.run_retransmits(t + Duration::from_secs(30));
+        link.process(t + Duration::from_secs(30), &[], &mut out);
+        link.handle_pdu(peer_ack(i.wrapping_add(1), None), t, None);
+        assert_eq!(link.arq.as_ref().unwrap().tx.in_flight(), 0);
+    }
+    assert!(!rate_of(&link).is_engaged());
+    assert_eq!(rate_of(&link).level(), None);
+    assert_eq!(link.data_level(), 2);
+    assert_eq!(link.tx_speed_level(), 2);
+}
+
+/// AC2/AC5: the getter follows keyed data and restarts with each session,
+/// as does the controller.
+#[test]
+fn cop307_tx_level_tracks_data_and_resets() {
+    let mut c = cop307_pair(true, true);
+    c.connect();
+    let levels = cop307_deliver(&mut c, &cop307_bytes(3000, 11), Duration::from_secs(400));
+    assert!(
+        levels.iter().any(|&l| l > 2),
+        "the session climbed: {levels:?}"
+    );
+    assert!(c.a.tx_speed_level() > 2);
+    c.a.disconnect(c.now()).unwrap();
+    assert!(c.run_until(Duration::from_secs(60), |a, b| {
+        a.state() == LinkState::Idle && b.state() == LinkState::Idle
+    }));
+    assert_eq!(c.a.tx_speed_level(), 2, "no session: the configured level");
+    let _ = events(&mut c.a);
+    let _ = events(&mut c.b);
+    c.connect();
+    assert!(
+        !rate_of(&c.a).is_engaged(),
+        "a fresh session starts unengaged"
+    );
+    assert_eq!(c.a.tx_speed_level(), 2);
+    let levels = cop307_deliver(&mut c, &cop307_bytes(300, 12), Duration::from_secs(200));
+    assert_eq!(
+        levels.first(),
+        Some(&2),
+        "the new session starts at level 2"
+    );
+}
+
+/// AC5: the ladder stays on the OFDM profile the session started on.
+#[test]
+fn cop307_ladder_stays_on_session_profile() {
+    let ladder = |band: crate::OfdmBand, level: u8| {
+        let mut config = cop307_config("N0AAA", true);
+        config.engine.ofdm_band = band;
+        config.engine.speed_level = level;
+        Link::new(config).unwrap().rate_ladder()
+    };
+    assert_eq!(ladder(crate::OfdmBand::Hf, 2), (1..=8).collect::<Vec<_>>());
+    assert_eq!(ladder(crate::OfdmBand::Vhf, 2), (1..=9).collect::<Vec<_>>());
+    assert_eq!(
+        ladder(crate::OfdmBand::LevelDerived, 2),
+        (1..=4).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        ladder(crate::OfdmBand::LevelDerived, 6),
+        (5..=9).collect::<Vec<_>>()
+    );
+    // Out-of-range advice clamps into the HF ladder.
+    let mut link = cop307_established(true, LinkCapabilities::default());
+    let now = Instant::now();
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    for i in 0..12u8 {
+        link.backlog.extend(b"x".iter().copied());
+        link.key_new_chunk(now);
+        link.handle_pdu(peer_ack(i.wrapping_add(1), Some(255)), now, None);
+    }
+    assert_eq!(link.data_level(), 8);
+    link.backlog.extend(b"x".iter().copied());
+    link.key_new_chunk(now);
+    link.handle_pdu(peer_ack(13, Some(0)), now, None);
+    assert_eq!(link.data_level(), 1);
+}
+
+/// AC6: a retry keeps its bytes and one codeword; it steps down only to a
+/// level whose budget still holds the frame, and its RTO covers the attempt.
+#[test]
+fn cop307_retry_steps_down_only_when_frame_fits() {
+    for compress in [false, true] {
+        let mut link = cop307_established(true, LinkCapabilities::default());
+        if compress {
+            if let Some(n) = link.session.as_mut().and_then(|s| s.negotiated.as_mut()) {
+                n.compression = true;
+            }
+        }
+        let now = Instant::now();
+        link.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+        // Engage at 5 (raise one step per ACK from 2), then drop to 1.
+        for i in 0..3u8 {
+            link.backlog.extend(b"x".iter().copied());
+            link.key_new_chunk(now);
+            link.handle_pdu(peer_ack(i.wrapping_add(1), Some(8)), now, None);
+        }
+        assert_eq!(link.data_level(), 5);
+        // A full level-5 segment, then advice to drop.
+        link.backlog.extend(cop307_bytes(2000, 99));
+        link.key_new_chunk(now);
+        let full = link.arq.as_ref().unwrap().tx.unacked_bytes();
+        let seq = link.arq.as_ref().unwrap().tx.send_base();
+        let frame = session_data_frame(
+            link.session.as_ref().unwrap(),
+            seq,
+            link.arq.as_ref().unwrap().tx.get_segment_data(seq).unwrap(),
+        );
+        link.arq
+            .as_mut()
+            .unwrap()
+            .rate
+            .as_mut()
+            .unwrap()
+            .on_ack(Some(1));
+        // The most robust level whose one-codeword budget holds the frame as
+        // `key` sends it; levels sharing a code rate share a budget.
+        let len = if compress {
+            link.core.encoded_payload_len(&frame)
+        } else {
+            frame.len()
+        };
+        let budget = |l: u8| coppa_protocol::modem::max_payload_for_level(l).unwrap();
+        let fit = (1..5).find(|&l| budget(l) >= len).unwrap_or(5);
+        assert!(
+            fit > 1 && budget(fit - 1) < len,
+            "a full segment cannot fit level 1"
+        );
+        assert!(full > 0);
+        assert_eq!(
+            link.retry_level(&frame),
+            fit,
+            "steps down only where it fits"
+        );
+        // A small segment steps all the way down.
+        let small = session_data_frame(link.session.as_ref().unwrap(), seq, b"tiny");
+        assert_eq!(link.retry_level(&small), 1);
+        // A timeout queues the retry; its bytes are unchanged.
+        link.run_retransmits(now + Duration::from_secs(60));
+        let retry = link
+            .queue
+            .iter()
+            .find(|f| f.kind == FrameKind::Data)
+            .unwrap();
+        assert_eq!(retry.bytes, frame);
+        assert_eq!(retry.level, Some(fit));
+        // Its RTO covers its airtime, a level-1 ACK and both turnarounds.
+        let profile = crate::engine::CoppaCore::select_ofdm_profile(
+            2,
+            link.core.cp_mode(),
+            link.core.config().ofdm_band,
+        );
+        let mut out = vec![0.0; 8 * 48_000];
+        link.last_decode = None;
+        link.tx_samples.clear();
+        link.tx_pos = 0;
+        link.process(now + Duration::from_secs(60), &[], &mut out);
+        assert_eq!(link.tx_mode, Some(LinkPhyMode::Ofdm { level: fit }));
+        assert_eq!(link.tx_speed_level(), fit);
+        assert!(
+            link.arq.as_ref().unwrap().tx.rto()
+                >= arq::rto_floor(1, fit, 1, link.config.turnaround, &profile)
+        );
+    }
+}
+
+/// AC6: the floor and its recovery probe own the level; a floor timeout does
+/// not step the controller, and floor data leaves the TX level alone.
+#[test]
+fn cop307_floor_and_probe_take_precedence() {
+    let mut link = cop307_established(true, floor_caps(true));
+    let now = Instant::now();
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    for i in 0..3u8 {
+        link.backlog.extend(b"x".iter().copied());
+        link.key_new_chunk(now);
+        link.handle_pdu(peer_ack(i.wrapping_add(1), Some(8)), now, None);
+    }
+    assert_eq!(link.data_level(), 5);
+    assert_eq!(link.tx_speed_level(), 4, "the last data frame keyed at 4");
+    // Two unanswered windows hand the level to the floor.
+    link.floor.timeout(true);
+    link.floor.timeout(true);
+    assert!(link.floor.floor_active());
+    link.backlog.extend(b"floor".iter().copied());
+    link.key_new_chunk(now);
+    assert_eq!(link.tx_mode, Some(LinkPhyMode::Floor));
+    assert!(!link.arq.as_ref().unwrap().ordinary_attempt);
+    assert_eq!(link.tx_speed_level(), 4, "floor data leaves the reading");
+    // The floor attempt times out: the controller does not step.
+    link.run_retransmits(now + Duration::from_secs(120));
+    assert_eq!(link.data_level(), 5);
+    // An ordinary OFDM attempt that goes unanswered steps it down once.
+    let mut ofdm = cop307_established(true, LinkCapabilities::default());
+    ofdm.rx_mode = Some(LinkPhyMode::Ofdm { level: 2 });
+    for i in 0..3u8 {
+        ofdm.backlog.extend(b"x".iter().copied());
+        ofdm.key_new_chunk(now);
+        ofdm.handle_pdu(peer_ack(i.wrapping_add(1), Some(8)), now, None);
+    }
+    ofdm.backlog.extend(b"x".iter().copied());
+    ofdm.key_new_chunk(now);
+    assert!(ofdm.arq.as_ref().unwrap().ordinary_attempt);
+    ofdm.run_retransmits(now + Duration::from_secs(60));
+    assert_eq!(ofdm.data_level(), 4, "one window, one rung");
+    // The queued retry is not a new attempt.
+    ofdm.run_retransmits(now + Duration::from_secs(200));
+    assert_eq!(ofdm.data_level(), 4);
+}
+
+/// COP-307 review: a fixed link whose adaptive peer drops below the fixed
+/// link's starting level holds for the peer's slower frames.
+#[test]
+fn cop307_hold_covers_a_peer_below_the_start_level() {
+    let mut config = cop307_config("N0AAA", false);
+    config.engine.speed_level = 4;
+    let mut link = Link::new(config).unwrap();
+    let mut session = link.new_session(Callsign::new("N0BBB").unwrap(), 0, Instant::now());
+    session.negotiated = Some(LinkCapabilities::default());
+    link.session = Some(session);
+    link.established();
+    let start_hold = link.hold_window();
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 4 });
+    let s = link_peer_session();
+    let now = Instant::now();
+    link.handle_pdu(
+        MacPdu::from_bytes(&session_data_frame(&s, 0, b"a")).unwrap(),
+        now,
+        Some(4),
+    );
+    assert_eq!(
+        link.hold_window(),
+        start_hold,
+        "a peer at the start level keeps the v1 hold"
+    );
+    link.rx_mode = Some(LinkPhyMode::Ofdm { level: 1 });
+    link.handle_pdu(
+        MacPdu::from_bytes(&session_data_frame(&s, 1, b"b")).unwrap(),
+        now,
+        Some(1),
+    );
+    assert!(
+        link.hold_window() > start_hold,
+        "level-1 peer data lengthens the hold: {:?} vs {start_hold:?}",
+        link.hold_window()
+    );
 }
