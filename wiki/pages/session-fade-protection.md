@@ -29,6 +29,8 @@ An ACK belongs after the full burst, even if packet six completes decoding.
 The receiver also holds its queued host traffic until the burst ends. The
 first decoded packet starts that hold, so a wholly undecoded burst remains
 vulnerable to a collision. Two ACK copies reduce the ACK-loss weak point.
+On a floor-negotiated session the R1 hold counts both copies and the wait
+for the burst's end (SPEC §23, COP-406).
 
 The TX-duration guard can send a plain frame inside a protected session.
 `link.fade_protection` still reports the negotiated mode. `fade_hold` is a

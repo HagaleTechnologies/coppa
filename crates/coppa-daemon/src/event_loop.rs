@@ -552,6 +552,16 @@ struct SessionLink {
     /// (`session_reply_level` at the decode). It sizes the ACK term of the
     /// R1 window.
     last_peer_data_reply_level: Option<u8>,
+    /// COP-406: `Some` when that peer data was an outer-coded packet
+    /// (`handle_session_outer_data`), holding the wait from its decode to
+    /// the block ACK's earliest key-up (`block_ack_at`, the burst's estimated
+    /// end). The R1 window then counts both block-ACK copies
+    /// (`EventLoop::BLOCK_ACK_COPIES`) and that wait. `None` for `Data`, a
+    /// floor fragment, or before any peer data; `note_peer_data` resets it.
+    /// It is recorded, not read from `block_ack_at` live, because
+    /// `flush_block_ack` clears `block_ack_at` when the ACK keys and the
+    /// hold outlives it.
+    last_peer_data_block_ack: Option<Duration>,
     /// One warning per link for a payload that is not a reliable
     /// `TransportPdu`, i.e. a pre-0.3.0 peer (D3).
     warned_legacy_payload: bool,
@@ -4113,6 +4123,12 @@ impl EventLoop {
         true
     }
 
+    /// COP-406: ACK codewords `flush_block_ack` keys back to back in one
+    /// key-up for an outer-coded block (ADR-012 D5, COP-275's two copies).
+    /// The R1 peer-data hold after an `OuterData` decode counts this many
+    /// (`peer_data_window`).
+    const BLOCK_ACK_COPIES: u8 = 2;
+
     async fn flush_block_ack(&mut self) {
         if self.is_transmitting {
             return;
@@ -4258,6 +4274,16 @@ impl EventLoop {
         self.note_peer_evidence();
         // COP-271: the air path reaches here without `handle_mac_pdu`.
         self.note_peer_data();
+        // COP-406: this station answers with the block ACK, keyed twice at
+        // the burst's estimated end, so the R1 window counts both copies and
+        // the wait until then.
+        if let Some(link) = self.session_link.as_mut() {
+            let now = clock_now();
+            link.last_peer_data_block_ack = Some(
+                link.block_ack_at
+                    .map_or(Duration::ZERO, |at| at.saturating_duration_since(now)),
+            );
+        }
     }
 
     async fn drain_session_link(&mut self) {
@@ -4717,6 +4743,7 @@ impl EventLoop {
             last_peer_data: None,
             last_peer_data_mode: None,
             last_peer_data_reply_level: None,
+            last_peer_data_block_ack: None,
             warned_legacy_payload: false,
             tx_codewords: 1,
             tx_level: level,
@@ -5053,7 +5080,10 @@ impl EventLoop {
     /// for one level 2 codeword at the default turnaround; COP-405: plus the
     /// time this station's ACK outlasts that frame when it answers at a
     /// slower level, so a level 1 station that decodes one level 8 codeword
-    /// with 1.5 s turnarounds holds about 4.76 s), and one floor RTO
+    /// with 1.5 s turnarounds holds about 4.76 s; COP-406: after an
+    /// outer-coded packet, both block-ACK copies and the wait for the burst's
+    /// end, about 6.12 s after that station decodes the last level 8 outer
+    /// packet), and one floor RTO
     /// floor (`floor_rto_floor`, 20 s at the default turnaround) for floor
     /// data or an unknown waveform. COP-389 review round 1: while another
     /// OFDM frame is still being received (`rx_in_progress`), the hold also
@@ -5102,18 +5132,35 @@ impl EventLoop {
     /// decode (`last_peer_data_reply_level`, else `session_reply_level`),
     /// outlasts the decoded frame: about 4.76 s, not 3.79 s, for a level 1
     /// station that decodes one level 8 codeword with 1.5 s turnarounds.
+    /// COP-406: after an outer-coded packet (`last_peer_data_block_ack` is
+    /// `Some`) the ACK term counts both block-ACK copies
+    /// (`BLOCK_ACK_COPIES`) and the window adds the recorded wait for the
+    /// burst's end (`floor_policy::ofdm_peer_data_hold_acked`): about 6.12 s
+    /// for that level 1 station after the last level 8 outer packet.
     fn peer_data_window(&self, mode: Option<(LinkPhyMode, u8)>) -> Duration {
         match mode {
-            Some((LinkPhyMode::Ofdm { level }, codewords)) => floor_policy::ofdm_peer_data_hold(
-                level,
-                codewords,
-                self.session_link
-                    .as_ref()
-                    .and_then(|l| l.last_peer_data_reply_level)
-                    .unwrap_or_else(|| self.session_reply_level()),
-                self.turnaround(),
-                &self.timing_profile(),
-            ),
+            Some((LinkPhyMode::Ofdm { level }, codewords)) => {
+                let link = self.session_link.as_ref();
+                let block_ack = link.and_then(|l| l.last_peer_data_block_ack);
+                let ack = floor_policy::PeerDataAck {
+                    level: link
+                        .and_then(|l| l.last_peer_data_reply_level)
+                        .unwrap_or_else(|| self.session_reply_level()),
+                    copies: if block_ack.is_some() {
+                        Self::BLOCK_ACK_COPIES
+                    } else {
+                        1
+                    },
+                    delay: block_ack.unwrap_or(Duration::ZERO),
+                };
+                floor_policy::ofdm_peer_data_hold_acked(
+                    level,
+                    codewords,
+                    ack,
+                    self.turnaround(),
+                    &self.timing_profile(),
+                )
+            }
             _ => floor_policy::floor_rto_floor(self.turnaround()),
         }
     }
@@ -10616,7 +10663,10 @@ impl EventLoop {
     /// with `rx_codewords` on OFDM), which sizes the R1 window. COP-405: and
     /// the level this station answers that data at (`session_reply_level`),
     /// so a later level change cannot shrink a hold whose ACK already went
-    /// out.
+    /// out. COP-406: it clears the block-ACK record
+    /// (`last_peer_data_block_ack`), so the data sizes a one-copy ACK window;
+    /// `handle_session_outer_data` sets the record again right after calling
+    /// it.
     fn note_peer_data(&mut self) {
         let mode = self.phy_rx.map(|m| (m, self.rx_codewords));
         let reply_level = self.session_reply_level();
@@ -10624,6 +10674,7 @@ impl EventLoop {
             link.last_peer_data = Some(clock_now());
             link.last_peer_data_mode = mode;
             link.last_peer_data_reply_level = Some(reply_level);
+            link.last_peer_data_block_ack = None;
         }
     }
 
@@ -16289,6 +16340,200 @@ mod tests {
             .session_peer_data_hold_left(now)
             .expect("still inside the hold");
         let window = left + now.saturating_duration_since(heard);
+        assert!(
+            window.abs_diff(Duration::from_micros(4_758_750)) < Duration::from_micros(1),
+            "{window:?}"
+        );
+    }
+
+    /// COP-406: a floor-negotiated `connected_pair(1500)` station with outer
+    /// coding negotiated (as `rs_station` sets it), its engine at
+    /// `local_level` and no pin, about to decode one-codeword outer packets
+    /// at `peer_level`; with the twelve `OuterData` frames of one 40-byte
+    /// block for its session.
+    async fn cop406_outer_station(
+        local_level: u8,
+        peer_level: u8,
+    ) -> (EventLoop, coppa_audio::AudioRingConsumer, Vec<MacPdu>) {
+        let (mut a, _, audio, _) = connected_pair(1500).await;
+        assert!(a.session_floor_negotiated());
+        let id = a.session_link.as_ref().unwrap().session_id;
+        let caps = a
+            .session_mgr
+            .get_mut(id)
+            .unwrap()
+            .negotiated
+            .as_mut()
+            .unwrap();
+        caps.outer_code_rx = true;
+        caps.outer_code_req = true;
+        assert!(caps.outer_code_active());
+        a.engine.set_speed_level(local_level).unwrap();
+        a.manual_speed_level = None;
+        assert_eq!(a.session_reply_level(), local_level);
+        a.phy_rx = Some(LinkPhyMode::Ofdm { level: peer_level });
+        a.rx_codewords = 1;
+        let link = a.session_link.as_ref().unwrap();
+        let segment = TransportPdu::new_reliable(HOST_STREAM, 0, 0, vec![23; 40]).to_bytes();
+        let frames = coppa_protocol::outer_code::encode_block(0, &segment, 99)
+            .unwrap()
+            .iter()
+            .map(|p| {
+                MacPdu::new(
+                    MacFrameType::OuterData,
+                    link.local.clone(),
+                    link.remote.clone(),
+                    link.ssid,
+                    p.to_bytes().unwrap(),
+                )
+            })
+            .collect();
+        (a, audio, frames)
+    }
+
+    /// COP-406 (the ticket's scenario): after an outer-coded burst coppad
+    /// keys its block ACK twice in one key-up at the burst's estimated end
+    /// (`flush_block_ack`). The R1 hold counts both copies and that wait, so
+    /// the queued data waits until the peer's next frame could have started.
+    /// Before COP-406 a level 1 station hearing a level 8 burst held 4.76 s
+    /// from the last decode and keyed 0.97 s into the peer's next frame, or,
+    /// with the tail erased, the moment its ACK's PTT released.
+    #[tokio::test(start_paused = true)]
+    async fn cop406_outer_block_ack_holds_queued_data_until_the_peer_could_answer() {
+        let tick = Duration::from_millis(1);
+        let us = Duration::from_micros(1);
+        let poll = Duration::from_millis(500);
+        let mut level8_hold_ends = Vec::new();
+        for (case, local_level, peer_level, packets, want_us) in [
+            ("all 12 packets", 1u8, 8u8, 12usize, 6_123_750u64),
+            ("packets 1 to 6", 1, 8, 6, 8_486_250),
+            ("level 2 to level 2", 2, 2, 12, 7_095_000),
+        ] {
+            let (mut a, mut audio, frames) = cop406_outer_station(local_level, peer_level).await;
+            let ta = a.turnaround();
+            assert_eq!(ta, Duration::from_millis(1500), "{case}");
+            let packet_s = Duration::from_secs_f64(
+                coppa_protocol::modem::frame_airtime_s(peer_level, &a.timing_profile()).unwrap(),
+            );
+            let first = clock_now();
+            for (i, frame) in frames.into_iter().take(packets).enumerate() {
+                if i > 0 {
+                    tokio::time::advance(packet_s).await;
+                }
+                a.handle_session_outer_data(frame, peer_level).await;
+            }
+            let (heard, mode, block_ack) = {
+                let link = a.session_link.as_ref().unwrap();
+                (
+                    link.last_peer_data.unwrap(),
+                    link.last_peer_data_mode,
+                    link.last_peer_data_block_ack,
+                )
+            };
+            assert_eq!(
+                mode,
+                Some((LinkPhyMode::Ofdm { level: peer_level }, 1)),
+                "{case}"
+            );
+            let wait = packet_s * (12 - packets) as u32;
+            assert!(
+                block_ack.is_some_and(|d| d.abs_diff(wait) < us),
+                "{case}: {block_ack:?} vs {wait:?}"
+            );
+            let window = a.peer_data_window(mode);
+            assert!(
+                window.abs_diff(Duration::from_micros(want_us)) < us,
+                "{case}: {window:?}"
+            );
+
+            a.handle_host_event(HostEvent::DataReceived {
+                client_id: 1,
+                data: cop222_incompressible(40),
+            })
+            .await;
+            assert!(read_all(&mut audio).is_empty(), "{case}: held at once");
+            let mut ack = Vec::new();
+            for _ in 0..40 {
+                a.check_session_retransmits().await;
+                ack = read_all(&mut audio);
+                if !ack.is_empty() {
+                    break;
+                }
+                tokio::time::advance(poll).await;
+            }
+            let ack_start = clock_now();
+            assert_eq!(
+                ack.len(),
+                usize::from(EventLoop::BLOCK_ACK_COPIES) * 65_520,
+                "{case}: two one-codeword ACK copies in one key-up"
+            );
+            let ack_end = ack_start + Duration::from_secs_f64(ack.len() as f64 / 48_000.0);
+            let end = heard + window;
+            assert!(
+                end >= ack_end + ta.max(floor_policy::PEER_SAFE_TURNAROUND),
+                "{case}: the hold ends at {:?}, the peer's next frame can start at {:?}",
+                end - first,
+                ack_end + ta - first
+            );
+            if peer_level == 8 {
+                level8_hold_ends.push(end - first);
+            }
+
+            tokio::time::advance(ack_end.saturating_duration_since(clock_now())).await;
+            a.handle_ptt_change(false).await;
+            a.retry_held_tx_drain().await;
+            assert!(
+                read_all(&mut audio).is_empty(),
+                "{case}: held once the ACK's PTT releases"
+            );
+            tokio::time::advance((end - tick).saturating_duration_since(clock_now())).await;
+            a.retry_held_tx_drain().await;
+            assert!(
+                read_all(&mut audio).is_empty(),
+                "{case}: held 1 ms before the window ends"
+            );
+            tokio::time::advance(end.saturating_duration_since(clock_now())).await;
+            a.retry_held_tx_drain().await;
+            assert!(
+                !read_all(&mut audio).is_empty(),
+                "{case}: the queued data keys when the window ends"
+            );
+        }
+        // Erasing the burst's tail does not end the hold earlier: it is
+        // anchored to the burst's estimated end either way.
+        assert_eq!(level8_hold_ends.len(), 2);
+        assert!(
+            level8_hold_ends[0].abs_diff(level8_hold_ends[1]) < us * 2,
+            "{level8_hold_ends:?}"
+        );
+    }
+
+    /// COP-406: plain `Data` after outer packets on the same outer-active
+    /// session clears the block-ACK record, so its window is COP-405's
+    /// single-ACK window (4.75875 s for a level 1 station hearing level 8).
+    #[tokio::test(start_paused = true)]
+    async fn cop406_plain_data_after_outer_packets_keeps_the_single_ack_window() {
+        let (mut a, mut audio, frames) = cop406_outer_station(1, 8).await;
+        for frame in frames.into_iter().take(3) {
+            a.handle_session_outer_data(frame, 8).await;
+        }
+        let block_ack = a.session_link.as_ref().unwrap().last_peer_data_block_ack;
+        assert!(block_ack.is_some(), "outer packets record the block ACK");
+        let mode = a.session_link.as_ref().unwrap().last_peer_data_mode;
+        assert!(a.peer_data_window(mode) > Duration::from_micros(6_123_750));
+
+        a.phy_rx = Some(LinkPhyMode::Ofdm { level: 8 });
+        a.rx_codewords = 1;
+        let pdu = cop383_peer_data(&a, 0, b"peer data");
+        a.handle_mac_pdu(pdu).await;
+        let _ = read_all(&mut audio);
+        let (block_ack, mode) = {
+            let link = a.session_link.as_ref().unwrap();
+            (link.last_peer_data_block_ack, link.last_peer_data_mode)
+        };
+        assert_eq!(block_ack, None);
+        assert_eq!(mode, Some((LinkPhyMode::Ofdm { level: 8 }, 1)));
+        let window = a.peer_data_window(mode);
         assert!(
             window.abs_diff(Duration::from_micros(4_758_750)) < Duration::from_micros(1),
             "{window:?}"
@@ -24679,6 +24924,7 @@ mod tests {
                 last_peer_data: None,
                 last_peer_data_mode: None,
                 last_peer_data_reply_level: None,
+                last_peer_data_block_ack: None,
                 warned_legacy_payload: false,
                 tx_codewords: 1,
                 tx_level: 2,
