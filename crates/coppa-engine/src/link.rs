@@ -112,9 +112,13 @@
 //!   its ACK, keys nothing until a peer frame decodes or the reply deadline
 //!   passes, then keys the ACK and holds again under R1 from that moment.
 //!   The retransmission slot stays paused until then, and a due retry is
+<<<<<<< HEAD
 //!   charged only in the slot that keys it as the turn. If that retry
 //!   would select the floor, the ACK keys instead and the retry waits for
 //!   the R1 hold to end.
+=======
+//!   charged only in the slot that keys it as the turn.
+>>>>>>> c574510110bd14f5f83f2b79d1d2e6af3694d8cf
 //!   It is the one exception to R1's hold on own data, and it takes no turn
 //!   after floor-carried peer data, while its own floor controller is on
 //!   the floor, or during a fragment exchange.
@@ -977,10 +981,17 @@ impl Link {
         if !self.queue.iter().any(|f| f.kind == FrameKind::Data)
             && self.arq.as_ref().is_some_and(|a| a.tx.in_flight() > 0)
         {
+<<<<<<< HEAD
             // R1 keeps `run_retransmits` paused. A floor-bound retry cannot
             // take this short OFDM turn; leave its attempt and RTO untouched
             // and let the queued ACK key instead.
             self.fire_retransmits(now, false);
+=======
+            // R1 keeps `run_retransmits` paused, so the due retry is charged
+            // here, where it keys at once. If its timeout hands the level to
+            // the floor, the retry still keys there, as it would unheld.
+            self.fire_retransmits(now);
+>>>>>>> c574510110bd14f5f83f2b79d1d2e6af3694d8cf
         }
         if let Some(idx) = self.queue.iter().position(|f| f.kind == FrameKind::Data) {
             if let Some(frame) = self.queue.remove(idx) {
@@ -2194,14 +2205,23 @@ impl Link {
         if self.turn_reply_pending(now) || self.peer_data_hold(now) {
             return;
         }
+<<<<<<< HEAD
         self.fire_retransmits(now, true);
+=======
+        self.fire_retransmits(now);
+>>>>>>> c574510110bd14f5f83f2b79d1d2e6af3694d8cf
     }
 
     /// The retransmission slot past the R1 and R4 pauses: a due fragment
     /// exchange or data retry is charged and queued, or an exhausted segment
+<<<<<<< HEAD
     /// ends the session. An R4 turn may defer a floor-bound retry without
     /// charging it; the ordinary slot permits floor fallback.
     fn fire_retransmits(&mut self, now: Instant, allow_floor_retry: bool) {
+=======
+    /// ends the session. `run_retransmits` and an R4 turn call it.
+    fn fire_retransmits(&mut self, now: Instant) {
+>>>>>>> c574510110bd14f5f83f2b79d1d2e6af3694d8cf
         // COP-298 rule R2 (COP-384 on v1): zero except on the yielding
         // station.
         let hold = self.yield_hold();

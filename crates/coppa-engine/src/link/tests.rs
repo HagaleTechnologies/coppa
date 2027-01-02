@@ -5024,6 +5024,7 @@ fn cop385_declined_turn_spends_no_retry() {
     assert!(!link.turn_due);
 }
 
+<<<<<<< HEAD
 #[test]
 fn cop409_turn_declines_floor_retry() {
     let mut link = cop298_link("N0AAA", "N0BBB", floor_caps(true));
@@ -5138,6 +5139,8 @@ fn cop409_two_lost_turns_stay_half_duplex() {
     assert_eq!(c.b.state(), LinkState::Connected);
 }
 
+=======
+>>>>>>> c574510110bd14f5f83f2b79d1d2e6af3694d8cf
 /// A lost answer to a turn ends nothing before the R4 reply deadline, even
 /// when the ARQ timeout expires first: here the lower callsign on v1 at
 /// level 4 with no retries allowed, driven through `process`.
